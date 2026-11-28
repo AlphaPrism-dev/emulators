@@ -40,9 +40,18 @@
 #      A6K_ICOUNT=<opts>     -icount options (default shift=0,sleep=on; "off"
 #                            = guest time follows the host clock, which makes
 #                            boot fail at random on a loaded host)
+#      A6K_AUDIO=<driver>    send the camera speaker (system sounds) to a QEMU
+#                            audio backend: coreaudio, pa, sdl, ..., or wav
+#                            (records to a6k.wav).  Unset = no host sound.
 E="$(cd "$(dirname "$0")" && pwd)"
 # unpacked official updater: $A6K_FW, else ./firmware (git-ignored)
 M=sony-a6000 RAM=1G DATA="$E/data"
+# camera speaker (hw/audio/cxd90014_audio.c): -audiodev snd0, machine audiodev=snd0
+AUDIO=()
+if [ -n "${A6K_AUDIO:-}" ]; then
+  if [ "$A6K_AUDIO" = wav ]; then AUDIO=(-audiodev wav,id=snd0,path=a6k.wav); else AUDIO=(-audiodev "$A6K_AUDIO,id=snd0"); fi
+  M="$M,audiodev=snd0"
+fi
 FW="${A6K_FW:-$E/firmware}"
 INPUTS="$E/inputs.local.json"
 CHECKED=0
@@ -81,7 +90,7 @@ elif [ "$DBG" = ttyAM0 ]; then
 fi
 if [ "${A6K_DIRECT:-0}" = 1 ]; then
   exec "$QEMU" -M "$M" -m $RAM ${IC[@]+"${IC[@]}"} \
-    -kernel "$F/vmlinux.bin" -initrd "$F/initrd.img" ${SER[@]+"${SER[@]}"} "$@"
+    -kernel "$F/vmlinux.bin" -initrd "$F/initrd.img" ${SER[@]+"${SER[@]}"} ${AUDIO[@]+"${AUDIO[@]}"} "$@"
 fi
 [ -f "$NAND" ] || { echo "run.sh: $NAND missing — run ./provision.sh <your NAND dump> first" >&2; exit 1; }
 if [ "$CHECKED" = 1 ] && [ -z "${A6K_NAND:-}" ] && [ -z "${A6K_FW:-}" ]; then
@@ -114,4 +123,4 @@ fi
 exec "$QEMU" \
   -M "$M,submicro=on,submicro-frames=${A6K_SMFRAMES:-$DATA/submicro_frames.bin},nand=$NAND,nand-snapshot=$SNAP,loader=$LOADER,preload=${A6K_HANDOFF:-$DATA/handoff_80021000.bin}@0x80021000" \
   -m $RAM ${IC[@]+"${IC[@]}"} -kernel "$F/vmlinux.bin" \
-  ${A6K_SD:+-drive if=sd,file=$A6K_SD,format=raw} ${SER[@]+"${SER[@]}"} "$@"
+  ${A6K_SD:+-drive if=sd,file=$A6K_SD,format=raw} ${SER[@]+"${SER[@]}"} ${AUDIO[@]+"${AUDIO[@]}"} "$@"
