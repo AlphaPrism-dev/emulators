@@ -66,8 +66,9 @@ value is a run-derived contract, not a hardware measurement. A 200 us per-tick p
 variant was tested and reverted: it lost the one-shot bootstrap (`liro-69` stayed 0 at
 guest 22.99 s), so the held level is the only verified delivery variant. The held level
 could storm if a later GIC re-enable is not followed by the handler's `dis_int(0x45)`;
-this was not observed in the 14.72 s window of the verified run. `sysv-clock` defaults to
-off, which leaves the `a6700-f2` catch-all reading zero.
+no storm was observed through guest uptime 27.90 s (`liro-69` stable at 1), but a re-enable
+beyond that window remains unmeasured. `sysv-clock` defaults to off, which leaves the
+`a6700-f2` catch-all reading zero.
 
 Boot contract observed from the image (offline and by running it):
 
