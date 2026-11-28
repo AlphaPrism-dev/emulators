@@ -48,6 +48,8 @@
 #include "qemu/module.h"
 #include "qom/object.h"
 #include "trace.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
 
 #define TYPE_CXD_OPD "cxd90014-opd"
 OBJECT_DECLARE_SIMPLE_TYPE(CxdOpdState, CXD_OPD)
@@ -65,6 +67,7 @@ struct CxdOpdState {
     uint32_t r[OPD_SIZE / 4];
     uint64_t base;
     uint32_t start_us;
+    bool still_grid;                /* write the still-pass result grid */
     QEMUTimer *done;
     qemu_irq irq[OPD_NUNIT];
 };
@@ -79,10 +82,58 @@ static void opd_update(CxdOpdState *s)
     }
 }
 
+/*
+ * A6000 still pass (all four units enabled; live view leaves unit 2 off):
+ * the OPD writes its per-zone detection results by DMA to the buffer at
+ * +0x17D4 (av-cam 3.21 points it at the KickFOPD context, 0x952DED44 in
+ * every run).  The develop-param transform (av-cam 43855C8C, the a6000
+ * twin of the a5000's sub_437904F8, RE_CAPTURE_COMPLETION.md "Gate 3")
+ * reads a 9 x 11 grid at +0x1EC, rows 0x84 apart, entries {u16 count,
+ * u16 pad, u32 sum, u32 w2}, and divides sum by count unconditionally,
+ * so an all-zero grid ends in the divide-by-zero trap (kernel oops in
+ * liro-kliro_102 at 0x43A3AA5A).
+ * Model: a flat mid-grey scene, count 0x400 and sum / w2 = count * 0x200.
+ * hypothesis: the scale of sum and w2 and the rest of the result block.
+ */
+#define OPD_GRID_OFF    0x1EC
+#define OPD_GRID_ROWS   9
+#define OPD_GRID_COLS   11
+#define OPD_GRID_STRIDE 0x84
+
+static void opd_write_results(CxdOpdState *s)
+{
+    uint32_t base = R(0x17D4);
+    uint8_t e[12];
+    uint16_t count = 0x400;
+    uint32_t sum = count * 0x200u;
+
+    if (!base) {
+        return;
+    }
+    memset(e, 0, sizeof(e));
+    stw_le_p(e, count);
+    stl_le_p(e + 4, sum);
+    stl_le_p(e + 8, sum);
+    for (int r = 0; r < OPD_GRID_ROWS; r++) {
+        for (int c = 0; c < OPD_GRID_COLS; c++) {
+            hwaddr a = base + OPD_GRID_OFF + r * OPD_GRID_STRIDE + c * 12;
+            address_space_write(&address_space_memory, a,
+                                MEMTXATTRS_UNSPECIFIED, e, sizeof(e));
+        }
+    }
+    trace_cxd_opd_done(0x100 | OPD_GRID_ROWS);
+}
+
 static void opd_done(void *opaque)
 {
     CxdOpdState *s = opaque;
     uint32_t units = 0;
+
+    if (s->still_grid &&
+        (R(opd_unit[0] + 8) & 0xFF) && (R(opd_unit[1] + 8) & 0xFF) &&
+        (R(opd_unit[2] + 8) & 0xFF) && (R(opd_unit[3] + 8) & 0xFF)) {
+        opd_write_results(s);
+    }
 
     for (int k = 0; k < OPD_NUNIT; k++) {
         if (R(opd_unit[k] + 8) & 0xFF) {
@@ -202,6 +253,8 @@ static const Property opd_props[] = {
     DEFINE_PROP_UINT64("base", CxdOpdState, base, 0xF3030000), /* log */
     /* hypothesis: completion delay, see header */
     DEFINE_PROP_UINT32("start-us", CxdOpdState, start_us, 1000),
+    /* simulated still capture: a flat result grid, see opd_write_results */
+    DEFINE_PROP_BOOL("still-grid", CxdOpdState, still_grid, false),
 };
 
 static void opd_class_init(ObjectClass *klass, const void *data)

@@ -31,7 +31,7 @@ index 9e6577c..f312d4a 100644
 +    select AR6003_SDIO
 +    select SD
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index f0bc619..34196bf 100644
+index 510fbb0..f56f9c8 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -114,3 +114,5 @@ arm_common_ss.add(files('boot.c'))
@@ -87,10 +87,23 @@ index b3593fe..bfa2abe 100644
 +config CXD90014_HDMI
 +    bool
 diff --git a/hw/display/dmp_shader.c b/hw/display/dmp_shader.c
-index b67fd6e..aeeab56 100644
+index b67fd6e..d8598ee 100644
 --- a/hw/display/dmp_shader.c
 +++ b/hw/display/dmp_shader.c
-@@ -59,6 +59,7 @@
+@@ -41,6 +41,12 @@
+  *      also visible in X (GLES1 fragment programs read it back)
+  *   X  general file, initialised from the constant file
+  *   Y  second view of the general file (src1 select bit 0, src2 file 1)
++ *   Z  accumulator bank, only with prog->accum_bank: written (besides
++ *      X/Y) by results with w1 bit 18, read instead of X/Y by src1 when w1
++ *      bit 5 is set.  Fitted to the ILCE-6000 Playback index thumbnail
++ *      programs (FS 68..76, VS 56..66 in the 3.21 UI): YUV->RGB keeps its
++ *      running sum in R1 (b18 writes, b5 reads) and each product in R1 too
++ *      (plain writes, src2 X1) [hypothesis]
+  *   U  constant file, read-only
+  *   ROM constant vector (0, 0.5, 1, 2)   hypothesis: y component unknown
+  */
+@@ -59,6 +65,7 @@
  #include "hw/display/dmp_shader.h"
  
  #define SH_NREG       DMP_SH_NUM_FUNIF
@@ -98,7 +111,7 @@ index b67fd6e..aeeab56 100644
  #define SH_NV         16
  #define SH_MAX_STEPS  20000
  #define SH_STACK      8
-@@ -66,8 +67,15 @@
+@@ -66,8 +73,16 @@
  static const float sh_rom[4] = { 0.0f, 0.5f, 1.0f, 2.0f };
  
  typedef struct ShCtx {
@@ -113,20 +126,24 @@ index b67fd6e..aeeab56 100644
 +     */
 +    DmpVec4 x[SH_NW];
 +    DmpVec4 y[SH_NW];
++    DmpVec4 z[SH_NW];           /* accumulator bank (w1 b18 / b5) */
      DmpVec4 v[SH_NV];           /* inputs (attributes / varyings) */
      DmpVec4 o[SH_NV];           /* outputs */
      const DmpShaderProg *p;
-@@ -123,6 +131,9 @@ static const float *sh_src1(ShCtx *c, uint32_t w0, uint32_t w1)
+@@ -123,6 +138,12 @@ static const float *sh_src1(ShCtx *c, uint32_t w0, uint32_t w1)
      if (w1 & 0x80) {
          return c->p->funif[idx].v;
      }
 +    if (idx >= SH_NW) {
 +        return c->p->funif[idx].v;
 +    }
++    if ((w1 & 0x20) && c->p->accum_bank) {
++        return c->z[idx].v;
++    }
      return (sel & 1) ? c->y[idx].v : c->x[idx].v;
  }
  
-@@ -132,13 +143,13 @@ static const float *sh_src2(ShCtx *c, uint32_t w0)
+@@ -132,13 +153,13 @@ static const float *sh_src2(ShCtx *c, uint32_t w0)
  
      switch ((w0 >> 21) & 7) {
      case 1:
@@ -142,16 +159,35 @@ index b67fd6e..aeeab56 100644
      }
  }
  
-@@ -223,6 +234,7 @@ bool dmp_shader_run(DmpShaderStage stage, const DmpShaderProg *prog,
+@@ -164,6 +185,9 @@ static void sh_write(ShCtx *c, uint32_t w1, unsigned mask, const float *res)
+         return;
+     }
+     sh_store(c->x[idx].v, mask, res);
++    if ((w1 & 0x40000u) && c->p->accum_bank) {
++        sh_store(c->z[idx].v, mask, res);
++    }
+     /*
+      * hypothesis (fitted to the libObj programs, doc §6.3): w1 bit 7, or
+      * w1 bit 28 without w1 bit 5, writes X only; other writes update Y too.
+@@ -223,6 +247,8 @@ bool dmp_shader_run(DmpShaderStage stage, const DmpShaderProg *prog,
      memset(c.cond, 0, sizeof(c.cond));
      memcpy(c.x, prog->funif, sizeof(c.x));
      memcpy(c.y, prog->funif, sizeof(c.y));
++    memcpy(c.z, prog->funif, sizeof(c.z));
 +    QEMU_BUILD_BUG_ON(SH_NV > SH_NW);   /* varyings live in the writable bank */
      memset(c.v, 0, sizeof(c.v));
      for (unsigned i = 0; i < nin && i < SH_NV; i++) {
          c.v[i] = in[i];
+@@ -230,6 +256,7 @@ bool dmp_shader_run(DmpShaderStage stage, const DmpShaderProg *prog,
+         if (c.fs && i >= 1) {
+             c.x[i] = in[i];
+             c.y[i] = in[i];
++            c.z[i] = in[i];
+         }
+     }
+ 
 diff --git a/hw/display/dmp_smaph.c b/hw/display/dmp_smaph.c
-index bdcfd86..ff56ee5 100644
+index bdcfd86..84db719 100644
 --- a/hw/display/dmp_smaph.c
 +++ b/hw/display/dmp_smaph.c
 @@ -50,9 +50,12 @@
@@ -167,7 +203,7 @@ index bdcfd86..ff56ee5 100644
  #include "qom/object.h"
  #include "system/address-spaces.h"
  #include "system/memory.h"
-@@ -81,25 +84,76 @@ OBJECT_DECLARE_SIMPLE_TYPE(SmaphState, DMP_SMAPH)
+@@ -81,25 +84,78 @@ OBJECT_DECLARE_SIMPLE_TYPE(SmaphState, DMP_SMAPH)
  
  #define P3D_NREG 0x1000
  
@@ -198,6 +234,8 @@ index bdcfd86..ff56ee5 100644
 +    bool long_sublists;         /* sub-list call length is hdr >> 3 */
 +    uint32_t threads;           /* host threads shading one large draw */
 +    bool async;                 /* run jobs on a worker thread */
++    bool tex_yuv422;            /* texture format 24 = packed U Y V Y */
++    bool accum_bank;            /* shader accumulator bank (dmp_shader.c) */
 +    /* worker ("async") */
 +    QemuThread thread;
 +    QemuMutex lock;
@@ -247,7 +285,7 @@ index bdcfd86..ff56ee5 100644
  #define P3D_TEX_REC 16
  
  static void smaph_update(SmaphState *s)
-@@ -107,10 +161,10 @@ static void smaph_update(SmaphState *s)
+@@ -107,10 +163,10 @@ static void smaph_update(SmaphState *s)
      qemu_set_irq(s->irq, s->status != 0);
  }
  
@@ -261,7 +299,7 @@ index bdcfd86..ff56ee5 100644
      unsigned bpp = w == 2 ? 4 : w == 1 ? 3 : 2;
      if (e <= a || e - a > 64 * MiB) {
          return;
-@@ -168,14 +222,14 @@ static size_t tiled_index(unsigned x, unsigned y, unsigned w)
+@@ -168,14 +224,14 @@ static size_t tiled_index(unsigned x, unsigned y, unsigned w)
      return ((size_t)(y / 8) * (w / 8) + x / 8) * 64 + m;
  }
  
@@ -280,7 +318,7 @@ index bdcfd86..ff56ee5 100644
          if (size && size < 64 * MiB) {
              g_autofree uint8_t *b = g_malloc(size);
              address_space_read(as, src, MEMTXATTRS_UNSPECIFIED, b, size);
-@@ -184,8 +238,8 @@ static void ppf_run(SmaphState *s)
+@@ -184,8 +240,8 @@ static void ppf_run(SmaphState *s)
          trace_dmp_smaph_job("ppf-copy", dst, size);
          return;
      }
@@ -291,7 +329,7 @@ index bdcfd86..ff56ee5 100644
      unsigned ifmt = (flags >> 8) & 7, ofmt = (flags >> 12) & 7;
      bool to_tiled = flags & 2, flip = flags & 1;
      unsigned w = MIN(iw, ow), h = MIN(ih, oh);
-@@ -280,8 +334,20 @@ static void p3d_run_list(SmaphState *s, hwaddr pa, uint32_t n, int depth)
+@@ -280,8 +336,20 @@ static void p3d_run_list(SmaphState *s, hwaddr pa, uint32_t n, int depth)
          uint32_t hdr = le32_to_cpu(w[2 * i]), val = le32_to_cpu(w[2 * i + 1]);
          unsigned reg = (hdr >> 16) & 0xfff, mask = (hdr >> 12) & 0xf;
          i++;
@@ -314,7 +352,7 @@ index bdcfd86..ff56ee5 100644
              continue;
          }
          if (hdr & 4) {                          /* burst (sub_5FC790) */
-@@ -415,6 +481,51 @@ static hwaddr p3d_tex_level(const uint32_t *t, unsigned level,
+@@ -415,6 +483,51 @@ static hwaddr p3d_tex_level(const uint32_t *t, unsigned level,
      return base;
  }
  
@@ -366,20 +404,62 @@ index bdcfd86..ff56ee5 100644
  /*
   * Texel (x, y) of a mip level of unit; x or y < 0 = border colour
   * (0x585+11u = r << 24 | g << 16 | b << 8 | a, sub_5FD100).
-@@ -444,7 +555,11 @@ static void p3d_texel(SmaphState *s, unsigned unit, unsigned level, int x,
+@@ -444,7 +557,12 @@ static void p3d_texel(SmaphState *s, unsigned unit, unsigned level, int x,
      y = MIN(y, (int)ah - 1);
      /* bit12: texture object +48 (sub_637740: "not tiled") [hypothesis] */
      i = (t[10] & 0x1000) ? (size_t)y * aw + x : tiled_index(x, y, aw);
 -    if (bpp) {
++    bool yuv = fmt == 24 && s->tex_yuv422;
 +    const uint8_t *hp = p3d_tex_ptr(s, unit, base,
-+                                    (hwaddr)aw * ah * bpp);
++                                    (hwaddr)aw * ah * (yuv ? 2 : bpp));
 +    if (bpp && hp) {
 +        memcpy(p, hp + i * bpp, bpp);
 +    } else if (bpp) {
          address_space_read(&address_space_memory, base + i * bpp,
                             MEMTXATTRS_UNSPECIFIED, p, bpp);
      }
-@@ -567,7 +682,7 @@ static unsigned p3d_tex_maxlevel(SmaphState *s, unsigned unit)
+@@ -483,6 +601,40 @@ static void p3d_texel(SmaphState *s, unsigned unit, unsigned level, int x,
+     case 8:
+         r = g = b = 0; a = p[0] / 255.0f;
+         break;
++    case 24: {
++        /*
++         * "tex-yuv422" only (else unimplemented, below).  YUV 4:2:2, two
++         * bytes per pixel, U Y V Y: the ILCE-6000 Playback index sheet,
++         * written by the resize unit (1280 x 1560, not tiled).  The unit
++         * returns the raw components as (Cr, Y, Cb, 1); the firmware's
++         * fragment program converts them (FS 68..76 of the 3.21 UI: R/G
++         * from .x with the Cr column, luma from .y, G/B from .z with the
++         * Cb column, after max(texel, 16/255)).
++         */
++        uint8_t q[4] = { 0 };
++        if (!yuv) {
++            qemu_log_mask(LOG_UNIMP, "dmp-smaph: texture format %u\n", fmt);
++            r = b = 1; g = 0;
++            break;
++        }
++        if (hp) {
++            memcpy(q, hp + (i & ~(size_t)1) * 2, 4);
++        } else {
++            address_space_read(&address_space_memory,
++                               base + (i & ~(size_t)1) * 2,
++                               MEMTXATTRS_UNSPECIFIED, q, 4);
++        }
++        r = q[2] / 255.0f;
++        g = q[1 + (i & 1) * 2] / 255.0f;
++        b = q[0] / 255.0f;
++        if (!(q[0] | q[1] | q[2] | q[3])) {
++            /* never written (the resize window is 134 x 118 of the
++             * 136 x 120 cell): black; all-zero YUV would convert to
++             * green.  hypothesis: the camera's sheet holds black there. */
++            r = b = 128 / 255.0f;
++        }
++        break;
++    }
+     default:
+         qemu_log_mask(LOG_UNIMP, "dmp-smaph: texture format %u\n", fmt);
+         r = b = 1; g = 0;
+@@ -567,7 +719,7 @@ static unsigned p3d_tex_maxlevel(SmaphState *s, unsigned unit)
   *
   * The level of detail needs screen-space derivatives.  For draws that
   * have a unit with max level > 0 the rasteriser runs the fragment program
@@ -388,7 +468,7 @@ index bdcfd86..ff56ee5 100644
   * record the coordinate of every fetch (call order k), and the real run
   * then derives d(u,v)/dx and d(u,v)/dy per fetch (p3d_shade_pixel).
   */
-@@ -575,7 +690,7 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
+@@ -575,7 +727,7 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
                             float rgba[4])
  {
      SmaphState *s = opaque;
@@ -397,7 +477,7 @@ index bdcfd86..ff56ee5 100644
  
      if (unit >= 8) {
          rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0;
-@@ -585,21 +700,21 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
+@@ -585,21 +737,21 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
      uint32_t lod = s->p3d[0x588 + 11 * unit];
      unsigned maxl = (lod >> 24) & 0xf, minl = MIN((lod >> 16) & 0xf, maxl);
  
@@ -427,7 +507,7 @@ index bdcfd86..ff56ee5 100644
      float rho = MAX(sqrtf(dux * dux + dvx * dvx),
                      sqrtf(duy * duy + dvy * dvy));
      int bias = (int)(lod & 0x1fff) - ((lod & 0x1000) ? 0x2000 : 0);
-@@ -952,6 +1067,8 @@ typedef struct P3dDraw {
+@@ -952,6 +1104,8 @@ typedef struct P3dDraw {
      uint32_t fs_entry;
      unsigned cull;              /* reg 0x41 bits 0-1: 1 cull CCW, 2 cull CW */
      bool lod;                   /* a bound unit has mip levels (LOD needed) */
@@ -436,7 +516,7 @@ index bdcfd86..ff56ee5 100644
  } P3dDraw;
  
  /*
-@@ -996,21 +1113,20 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
+@@ -996,21 +1150,20 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
      uint8_t src[4];
      float z;
  
@@ -464,7 +544,7 @@ index bdcfd86..ff56ee5 100644
      if (!dmp_shader_run(DMP_SH_FRAGMENT, s->prog, vary, P3D_NVARY,
                          out, DMP_SH_NUM_OUTPUT)) {
          return;
-@@ -1028,7 +1144,7 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
+@@ -1028,7 +1181,7 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
       */
      z = out[P3D_VS_OUT_POS].v[2] + (s->p3d[0x4A] & 0xffffff) / 16777000.0f;
      p3d_fragment_ops(s, &d->t, src, tiled_index(x, y, d->t.w), z);
@@ -473,7 +553,7 @@ index bdcfd86..ff56ee5 100644
  }
  
  static void p3d_triangle(P3dDraw *d, const P3dVtx *a, const P3dVtx *b,
-@@ -1179,6 +1295,134 @@ static void p3d_vertex(SmaphState *s, uint32_t idx, P3dVtx *v)
+@@ -1179,6 +1332,134 @@ static void p3d_vertex(SmaphState *s, uint32_t idx, P3dVtx *v)
      v->ok = true;
  }
  
@@ -608,7 +688,7 @@ index bdcfd86..ff56ee5 100644
  static void p3d_draw(SmaphState *s, uint32_t kick)
  {
      const uint32_t *r = s->p3d;
-@@ -1216,6 +1460,8 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
+@@ -1216,6 +1497,8 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
          s->prog->extra[i] = r[0x440 + i];
      }
      s->prog->tex_sample = p3d_tex_sample;
@@ -617,7 +697,7 @@ index bdcfd86..ff56ee5 100644
      s->prog->tex_opaque = s;
  
      g_autofree uint8_t *ib = NULL;
-@@ -1244,51 +1490,10 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
+@@ -1244,51 +1527,10 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
              p3d_vertex(s, idx, &vt[i]);
          }
      }
@@ -673,7 +753,7 @@ index bdcfd86..ff56ee5 100644
      trace_dmp_smaph_job("p3d-draw", d.t.pa, count);
      p3d_target_close(&d.t);
  }
-@@ -1356,6 +1561,92 @@ static uint64_t smaph_read(void *opaque, hwaddr off, unsigned size)
+@@ -1356,6 +1598,92 @@ static uint64_t smaph_read(void *opaque, hwaddr off, unsigned size)
      return s->reg[off / 4];
  }
  
@@ -766,7 +846,7 @@ index bdcfd86..ff56ee5 100644
  static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
  {
      SmaphState *s = opaque;
-@@ -1363,24 +1654,20 @@ static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+@@ -1363,24 +1691,20 @@ static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
      switch (off) {
      case 0x1C:
          if (v & 1) {
@@ -794,7 +874,7 @@ index bdcfd86..ff56ee5 100644
          break;
      case 0x1000:
          s->status &= ~ST_P3D;
-@@ -1402,6 +1689,11 @@ static const MemoryRegionOps smaph_ops = {
+@@ -1402,9 +1726,15 @@ static const MemoryRegionOps smaph_ops = {
  static void smaph_reset(DeviceState *dev)
  {
      SmaphState *s = DMP_SMAPH(dev);
@@ -806,7 +886,11 @@ index bdcfd86..ff56ee5 100644
      memset(s->reg, 0, sizeof(s->reg));
      memset(s->p3d, 0, sizeof(s->p3d));
      memset(s->prog, 0, sizeof(*s->prog));
-@@ -1421,6 +1713,8 @@ static void smaph_init(Object *obj)
++    s->prog->accum_bank = s->accum_bank;
+     s->code_idx = s->opd_idx = s->unif_idx = 0;
+     s->status = 0;
+ }
+@@ -1421,6 +1751,8 @@ static void smaph_init(Object *obj)
  static int smaph_pre_save(void *opaque)
  {
      SmaphState *s = opaque;
@@ -815,7 +899,7 @@ index bdcfd86..ff56ee5 100644
      memcpy(s->mig_funif, s->prog->funif, sizeof(s->mig_funif));
      memcpy(s->mig_tex_coord, s->tex_coord, sizeof(s->mig_tex_coord));
      return 0;
-@@ -1478,10 +1772,33 @@ static const VMStateDescription vmstate_dmp_smaph = {
+@@ -1478,10 +1810,36 @@ static const VMStateDescription vmstate_dmp_smaph = {
      }
  };
  
@@ -823,6 +907,7 @@ index bdcfd86..ff56ee5 100644
 +{
 +    SmaphState *s = DMP_SMAPH(dev);
 +
++    s->prog->accum_bank = s->accum_bank;
 +    if (!s->async) {
 +        return;
 +    }
@@ -838,6 +923,8 @@ index bdcfd86..ff56ee5 100644
 +    DEFINE_PROP_BOOL("long-sublists", SmaphState, long_sublists, false),
 +    DEFINE_PROP_UINT32("threads", SmaphState, threads, 1),
 +    DEFINE_PROP_BOOL("async", SmaphState, async, false),
++    DEFINE_PROP_BOOL("tex-yuv422", SmaphState, tex_yuv422, false),
++    DEFINE_PROP_BOOL("shader-accum-bank", SmaphState, accum_bank, false),
 +};
 +
  static void smaph_class_init(ObjectClass *klass, const void *data)
@@ -1059,7 +1146,7 @@ index 8616085..e65d2bf 100644
      timer_del(s->t);
  }
 diff --git a/hw/misc/cxd90014_gpio.c b/hw/misc/cxd90014_gpio.c
-index d87d14c..d7e9940 100644
+index d87d14c..4902eb4 100644
 --- a/hw/misc/cxd90014_gpio.c
 +++ b/hw/misc/cxd90014_gpio.c
 @@ -6,7 +6,9 @@
@@ -1073,16 +1160,42 @@ index d87d14c..d7e9940 100644
   *
   * Register triples (value / set / clear), from the kernel hw_gpio_* code:
   *   +0x00/04/08 direction (1 = output [?])   +0x10 pin input data
-@@ -48,6 +50,7 @@ struct GpioState {
+@@ -48,14 +50,25 @@ struct GpioState {
      QEMUTimer *drop[NIRQ];
      DropArg drop_args[NIRQ];
      char *reset_high;
 +    uint32_t pulse_us;              /* pin IRQ pulse width */
      uint32_t ext_reset[NPORT];
++    /* opt-in properties (ILCE-6000 still-capture), default empty / off */
++    char *latch_readback_s;         /* pins that read back their latch */
++    char *rising_only_s;            /* pins that interrupt on a rise only */
++    bool rearm_pulse;               /* drop the IRQ line before raising it */
++    uint32_t latch_readback[NPORT], rising_only[NPORT];
++    uint32_t in_reads[NPORT];       /* reads of +0x10, for board models */
  };
  
-@@ -87,7 +90,7 @@ static void pulse(GpioState *s, int port, int pin)
+ static void drop_cb(void *opaque);
+ 
+ static uint32_t pin_in(GpioState *s, int p)
+ {
+-    return (s->out[p] & s->dir[p]) | (s->ext[p] & ~s->dir[p]);
++    /* "latch-readback" pins read their output latch although their +0x00
++     * direction bit is clear */
++    uint32_t drv = s->dir[p] | s->latch_readback[p];
++
++    return (s->out[p] & drv) | (s->ext[p] & ~drv);
+ }
+ 
+ static uint32_t *triple(GpioState *s, int p, hwaddr o)
+@@ -85,9 +98,14 @@ static void pulse(GpioState *s, int port, int pin)
+          * port holds 50 us [deviation, E0527: the real GPIO interrupt
+          * latch/ack is not modelled].
           */
++        if (s->rearm_pulse) {
++            /* an edge-configured GIC input then latches every pin edge,
++             * also one that follows within the hold time */
++            qemu_set_irq(s->irq[n], 0);
++        }
          qemu_set_irq(s->irq[n], 1);
          timer_mod(s->drop[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
 -                  50 * SCALE_US);
@@ -1090,17 +1203,310 @@ index d87d14c..d7e9940 100644
      }
  }
  
-@@ -238,6 +241,8 @@ static const VMStateDescription vmstate_cxd_gpio = {
+@@ -96,6 +114,9 @@ static void edges(GpioState *s, int p, uint32_t before)
+     uint32_t ch = before ^ pin_in(s, p);
+     for (int b = 0; ch; b++, ch >>= 1) {
+         if (ch & 1) {
++            if ((s->rising_only[p] >> b) & 1 && !((pin_in(s, p) >> b) & 1)) {
++                continue;           /* "rising-only" pin fell */
++            }
+             pulse(s, p, b);
+         }
+     }
+@@ -119,6 +140,7 @@ static uint64_t gpio_read(void *opaque, hwaddr off, unsigned size)
+     int p = off / 0x100;
+     hwaddr o = off % 0x100;
+     if (o == 0x10) {
++        s->in_reads[p]++;
+         return pin_in(s, p);
+     }
+     uint32_t *t = triple(s, p, o);
+@@ -180,29 +202,49 @@ static void gpio_reset(DeviceState *dev)
+     memcpy(s->ext, s->ext_reset, sizeof(s->ext));
+ }
+ 
+-static void gpio_realize(DeviceState *dev, Error **errp)
++static bool gpio_parse_pins(const char *name, const char *p, uint32_t *mask,
++                            Error **errp)
+ {
+-    GpioState *s = CXD_GPIO(dev);
+-    const char *p = s->reset_high;
+-
+-    memset(s->ext_reset, 0, sizeof(s->ext_reset));
++    memset(mask, 0, NPORT * sizeof(*mask));
+     while (p && *p) {
+         char *end;
+         long port = strtol(p, &end, 10);
+         long pin;
+ 
+         if (*end != '.') {
+-            error_setg(errp, "reset-high: expected port.pin at '%s'", p);
+-            return;
++            error_setg(errp, "%s: expected port.pin at '%s'", name, p);
++            return false;
+         }
+         pin = strtol(end + 1, &end, 10);
+         if (port < 0 || port >= NPORT || pin < 0 || pin > 31) {
+-            error_setg(errp, "reset-high: %ld.%ld out of range", port, pin);
+-            return;
++            error_setg(errp, "%s: %ld.%ld out of range", name, port, pin);
++            return false;
+         }
+-        s->ext_reset[port] |= 1u << pin;
++        mask[port] |= 1u << pin;
+         p = *end == ',' ? end + 1 : end;
+     }
++    return true;
++}
++
++static void gpio_realize(DeviceState *dev, Error **errp)
++{
++    GpioState *s = CXD_GPIO(dev);
++
++    if (!gpio_parse_pins("reset-high", s->reset_high, s->ext_reset, errp) ||
++        !gpio_parse_pins("latch-readback", s->latch_readback_s,
++                         s->latch_readback, errp) ||
++        !gpio_parse_pins("rising-only", s->rising_only_s, s->rising_only,
++                         errp)) {
++        return;
++    }
++}
++
++/* How often the guest has read a port's pin levels: lets a board model
++ * that plays an external chip wait until the firmware has looked. */
++uint32_t cxd90014_gpio_in_reads(DeviceState *dev, int port);
++uint32_t cxd90014_gpio_in_reads(DeviceState *dev, int port)
++{
++    return CXD_GPIO(dev)->in_reads[port];
+ }
+ 
+ static void gpio_init(Object *obj)
+@@ -238,6 +280,11 @@ static const VMStateDescription vmstate_cxd_gpio = {
  
  static const Property gpio_props[] = {
      DEFINE_PROP_STRING("reset-high", GpioState, reset_high),
 +    /* default 50 us (a6400, E0527); sony-a6000 sets 1000 as in a5000 */
 +    DEFINE_PROP_UINT32("pulse-us", GpioState, pulse_us, 50),
++    DEFINE_PROP_STRING("latch-readback", GpioState, latch_readback_s),
++    DEFINE_PROP_STRING("rising-only", GpioState, rising_only_s),
++    DEFINE_PROP_BOOL("rearm-pulse", GpioState, rearm_pulse, false),
  };
  
  static void gpio_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/misc/cxd90014_sa.c b/hw/misc/cxd90014_sa.c
+index efccbff..1e6af27 100644
+--- a/hw/misc/cxd90014_sa.c
++++ b/hw/misc/cxd90014_sa.c
+@@ -75,6 +75,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "hw/misc/cxd90045_jpeg.h"
++#include "hw/misc/cxd90014_sa.h"
+ #include "qapi/error.h"
+ #include "qemu/rcu.h"
+ #include "qemu/timer.h"
+@@ -131,6 +132,12 @@ struct CxdSaState {
+     uint32_t venc_es_size;
+     uint32_t venc_es_wp;
+     uint32_t venc_frames;
++    /* command hook (cxd90014_sa_set_command_hle), not migrated */
++    CxdSaCommandFn cmd_hle;
++    void *cmd_opaque;
++    QEMUTimer *cmd_done;
++    uint32_t cmd_pending;           /* bit per source */
++    uint32_t cmd_op[SA_NSRC], cmd_desc[SA_NSRC];
+ 
+     /* properties */
+     uint32_t index;
+@@ -611,7 +618,17 @@ static void sa_done(void *opaque)
+     }
+     s->zma1_ready = s->completion_factor == SA_ZMA1_BOOT_FACTOR &&
+                     (R(SA_RUN) & 1);
+-    s->factor[0] |= s->completion_factor;
++    if (s->cmd_hle && s->mask[0] && !(s->mask[0] & 0x01)) {
++        /*
++         * ILCE-6000 still JPEG (SDF CCNR_ENCODE, ZMA0): the client arms
++         * only factor bit 7 (mask 0x80) for the program start, so
++         * "finished" alone raises no IRQ and the encode waits forever.
++         * hypothesis: the start reports through the factor bits armed.
++         */
++        s->factor[0] |= s->mask[0];
++    } else {
++        s->factor[0] |= s->completion_factor;
++    }
+     if (s->starts <= 8) {
+         fprintf(stderr, "[SA%u] done start#%u factorA=0x%02x maskA=0x%02x\n",
+                 s->index, s->starts, s->factor[0], s->mask[0]);
+@@ -619,6 +636,50 @@ static void sa_done(void *opaque)
+     sa_update(s);
+ }
+ 
++/* +0x00C send bits of sources A, B, C */
++static const uint32_t sa_send_bit[SA_NSRC] = {
++    0x00000001, 0x00010000, 0x00000002
++};
++
++static void sa_command(CxdSaState *s, int src)
++{
++    hwaddr mb = sa_src_base[src] + 0x10;
++
++    s->cmd_pending |= 1u << src;
++    s->cmd_op[src] = R(mb);
++    s->cmd_desc[src] = R(mb + 4);
++    if (!timer_pending(s->cmd_done)) {
++        timer_mod(s->cmd_done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  (int64_t)s->delay_us * SCALE_US);
++    }
++}
++
++static void sa_cmd_done(void *opaque)
++{
++    CxdSaState *s = opaque;
++
++    for (int src = 0; src < SA_NSRC; src++) {
++        if (!(s->cmd_pending & (1u << src))) {
++            continue;
++        }
++        s->cmd_pending &= ~(1u << src);
++        R(SA_SEND_A) &= ~sa_send_bit[src];
++        s->cmd_hle(s->cmd_opaque, s->index, src, s->cmd_op[src],
++                   s->cmd_desc[src]);
++        s->factor[src] |= 0x01;
++    }
++    sa_update(s);
++}
++
++void cxd90014_sa_set_command_hle(DeviceState *dev, CxdSaCommandFn fn,
++                                 void *opaque)
++{
++    CxdSaState *s = CXD_SA(dev);
++
++    s->cmd_hle = fn;
++    s->cmd_opaque = opaque;
++}
++
+ static uint8_t sa_start_factor(CxdSaState *s)
+ {
+     uint32_t entry = R(SA_ENTRY);
+@@ -746,6 +807,15 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
+         return;
+     case SA_SEND_A:
+         R(w) = (R(w) & ~m) | (v & m);
++        if (s->cmd_hle) {
++            for (int i = 0; i < SA_NSRC; i++) {
++                if ((m & v & sa_send_bit[i]) &&
++                    !(s->cmd_pending & (1u << i))) {
++                    sa_command(s, i);
++                }
++            }
++            return;
++        }
+         if ((m & 0xff) == 0xff && (v & 0xff) == 1) {
+             uint32_t command = R(SA_MBOX_A);
+             uint32_t op = command & 0x00ffffffu;
+@@ -852,6 +922,8 @@ static void sa_reset(DeviceState *dev)
+     CxdSaState *s = CXD_SA(dev);
+ 
+     timer_del(s->done);
++    timer_del(s->cmd_done);
++    s->cmd_pending = 0;
+     memset(s->r, 0, sizeof(s->r));
+     memset(s->mbox_out_a, 0, sizeof(s->mbox_out_a));
+     memset(s->factor, 0, sizeof(s->factor));
+@@ -889,6 +961,7 @@ static void sa_init(Object *obj)
+         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+     }
+     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done, s);
++    s->cmd_done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_cmd_done, s);
+ }
+ 
+ static const Property sa_props[] = {
+diff --git a/hw/misc/cxd90014_sio.c b/hw/misc/cxd90014_sio.c
+index 2b1cff3..a9e6681 100644
+--- a/hw/misc/cxd90014_sio.c
++++ b/hw/misc/cxd90014_sio.c
+@@ -28,6 +28,8 @@
+ #include "hw/core/sysbus.h"
+ #include "hw/core/irq.h"
+ #include "migration/vmstate.h"
++#include "hw/core/qdev-properties.h"
++#include "qemu/timer.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qom/object.h"
+@@ -46,8 +48,25 @@ struct SioState {
+     CXDSioSlaveXfer slave[NCH];
+     CXDSioSlaveXferDir slave_dir[NCH];
+     void *slave_opaque[NCH];
++    /*
++     * Opt-in ("done-us" / "done-byte-us", both 0 = at once, the default):
++     * the completion interrupt comes done-us plus done-byte-us per byte
++     * after the start.  ILCE-6000 av-cam 3.21: raised inside the start
++     * write, the ISR ran before the driver had recorded the transfer and
++     * the sub-micro link lost the completion of a capture message.
++     */
++    uint32_t done_us, done_byte_us;
++    QEMUTimer *done[NCH];
+ };
+ 
++typedef struct { SioState *s; int ch; } SioDone;
++
++static void sio_done(void *opaque)
++{
++    SioDone *d = opaque;
++    qemu_set_irq(d->s->irq[d->ch], 1);
++}
++
+ void cxd90014_sio_attach(DeviceState *dev, int ch, CXDSioSlaveXfer fn,
+                          void *opaque)
+ {
+@@ -106,7 +125,15 @@ static void sio_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+                                          buf[i + 2] << 16 | buf[i + 3] << 24;
+                 }
+             }
+-            qemu_set_irq(s->irq[ch], 1);        /* start -> done at once */
++            if (s->done_us || s->done_byte_us) {
++                int xlen = (r[0x0C / 4] >> 24) + 1;
++                timer_mod(s->done[ch],
++                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                          (s->done_us + (int64_t)s->done_byte_us * xlen) *
++                          SCALE_US);
++            } else {
++                qemu_set_irq(s->irq[ch], 1);    /* start -> done at once */
++            }
+         }
+         return;
+     }
+@@ -133,8 +160,19 @@ static void sio_init(Object *obj)
+     for (int i = 0; i < NCH; i++) {
+         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+     }
++    for (int i = 0; i < NCH; i++) {
++        SioDone *d = g_new(SioDone, 1);
++        d->s = s;
++        d->ch = i;
++        s->done[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, sio_done, d);
++    }
+ }
+ 
++static const Property sio_props[] = {
++    DEFINE_PROP_UINT32("done-us", SioState, done_us, 0),
++    DEFINE_PROP_UINT32("done-byte-us", SioState, done_byte_us, 0),
++};
++
+ static const VMStateDescription vmstate_cxd_sio = {
+     .name = "cxd90014-sio",
+     .version_id = 1,
+@@ -149,6 +187,7 @@ static void sio_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     dc->vmsd = &vmstate_cxd_sio;
++    device_class_set_props(dc, sio_props);
+     device_class_set_legacy_reset(dc, sio_reset);
+ }
+ 
 diff --git a/hw/misc/cxd90014_vph.c b/hw/misc/cxd90014_vph.c
-index 8d81f3d..963622a 100644
+index 8d81f3d..0f1870f 100644
 --- a/hw/misc/cxd90014_vph.c
 +++ b/hw/misc/cxd90014_vph.c
 @@ -6,6 +6,9 @@
@@ -1113,7 +1519,7 @@ index 8d81f3d..963622a 100644
   *
   * Original description (a5000):
   *
-@@ -68,6 +71,14 @@ struct VphState {
+@@ -68,6 +71,26 @@ struct VphState {
      uint32_t aif_started;           /* bit k: AIF channel k was armed since the last vsync */
      uint32_t osd_visible;           /* ch53 was armed in the frame that just ended */
      uint32_t line_visible;          /* ch54 was armed in the frame that just ended */
@@ -1125,10 +1531,22 @@ index 8d81f3d..963622a 100644
 +     * ILCE-6400 and are not established for CXD90014.
 +     */
 +    bool scan_without_arm;
++    /*
++     * ILCE-6000 (opt-in, "uyvy-by-shape"): a YUV layer with more than 2.4
++     * bytes per line per line of height is packed 4:2:2 (U Y V Y) over its
++     * whole line.  Seen with av-cam 3.21: Playback 3328 bytes x 1080
++     * lines, the Playback histogram view 1280 x 480, movie-mode live view
++     * 1920 x 540; the live-view luma plane is 1024 x 570.  hypothesis: the
++     * format field of the layer is not decoded.  Never-written pixels
++     * (all four bytes 0) are shown black instead of the green that
++     * Y = U = V = 0 decodes to, and movie-mode live view (+0x144 bits
++     * 25:24 = 1) is shown black: the path that fills it is not modelled.
++     */
++    bool uyvy_by_shape;
      QEMUTimer *tick, *lower, *vtick, *vlower, *sysv_1v_timer;
      qemu_irq irq_sysv, irq_v101, irq_v102;
      qemu_irq vd_out;                /* -> evsel engine frame (source 29) */
-@@ -181,7 +192,7 @@ static void vph_tick(void *opaque)
+@@ -181,7 +204,7 @@ static void vph_tick(void *opaque)
      /* Compose the frame now, with this frame's arm state, exactly like the hardware scanout.
       * Lazy composition on screendump would sample an arbitrary moment and could show a blank
       * surface for a frame the guest did arm. */
@@ -1137,7 +1555,32 @@ index 8d81f3d..963622a 100644
          vph_update(s);
      }
      s->aif_started = 0;
-@@ -306,7 +317,8 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
+@@ -267,6 +290,13 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
+             uint32_t eff_w = yuv_w >= 2 ? yuv_w : (lb >> 1);
+             uint32_t src_lines = (is_uyvy && yuv_h > 0 && yuv_h <= lines)
+                                  ? yuv_h : lines;
++            bool by_shape = s->uyvy_by_shape && lb * 5 > lines * 12;
++            bool blank = by_shape && ((R(0x144) >> 24) & 3) == 1;
++            if (by_shape) {
++                is_uyvy = true;
++                eff_w = lb >> 1;
++                src_lines = lines;
++            }
+             for (uint32_t y = 0; y < H; y++) {
+                 uint32_t sy = (uint64_t)y * src_lines / H;
+                 address_space_read(&address_space_memory,
+@@ -276,6 +306,10 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
+                     for (uint32_t x = 0; x < W; x++) {
+                         uint32_t sx = (uint64_t)x * eff_w / W;
+                         const uint8_t *p = &row[(sx & ~1u) * 2];
++                        if (by_shape && (blank || !(p[0] | p[1] | p[2] | p[3]))) {
++                            dst[y * W + x] = 0xff000000u;
++                            continue;
++                        }
+                         int cb = (int)p[0] - 128;
+                         int yv = (int)p[(sx & 1u) ? 3 : 1];
+                         int cr = (int)p[2] - 128;
+@@ -306,7 +340,8 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
      }
      /* Same per-frame contract as hardware: no composition unless the guest armed the channel for
       * this frame (and left the enable bit set). */
@@ -1147,7 +1590,7 @@ index 8d81f3d..963622a 100644
          g_autofree uint8_t *row = g_malloc(lb);
          uint32_t ow = lb / bpp;
          uint32_t oh = osd_scale ? H : MIN(lines, H);
-@@ -362,7 +374,8 @@ static bool vph_update(void *opaque)
+@@ -362,7 +397,8 @@ static bool vph_update(void *opaque)
       * on the camera -- exactly the divergence this model exists to remove.
       */
      bool osd_on = (R(0x144) & 2u) != 0;
@@ -1157,7 +1600,7 @@ index 8d81f3d..963622a 100644
      /*
       * A channel armed between two vsyncs belongs to the frame being scanned, so
       * the pending arm composes as well as the arm latched at the last vsync.
-@@ -376,7 +389,7 @@ static bool vph_update(void *opaque)
+@@ -376,7 +412,7 @@ static bool vph_update(void *opaque)
          surf = qemu_console_surface(s->con);
      }
      vph_compose(s, surface_data(surf), W, H, yuv_on, 0, 2,
@@ -1166,7 +1609,7 @@ index 8d81f3d..963622a 100644
      qemu_console_update_full(s->con);
      return true;
  }
-@@ -458,7 +471,7 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+@@ -458,7 +494,7 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
       * VPH_140_PANEL_MODE.  A guest clear is accepted but does not take effect,
       * because the physical panel stage keeps running and the guest's read-back
       * is what its supervisor loop compares against. */
@@ -1175,25 +1618,27 @@ index 8d81f3d..963622a 100644
          uint32_t keep = R(0x140) & VPH_140_STICKY;
          uint32_t next = keep | (uint32_t)v;
          if (next != (uint32_t)v) {
-@@ -617,6 +630,7 @@ static const VMStateDescription vmstate_cxd_vph = {
+@@ -617,6 +653,8 @@ static const VMStateDescription vmstate_cxd_vph = {
  
  static const Property vph_props[] = {
      DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
 +    DEFINE_PROP_BOOL("scan-without-arm", VphState, scan_without_arm, false),
++    DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),
  };
  
  static void vph_class_init(ObjectClass *klass, const void *data)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 23265f6..f035b4c 100644
+index 23265f6..20e83d2 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -168,3 +168,14 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+@@ -168,3 +168,15 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
  
  # HPPA devices
  system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
 +system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_sysctl.c'))
 +system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_jog.c'))
 +system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_dfe.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_pre.c', 'cxd90014_ppu.c', 'cxd90014_zma.c', 'cxd90014_jpeg.c', 'cxd90014_zima.c'))
 +system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_campig.c'))
 +system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_ldec.c'))
 +system_ss.add(when: 'CONFIG_A6K_NFC', if_true: files('a6k_nfc.c'))
@@ -1203,10 +1648,10 @@ index 23265f6..f035b4c 100644
 +system_ss.add(when: 'CONFIG_CXD90014_DDRC', if_true: files('cxd90014_ddrc.c'))
 +system_ss.add(when: 'CONFIG_CXD90014_HDMI', if_true: files('cxd90014_cec.c'))
 diff --git a/hw/misc/trace-events b/hw/misc/trace-events
-index c9a868b..056c47c 100644
+index c9a868b..04ada79 100644
 --- a/hw/misc/trace-events
 +++ b/hw/misc/trace-events
-@@ -442,3 +442,63 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
+@@ -442,3 +442,64 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
  iommu_testdev_dma_verify(uint32_t expected, uint32_t actual) "expected=0x%x actual=0x%x"
  iommu_testdev_dma_result(uint32_t result) "DMA completed result=0x%x"
  iommu_testdev_dma_armed(bool armed) "armed=%d"
@@ -1250,6 +1695,7 @@ index c9a868b..056c47c 100644
 +# cxd90014_dfe.c
 +cxd_dfe_source(int n, int level) "DFE source %d = %d"
 +cxd_dfe_sgc_start(uint32_t key) "SGC start accepted key 0x%x"
++cxd_dfe_hdmac(int ch, int done, uint32_t v) "HDMAC ch%d done=%d 0x%08x"
 +
 +# cxd90014_idt.c
 +cxd_idt_start(uint32_t n, uint32_t en, uint32_t geom, uint32_t mode) "frame #%u start, +0x444 0x%x +0xC0C 0x%08x +0x418 0x%x"
@@ -1609,6 +2055,20 @@ index 41897b4..7e300cc 100644
 +cxd_usbhdc_au_rx(uint8_t type, uint8_t ep, uint32_t id, uint32_t arg, uint32_t len) "A6KU rx type 0x%x ep 0x%x id %u arg 0x%x len %u"
 +cxd_usbhdc_au_tx(uint8_t type, uint8_t ep, uint32_t id, uint32_t arg, uint32_t len) "A6KU tx type 0x%x ep 0x%x id %u arg 0x%x len %u"
 +cxd_usbhdc_req_done(uint8_t type, uint8_t ep, uint32_t id, uint32_t status) "request type 0x%x ep 0x%x id %u status %u"
+diff --git a/include/hw/display/dmp_shader.h b/include/hw/display/dmp_shader.h
+index c915285..0c49b2b 100644
+--- a/include/hw/display/dmp_shader.h
++++ b/include/hw/display/dmp_shader.h
+@@ -49,6 +49,9 @@ typedef struct DmpShaderProg {
+     uint32_t in_map[DMP_SH_NUM_INPUT];   /* attribute -> input register */
+     uint32_t out_map[DMP_SH_NUM_OUTPUT]; /* output register -> semantic */
+     uint32_t extra[64];             /* unit-specific state, see the RE doc */
++    /* accumulator register bank (dmp_shader.c, bank Z); opt-in, set by
++     * the dmp-smaph-s30 property "shader-accum-bank" */
++    bool accum_bank;
+     /*
+      * Texture fetch, provided by the rasteriser (dmp_smaph.c).  unit is the
+      * texture unit / sampler number as encoded in the instruction, coord
 diff --git a/include/hw/misc/cxd90014_adc.h b/include/hw/misc/cxd90014_adc.h
 index e3839bc..73875d9 100644
 --- a/include/hw/misc/cxd90014_adc.h

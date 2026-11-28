@@ -5,7 +5,7 @@ The `sony-a6000` machine runs the official ILCE-6000 firmware **3.21** without c
 The ILCE-6000 uses the **CXD90014** SoC (quad Cortex-A5); the `emulators/qemu-a6400/` machines use the CXD90045. Everything specific to the ILCE-6000 is in this directory:
 
 - `qemu-overlay/`: the ILCE-6000-only device models and the `sony-a6000` board.
-- `patches/qemu-v11.1.3-sony-a6000.patch`: build wiring, CPU, L2C-310 and SDIO changes, and the opt-in properties added to the shared `cxd90014_*` and `dmp_*` models.
+- `patches/qemu-v11.1.3-sony-a6000.patch`: build wiring, CPU, L2C-310 and SDIO changes, and the opt-in properties (and one command hook) added to the shared `cxd90014_*` and `dmp_*` models.
 - `setup-qemu.sh`: runs `emulators/qemu-a6400/setup-qemu.sh` unchanged, then applies the two above to the same QEMU 11.1.3 tree.
 
 The machine reuses the shared `cxd90014_*`, `cxd4115_timer` and `dmp_*` device models from `emulators/qemu-a6400/qemu-overlay/`. Nothing under `emulators/qemu-a6400/` is modified.
@@ -28,7 +28,9 @@ Each item was checked against the same run on the original QEMU 10.1.0 build. Th
 | Wi-Fi: stock `ath6kl_sdio` on the AR6003 SDIO model, `ath0`/`ath1` up | works; whether the A6000 has an AR6003 is not verified |
 | HDMI 1080p output (console 1), CEC | works |
 | SD card (`mmca10`) | works |
-| Shutter half press (metering) | works; the DFE interrupt controller and sync-generator start bits it uses are modelled (`cxd90014_dfe.c`). No capture, because there is no ISP or live-view model |
+| Shutter half press (metering) | works; the DFE interrupt controller and sync-generator start bits it uses are modelled (`cxd90014_dfe.c`) |
+| Shutter full press | off by default: nothing is captured, because there is no sensor, ISP or sub-micro capture model. With `-M still-capture=on` (**simulated**, see below) the firmware writes a JPEG (and ARW container) to the card |
+| Playback | with `still-capture=on` and a card holding pictures the emulator took: single view, next/previous and the index view show them. Pictures from a real camera were not tried |
 | Power off, then wake | the firmware powers off; on wake (camui power ring or `system_wakeup`) it does a hot resume, but the panel stays black (seen 2026-11-28). Restart the emulator instead |
 | Control wheel and top control dial | work: the wheel moves the menu cursor, the dial changes menu pages |
 | EVF eye sensor | reads "no eye", so the picture stays on the LCD; the EVF itself is not modelled |
@@ -131,6 +133,19 @@ python3 tools/camui.py --launch       # camera-body web UI at http://localhost:8
 
 `run.sh` uses `$A6400_QEMU_DIR/build/qemu-system-arm`. The default directory is the one `setup-qemu.sh` uses, and `A6K_QEMU=<binary>` overrides it. The header of `run.sh` lists the other variables: `A6K_NAND`, `A6K_PERSIST`, `A6K_SD`, `A6K_SHELL`, `A6K_FW`, `A6K_ICOUNT` and others.
 
+### Simulated still capture
+
+`-M still-capture=on` is a high-level stand-in, not a model of the hardware. It exists so that the firmware's own capture, file-writing and Playback code can run. With it:
+
+- the board answers the sub-micro's capture handshake (link category 3) with **zero-filled payloads** and fixed delays, and plays the exposure lines;
+- the still-pipeline units (`cxd90014_pre.c`, `cxd90014_ppu.c`, `cxd90014_zma.c`, the HDMAC part of `cxd90014_dfe.c`, IDT `ungated`) only **report completion**; the OPD writes a flat result grid;
+- the ZIMA JPEG codec commands (`cxd90014_zima.c`) **render a test picture** (colour bars, or `still-source`): no picture data exists in the guest. The ARW the firmware writes holds no picture;
+- Playback pieces are switched on: JPEG decode, memory-to-memory resize jobs, packed 4:2:2 display layers, the YUV texture format and the shader accumulator bank for index thumbnails.
+
+The camera needs **Release w/o Lens = Enable** and **AF w/ shutter = Off** (Custom Settings 3) with no lens, a card (`A6K_SD`), and a NAND that is past the first-boot dialog. Host key Space is the full press. Everything is off without the option, and the shared models keep their defaults (`cxd90014-gpio` `latch-readback` / `rising-only` / `rearm-pulse`, `cxd90014-sio` `done-us` / `done-byte-us`, `cxd90014-vph` `uyvy-by-shape`, `dmp-smaph-s30` `tex-yuv422` / `shader-accum-bank`, and a command hook in `cxd90014-sa`).
+
+Not covered: continuous shooting, RAW-only, movie recording, a lens, pictures from a real camera in Playback.
+
 The machine turns on two opt-in properties of the shared GPU model (`dmp-smaph-s30`); `-global dmp-smaph-s30.NAME=VALUE` overrides them:
 
 | Property | `sony-a6000` | Meaning |
@@ -144,6 +159,8 @@ Machine options go after `-M`, for example `./run.sh -M rtc-lost=on`:
 | Option | Meaning |
 |---|---|
 | `mode-dial=N` | mode-dial position (default 3 = P) |
+| `still-capture=on` | simulated still capture and Playback decode (default off), see "Simulated still capture" |
+| `still-source=file:PATH` | with `still-capture=on`: a binary PGM/PPM rendered as the shot (default: colour bars) |
 | `rtc-lost=on` | clock backup lost (first-boot setup) |
 | `lens=none\|ekit` | empty mount (default) or a kit-lens model |
 | `hdmi=on`, `hdmi-edid=FILE` | virtual 1080p TV, also hot-pluggable with `qom-set /machine hdmi on\|off` |
@@ -209,7 +226,7 @@ HMP `sendkey ret 300` also works. Hold keys for about 300 ms. Send one key at a 
 
 - [Oein/a5000-emulator](https://github.com/Oein/a5000-emulator) (GPL-2.0, Park SungHyun): the ILCE-5000 emulator that the machine, its device models and these scripts come from.
 - [voxivoid/a6000-qemu](https://github.com/voxivoid/a6000-qemu): the ILCE-6000 port that this directory is taken from.
-- [Kagander/a6k-emulator](https://github.com/Kagander/a6k-emulator): top control dial, eye-sensor level, edge-triggered pin interrupts, the DFE model and the GPU model's sub-list length, shading threads and worker thread.
+- [Kagander/a6k-emulator](https://github.com/Kagander/a6k-emulator): top control dial, eye-sensor level, edge-triggered pin interrupts, the DFE model, the GPU model's sub-list length, shading threads and worker thread, and the simulated still capture with its Playback path.
 - [QEMU](https://gitlab.com/qemu-project/qemu): the emulator the machine is built on.
 - [ma1co/fwtool.py](https://github.com/ma1co/fwtool.py): unpacks Sony's updater.
 - [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE): PlayMemories Camera Apps tooling. `tools/pmca-socket/` is a backend for it, under MIT like Sony-PMCA-RE (Copyright (c) 2015 ma1co, `tools/pmca-socket/LICENSE`).
