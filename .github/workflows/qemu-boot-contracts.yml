@@ -40,34 +40,26 @@ jobs:
     name: Select Runners
     runs-on: ubuntu-latest
     outputs:
-      linux: ${{ steps.pick.outputs.linux }}
+      boot_layout: ${{ steps.pick.outputs.boot_layout }}
     steps:
-      - name: Check self-hosted runner availability
+      - name: Checkout runner selection script
+        uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Use an idle self-hosted runner, otherwise GitHub-hosted
         id: pick
         env:
           RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
-        run: |
-          LINUX='"ubuntu-latest"'
-          if [ -n "$RUNNER_STATUS_TOKEN" ]; then
-            RESP_FILE=$(mktemp)
-            HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
-              -H "Authorization: Bearer $RUNNER_STATUS_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/runners" || echo "000")
-            echo "Runner API HTTP status: $HTTP_CODE"
-            if [ "$HTTP_CODE" = "200" ] && jq -e '.runners[] | select(.status == "online" and (.labels | map(.name) | index("self-hosted") and index("Linux") and index("X64")))' "$RESP_FILE" >/dev/null; then
-              LINUX='["self-hosted", "Linux", "X64"]'
-            fi
-            rm -f "$RESP_FILE"
-          else
-            echo "RUNNER_STATUS_TOKEN not set; falling back to GitHub-hosted runners."
-          fi
-          echo "Selected linux=$LINUX"
-          echo "linux=$LINUX" >> "$GITHUB_OUTPUT"
+          REPO: ${{ github.repository }}
+          # Code from forks never runs on the self-hosted machines.
+          ALLOW_SELF_HOSTED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: bash .github/scripts/select_runners.sh boot_layout:linux:true
 
   boot-layout:
     needs: select-runners
-    runs-on: ${{ fromJSON(needs.select-runners.outputs.linux) }}
+    runs-on: ${{ fromJSON(needs.select-runners.outputs.boot_layout) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1

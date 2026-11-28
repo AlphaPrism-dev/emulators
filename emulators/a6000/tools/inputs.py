@@ -100,7 +100,10 @@ def adopt_nand(source: Path, target: Path) -> dict:
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(target.name + ".tmp")
-        if subprocess.run(["cp", "--reflink=auto", "--", source, temporary]).returncode:
+        # cp may be absent (Windows without Git's usr/bin on PATH); fall back.
+        cp = shutil.which("cp")
+        if cp is None or subprocess.run(
+                [cp, "--reflink=auto", "--", source, temporary]).returncode:
             shutil.copyfile(source, temporary)
         os.replace(temporary, target)
     target.chmod(0o444)
