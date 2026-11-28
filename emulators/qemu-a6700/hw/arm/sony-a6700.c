@@ -33,6 +33,7 @@
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
 #include "system/runstate.h"
 #include "exec/address-spaces.h"
 #include "system/system.h"
@@ -186,13 +187,200 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
  * Everything else in the SoC windows stays an unimplemented device.
  */
 #define A6700_CRYPT_EMMC_BASE 0xF10E0000 /* observed: crypt-emmc.ko register accesses */
+#define A6700_CRYPT_WINDOW_BASE 0xF8000000ULL
+#define A6700_CRYPT_WINDOW_SIZE (64 * MiB)
+
+typedef struct A6700CryptWindow {
+    MemoryRegion mr;
+    uint8_t *buf;
+    uint32_t size;
+    bool armed_write;         /* CTRL +0x0 bit 0 set and bit 5 (write direction) set */
+    uint64_t filled;          /* highest byte end written by any master since arming */
+    uint32_t need;            /* LENGTH +0x24 of the current operation (diagnostic) */
+} A6700CryptWindow;
 
 typedef struct A6700Regs {
     MemoryRegion mr;
     hwaddr base;
     bool setclr;
     uint32_t *r;
+    A6700CryptWindow *crypt_window; /* non-NULL only for A6700_CRYPT_EMMC_BASE */
 } A6700Regs;
+
+/*
+ * Opt-in model of the crypt-eMMC staging window (`crypt-window-wait`).
+ *
+ * On the camera the window at 0xF8000000 is a flow-controlled FIFO: emmc.ko
+ * writes the SDHCI command register before it starts the DMA330 move that fills
+ * the window, and the card-bound ADMA read stalls until the data arrives. Here
+ * the same bytes are stored in a plain buffer, but writes are counted so the
+ * SDHCI can defer a card-bound descriptor until the producer has filled the
+ * requested range. The default machine keeps the previous RAM-backed window and
+ * does not wire the callback, so its behaviour is unchanged.
+ */
+static void a6700_crypt_window_arm(A6700CryptWindow *s, uint32_t ctrl)
+{
+    s->armed_write = (ctrl & BIT(0)) && (ctrl & BIT(5));
+    s->filled = 0;
+}
+
+static bool a6700_crypt_window_contains(void *opaque, uint64_t addr,
+                                        uint32_t len)
+{
+    A6700CryptWindow *s = opaque;
+    uint64_t off;
+
+    if (addr < A6700_CRYPT_WINDOW_BASE) {
+        return false;
+    }
+    off = addr - A6700_CRYPT_WINDOW_BASE;
+    return off < s->size && len <= s->size - off;
+}
+
+static bool a6700_crypt_window_ready(void *opaque, uint64_t addr, uint32_t len)
+{
+    A6700CryptWindow *s = opaque;
+    uint64_t off;
+
+    if (!s->armed_write) {
+        return true;
+    }
+    if (addr < A6700_CRYPT_WINDOW_BASE ||
+        addr - A6700_CRYPT_WINDOW_BASE >= s->size) {
+        return true;
+    }
+    off = addr - A6700_CRYPT_WINDOW_BASE;
+    if (len > s->size - off) {
+        return false;
+    }
+    return s->filled >= off + len;
+}
+
+static uint64_t a6700_crypt_window_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700CryptWindow *s = opaque;
+    uint64_t v = 0;
+
+    if (off + size > s->size) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: read beyond window +0x%" HWADDR_PRIx
+                      " size %u\n", off, size);
+        return 0;
+    }
+    switch (size) {
+    case 1:
+        v = ldub_p(s->buf + off);
+        break;
+    case 2:
+        v = lduw_le_p(s->buf + off);
+        break;
+    case 4:
+        v = ldl_le_p(s->buf + off);
+        break;
+    case 8:
+        v = ldq_le_p(s->buf + off);
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: unsupported read size %u\n", size);
+        break;
+    }
+    return v;
+}
+
+static void a6700_crypt_window_write(void *opaque, hwaddr off, uint64_t val,
+                                     unsigned size)
+{
+    A6700CryptWindow *s = opaque;
+
+    if (off + size > s->size) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: write beyond window +0x%" HWADDR_PRIx
+                      " size %u\n", off, size);
+        return;
+    }
+    switch (size) {
+    case 1:
+        stb_p(s->buf + off, val);
+        break;
+    case 2:
+        stw_le_p(s->buf + off, val);
+        break;
+    case 4:
+        stl_le_p(s->buf + off, val);
+        break;
+    case 8:
+        stq_le_p(s->buf + off, val);
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: unsupported write size %u\n", size);
+        return;
+    }
+    if (s->armed_write && off + size > s->filled) {
+        s->filled = off + size;
+    }
+}
+
+static const MemoryRegionOps a6700_crypt_window_ops = {
+    .read = a6700_crypt_window_read,
+    .write = a6700_crypt_window_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+static int a6700_crypt_window_pre_load(void *opaque)
+{
+    A6700CryptWindow *s = opaque;
+
+    g_free(s->buf);
+    s->buf = NULL;
+    return 0;
+}
+
+static int a6700_crypt_window_post_load(void *opaque, int version_id)
+{
+    A6700CryptWindow *s = opaque;
+
+    if (s->size != A6700_CRYPT_WINDOW_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: unexpected migrated size %u\n",
+                      s->size);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_a6700_crypt_window = {
+    .name = "a6700-crypt-window",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_load = a6700_crypt_window_pre_load,
+    .post_load = a6700_crypt_window_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(size, A6700CryptWindow),
+        VMSTATE_VBUFFER_ALLOC_UINT32(buf, A6700CryptWindow, 0, NULL, size),
+        VMSTATE_BOOL(armed_write, A6700CryptWindow),
+        VMSTATE_UINT64(filled, A6700CryptWindow),
+        VMSTATE_UINT32(need, A6700CryptWindow),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static A6700CryptWindow *a6700_create_crypt_window(MemoryRegion *sysmem)
+{
+    A6700CryptWindow *s = g_new0(A6700CryptWindow, 1);
+
+    s->size = A6700_CRYPT_WINDOW_SIZE;
+    s->buf = g_malloc0(s->size);
+    memory_region_init_io(&s->mr, NULL, &a6700_crypt_window_ops, s,
+                          "a6700.crypt-window", s->size);
+    memory_region_add_subregion(sysmem, A6700_CRYPT_WINDOW_BASE, &s->mr);
+    vmstate_register(NULL, (int)(A6700_CRYPT_WINDOW_BASE >> 12),
+                     &vmstate_a6700_crypt_window, s);
+    return s;
+}
 
 static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
 {
@@ -257,18 +445,26 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         switch (word & 0xC) {
         case 0x4:
             s->r[(word & ~0xFULL) >> 2] |= v;
-            return;
+            break;
         case 0x8:
             s->r[(word & ~0xFULL) >> 2] &= ~v;
-            return;
+            break;
         case 0x0:
             s->r[word >> 2] = v;
-            return;
+            break;
         default:
             return;
         }
+    } else {
+        s->r[word >> 2] = v;
     }
-    s->r[word >> 2] = v;
+    if (s->crypt_window) {
+        if (word == 0x00) {
+            a6700_crypt_window_arm(s->crypt_window, s->r[0]);
+        } else if (word == 0x24) {
+            s->crypt_window->need = s->r[word >> 2];
+        }
+    }
 }
 
 static const MemoryRegionOps a6700_regs_ops = {
@@ -279,8 +475,8 @@ static const MemoryRegionOps a6700_regs_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr base,
-                              hwaddr size, bool setclr)
+static A6700Regs *a6700_create_regs(MemoryRegion *sysmem, const char *name,
+                                    hwaddr base, hwaddr size, bool setclr)
 {
     A6700Regs *s = g_new0(A6700Regs, 1);
 
@@ -289,6 +485,7 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
     s->r = g_new0(uint32_t, size / 4);
     memory_region_init_io(&s->mr, NULL, &a6700_regs_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+    return s;
 }
 
 /*
@@ -2043,6 +2240,7 @@ typedef struct SonyA6700MachineState {
     uint16_t adc_released;
     bool gpio_model;
     char *gpio_reset_high;
+    bool crypt_window_wait;
 } SonyA6700MachineState;
 
 static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
@@ -2197,6 +2395,21 @@ static void sony_a6700_set_gpio_reset_high(Object *obj, const char *value,
     s->gpio_reset_high = g_strdup(value);
 }
 
+static bool sony_a6700_get_crypt_window_wait(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->crypt_window_wait;
+}
+
+static void sony_a6700_set_crypt_window_wait(Object *obj, bool value,
+                                             Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->crypt_window_wait = value;
+}
+
 static void sony_a6700_instance_init(Object *obj)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -2211,6 +2424,7 @@ static void sony_a6700_init(MachineState *machine)
     unsigned ncpus = machine->smp.cpus;
     DeviceState *gic;
     SysBusDevice *gicbus;
+    A6700CryptWindow *crypt_window = NULL;
     unsigned i;
 
     memory_region_add_subregion(sysmem, A6700_RAM_BASE, machine->ram);
@@ -2313,17 +2527,30 @@ static void sony_a6700_init(MachineState *machine)
     a6700_create_regs(sysmem, "a6700-scu", 0xF1388000, 0x1000, true);
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
     a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
-    a6700_create_regs(sysmem, "a6700-crypt-emmc", A6700_CRYPT_EMMC_BASE, 0x1000, false);
     {
+        A6700Regs *crypt_regs;
+
         /*
          * crypt-emmc.ko PIO data window: it writes and reads 16-byte blocks at
-         * 0xF8000000 + offset (offset checked against 64 MiB). RAM-backed stub:
-         * data passes through unmodified, no AES-XTS is performed.
+         * 0xF8000000 + offset (offset checked against 64 MiB). Data passes
+         * through unmodified, no AES-XTS is performed.
+         *
+         * The default is the previous RAM-backed stub. With crypt-window-wait
+         * the window is a tracking MMIO region and the SDHCI defers card-bound
+         * ADMA descriptors until the DMA330/PIO producer has filled the range.
          */
-        MemoryRegion *cw = g_new(MemoryRegion, 1);
+        if (ms->crypt_window_wait) {
+            crypt_window = a6700_create_crypt_window(sysmem);
+        } else {
+            MemoryRegion *cw = g_new(MemoryRegion, 1);
 
-        memory_region_init_ram(cw, NULL, "a6700.crypt-window", 64 * MiB, &error_fatal);
-        memory_region_add_subregion(sysmem, 0xF8000000, cw);
+            memory_region_init_ram(cw, NULL, "a6700.crypt-window", 64 * MiB,
+                                   &error_fatal);
+            memory_region_add_subregion(sysmem, A6700_CRYPT_WINDOW_BASE, cw);
+        }
+        crypt_regs = a6700_create_regs(sysmem, "a6700-crypt-emmc",
+                                       A6700_CRYPT_EMMC_BASE, 0x1000, false);
+        crypt_regs->crypt_window = crypt_window;
     }
 
     for (i = 0; i < A6700_NUM_UARTS; i++) {
@@ -2384,6 +2611,18 @@ static void sony_a6700_init(MachineState *machine)
         /* The driver's ADMA2-64 table uses 16-byte entries (E9202 4e). */
         qdev_prop_set_bit(sd, "adma64-16byte", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
+        /*
+         * Opt-in write-order model: card-bound ADMA descriptors sourced from
+         * the crypt window wait until the producer has filled them. The
+         * callback is left NULL on the default machine.
+         */
+        if (crypt_window) {
+            SDHCIState *sdhci = SYSBUS_SDHCI(sd);
+
+            sdhci->dma_ready = a6700_crypt_window_ready;
+            sdhci->dma_window = a6700_crypt_window_contains;
+            sdhci->dma_ready_opaque = crypt_window;
+        }
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd), 0, 0xF10D6000, 1);
         /* IRQ_EMMC0 = 208 in Sony's irqs.h; global number minus 32 = SPI 176 */
         sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gic, 176));
@@ -2484,6 +2723,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "gpio-reset-high",
                                           "port.pin list driven high at GPIO reset; operator input "
                                           "from a decoded key table, not a decoded table");
+    object_class_property_add_bool(oc, "crypt-window-wait",
+                                   sony_a6700_get_crypt_window_wait,
+                                   sony_a6700_set_crypt_window_wait);
+    object_class_property_set_description(oc, "crypt-window-wait",
+                                          "Defer card-bound SDHCI ADMA descriptors sourced from "
+                                          "the 0xF8000000 crypt window until the DMA330/PIO "
+                                          "producer has filled the requested range "
+                                          "(default: RAM-backed window, no gating)");
 }
 
 static const TypeInfo sony_a6700_machine_type = {
