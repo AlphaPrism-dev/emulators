@@ -6,11 +6,15 @@ camera's own boot parameters, mounts its initrd as root, runs the real `/sbin/in
 DMA330 path (the ext2 superblock and directory blocks arrive in the cmmc window), mounts nflasha7
 as `/rootfs`, pivots into init2, loads the PCIe and OSAL modules against read-zero PCIe scaffold
 windows, and starts `im.elf` in user space. With the local live settings image it also mounts all
-other fstab partitions; the MWF monitor still fails because `backup.ko` does not find the
-bootloader-provided fixed-area state, so `im.elf` takes a user-mode SEGV in
-`MonQueue::GetQueueRemain`.**
+other fstab partitions; `Backup.bin` at PA `0x404000000` supplies the fixed-area state the MWF
+monitor needs, and `av-cam.bin` at PA `0x401000000` lets LIRO run `entry_pre`/`entry_main`. The
+PBL timer and the SCU PLL lock carry the boot to `CGL-VERSION` and the full 73-packet GPE init;
+the opt-in `gpe-execute` model executes the C-FIFO register writes and completes the PE-unit sync,
+but the guest still does not enable the GPE IRQ because the av-cam command service never
+registers `liro init gpe0`. The default machine keeps the previous not-executed FIFO behaviour.**
 No UI, USB or TCP debugger exists yet. Inputs are camera-derived and stay under the
-git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202.
+git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202, E9208,
+E9209.
 
 The ILCE-6700 is an AArch64 SoC (`CXD90057`, four Cortex-A35), so it needs a new machine
 rather than a `TargetProfile` entry of the BIONZ X (`CXD90045`, ARM32) emulators.
@@ -31,7 +35,10 @@ The device tree exists only on the camera (not in the update).
 Everything comes from the camera's device tree: DRAM at `0x4_0000_0000`, GIC-400 (GICv2,
 480 interrupts) at `0xF13A1000`, five `arm,pl011` UARTs from `0xF1000000` (SPI `0xDA`..),
 generic timer at 2 MHz. The SoC windows `0xF0000000-0xF1FFFFFF` and `0xFE000000-0xFEFFFFFF`
-are unimplemented devices that read as zero and log every access (`-d unimp`).
+are unimplemented devices that read as zero and log every access (`-d unimp`). The first
+stateful models are the PBL timer at `0xF1042000` (16 channels, control/compare/counter), the
+SCU PLL lock bit at `0xF1388100`, and the GPE0/GPE1 C-FIFO/S-FIFO/IRQ blocks at
+`0xF3090000`/`0xF3190000` (E9206-E9208).
 
 Boot contract observed from the image (offline and by running it):
 
@@ -72,6 +79,9 @@ errors; with them it loads.
 ```sh
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0        # tarball SHA-256 22c07560...3896
 sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
+# opt-in GPE command model (executes the C-FIFO register writes and the PE-unit sync)
+GPE_EXECUTE=1 EXTRA_QEMU="-device loader,file=/path/to/av-cam.bin,addr=0x401000000,force-raw=on" \
+  sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
 ```
 
 ## Result (about 10 s of guest time, one CPU)
@@ -134,6 +144,19 @@ reads and `pci_ep_cp.ko`. Contracts found by disassembling the modules and by tr
 Not yet explained: `GIC CPU mask not found`; CPU 1-3 fail to come online (use `maxcpus=1`); the
 `osal_set_cpuset_cpus` cpuset write returns `-28`.
 
+## Backup fixed-area hand-off (resolved offline, 2026-11-28)
+
+`backupfile_init` (`backup.ko` `0x6540`) reads the first 0x100 bytes of `/setting/Backup.bin`, checks the
+cookie `0xAAAAAAAA` at `+4`, and takes header word 0 (`0x04000000`) as a 32-bit physical address that the
+boot loader has already filled with the file. `arch_p32_to_p64` maps it to `PA 0x404000000` (inside
+`memrsv=0x00C00000@0x404000000`). The machine did not provide that copy, so `Data_init` failed
+and `backup_init() error (file_load)` followed. Observation: with
+`QEMU_EXTRA="-device loader,file=Backup.bin,addr=0x404000000,force-raw=on" run_first_boot.sh ...`
+`backup.ko` loads, and the `im.elf` SEGV in `MonQueue::GetQueueRemain` no longer occurs in a 60 s run.
+New boundary: `UsbPortMonitor` (pid 432) takes a kernel instruction abort at PA/VA 0 (NULL function
+pointer) after `dwc3 f10c0000.usb: failed to initialize core: -19`; the USB device is not modelled.
+Not verified on the camera; the loader address is inferred from the module and `kemco.txt`.
+
 ## Next steps
 
 1. Reconstruct the bootloader/WBI hand-off of the backup fixed area (the live `Backup.bin` header
@@ -159,3 +182,9 @@ and the updater history are left out or zero-filled, and the unreadable MPR back
 zero-filled. A scan of the results finds no owner name, serial number, MAC address, lease,
 private IP, private key or personal e-mail pattern. This is data hygiene, not a factory reset
 of the camera and not a licence to redistribute Sony's firmware.
+
+## Warm snapshots (savevm/loadvm)
+
+`artifacts/a6700-boot/snap/save_snapshot.sh <tag> '<uart-marker-regex>' [smp]` cold-boots on a qcow2 overlay of `emmc.img` (never modified) and runs `savevm <tag>` when the marker appears.
+`artifacts/a6700-boot/run_from_snapshot.sh <rundir> <tag> [smp]` resumes via `-loadvm` on a private overlay copy, stops on the crash markers or a UART stall like `run_until_crash.sh`.
+Rebuilding `qemu-system-aarch64` or changing machine flags/SMP invalidates snapshots: re-run `save_snapshot.sh`. Needs `qemu-img` (brew qemu, only for `qemu-img`).
