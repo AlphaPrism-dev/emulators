@@ -33,6 +33,7 @@ Each item was checked against the same run on the original QEMU 10.1.0 build. Th
 | Playback | with `still-capture=on` and a card holding pictures the emulator took: single view, next/previous and the index view show them. Pictures from a real camera were not tried |
 | Power off, then wake | the firmware powers off; on wake (camui power ring or `system_wakeup`) it does a hot resume, but the panel stays black (seen 2026-11-28). Restart the emulator instead |
 | Control wheel and top control dial | work: the wheel moves the menu cursor, the dial changes menu pages |
+| Speaker: beeps (Setup › Audio signals) | work: the AudioIp system-sound player is modelled (`cxd90014_audio.c`). Heard on the host only with `A6K_AUDIO` or `-M audiodev=`. Movie sound is not modelled |
 | EVF eye sensor | reads "no eye", so the picture stays on the LCD; the EVF itself is not modelled |
 | Lens (`lens=ekit`) | not checked |
 
@@ -131,7 +132,7 @@ Stage the QEMU tree with `./setup-qemu.sh` (it uses the same `A6400_QEMU_DIR` an
 python3 tools/camui.py --launch       # camera-body web UI at http://localhost:8642
 ```
 
-`run.sh` uses `$A6400_QEMU_DIR/build/qemu-system-arm`. The default directory is the one `setup-qemu.sh` uses, and `A6K_QEMU=<binary>` overrides it. The header of `run.sh` lists the other variables: `A6K_NAND`, `A6K_PERSIST`, `A6K_SD`, `A6K_SHELL`, `A6K_FW`, `A6K_ICOUNT` and others.
+`run.sh` uses `$A6400_QEMU_DIR/build/qemu-system-arm`. The default directory is the one `setup-qemu.sh` uses, and `A6K_QEMU=<binary>` overrides it. The header of `run.sh` lists the other variables: `A6K_NAND`, `A6K_PERSIST`, `A6K_SD`, `A6K_SHELL`, `A6K_FW`, `A6K_ICOUNT`, `A6K_AUDIO` and others.
 
 ### Simulated still capture
 
@@ -165,6 +166,7 @@ Machine options go after `-M`, for example `./run.sh -M rtc-lost=on`:
 | `lens=none\|ekit` | empty mount (default) or a kit-lens model |
 | `hdmi=on`, `hdmi-edid=FILE` | virtual 1080p TV, also hot-pluggable with `qom-set /machine hdmi on\|off` |
 | `usb-socket=HOST:PORT` | USB cable over TCP (see `tools/pmca-socket/`) |
+| `audiodev=ID` | send the camera speaker to the QEMU audio backend `-audiodev …,id=ID` (default: no host sound); `qom-set /machine/audio muted true` silences it while running |
 | `nfc=CHARDEV` | NFC virtual phone (`tap`, `read`, `cmd <hex>`, `field on\|off`, `status`) |
 
 For Wi-Fi, add `-netdev user,id=w0 -global ar6003-sdio.netdev=w0 -global 'ar6003-sdio.aps=ssid=TestAP,psk=testpass123'`.
@@ -226,7 +228,7 @@ HMP `sendkey ret 300` also works. Hold keys for about 300 ms. Send one key at a 
 
 - [Oein/a5000-emulator](https://github.com/Oein/a5000-emulator) (GPL-2.0, Park SungHyun): the ILCE-5000 emulator that the machine, its device models and these scripts come from.
 - [voxivoid/a6000-qemu](https://github.com/voxivoid/a6000-qemu): the ILCE-6000 port that this directory is taken from.
-- [Kagander/a6k-emulator](https://github.com/Kagander/a6k-emulator): top control dial, eye-sensor level, edge-triggered pin interrupts, the DFE model, the GPU model's sub-list length, shading threads and worker thread, and the simulated still capture with its Playback path.
+- [Kagander/a6k-emulator](https://github.com/Kagander/a6k-emulator): top control dial, eye-sensor level, edge-triggered pin interrupts, the DFE model, the GPU model's sub-list length, shading threads and worker thread, the simulated still capture with its Playback path, and the AudioIp system-sound player.
 - [QEMU](https://gitlab.com/qemu-project/qemu): the emulator the machine is built on.
 - [ma1co/fwtool.py](https://github.com/ma1co/fwtool.py): unpacks Sony's updater.
 - [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE): PlayMemories Camera Apps tooling. `tools/pmca-socket/` is a backend for it, under MIT like Sony-PMCA-RE (Copyright (c) 2015 ma1co, `tools/pmca-socket/LICENSE`).

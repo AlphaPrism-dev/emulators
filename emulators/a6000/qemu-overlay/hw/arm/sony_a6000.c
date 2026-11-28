@@ -2494,6 +2494,21 @@ static void a6k_init(MachineState *ms)
     }
     a6k_apply_mode_dial(s);
 
+    /*
+     * AudioIp system-sound player (hw/audio/cxd90014_audio.c).  The
+     * player is guest-visible and always there; the host hears it only
+     * with -M audiodev=ID and a matching -audiodev.
+     */
+    {
+        DeviceState *aip = qdev_new("cxd90014-audio");
+        if (ms->audiodev) {
+            qdev_prop_set_string(aip, "audiodev", ms->audiodev);
+        }
+        object_property_add_child(OBJECT(ms), "audio", OBJECT(aip));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(aip), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(aip), 0, 0xF3420000, 0);
+    }
+
     /* control-wheel TPU counter (docs/reference/RE_WHEEL_ZOOM_DATE.md 1) */
     s->jog = qdev_new(TYPE_CXD90014_JOG);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->jog), &error_fatal);
@@ -3508,6 +3523,7 @@ static void a6k_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a5");
     mc->default_ram_size = 1024 * MiB;
     mc->default_ram_id = "a6k.ddr";
+    machine_add_audiodev_property(mc);
     mc->ignore_memory_transaction_failures = false;
 }
 

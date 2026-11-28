@@ -39,7 +39,7 @@ index 510fbb0..f56f9c8 100644
  
  hw_common_arch += {'arm': arm_common_ss}
 +# sony-a6000 (CXD90014) shares these device models with sony-a6400
-+arm_common_ss.add(when: 'CONFIG_SONY_A6000', if_true: files('sony_a6000.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c'))
++arm_common_ss.add(when: 'CONFIG_SONY_A6000', if_true: files('sony_a6000.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../audio/cxd90014_audio.c'))
 diff --git a/hw/block/Kconfig b/hw/block/Kconfig
 index 737dbcd..c28b38b 100644
 --- a/hw/block/Kconfig
