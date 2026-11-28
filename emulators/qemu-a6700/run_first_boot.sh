@@ -1,5 +1,6 @@
 #!/bin/sh
 # Boot the ILCE-6700 kernel on the sony-a6700 research machine with the camera's own boot contract.
+# env QEMU_EXTRA: extra QEMU options (e.g. -device loader,file=Backup.bin,addr=0x404000000,force-raw=on)
 # usage: run_first_boot.sh <qemu-build-dir> <kernel-dir> [seconds] [emmc-image]
 #   <kernel-dir> holds vmlinux.bin, initrd.img (nflasha3 of the 2.00 update), cxd90057.dtb and
 #   kemco.txt (both from /setting). Load addresses come from the updater's boot/loadaddr.txt:
@@ -21,6 +22,6 @@ timeout "$T" "$B/qemu-system-aarch64" -M sony-a6700 -m 4G -display none -no-rebo
   -kernel "$K/vmlinux.bin" -dtb "$K/cxd90057.dtb" \
   -device loader,file=kemco.emu.txt,addr=0x400001000,force-raw=on \
   -device loader,file="$K/initrd.img",addr=0x408000000,force-raw=on \
-  "$@" \
+  "$@" $QEMU_EXTRA \
   -d unimp,guest_errors -D unimp.log || true
 echo "UART bytes: $(wc -c < uart0.log)"

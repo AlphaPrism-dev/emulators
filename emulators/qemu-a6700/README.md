@@ -134,6 +134,19 @@ reads and `pci_ep_cp.ko`. Contracts found by disassembling the modules and by tr
 Not yet explained: `GIC CPU mask not found`; CPU 1-3 fail to come online (use `maxcpus=1`); the
 `osal_set_cpuset_cpus` cpuset write returns `-28`.
 
+## Backup fixed-area hand-off (resolved offline, 2026-11-28)
+
+`backupfile_init` (`backup.ko` `0x6540`) reads the first 0x100 bytes of `/setting/Backup.bin`, checks the
+cookie `0xAAAAAAAA` at `+4`, and takes header word 0 (`0x04000000`) as a 32-bit physical address that the
+boot loader has already filled with the file. `arch_p32_to_p64` maps it to `PA 0x404000000` (inside
+`memrsv=0x00C00000@0x404000000`). The machine did not provide that copy, so `Data_init` failed
+and `backup_init() error (file_load)` followed. Observation: with
+`QEMU_EXTRA="-device loader,file=Backup.bin,addr=0x404000000,force-raw=on" run_first_boot.sh ...`
+`backup.ko` loads, and the `im.elf` SEGV in `MonQueue::GetQueueRemain` no longer occurs in a 60 s run.
+New boundary: `UsbPortMonitor` (pid 432) takes a kernel instruction abort at PA/VA 0 (NULL function
+pointer) after `dwc3 f10c0000.usb: failed to initialize core: -19`; the USB device is not modelled.
+Not verified on the camera; the loader address is inferred from the module and `kemco.txt`.
+
 ## Next steps
 
 1. Reconstruct the bootloader/WBI hand-off of the backup fixed area (the live `Backup.bin` header
