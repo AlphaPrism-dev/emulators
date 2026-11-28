@@ -6,11 +6,12 @@ camera's own boot parameters, mounts its initrd as root, runs the real `/sbin/in
 DMA330 path (the ext2 superblock and directory blocks arrive in the cmmc window), mounts nflasha7
 as `/rootfs`, pivots into init2, loads the PCIe and OSAL modules against read-zero PCIe scaffold
 windows, and starts `im.elf` in user space. With the local live settings image it also mounts all
-other fstab partitions; the MWF monitor still fails because `backup.ko` does not find the
-bootloader-provided fixed-area state, so `im.elf` takes a user-mode SEGV in
-`MonQueue::GetQueueRemain`.**
+other fstab partitions; `Backup.bin` at PA `0x404000000` supplies the fixed-area state the MWF
+monitor needs, and `av-cam.bin` at PA `0x401000000` lets LIRO run `entry_pre`/`entry_main`. The
+PBL timer and the SCU PLL lock carry the boot to `CGL-VERSION` and the full 73-packet GPE init;
+the next boundary is the GPE PE-sync status bit `0x01000000`, which is not injected.**
 No UI, USB or TCP debugger exists yet. Inputs are camera-derived and stay under the
-git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202.
+git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202, E9208.
 
 The ILCE-6700 is an AArch64 SoC (`CXD90057`, four Cortex-A35), so it needs a new machine
 rather than a `TargetProfile` entry of the BIONZ X (`CXD90045`, ARM32) emulators.
@@ -31,7 +32,10 @@ The device tree exists only on the camera (not in the update).
 Everything comes from the camera's device tree: DRAM at `0x4_0000_0000`, GIC-400 (GICv2,
 480 interrupts) at `0xF13A1000`, five `arm,pl011` UARTs from `0xF1000000` (SPI `0xDA`..),
 generic timer at 2 MHz. The SoC windows `0xF0000000-0xF1FFFFFF` and `0xFE000000-0xFEFFFFFF`
-are unimplemented devices that read as zero and log every access (`-d unimp`).
+are unimplemented devices that read as zero and log every access (`-d unimp`). The first
+stateful models are the PBL timer at `0xF1042000` (16 channels, control/compare/counter), the
+SCU PLL lock bit at `0xF1388100`, and the GPE0/GPE1 C-FIFO/S-FIFO/IRQ blocks at
+`0xF3090000`/`0xF3190000` (E9206-E9208).
 
 Boot contract observed from the image (offline and by running it):
 
