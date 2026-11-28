@@ -30,6 +30,7 @@
 #include "hw/misc/unimp.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "migration/vmstate.h"
 #include "hw/sd/sd.h"
 #include "system/runstate.h"
 #include "exec/address-spaces.h"
@@ -210,6 +211,16 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
          */
         v = (v & ~BIT(0)) | BIT(18) | BIT(20);
     }
+    if (abs >= 0xF1388100 && abs < 0xF1388120 && (v & BIT(27))) {
+        /*
+         * SCU PLL0..PLL7: av-cam 0x...12a2330 sets bit 27 of 0xF1388100 and polls bit 24.
+         * No PLL/VCO is modelled, so a requested PLL reports lock on the next read. This is
+         * a readiness contract only; it says nothing about the produced clock rate.
+         */
+        qemu_log_mask(LOG_UNIMP, "a6700-scu: PLL +0x%x requested, reporting lock (bit 24)\n",
+                      (unsigned)(abs - 0xF1388000));
+        v |= BIT(24);
+    }
     return v;
 }
 
@@ -282,15 +293,20 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
 /*
  * GPE 2D engine register blocks, from libgpe.so (nflasha15 /lib, sha256 f2d0ab0b...; E9204):
  * pltInitMC (0x13e38/0x13e74) puts GPE0 at 0xF3090000 and GPE1 at 0xF3190000 (im.elf maps
- * 0x20000). The C-FIFO data port is +0x0 (FIFO 0) / +0x120 (FIFO 1) (put function 0x132ac), and
- * cglWaitCFifoAvailableMC (0x13f44) re-reads +0x0 as the free-entry count for both FIFOs. The
- * S-FIFO port and its free count are +0x60 (0x131bc, 0x140cc). Only this FIFO accounting is
- * modelled: accepted words are logged under -d unimp and drained by a virtual-time timer WITHOUT
- * being executed; no completion status bit is ever set (the library waits for completions on
- * OSAL queues 0x820886..9, posted by the LIRO av-cam interrupt handlers, see below). Every other
- * register stores and returns what was written and is logged.
+ * 0x20000; that is the guest mapping granularity, not the decode size). The C-FIFO data port
+ * is +0x0 (FIFO 0) / +0x120 (FIFO 1) (put function 0x132ac), and cglWaitCFifoAvailableMC
+ * (0x13f44) re-reads +0x0 as the free-entry count for both FIFOs. The S-FIFO port and its free
+ * count are +0x60 (0x131bc, 0x140cc). Only this FIFO accounting is modelled: accepted words are
+ * logged under -d unimp and drained by a virtual-time timer WITHOUT being executed; no
+ * completion status bit is ever set (the library waits for completions on OSAL queues
+ * 0x820886..9, posted by the LIRO av-cam interrupt handlers, see below). Every other register
+ * stores and returns what was written and is logged.
+ *
+ * The window is one 4 KiB page: every observed register is below +0x124 (E9204 section 1).
+ * The previous 0x20000 covered 0xF30A0000, which is the separate work-DMA fill engine that
+ * av-cam's entry_pre programs (E9205 section 4); it must not be logged as GPE.
  */
-#define A6700_GPE_SIZE      0x20000
+#define A6700_GPE_SIZE      0x1000   /* observed registers end at +0x124, see below */
 #define A6700_GPE_DEPTH     64       /* assumption: >= 60, the largest single wait (0x12f44) */
 #define A6700_GPE_DRAIN_NS  1000     /* assumption: fixed drain latency, not a timing model */
 
@@ -411,6 +427,220 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
 }
 
 /*
+ * PBL timer (32-bit register view). Evidence:
+ *  - The kernel writes ctrl 0x1032 to 0xF1043000..0xF1045000 and 0xF1042000 at boot, and
+ *    later 0x20000000/0x2710 to +0x8 with ctrl 0x1132 (E9205, unimp log).
+ *  - A monitor PC sample during the E9205 stall shows the kernel function at
+ *    0xffffff8008320410 reading a per-CPU base from the table at 0xffffff8008686d00 and then
+ *    ldr w0, [base + 0xC]; CPU0's base is 0xfffffffff1042000, so the spin is a kernel counter
+ *    poll, not av-cam 0x12f5c90.
+ *  - av-cam's pbl_timer HAL (0x12f5c38..0x12f6d6c) uses the same 0xF1042000 + ch*0x1000
+ *    window: ctrl +0x0, flags +0x4, compare/reload +0x8, counter +0xC, capture +0x14.
+ *
+ * Model: a free-running up counter at 4 MHz >> (ctrl & 3), the CXD4115 family rate (E0037/
+ * E0040, emulators/qemu-a6400/.../cxd4115_timer.c). 0x1132 selects 1 MHz, which matches the
+ * guest's 0x2710 (10,000 = 10 ms) and 0xF4240 (1,000,000 = 1 s) thresholds. Writes to +0x4
+ * are treated as write-one-to-clear flags (the HAL sets bits 0 and 4 before a start). Writes
+ * to +0x8 only store the compare value; reload/compare events and the +0x14 capture value are
+ * not modelled and no interrupt line exists. Counter reads are not logged: they are polled in
+ * tight loops. The counters are reset by machine reset; VMState keeps their phase across
+ * savevm/loadvm.
+ */
+#define A6700_TIMER_BASE      0xF1042000ULL
+#define A6700_TIMER_SIZE      0x10000
+#define A6700_TIMER_NCH       16
+#define A6700_TIMER_BASE_HZ   4000000U
+#define A6700_TIMER_CTRL_START (1u << 12)
+
+#define TYPE_A6700_TIMER "a6700-timer"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700TimerState, A6700_TIMER)
+
+typedef struct A6700TimerChan {
+    uint32_t ctrl;
+    uint32_t cmp;
+    uint32_t base_count;
+    int64_t base_ns;
+    bool running;
+} A6700TimerChan;
+
+struct A6700TimerState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    A6700TimerChan ch[A6700_TIMER_NCH];
+};
+
+static uint32_t a6700_timer_counter(A6700TimerChan *ch)
+{
+    int64_t now;
+    uint32_t hz;
+    uint64_t ticks;
+
+    if (!ch->running) {
+        return ch->base_count;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now <= ch->base_ns) {
+        return ch->base_count;
+    }
+    hz = A6700_TIMER_BASE_HZ >> (ch->ctrl & 3);
+    ticks = muldiv64(now - ch->base_ns, hz, NANOSECONDS_PER_SECOND);
+    return ch->base_count + (uint32_t)ticks;
+}
+
+static uint64_t a6700_timer_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700TimerState *s = opaque;
+    unsigned n = off >> 12;
+    hwaddr reg = off & 0xFFF;
+    A6700TimerChan *ch;
+
+    if (n >= A6700_TIMER_NCH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-timer: read +0x%" HWADDR_PRIx " out of range\n",
+                      off);
+        return 0;
+    }
+    ch = &s->ch[n];
+    switch (reg) {
+    case 0x0:
+        return ch->ctrl;
+    case 0x4:
+        return 0;                    /* W1C flags: nothing sets them */
+    case 0x8:
+        return ch->cmp;
+    case 0xC:
+        return a6700_timer_counter(ch);
+    case 0x14:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: capture +0x14 read, not modelled\n", n);
+        return 0;
+    default:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: read  +0x%x -> 0\n", n, (unsigned)reg);
+        return 0;
+    }
+}
+
+static void a6700_timer_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700TimerState *s = opaque;
+    unsigned n = off >> 12;
+    hwaddr reg = off & 0xFFF;
+    A6700TimerChan *ch;
+    uint32_t v = (uint32_t)val;
+
+    if (n >= A6700_TIMER_NCH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-timer: write +0x%" HWADDR_PRIx
+                      " <- 0x%x out of range\n", off, v);
+        return;
+    }
+    ch = &s->ch[n];
+    switch (reg) {
+    case 0x0:
+        ch->base_count = a6700_timer_counter(ch);
+        ch->ctrl = v;
+        ch->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        ch->running = !!(v & A6700_TIMER_CTRL_START);
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: ctrl <- 0x%x (count 0x%x, %u Hz, %s)\n",
+                      n, v, ch->base_count, A6700_TIMER_BASE_HZ >> (v & 3),
+                      ch->running ? "running" : "stopped");
+        break;
+    case 0x4:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: flags <- 0x%x (W1C, no source)\n", n, v);
+        break;
+    case 0x8:
+        ch->cmp = v;
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: compare <- 0x%x (no reload/irq)\n", n, v);
+        break;
+    case 0xC:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: counter write 0x%x ignored (read-only)\n",
+                      n, v);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: write +0x%x <- 0x%x ignored\n", n,
+                      (unsigned)reg, v);
+        break;
+    }
+}
+
+static const MemoryRegionOps a6700_timer_ops = {
+    .read = a6700_timer_read,
+    .write = a6700_timer_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a6700_timer_reset(DeviceState *dev)
+{
+    A6700TimerState *s = A6700_TIMER(dev);
+
+    memset(s->ch, 0, sizeof(s->ch));
+}
+
+static void a6700_timer_init(Object *obj)
+{
+    A6700TimerState *s = A6700_TIMER(obj);
+
+    memory_region_init_io(&s->iomem, obj, &a6700_timer_ops, s, TYPE_A6700_TIMER,
+                          A6700_TIMER_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+}
+
+static const VMStateDescription vmstate_a6700_timer_chan = {
+    .name = "a6700-timer-chan",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ctrl, A6700TimerChan),
+        VMSTATE_UINT32(cmp, A6700TimerChan),
+        VMSTATE_UINT32(base_count, A6700TimerChan),
+        VMSTATE_INT64(base_ns, A6700TimerChan),
+        VMSTATE_BOOL(running, A6700TimerChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_a6700_timer = {
+    .name = "a6700-timer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(ch, A6700TimerState, A6700_TIMER_NCH, 1,
+                             vmstate_a6700_timer_chan, A6700TimerChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void a6700_timer_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "Sony a6700 PBL timer (counter only, no interrupt)";
+    dc->vmsd = &vmstate_a6700_timer;
+    device_class_set_legacy_reset(dc, a6700_timer_reset);
+}
+
+static const TypeInfo a6700_timer_type = {
+    .name = TYPE_A6700_TIMER,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700TimerState),
+    .instance_init = a6700_timer_init,
+    .class_init = a6700_timer_class_init,
+};
+
+static void a6700_timer_register(void)
+{
+    type_register_static(&a6700_timer_type);
+}
+
+type_init(a6700_timer_register);
+
+static void a6700_create_timer(void)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_TIMER);
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, A6700_TIMER_BASE, 1);
+}
+
+/*
  * emmc.ko (driver v191118p3) starts with CMD13 and its device structure records
  * rca = 1, ocr = 0x40000000: it expects the card to be left in transfer state by the
  * boot loader. Reproduce that hand-off (CMD0, CMD1, CMD2, CMD3 rca=1, CMD7 select).
@@ -519,6 +749,7 @@ static void sony_a6700_init(MachineState *machine)
      * 0xF3400000 block). Same policy as a6700-soc: read as zero, every access logged.
      */
     create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
+    a6700_create_timer();
     a6700_create_gpe(sysmem, gic, 0, 0xF3090000);
     a6700_create_gpe(sysmem, gic, 1, 0xF3190000);
     /*
