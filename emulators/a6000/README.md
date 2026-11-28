@@ -5,7 +5,7 @@ The `sony-a6000` machine runs the official ILCE-6000 firmware **3.21** without c
 The ILCE-6000 uses the **CXD90014** SoC (quad Cortex-A5); the `emulators/qemu-a6400/` machines use the CXD90045. Everything specific to the ILCE-6000 is in this directory:
 
 - `qemu-overlay/`: the ILCE-6000-only device models and the `sony-a6000` board.
-- `patches/qemu-v11.1.3-sony-a6000.patch`: build wiring, CPU, L2C-310 and SDIO changes, and the opt-in properties added to the shared `cxd90014_*` models.
+- `patches/qemu-v11.1.3-sony-a6000.patch`: build wiring, CPU, L2C-310 and SDIO changes, and the opt-in properties added to the shared `cxd90014_*` and `dmp_*` models.
 - `setup-qemu.sh`: runs `emulators/qemu-a6400/setup-qemu.sh` unchanged, then applies the two above to the same QEMU 11.1.3 tree.
 
 The machine reuses the shared `cxd90014_*`, `cxd4115_timer` and `dmp_*` device models from `emulators/qemu-a6400/qemu-overlay/`. Nothing under `emulators/qemu-a6400/` is modified.
@@ -23,6 +23,7 @@ Each item was checked against the same run on the original QEMU 10.1.0 build. Th
 | Buttons and mode dial (key table from `Backup.bin`; the updater's template has it too) | works |
 | Camera-body web UI (`tools/camui.py`) | works |
 | USB device (Sony-PMCA-RE `info` over `tools/pmca-socket/`) | works |
+| PlayMemories Camera Apps drawing through Android (GLES1 compositing) | works with an app installed in the NAND: [DoomCam](https://github.com/EfelerGibi/A6000-DOOM) shows on the LCD and takes input. The GPU model's `long-sublists` property fixes the black LCD (see below) |
 | NFC tag read by a virtual phone; starts Smart Remote Embedded (Wi-Fi Direct) | works; a second `tap` in one session times out |
 | Wi-Fi: stock `ath6kl_sdio` on the AR6003 SDIO model, `ath0`/`ath1` up | works; whether the A6000 has an AR6003 is not verified |
 | HDMI 1080p output (console 1), CEC | works |
@@ -130,6 +131,14 @@ python3 tools/camui.py --launch       # camera-body web UI at http://localhost:8
 
 `run.sh` uses `$A6400_QEMU_DIR/build/qemu-system-arm`. The default directory is the one `setup-qemu.sh` uses, and `A6K_QEMU=<binary>` overrides it. The header of `run.sh` lists the other variables: `A6K_NAND`, `A6K_PERSIST`, `A6K_SD`, `A6K_SHELL`, `A6K_FW`, `A6K_ICOUNT` and others.
 
+The machine turns on two opt-in properties of the shared GPU model (`dmp-smaph-s30`); `-global dmp-smaph-s30.NAME=VALUE` overrides them:
+
+| Property | `sony-a6000` | Meaning |
+|---|---|---|
+| `long-sublists` | on | a P3D sub-list call takes its whole length field (`header >> 3`) instead of 9 bits. The GLES1 package upload is 913 entries; cut to 401, Android layers come out with alpha 0 |
+| `threads` | 4 | host threads shading one large triangle draw, each over its own band of rows (same pixels as one thread) |
+| `async` | off | run GPU jobs on a worker thread and complete them from a bottom half. Faster without `-icount` (`A6K_ICOUNT=off`), but completion then follows host time, so leave it off for reproducible runs |
+
 Machine options go after `-M`, for example `./run.sh -M rtc-lost=on`:
 
 | Option | Meaning |
@@ -200,7 +209,7 @@ HMP `sendkey ret 300` also works. Hold keys for about 300 ms. Send one key at a 
 
 - [Oein/a5000-emulator](https://github.com/Oein/a5000-emulator) (GPL-2.0, Park SungHyun): the ILCE-5000 emulator that the machine, its device models and these scripts come from.
 - [voxivoid/a6000-qemu](https://github.com/voxivoid/a6000-qemu): the ILCE-6000 port that this directory is taken from.
-- [Kagander/a6k-emulator](https://github.com/Kagander/a6k-emulator): top control dial, eye-sensor level, edge-triggered pin interrupts and the DFE model.
+- [Kagander/a6k-emulator](https://github.com/Kagander/a6k-emulator): top control dial, eye-sensor level, edge-triggered pin interrupts, the DFE model and the GPU model's sub-list length, shading threads and worker thread.
 - [QEMU](https://gitlab.com/qemu-project/qemu): the emulator the machine is built on.
 - [ma1co/fwtool.py](https://github.com/ma1co/fwtool.py): unpacks Sony's updater.
 - [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE): PlayMemories Camera Apps tooling. `tools/pmca-socket/` is a backend for it, under MIT like Sony-PMCA-RE (Copyright (c) 2015 ma1co, `tools/pmca-socket/LICENSE`).
