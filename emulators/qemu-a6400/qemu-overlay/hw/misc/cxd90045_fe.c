@@ -234,6 +234,12 @@ static const MemoryRegionOps ofmt0_ops = {
     .valid.max_access_size = 4,
 };
 
+static bool fe_dmac_is_fe_local(uint32_t pa, uint32_t len)
+{
+    return len > 0 && len <= 0x00100000u &&
+           pa >= 0x01000000u && pa <= 0x01200000u - len;
+}
+
 static bool fe_dmac_addr_ok(uint32_t pa, uint32_t len)
 {
     if (pa == 0 || len == 0 || len > (4u * 1024u * 1024u)) {
@@ -297,6 +303,21 @@ static void fe_dmac_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                               "cxd90045.fe-dmac: ch=%u src=0x%08x dst=0x%08x "
                               "bytes=0x%x cfg=0x%08x\n",
                               ch, src, dst, bytes, s->dmac_cfg[ch]);
+                if (fe_dmac_is_fe_local(src, bytes) &&
+                    fe_dmac_is_fe_local(dst, bytes)) {
+                    /*
+                     * FE-local SRAM clear/copy (0x01000000..0x011FFFFF maps to
+                     * Front-End local bus 0xFC000000..0xFC1FFFFF, e.g. av-cam
+                     * boot ch=2 zero-fill 0x01017fd0 -> 0x01010000).
+                     */
+                    s->dmac_ctrl[ch] = v & ~0x80070000u;
+                    if (s->dmac_cfg[ch] & 0x00180000u) {
+                        timer_mod(s->dmac_timer[ch],
+                                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                  100 * SCALE_US);
+                    }
+                    return;
+                }
                 if (!fe_dmac_addr_ok(src, bytes) ||
                     !fe_dmac_addr_ok(dst, bytes)) {
                     qemu_log_mask(LOG_GUEST_ERROR,
@@ -340,6 +361,7 @@ static void fe_dmac_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         } else if (reg == 0x04) {
             s->dmac_cfg[ch] = v;
             if (v == 0) {
+                timer_del(s->dmac_timer[ch]);
                 fe_intc_set_bit(s, fe_dmac_bits[ch], 0);
             }
         } else if (reg == 0x08) {
@@ -638,6 +660,9 @@ static void fopd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             s->fopd_phase[ch] = 0;
             timer_mod(s->fopd_timer[ch],
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
+        } else {
+            timer_del(s->fopd_timer[ch]);
+            s->fopd_phase[ch] = 0;
         }
         return;
     }
@@ -690,12 +715,16 @@ static void fe_sgc_write_idx(Cxd90045FeState *s, unsigned idx, hwaddr off,
     if (off < 0x100) {
         s->sgc_regs[idx][off >> 2] = v;
     }
-    if (off == 0x10 && (v & 1u)) {
-        s->sgc_kicks[idx]++;
-        qemu_log_mask(LOG_UNIMP, "cxd90045.fe-%s: kick #%u val=0x%08x\n",
-                      fe_sgc_names[idx], s->sgc_kicks[idx], v);
-        timer_mod(s->sgc_timer[idx],
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+    if (off == 0x10) {
+        if (v & 1u) {
+            s->sgc_kicks[idx]++;
+            qemu_log_mask(LOG_UNIMP, "cxd90045.fe-%s: kick #%u val=0x%08x\n",
+                          fe_sgc_names[idx], s->sgc_kicks[idx], v);
+            timer_mod(s->sgc_timer[idx],
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+        } else {
+            timer_del(s->sgc_timer[idx]);
+        }
     }
 }
 

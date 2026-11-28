@@ -376,12 +376,13 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         return;
     }
 
-    uint32_t hdr_pa = imola_to_pa(s->packet_ofs) + 0xC0u;
+    uint32_t pkt_base = imola_to_pa(s->packet_ofs);
     uint8_t cmd[64] = {0};
     uint32_t cmd_slot_pa = 0;
     uint32_t res_slot_pa = 0;
 
-    if (s->packet_ofs && imola_ram_ok(hdr_pa, 0x40)) {
+    if (s->packet_ofs && imola_ram_ok(pkt_base, 0x100u)) {
+        uint32_t hdr_pa = pkt_base + 0xC0u;
         uint8_t hdr[0x40];
         address_space_read(&address_space_memory, hdr_pa,
                            MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr));
@@ -619,6 +620,20 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         if (v == 0) {
             timer_mod(s->boot_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
+        } else {
+            timer_del(s->boot_timer);
+            timer_del(s->res_timer);
+            memset(s->mbox_doorbell, 0, sizeof(s->mbox_doorbell));
+            memset(s->mbox_res_ack, 0, sizeof(s->mbox_res_ack));
+            memset(s->mbox_cmd_ack, 0, sizeof(s->mbox_cmd_ack));
+            memset(s->mbox_vcd2host, 0, sizeof(s->mbox_vcd2host));
+            s->irq_status = 0;
+            memset(s->res_write_idx, 0, sizeof(s->res_write_idx));
+            memset(s->res_q_head, 0, sizeof(s->res_q_head));
+            memset(s->res_q_tail, 0, sizeof(s->res_q_tail));
+            memset(s->res_q_count, 0, sizeof(s->res_q_count));
+            memset(s->res_inflight, 0, sizeof(s->res_inflight));
+            imola_update_irq(s);
         }
     } else if (off == 0x0084) {
         s->vcd_cfg84 = v;
@@ -740,10 +755,26 @@ static const VMStateDescription vmstate_imola_res_item = {
     }
 };
 
+static int cxd90045_imola_post_load(void *opaque, int version_id)
+{
+    CxdImolaState *s = opaque;
+
+    (void)version_id;
+    for (unsigned core = 0; core < IMOLA_CORES; core++) {
+        if (s->res_q_head[core] >= IMOLA_RES_QSIZE ||
+            s->res_q_tail[core] >= IMOLA_RES_QSIZE ||
+            s->res_q_count[core] > IMOLA_RES_QSIZE) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_cxd90045_imola = {
     .name = "cxd90045-imola",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = cxd90045_imola_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(vcd_rst, CxdImolaState),
         VMSTATE_UINT32(vcd_cpu_ofs, CxdImolaState),

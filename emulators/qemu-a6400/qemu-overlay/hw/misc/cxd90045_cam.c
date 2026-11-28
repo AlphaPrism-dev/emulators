@@ -428,6 +428,14 @@ static void sgc3_tick(void *opaque)
     }
 }
 
+static void campig_maybe_cancel_sub_sgc_timer(Cxd90045CamPigState *s)
+{
+    if (!(s->regs[0x410 >> 2] & 1u) && !(s->regs[0x810 >> 2] & 1u) &&
+        !(s->regs[0x910 >> 2] & 1u) && !(s->regs[0xC10 >> 2] & 1u)) {
+        timer_del(s->sub_sgc_timer);
+    }
+}
+
 /*
  * Opt-in still-capture HLE stub: complete sub-SGC timers and latch enabled
  * status bits into st48/st4c so capture pipelines advance without full sensor
@@ -437,14 +445,20 @@ static void campig_sub_sgc_tick(void *opaque)
 {
     Cxd90045CamPigState *s = opaque;
     static const hwaddr sub_bases[4] = { 0x400, 0x800, 0x900, 0xC00 };
+    bool any_active = false;
 
     for (unsigned i = 0; i < ARRAY_SIZE(sub_bases); i++) {
         hwaddr b = sub_bases[i];
-        if ((s->regs[(b + 0x10) >> 2] & 1u) &&
-            !(s->regs[(b + 0x10) >> 2] & 0x100u)) {
-            s->regs[(b + 0x10) >> 2] &= ~1u;
-            s->regs[(b + 0x18) >> 2] = 0x3fff3fffu;
+        if (s->regs[(b + 0x10) >> 2] & 1u) {
+            any_active = true;
+            if (!(s->regs[(b + 0x10) >> 2] & 0x100u)) {
+                s->regs[(b + 0x10) >> 2] &= ~1u;
+                s->regs[(b + 0x18) >> 2] = 0x3fff3fffu;
+            }
         }
+    }
+    if (!any_active) {
+        return;
     }
 
     uint32_t m48 = s->regs[0x50 >> 2] & ~0x0F000001u;
@@ -668,6 +682,7 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         } else if (!s->is_sg && s->still_capture && !(v & 1u)) {
             s->regs[0x410 >> 2] &= ~1u;
             s->regs[0x418 >> 2] = 0x3fff3fffu;
+            campig_maybe_cancel_sub_sgc_timer(s);
         }
         break;
     case 0x800:
@@ -677,6 +692,7 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (!s->is_sg && s->still_capture && !(v & 1u)) {
             s->regs[(w + 0x10) >> 2] &= ~1u;
             s->regs[(w + 0x18) >> 2] = 0x3fff3fffu;
+            campig_maybe_cancel_sub_sgc_timer(s);
         }
         break;
     case 0x410:
@@ -697,6 +713,7 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
             } else {
                 s->regs[0x418 >> 2] = 0x3fff3fffu;
+                campig_maybe_cancel_sub_sgc_timer(s);
             }
         } else {
             s->regs[w >> 2] = v;
@@ -713,6 +730,7 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
             } else {
                 s->regs[(w + 8) >> 2] = 0x3fff3fffu;
+                campig_maybe_cancel_sub_sgc_timer(s);
             }
         } else {
             s->regs[w >> 2] = v;
@@ -1994,7 +2012,7 @@ static void ccnr_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     if (w == 0x0614) {
-        s->irq_en = v;
+        s->irq_en = (s->irq_en & ~m) | (((uint32_t)val << sh) & m);
         ccnr_update_irq(s);
         return;
     }
@@ -2017,7 +2035,7 @@ static const MemoryRegionOps ccnr_ops = {
     .write = ccnr_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void ccnr_reset(DeviceState *dev)

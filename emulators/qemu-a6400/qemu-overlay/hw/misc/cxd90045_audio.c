@@ -170,12 +170,13 @@ static void audio_dma_tick(void *opaque)
     uint32_t cap_size = s->regs[0x3008 >> 2];
     uint32_t cap_pos  = s->regs[0x300C >> 2];
 
-    if ((cap_ctl & 1u) && cap_size >= 64 && (cap_size & 3u) == 0) {
+    if ((cap_ctl & 1u) && cap_size >= 64 && cap_size <= AUDIO_MAX_RING &&
+        (cap_size & 3u) == 0) {
         active = true;
         uint32_t step = MIN(AUDIO_BYTES_TICK, cap_size);
         uint32_t cur = cap_pos % cap_size;
         audio_fill_pcm_ring(s, cap_base, cap_size, cur, step);
-        s->regs[0x300C >> 2] = (cap_pos + step) % cap_size;
+        s->regs[0x300C >> 2] = (cur + step) % cap_size;
         s->capture_frames += step / 4;
     }
 
@@ -206,12 +207,13 @@ static void audio_dma_tick(void *opaque)
     uint32_t pb_size = s->regs[0x3108 >> 2];
     uint32_t pb_pos  = s->regs[0x310C >> 2];
 
-    if ((pb_ctl & 1u) && pb_size >= 64 && (pb_size & 3u) == 0) {
+    if ((pb_ctl & 1u) && pb_size >= 64 && pb_size <= AUDIO_MAX_RING &&
+        (pb_size & 3u) == 0) {
         active = true;
         uint32_t step = MIN(AUDIO_BYTES_TICK, pb_size);
+        uint32_t cur = pb_pos % pb_size;
         if (audio_pa_in_dram(pb_base, pb_size)) {
             uint8_t out_pcm[AUDIO_BYTES_TICK];
-            uint32_t cur = pb_pos % pb_size;
             uint32_t n = MIN(step, pb_size - cur);
             address_space_read(&address_space_memory, pb_base + cur,
                                MEMTXATTRS_UNSPECIFIED, out_pcm, n);
@@ -231,7 +233,7 @@ static void audio_dma_tick(void *opaque)
                 s->last_peak_r = p_r;
             }
         }
-        s->regs[0x310C >> 2] = (pb_pos + step) % pb_size;
+        s->regs[0x310C >> 2] = (cur + step) % pb_size;
         s->playback_frames += step / 4;
     }
 
@@ -301,7 +303,7 @@ static void audioip_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         uint32_t reg = (uint32_t)((off & ~3ULL) % AUDIO_DMA_CH_STRIDE);
         uint32_t cb = AUDIO_DMA_CH_BASE + ch * AUDIO_DMA_CH_STRIDE;
 
-        if (reg == AUDIO_CH_REG_APPLY && (val & 1u)) {
+        if (reg == AUDIO_CH_REG_APPLY && (off & 3u) == 0u && (val & 1u)) {
             uint32_t ctl30 = s->regs[(cb + AUDIO_CH_REG_CTL) >> 2];
             if ((ctl30 & 0x40u) == 0u) {
                 if (s->ch_active[ch]) {
@@ -312,7 +314,7 @@ static void audioip_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                 s->ch_active[ch] = false;
                 s->regs[(cb + AUDIO_CH_REG_STATUS) >> 2] = 0u;
             }
-        } else if (reg == AUDIO_CH_REG_START && (val & 1u)) {
+        } else if (reg == AUDIO_CH_REG_START && (off & 3u) == 0u && (val & 1u)) {
             uint32_t base = s->regs[(cb + AUDIO_CH_REG_BASE) >> 2];
             uint32_t ring_sz = s->regs[(cb + AUDIO_CH_REG_SIZE) >> 2];
             uint32_t init = s->regs[(cb + AUDIO_CH_REG_INIT) >> 2];

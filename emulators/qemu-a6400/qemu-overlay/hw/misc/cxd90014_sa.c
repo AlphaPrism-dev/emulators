@@ -603,12 +603,13 @@ static bool sa_scatter_write_extents(const uint8_t *ext_base, unsigned num_ext,
         if (!(ew0 & 1u)) {
             continue;
         }
+        bool is_first = first_write_ext;
         uint32_t elen = ew0 & 0x0FFFFF80u;
         uint32_t skip = ecs_off;
-        if (first_write_ext && fallback_pa >= epa &&
+        if (is_first && fallback_pa >= epa &&
             (fallback_pa - epa) < elen) {
             skip = (fallback_pa - epa) + ecs_off;
-        } else if (!first_write_ext) {
+        } else if (!is_first) {
             skip = 0;
         }
         first_write_ext = false;
@@ -617,7 +618,7 @@ static bool sa_scatter_write_extents(const uint8_t *ext_base, unsigned num_ext,
             return false;
         }
         size_t avail = elen - skip;
-        if (i == 0 && fallback_size > ecs_off &&
+        if (is_first && fallback_size > ecs_off &&
             fallback_pa >= epa && (fallback_pa - epa) < elen) {
             avail = MIN(avail, (size_t)(fallback_size - ecs_off));
         }
@@ -682,6 +683,10 @@ static bool sa_jpeg_tanz_ready(CxdSaState *s, uint32_t pa)
         return false;
     }
 
+    s->tanz_total_width = 0;
+    s->tanz_height = 0;
+    sa_tanz_shared.total_width = 0;
+    sa_tanz_shared.height = 0;
     s->tanz_valid = width > 0 && !(width & 1u) && width <= 8192 &&
                     height > 0 && height <= 8192 && pitch_px >= width &&
                     src_yc_pa >= 0x04000000u;
@@ -822,11 +827,12 @@ static bool sa_jpeg_encode_common(CxdSaState *s, uint32_t pa, uint32_t op)
     }
 
     if (op == SA_ZMA_TANZ_ENC_CMD && width >= 16) {
+        uint32_t prev_width = s->tanz_width;
         s->tanz_valid = true;
         s->tanz_src_yc_pa = src_yc_pa;
         s->tanz_width = width;
         s->tanz_total_width += width;
-        if (height > s->tanz_height || s->tanz_width != width) {
+        if (height > s->tanz_height || prev_width != width) {
             s->tanz_height = height;
         }
         s->tanz_pitch_px = src_pitch_px;
@@ -1132,7 +1138,9 @@ static void sa_aud_enc_tick(void *opaque)
         goto rearm;
     }
     if (!s->aud_es_base || s->aud_es_size < SA_AUD_AU_BYTES ||
-        !s->aud_aaug_base || s->aud_aaug_size < 0x40u) {
+        s->aud_es_size > (64u << 20) ||
+        !s->aud_aaug_base || s->aud_aaug_size < 0x40u ||
+        s->aud_aaug_size > (64u << 20) || (s->aud_aaug_size & 0x1Fu) != 0u) {
         goto rearm;
     }
 
@@ -1144,11 +1152,11 @@ static void sa_aud_enc_tick(void *opaque)
     avcon_aaug_rp = ldl_le_p(rp_buf);
 
     next_es = s->aud_es_base +
-              (((s->aud_es_wp - s->aud_es_base) + SA_AUD_AU_BYTES) %
-               s->aud_es_size);
+              (uint32_t)(((uint64_t)(s->aud_es_wp - s->aud_es_base) +
+                          SA_AUD_AU_BYTES) % s->aud_es_size);
     next_aaug = s->aud_aaug_base +
-                (((s->aud_aaug_wp - s->aud_aaug_base) + 0x20u) %
-                 s->aud_aaug_size);
+                (uint32_t)(((uint64_t)(s->aud_aaug_wp - s->aud_aaug_base) +
+                            0x20u) % s->aud_aaug_size);
     if (avcon_es_rp < s->aud_es_base ||
         (avcon_es_rp - s->aud_es_base) >= s->aud_es_size) {
         used = 0;
@@ -1164,6 +1172,7 @@ static void sa_aud_enc_tick(void *opaque)
         uint8_t aaug[0x20] = {0};
 
         if (s->aud_pcm_base && s->aud_pcm_size >= SA_AUD_AU_BYTES &&
+            s->aud_pcm_size <= (64u << 20) &&
             sa_ram_range(s->aud_pcm_base, s->aud_pcm_size, false)) {
             uint32_t pcm_off = (s->aud_pcm_rp - s->aud_pcm_base) %
                                s->aud_pcm_size;
@@ -1177,7 +1186,8 @@ static void sa_aud_enc_tick(void *opaque)
                                    SA_AUD_AU_BYTES - first);
             }
             s->aud_pcm_rp = s->aud_pcm_base +
-                            ((pcm_off + SA_AUD_AU_BYTES) % s->aud_pcm_size);
+                            (uint32_t)(((uint64_t)pcm_off + SA_AUD_AU_BYTES) %
+                                       s->aud_pcm_size);
         }
 
         sa_aud_write_es_au(s, au_buf);
@@ -1255,23 +1265,29 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
         switch (id) {
         case 0x01: /* SET_PCM_BUFF */
             if (len >= 0x10u) {
-                s->aud_pcm_base = ldl_le_p(qbuf + off + 8);
-                s->aud_pcm_size = ldl_le_p(qbuf + off + 12);
-                s->aud_pcm_rp = s->aud_pcm_base;
+                uint32_t base = ldl_le_p(qbuf + off + 8);
+                uint32_t sz = ldl_le_p(qbuf + off + 12);
+                s->aud_pcm_base = base;
+                s->aud_pcm_size = (sz <= (64u << 20)) ? sz : 0u;
+                s->aud_pcm_rp = base;
             }
             break;
         case 0x03: /* SET_ES_BUFF */
             if (len >= 0x10u) {
-                s->aud_es_base = ldl_le_p(qbuf + off + 8);
-                s->aud_es_size = ldl_le_p(qbuf + off + 12);
-                s->aud_es_wp = s->aud_es_base;
+                uint32_t base = ldl_le_p(qbuf + off + 8);
+                uint32_t sz = ldl_le_p(qbuf + off + 12);
+                s->aud_es_base = base;
+                s->aud_es_size = (sz <= (64u << 20)) ? sz : 0u;
+                s->aud_es_wp = base;
             }
             break;
         case 0x05: /* SET_AAUGI_BUFF */
             if (len >= 0x10u) {
-                s->aud_aaug_base = ldl_le_p(qbuf + off + 8);
-                s->aud_aaug_size = ldl_le_p(qbuf + off + 12);
-                s->aud_aaug_wp = s->aud_aaug_base;
+                uint32_t base = ldl_le_p(qbuf + off + 8);
+                uint32_t sz = ldl_le_p(qbuf + off + 12);
+                s->aud_aaug_base = base;
+                s->aud_aaug_size = (sz <= (64u << 20)) ? (sz & ~0x1Fu) : 0u;
+                s->aud_aaug_wp = base;
             }
             break;
         case 0x35: /* COMMAND_ENCODE_STANDBY */
@@ -1300,7 +1316,10 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
         case 0x43: /* COMMAND_STOP_ENCODE */
             if (s->aud_enc_active && s->aud_es_base &&
                 s->aud_es_size >= SA_AUD_AU_BYTES &&
-                s->aud_aaug_base && s->aud_aaug_size >= 0x40u) {
+                s->aud_es_size <= (64u << 20) &&
+                s->aud_aaug_base && s->aud_aaug_size >= 0x40u &&
+                s->aud_aaug_size <= (64u << 20) &&
+                (s->aud_aaug_size & 0x1Fu) == 0u) {
                 uint8_t zero_au[SA_AUD_AU_BYTES] = {0};
                 uint8_t aaug[0x20] = {0};
                 sa_aud_write_es_au(s, zero_au);
@@ -1315,11 +1334,11 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                                         sizeof(aaug));
                 }
                 s->aud_es_wp = s->aud_es_base +
-                               (((s->aud_es_wp - s->aud_es_base) +
-                                 SA_AUD_AU_BYTES) % s->aud_es_size);
+                               (uint32_t)(((uint64_t)(s->aud_es_wp - s->aud_es_base) +
+                                           SA_AUD_AU_BYTES) % s->aud_es_size);
                 s->aud_aaug_wp = s->aud_aaug_base +
-                                 (((s->aud_aaug_wp - s->aud_aaug_base) +
-                                   0x20u) % s->aud_aaug_size);
+                                 (uint32_t)(((uint64_t)(s->aud_aaug_wp - s->aud_aaug_base) +
+                                             0x20u) % s->aud_aaug_size);
                 s->aud_pts_48k += SA_AUD_AU_SAMPLES;
                 sa_aud_write_sa_info(s);
                 s->aud_enc_active = false;
@@ -1600,11 +1619,11 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
         R(w) = (R(w) & ~m) | (v & m);
         if (!(R(w) & 1)) {
             s->zma1_ready = false;
+            timer_del(s->done);
+            s->running = false;
             if (s->fill_desc || s->pending_op) {
-                timer_del(s->done);
                 s->fill_desc = 0;
                 s->pending_op = 0;
-                s->running = false;
                 R(SA_SEND_A) &= ~1u;
             }
             if (s->fill_desc_b || s->pending_op_b) {
@@ -1621,6 +1640,10 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
                 s->running_c = false;
                 R(SA_SEND_A) &= ~0x00000002u;
             }
+            timer_del(s->aud_enc_timer);
+            s->aud_enc_active = false;
+            s->aud_stop_pending = false;
+            s->aud_stop_ticks = 0;
         }
         return;
     case SA_SEND_A:
@@ -1805,6 +1828,8 @@ static void sa_reset(DeviceState *dev)
     s->running_c = false;
     s->zma1_ready = false;
     s->tanz_valid = false;
+    s->tanz_width = 0;
+    s->tanz_height = 0;
     s->tanz_total_width = 0;
     memset(&sa_tanz_shared, 0, sizeof(sa_tanz_shared));
     s->pending_op = 0;

@@ -4311,6 +4311,7 @@ static void cxd90045_rcraw_idt_ch_cb(void *opaque)
     uint32_t ch = s->pending_ch_mask;
 
     s->pending_ch_mask = 0;
+    s->regs[0x000C >> 2] &= ~(ch & ((1u << 2) | (1u << 3) | (1u << 4)));
     qemu_log_mask(LOG_UNIMP, "cxd90045.rcraw-idt: ch_cb fire ch=0x%x\n", ch);
     /* +0x00C bit 2 -> bank 3 (+0x300, IRQ 91); bit 3 -> bank 4 (IRQ 92); bit 4 -> bank 5 (IRQ 93) */
     if (ch & (1u << 2)) {
@@ -4490,18 +4491,21 @@ static void cxd90045_rcraw_idt_write(void *opaque, hwaddr off, uint64_t val,
     Cxd90045RcrawIdtState *s = opaque;
     hwaddr w = off & ~3ULL;
     hwaddr breg = 0;
-    uint32_t v = (uint32_t)val;
+    unsigned sh = (off & 3) * 8;
+    uint32_t m = sz >= 4 ? 0xFFFFFFFFU : ((1U << (sz * 8)) - 1) << sh;
+    uint32_t wv = ((uint32_t)val << sh) & m;
 
     if (w == 0x0100) {
-        s->factor[0] &= ~v;
+        s->factor[0] &= ~wv;
         cxd90045_rcraw_idt_update_irq(s);
         return;
     }
     int bank = rcraw_idt_bank_for_off(w, &breg);
     if (bank >= 0 && (breg == 0x04 || breg == 0x08)) {
         if (breg == 0x04) {
-            s->factor[bank] &= ~v;
+            s->factor[bank] &= ~wv;
         } else {
+            uint32_t v = (s->mask[bank] & ~m) | wv;
             s->mask[bank] = v;
             qemu_log_mask(LOG_UNIMP,
                           "cxd90045.rcraw-idt: bank%d mask = 0x%08x (reg00C=0x%08x)\n",
@@ -4516,7 +4520,9 @@ static void cxd90045_rcraw_idt_write(void *opaque, hwaddr off, uint64_t val,
         cxd90045_rcraw_idt_update_irq(s);
         return;
     }
+    uint32_t v = wv;
     if ((w >> 2) < ARRAY_SIZE(s->regs)) {
+        v = (s->regs[w >> 2] & ~m) | wv;
         s->regs[w >> 2] = v;
     }
     if (w == 0x0110) {
@@ -4525,11 +4531,11 @@ static void cxd90045_rcraw_idt_write(void *opaque, hwaddr off, uint64_t val,
     if (w == 0x000C) {
         qemu_log_mask(LOG_UNIMP,
                       "cxd90045.rcraw-idt: wr +0x00C = 0x%08x (m3=0x%x m4=0x%x m5=0x%x)\n",
-                      v, s->mask[3], s->mask[4], s->mask[5]);
-        if (v & 1u) {
+                      wv, s->mask[3], s->mask[4], s->mask[5]);
+        if (wv & 1u) {
             cxd90045_rcraw_idt_exec(s);
         }
-        if (v & (1u << 16)) {
+        if (wv & (1u << 16)) {
             uint32_t cmd_b = s->regs[0x150 >> 2];
             if (cmd_b == 0x00050005u) {
                 s->regs[0x164 >> 2] = 0x00050005u;
@@ -4538,13 +4544,13 @@ static void cxd90045_rcraw_idt_write(void *opaque, hwaddr off, uint64_t val,
             }
         }
         uint32_t trig = 0;
-        if ((v & (1u << 2)) && s->mask[3]) {
+        if ((wv & (1u << 2)) && s->mask[3]) {
             trig |= (1u << 2);
         }
-        if ((v & (1u << 3)) && s->mask[4]) {
+        if ((wv & (1u << 3)) && s->mask[4]) {
             trig |= (1u << 3);
         }
-        if ((v & (1u << 4)) && s->mask[5]) {
+        if ((wv & (1u << 4)) && s->mask[5]) {
             trig |= (1u << 4);
         }
         if (trig) {
@@ -4560,7 +4566,7 @@ static const MemoryRegionOps cxd90045_rcraw_idt_ops = {
     .write = cxd90045_rcraw_idt_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void cxd90045_rcraw_idt_reset(void *opaque)
@@ -4590,8 +4596,8 @@ static const VMStateDescription vmstate_cxd_rcraw_idt = {
 };
 
 /*
- * Stateful PRC (0xF3040000..0xF30402FF, opt-in when clkrst-model=on or
- * ddrb-control=on, priority -450 above cxd90045.f304 -600).
+ * Stateful PRC (0xF3040000..0xF30402FF, opt-in when clkrst-model=on,
+ * priority -450 above cxd90045.f304 -600).
  * av-cam.bin PRC stop (0x637794a0) writes 0 to +0x100 (PRC_EN) and polls
  * +0x110 (PRC_RUN) == 0 via 0x63cd5f14 -> 0x637796bc. Under the static L0108
  * RF rule on +0x110, writing 0 to +0x100 never cleared +0x110, stalling
@@ -4871,6 +4877,9 @@ static int cxd90045_caif_post_load(void *opaque, int version_id)
     Cxd90045CaifState *c = opaque;
 
     (void)version_id;
+    if (c->q_head >= ARRAY_SIZE(c->queue) || c->q_tail >= ARRAY_SIZE(c->queue)) {
+        return -EINVAL;
+    }
     sony_a6400_caif_rx_active = c->rx_active;
     sony_a6400_caif_tx_active = c->tx_active;
     return 0;
@@ -4976,6 +4985,9 @@ static void caif_enqueue(Cxd90045CaifState *c, uint8_t cat, uint8_t sub,
 {
     unsigned next = (c->q_tail + 1) % ARRAY_SIZE(c->queue);
     if (next == c->q_head) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "cxd90045.caif: rx queue full, dropping (%u,%u len=%u)\n",
+                      cat, sub, len);
         return;
     }
     c->queue[c->q_tail] = (CaifMsg){ .cat = cat, .subcmd = sub, .len = len };
@@ -5102,7 +5114,7 @@ static const MemoryRegionOps cxd90045_rc_core_ops = {
     .write = cxd90045_rc_core_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void cxd90045_rc_core_reset(void *opaque)
@@ -5169,7 +5181,9 @@ static void cxd90045_clkrst_bank_write(void *opaque, hwaddr off, uint64_t val,
     Cxd90045ClkRstBank *b = opaque;
     unsigned slot = (off & ~3ULL) >> 4;
     unsigned sub = (off & ~3ULL) & 0xFU;
-    uint32_t v = (uint32_t)val;
+    unsigned sh = (off & 3) * 8;
+    uint32_t m = sz >= 4 ? 0xFFFFFFFFU : ((1U << (sz * 8)) - 1) << sh;
+    uint32_t v = ((uint32_t)val << sh) & m;
 
     if (slot >= 64 || !((b->valid_slot_bitmap >> slot) & 1ULL)) {
         qemu_log_mask(LOG_UNIMP, "%s: unimp write +0x%03" HWADDR_PRIx
@@ -5177,13 +5191,13 @@ static void cxd90045_clkrst_bank_write(void *opaque, hwaddr off, uint64_t val,
         return;
     }
     if (sub == 0x0) {
-        b->val[slot] = v;
+        b->val[slot] = (b->val[slot] & ~m) | v;
     } else if (sub == 0x4) {
         b->val[slot] |= v;
     } else if (sub == 0x8) {
         b->val[slot] &= ~v;
     } else if (sub == 0xC) {
-        b->aux[slot] = v;
+        b->aux[slot] = (b->aux[slot] & ~m) | v;
     }
 }
 
