@@ -172,3 +172,9 @@ and the updater history are left out or zero-filled, and the unreadable MPR back
 zero-filled. A scan of the results finds no owner name, serial number, MAC address, lease,
 private IP, private key or personal e-mail pattern. This is data hygiene, not a factory reset
 of the camera and not a licence to redistribute Sony's firmware.
+
+## Warm snapshots (savevm/loadvm)
+
+`artifacts/a6700-boot/snap/save_snapshot.sh <tag> '<uart-marker-regex>' [smp]` cold-boots on a qcow2 overlay of `emmc.img` (never modified) and runs `savevm <tag>` when the marker appears.
+`artifacts/a6700-boot/run_from_snapshot.sh <rundir> <tag> [smp]` resumes via `-loadvm` on a private overlay copy, stops on the crash markers or a UART stall like `run_until_crash.sh`.
+Rebuilding `qemu-system-aarch64` or changing machine flags/SMP invalidates snapshots: re-run `save_snapshot.sh`. Needs `qemu-img` (brew qemu, only for `qemu-img`).

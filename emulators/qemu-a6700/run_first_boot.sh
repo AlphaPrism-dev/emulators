@@ -13,6 +13,9 @@ B="$1"; K="$2"; T="${3:-30}"; E="$4"
 sed 's/console=ttynull0/console=ttyAMA0,460800 earlycon=pl011,0xf1000000/' "$K/kemco.txt" > kemco.emu.txt
 # env SMP: CPU count (default 1); the command line never carries maxcpus
 SMP="${SMP:-1}"
+# SMP>1 corrupts guest page contents when virtual time follows host time (8/8 icount runs clean);
+# deterministic virtual time is the workaround until the guest ordering assumption is found. NOICOUNT=1 disables it.
+ICOUNT=""; [ "$SMP" -gt 1 ] && [ -z "$NOICOUNT" ] && ICOUNT="-icount shift=1,sleep=off"
 # optional local eMMC image (4 GiB, see build_emmc_image.py)
 if [ -n "$E" ]; then
   set -- -drive "if=sd,format=raw,file=$E"
@@ -24,6 +27,6 @@ timeout "$T" "$B/qemu-system-aarch64" -M sony-a6700 -smp "$SMP" -m 4G -display n
   -kernel "$K/vmlinux.bin" -dtb "$K/cxd90057.dtb" \
   -device loader,file=kemco.emu.txt,addr=0x400001000,force-raw=on \
   -device loader,file="$K/initrd.img",addr=0x408000000,force-raw=on \
-  "$@" $QEMU_EXTRA \
+  "$@" $ICOUNT $QEMU_EXTRA \
   -d unimp,guest_errors -D unimp.log || true
 echo "UART bytes: $(wc -c < uart0.log)"

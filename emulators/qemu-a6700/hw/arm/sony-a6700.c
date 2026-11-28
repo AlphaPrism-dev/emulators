@@ -17,8 +17,10 @@
 #include "qapi/error.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qemu/error-report.h"
 #include "hw/boards.h"
+#include "hw/irq.h"
 #include "hw/loader.h"
 #include "system/device_tree.h"
 #include <libfdt.h>
@@ -278,6 +280,137 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
 }
 
 /*
+ * GPE 2D engine register blocks, from libgpe.so (nflasha15 /lib, sha256 f2d0ab0b...; E9204):
+ * pltInitMC (0x13e38/0x13e74) puts GPE0 at 0xF3090000 and GPE1 at 0xF3190000 (im.elf maps
+ * 0x20000). The C-FIFO data port is +0x0 (FIFO 0) / +0x120 (FIFO 1) (put function 0x132ac), and
+ * cglWaitCFifoAvailableMC (0x13f44) re-reads +0x0 as the free-entry count for both FIFOs. The
+ * S-FIFO port and its free count are +0x60 (0x131bc, 0x140cc). Only this FIFO accounting is
+ * modelled: accepted words are logged under -d unimp and drained by a virtual-time timer WITHOUT
+ * being executed; no completion status bit is ever set (the library waits for completions on
+ * OSAL queues 0x820886..9, posted by the LIRO av-cam interrupt handlers, see below). Every other
+ * register stores and returns what was written and is logged.
+ */
+#define A6700_GPE_SIZE      0x20000
+#define A6700_GPE_DEPTH     64       /* assumption: >= 60, the largest single wait (0x12f44) */
+#define A6700_GPE_DRAIN_NS  1000     /* assumption: fixed drain latency, not a timing model */
+
+typedef struct A6700Gpe {
+    MemoryRegion mr;
+    QEMUTimer *drain;
+    unsigned id;
+    uint32_t cfill, sfill;           /* words accepted and not yet drained */
+    uint32_t status[2];              /* per core; no source sets a bit: commands are not executed */
+    qemu_irq irq[2];
+    uint32_t r[A6700_GPE_SIZE / 4];
+} A6700Gpe;
+
+/*
+ * Interrupt contract from the LIRO image av-cam.bin (nflasha3, sha256 d31bdf03...; E9205): the
+ * handlers at 0xffffffc0012eb988 (core 0) / 0x...ebac8 (core 1) read enable +0x0C / +0x100 and
+ * status +0x14 / +0x108, post (enable & status) to OSAL queues 0x820886/0x820888 (GPE1: 0x887/0x889),
+ * and write the same bits to clear +0x10 / +0x104. They are registered as Linux IRQ 0x36..0x39
+ * (table 0xbd8e08); this kernel numbers IRQs as GIC INTIDs (DT SPI 0xda -> "irq = 250"), so
+ * GPE<n> core<c> drives SPI 22 + 2n + c. The line level is (status & enable) != 0.
+ */
+static void a6700_gpe_update(A6700Gpe *s)
+{
+    qemu_set_irq(s->irq[0], !!(s->status[0] & s->r[0x0C >> 2]));
+    qemu_set_irq(s->irq[1], !!(s->status[1] & s->r[0x100 >> 2]));
+}
+
+static void a6700_gpe_drain(void *opaque)
+{
+    A6700Gpe *s = opaque;
+
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: drained c=%u s=%u words, NOT executed, no completion\n",
+                  s->id, s->cfill, s->sfill);
+    s->cfill = s->sfill = 0;
+}
+
+static void a6700_gpe_push(A6700Gpe *s, uint32_t *fill, const char *port, uint32_t v)
+{
+    if (*fill >= A6700_GPE_DEPTH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-gpe%u: %s overflow, word 0x%08x dropped\n",
+                      s->id, port, v);
+        return;
+    }
+    (*fill)++;
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: %s word 0x%08x (not executed)\n", s->id, port, v);
+    if (!timer_pending(s->drain)) {
+        timer_mod(s->drain, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_GPE_DRAIN_NS);
+    }
+}
+
+static uint64_t a6700_gpe_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700Gpe *s = opaque;
+
+    switch (off) {
+    case 0x0:   /* not logged: the library polls it */
+        return A6700_GPE_DEPTH - s->cfill;
+    case 0x60:
+        return A6700_GPE_DEPTH - s->sfill;
+    case 0x14:
+    case 0x108:
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: read  +0x%x -> 0x%x (status)\n", s->id,
+                      (unsigned)off, s->status[off == 0x108]);
+        return s->status[off == 0x108];
+    }
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: read  +0x%x -> 0x%x\n", s->id, (unsigned)off,
+                  s->r[off >> 2]);
+    return s->r[off >> 2];
+}
+
+static void a6700_gpe_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700Gpe *s = opaque;
+
+    switch (off) {
+    case 0x0:
+        a6700_gpe_push(s, &s->cfill, "cfifo0", val);
+        return;
+    case 0x120:
+        a6700_gpe_push(s, &s->cfill, "cfifo1", val);
+        return;
+    case 0x60:
+        a6700_gpe_push(s, &s->sfill, "sfifo", val);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: write +0x%x <- 0x%x\n", s->id, (unsigned)off,
+                  (uint32_t)val);
+    switch (off) {
+    case 0x10:
+    case 0x104:
+        s->status[off == 0x104] &= ~(uint32_t)val;
+        break;
+    case 0x14:
+    case 0x108:
+        return;                      /* status is read-only in the handlers' use */
+    }
+    s->r[off >> 2] = val;
+    a6700_gpe_update(s);
+}
+
+static const MemoryRegionOps a6700_gpe_ops = {
+    .read = a6700_gpe_read,
+    .write = a6700_gpe_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id, hwaddr base)
+{
+    A6700Gpe *s = g_new0(A6700Gpe, 1);
+
+    s->id = id;
+    s->irq[0] = qdev_get_gpio_in(gic, 22 + 2 * id);
+    s->irq[1] = qdev_get_gpio_in(gic, 23 + 2 * id);
+    s->drain = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_gpe_drain, s);
+    memory_region_init_io(&s->mr, NULL, &a6700_gpe_ops, s, "a6700-gpe", A6700_GPE_SIZE);
+    memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+}
+
+/*
  * emmc.ko (driver v191118p3) starts with CMD13 and its device structure records
  * rca = 1, ocr = 0x40000000: it expects the card to be left in transfer state by the
  * boot loader. Reproduce that hand-off (CMD0, CMD1, CMD2, CMD3 rca=1, CMD7 select).
@@ -379,6 +512,15 @@ static void sony_a6700_init(MachineState *machine)
     /* Unmodelled SoC windows: low priority, read as zero, every access logged. */
     create_unimplemented_device("a6700-soc", 0xF0000000, 0x02000000);
     create_unimplemented_device("a6700-fe", 0xFE000000, 0x01000000);
+    /*
+     * 0xF2000000..0xF5FFFFFF was unmapped, so libgpe.so DrawCompGpe1_core0 (im.elf, via a
+     * /dev/mem mapping of 0xF3400080 size 0x900) took a synchronous external abort on its
+     * first store of 0x15 to 0xF3400280 (clock/reset block; same addresses as CXD90045's
+     * 0xF3400000 block). Same policy as a6700-soc: read as zero, every access logged.
+     */
+    create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
+    a6700_create_gpe(sysmem, gic, 0, 0xF3090000);
+    a6700_create_gpe(sysmem, gic, 1, 0xF3190000);
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
