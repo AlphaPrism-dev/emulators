@@ -1,0 +1,1562 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Sony ILCE-6700 (BIONZ XR, CXD90057) first-boot machine - research scaffold.
+ *
+ * Every address below comes from the camera's own device tree (cxd90057.dtb read from
+ * /setting, evidence E9201): DRAM at 0x4_0000_0000, GIC-400 (GICv2) at 0xF13A1000,
+ * five PL011 UARTs from 0xF1000000, generic timer at 2 MHz. The SoC register blocks
+ * (SCU, clocks, resets, DMA, USB, PCIe, ...) are NOT modelled: the whole 0xF0000000 and
+ * 0xFE000000 windows are unimplemented devices that read as zero and log each access
+ * (-d unimp), so the first register contract the kernel needs can be discovered.
+ * The kernel image starts at EL3 (it programs VBAR_EL3/SCR_EL3 itself), hence
+ * secure_boot. This file is not a verified model of the SoC.
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/units.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/error-report.h"
+#include "hw/boards.h"
+#include "hw/irq.h"
+#include "hw/loader.h"
+#include "system/device_tree.h"
+#include <libfdt.h>
+#include "hw/char/pl011.h"
+#include "hw/intc/arm_gic.h"
+#include "hw/intc/arm_gic_common.h"
+#include "hw/misc/unimp.h"
+#include "hw/qdev-properties.h"
+#include "hw/sysbus.h"
+#include "migration/vmstate.h"
+#include "hw/sd/sd.h"
+#include "system/runstate.h"
+#include "exec/address-spaces.h"
+#include "system/system.h"
+#include "system/blockdev.h"
+#include "system/block-backend.h"
+#include "target/arm/cpu.h"
+#include "target/arm/gtimer.h"
+
+#define A6700_RAM_BASE      0x400000000ULL
+#define A6700_GIC_DIST      0xF13A1000ULL
+#define A6700_GIC_CPU       0xF13A2000ULL
+#define A6700_UART0         0xF1000000ULL
+#define A6700_UART_STRIDE   0x1000ULL
+#define A6700_NUM_UARTS     5
+#define A6700_NUM_SPI       448
+#define A6700_NUM_IRQS      (A6700_NUM_SPI + 32)   /* GIC num-irq: SPIs + 32 internal */
+#define A6700_UART_SPI0     0xDA         /* DT: <0 0xda 4> for serial@f1000000 */
+
+/* DT timer interrupts: <1 13>, <1 14>, <1 11>, <1 10> -> PPI numbers. */
+#define PPI_TIMER_S_EL1     13
+#define PPI_TIMER_NS_EL1    14
+#define PPI_TIMER_VIRT      11
+#define PPI_TIMER_NS_EL2    10
+
+#define A6700_KERNEL_OFFSET 0x80000ULL      /* text_offset of the arm64 Image header */
+#define A6700_INITRD_OFFSET 0x10000000ULL
+#define A6700_DTB_OFFSET    0x2000ULL           /* the image's own EL3 stub hands the kernel RAM_BASE+0x2000 */
+/*
+ * The DT has cpu-release-addr = 0 (the camera's boot loader patches it). The Image's own EL3
+ * stub parks every CPU with MPIDR.Aff0 != 0 in a wfe loop polling the zero-initialised word at
+ * image offset 0x60ee50 (found by disassembly) and then enters secondary_holding_pen, so that
+ * word is the release address.
+ */
+#define A6700_CPU_RELEASE_ADDR (A6700_RAM_BASE + A6700_KERNEL_OFFSET + 0x60ee50ULL)
+
+/*
+ * The image enters at EL3, which arm_load_kernel() refuses for AArch64. A tiny reset
+ * trampoline at address 0 (the CPU reset vector, RVBAR = 0) therefore sets x0 = DTB and
+ * jumps to the Image, with the CPU left in its reset exception level (EL3).
+ */
+static void a6700_load_boot(MachineState *machine)
+{
+    hwaddr kernel = A6700_RAM_BASE + A6700_KERNEL_OFFSET;
+    hwaddr initrd = A6700_RAM_BASE + A6700_INITRD_OFFSET;
+    hwaddr dtb = A6700_RAM_BASE + A6700_DTB_OFFSET;
+    int64_t size;
+    uint32_t code[16] = { 0 };
+    uint64_t *literals = (uint64_t *)&code[8];
+
+    if (!machine->kernel_filename) {
+        error_report("sony-a6700: -kernel is required");
+        exit(1);
+    }
+    size = load_image_targphys(machine->kernel_filename, kernel,
+                               machine->ram_size - A6700_KERNEL_OFFSET);
+    if (size < 0) {
+        error_report("sony-a6700: cannot load kernel %s", machine->kernel_filename);
+        exit(1);
+    }
+    if (machine->dtb) {
+        int fdt_size;
+        void *fdt = load_device_tree(machine->dtb, &fdt_size);
+
+        if (!fdt) {
+            error_report("sony-a6700: cannot load device tree %s", machine->dtb);
+            exit(1);
+        }
+        qemu_fdt_setprop_sized_cells(fdt, "/memory@400000000", "reg", 2,
+                                     A6700_RAM_BASE, 2, machine->ram_size);
+        for (unsigned n = 1; n < 4; n++) {
+            char *cpu = g_strdup_printf("/cpus/cpu@%u", n);
+
+            qemu_fdt_setprop_u64(fdt, cpu, "cpu-release-addr", A6700_CPU_RELEASE_ADDR);
+            g_free(cpu);
+        }
+        if (machine->kernel_cmdline) {
+            qemu_fdt_setprop_string(fdt, "/chosen", "bootargs", machine->kernel_cmdline);
+        }
+        if (machine->initrd_filename) {
+            int64_t isize = load_image_targphys(machine->initrd_filename, initrd,
+                                                machine->ram_size - A6700_INITRD_OFFSET);
+
+            if (isize < 0) {
+                error_report("sony-a6700: cannot load initrd");
+                exit(1);
+            }
+            qemu_fdt_setprop_u64(fdt, "/chosen", "linux,initrd-start", initrd);
+            qemu_fdt_setprop_u64(fdt, "/chosen", "linux,initrd-end", initrd + isize);
+        }
+        fdt_size = fdt_totalsize(fdt);   /* the property edits above may have grown it */
+        rom_add_blob_fixed_as("a6700.dtb", fdt, fdt_size, dtb, &address_space_memory);
+    }
+    {
+        MemoryRegion *bootrom = g_new(MemoryRegion, 1);
+
+        memory_region_init_rom(bootrom, NULL, "a6700.bootrom", 0x1000, &error_fatal);
+        memory_region_add_subregion(get_system_memory(), 0, bootrom);
+    }
+    code[0] = 0x58000100;   /* ldr x0, [pc, #0x20]  -> DTB address   */
+    code[1] = 0x58000121;   /* ldr x1, [pc, #0x24]  -> kernel entry  */
+    code[2] = 0xaa1f03e2;   /* mov x2, xzr                           */
+    code[3] = 0xaa1f03e3;   /* mov x3, xzr                           */
+    code[4] = 0xd61f0020;   /* br  x1                                */
+    literals[0] = dtb;
+    literals[1] = kernel;
+    rom_add_blob_fixed_as("a6700.reset", code, sizeof(code), 0, &address_space_memory);
+}
+
+
+/* arm,pl330 DMA controllers from the device tree: mdma@F1056000 (disabled in the DT, SPI 0x50..)
+ * and mdma@F1057000 (enabled, SPI 0x71..0x78). The first interrupt is wired to the abort line and
+ * every event line; the real event-to-SPI split of the SoC is not known yet. */
+static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base, unsigned spi0)
+{
+    DeviceState *dev = qdev_new("pl330");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    unsigned i;
+
+    qdev_prop_set_uint32(dev, "num_chnls", 8);
+    qdev_prop_set_uint8(dev, "num_periph_req", 32);
+    qdev_prop_set_uint8(dev, "num_events", 8);
+    qdev_prop_set_uint8(dev, "data_width", 64);
+    /*
+     * The Linux driver starts channels non-secure (DMAGO ns bit) and its microcode waits for
+     * peripheral 0 (DMAWFP) and signals event 7 (DMASEV); QEMU faults both unless the
+     * controller's non-secure peripheral/interrupt masks allow them (E9202 4d). Assumption:
+     * the camera's boot code leaves every peripheral and event non-secure.
+     */
+    qdev_prop_set_uint32(dev, "PNS", 0xFFFFFFFF);
+    qdev_prop_set_uint32(dev, "INS", 0xFFFFFFFF);
+    qdev_prop_set_uint8(dev, "mgr_ns_at_rst", 1);
+    object_property_set_link(OBJECT(dev), "memory", OBJECT(dma), &error_abort);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, base);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi0));
+    for (i = 0; i < 8; i++) {
+        sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
+    }
+}
+
+
+/*
+ * Small stateful register blocks, from Sony's GPL kernel source for this body
+ * (drivers/udif/mach-cxd900xx/include/mach/platform.h, regs-scu.h, regs-ddrc.h and the
+ * dwc3/pcie PHY drivers):
+ *  - SCU at 0xF1388000: 16-byte groups of {DATA +0x0, SET +0x4, CLR +0x8}; CLKEN(ch)=+ch*16,
+ *    PLL(ch)=+0x100+ch*4, CLKSEL(ch)=+0x200+ch*16, RESET(ch)=+0x300+ch*16.
+ *  - DDRC(0..3) at 0xF105A000 + 0x1000*n: INTSTAT is DDR_CTL(275) = +0x44C; the mode-register
+ *    write (bit 26) and low-power-command (bit 5) completions are reported as done.
+ *  - USB PHY CFGR0 at 0xF1080020 (assumed base, see dwc3 cxd-phy.c): bit 18 SRAM_INIT_DONE.
+ * Everything else in the SoC windows stays an unimplemented device.
+ */
+#define A6700_CRYPT_EMMC_BASE 0xF10E0000 /* observed: crypt-emmc.ko register accesses */
+
+typedef struct A6700Regs {
+    MemoryRegion mr;
+    hwaddr base;
+    bool setclr;
+    uint32_t *r;
+} A6700Regs;
+
+static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
+{
+    uint32_t v = s->r[off >> 2];
+    hwaddr abs = s->base + off;
+
+    if (abs >= 0xF105A000 && abs < 0xF105E000 && (abs & 0xFFF) == 0x44C) {
+        v |= BIT(26) | BIT(5);
+    }
+    if (abs == 0xF1080020) {
+        v |= BIT(18);
+    }
+    if (abs == A6700_CRYPT_EMMC_BASE + 4) {
+        /*
+         * crypt-emmc.ko status: it requires bits 18 and 20 set after programming the
+         * key block and bit 0 (busy) clear. Ready bits only; no AES-XTS is performed.
+         */
+        v = (v & ~BIT(0)) | BIT(18) | BIT(20);
+    }
+    if (abs >= 0xF1388100 && abs < 0xF1388120 && (v & BIT(27))) {
+        /*
+         * SCU PLL0..PLL7: av-cam 0x...12a2330 sets bit 27 of 0xF1388100 and polls bit 24.
+         * No PLL/VCO is modelled, so a requested PLL reports lock on the next read. This is
+         * a readiness contract only; it says nothing about the produced clock rate.
+         */
+        qemu_log_mask(LOG_UNIMP, "a6700-scu: PLL +0x%x requested, reporting lock (bit 24)\n",
+                      (unsigned)(abs - 0xF1388000));
+        v |= BIT(24);
+    }
+    return v;
+}
+
+static uint64_t a6700_regs_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700Regs *s = opaque;
+    uint32_t v = a6700_regs_word(s, off & ~3ULL);
+
+    if (s->base == A6700_CRYPT_EMMC_BASE) {
+        qemu_log_mask(LOG_UNIMP, "a6700-crypt-emmc: read  +0x%x -> 0x%x\n", (unsigned)off, v);
+    }
+
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700Regs *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = (uint32_t)val;
+
+    if (s->base == A6700_CRYPT_EMMC_BASE) {
+        qemu_log_mask(LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- 0x%x\n", (unsigned)off, v);
+    }
+
+    if (size != 4) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+
+        v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
+    }
+    if (s->setclr) {
+        switch (word & 0xC) {
+        case 0x4:
+            s->r[(word & ~0xFULL) >> 2] |= v;
+            return;
+        case 0x8:
+            s->r[(word & ~0xFULL) >> 2] &= ~v;
+            return;
+        case 0x0:
+            s->r[word >> 2] = v;
+            return;
+        default:
+            return;
+        }
+    }
+    s->r[word >> 2] = v;
+}
+
+static const MemoryRegionOps a6700_regs_ops = {
+    .read = a6700_regs_read,
+    .write = a6700_regs_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr base,
+                              hwaddr size, bool setclr)
+{
+    A6700Regs *s = g_new0(A6700Regs, 1);
+
+    s->base = base;
+    s->setclr = setclr;
+    s->r = g_new0(uint32_t, size / 4);
+    memory_region_init_io(&s->mr, NULL, &a6700_regs_ops, s, name, size);
+    memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+}
+
+/*
+ * GPE 2D engine register blocks, from libgpe.so (nflasha15 /lib, sha256 f2d0ab0b...; E9206):
+ * pltInitMC (0x13e38/0x13e74) puts GPE0 at 0xF3090000 and GPE1 at 0xF3190000 (im.elf maps
+ * 0x20000; that is the guest mapping granularity, not the decode size). The C-FIFO data port
+ * is +0x0 (FIFO 0) / +0x120 (FIFO 1) (put function 0x132ac), and cglWaitCFifoAvailableMC
+ * (0x13f44) re-reads +0x0 as the free-entry count for both FIFOs. The S-FIFO port and its free
+ * count are +0x60 (0x131bc, 0x140cc). Every other register stores and returns what was written.
+ *
+ * Command execution is opt-in (`-machine sony-a6700,gpe-execute=on`). The default keeps the
+ * previous FIFO-only behaviour: words are queued, logged as not executed, and drained.
+ *
+ * With execution enabled, the C-FIFO word stream is parsed in the format cglWritePERegsMC
+ * emits: header 0x48000000 | (pe_reg << 12) | count, then count data words, then the optional
+ * 0xdecaface terminator. Data words are applied to a PE register file in order. cglInitPERegsMC
+ * (0x129d0) writes its 72-entry table, then calls cglPEUnitSyncMC (0x11914), which enables
+ * bit 0x01000000, writes PE[0] <- 1 and waits for that bit. The model completes the PE-unit
+ * sync when that exact packet finishes and sets 0x01000000 for the FIFO's core. It is the only
+ * register write that produces a status bit; no other command is claimed executed. The LIRO
+ * handler (below) forwards (enable & status) to OSAL queue 0x820888, which is the completion
+ * path the library consumes. The S-FIFO is still queued and logged but not executed.
+ *
+ * The window is one 4 KiB page: every observed register is below +0x124 (E9206 section 1).
+ * The previous 0x20000 covered 0xF30A0000, which is the separate work-DMA fill engine that
+ * av-cam's entry_pre programs (E9207 section 4); it must not be logged as GPE.
+ */
+#define A6700_GPE_SIZE       0x1000   /* observed registers end at +0x124, see below */
+#define A6700_GPE_DEPTH      64       /* assumption: >= 60, the largest single wait (0x12f44) */
+#define A6700_GPE_DRAIN_NS   1000     /* assumption: fixed drain latency, not a timing model */
+#define A6700_GPE_PE_REGS    0x1000   /* 12-bit PE register field in the C-FIFO header */
+#define A6700_GPE_SYNC_BIT   0x01000000u
+
+typedef struct A6700GpeFifo {
+    uint32_t word[A6700_GPE_DEPTH];
+    uint32_t head, tail, count;
+    bool in_packet;
+    uint32_t header;
+    uint32_t reg;
+    uint32_t remaining;
+    bool pending_sync;
+} A6700GpeFifo;
+
+typedef struct A6700Gpe {
+    MemoryRegion mr;
+    QEMUTimer *drain;
+    unsigned id;
+    bool execute;
+    uint32_t cfill, sfill;           /* words accepted and not yet drained */
+    uint32_t status[2];              /* per core; only an executed PE-unit sync sets a bit */
+    qemu_irq irq[2];
+    uint32_t r[A6700_GPE_SIZE / 4];
+    uint32_t pe[A6700_GPE_PE_REGS];
+    A6700GpeFifo cfifo[2];
+    A6700GpeFifo sfifo;
+} A6700Gpe;
+
+/*
+ * Interrupt contract from the LIRO image av-cam.bin (nflasha3, sha256 d31bdf03...; E9207): the
+ * handlers at 0xffffffc0012eb988 (core 0) / 0x...ebac8 (core 1) read enable +0x0C / +0x100 and
+ * status +0x14 / +0x108, post (enable & status) to OSAL queues 0x820886/0x820888 (GPE1: 0x887/0x889),
+ * and write the same bits to clear +0x10 / +0x104. They are registered as Linux IRQ 0x36..0x39
+ * (table 0xbd8e08); this kernel numbers IRQs as GIC INTIDs (DT SPI 0xda -> "irq = 250"), so
+ * GPE<n> core<c> drives SPI 22 + 2n + c. The line level is (status & enable) != 0.
+ */
+static void a6700_gpe_update(A6700Gpe *s)
+{
+    bool l0 = !!(s->status[0] & s->r[0x0C >> 2]);
+    bool l1 = !!(s->status[1] & s->r[0x100 >> 2]);
+
+    qemu_log_mask(LOG_UNIMP,
+                  "a6700-gpe%u: irq core0=%u core1=%u status=%08x/%08x enable=%08x/%08x\n",
+                  s->id, l0, l1, s->status[0], s->status[1],
+                  s->r[0x0C >> 2], s->r[0x100 >> 2]);
+    qemu_set_irq(s->irq[0], l0);
+    qemu_set_irq(s->irq[1], l1);
+}
+
+static bool a6700_gpe_fifo_push(A6700GpeFifo *f, uint32_t v)
+{
+    if (f->count >= A6700_GPE_DEPTH) {
+        return false;
+    }
+    f->word[f->tail] = v;
+    f->tail = (f->tail + 1) % A6700_GPE_DEPTH;
+    f->count++;
+    return true;
+}
+
+static uint32_t a6700_gpe_fifo_pop(A6700GpeFifo *f)
+{
+    uint32_t v = f->word[f->head];
+
+    f->head = (f->head + 1) % A6700_GPE_DEPTH;
+    f->count--;
+    return v;
+}
+
+static void a6700_gpe_complete_packet(A6700Gpe *s, A6700GpeFifo *f, unsigned core)
+{
+    if (f->pending_sync) {
+        s->status[core] |= A6700_GPE_SYNC_BIT;
+        qemu_log_mask(LOG_UNIMP,
+                      "a6700-gpe%u: core %u PE-unit sync complete, status |= 0x%08x\n",
+                      s->id, core, A6700_GPE_SYNC_BIT);
+        a6700_gpe_update(s);
+    }
+    f->in_packet = false;
+    f->header = 0;
+    f->reg = 0;
+    f->remaining = 0;
+    f->pending_sync = false;
+}
+
+static void a6700_gpe_execute_word(A6700Gpe *s, A6700GpeFifo *f, unsigned core, uint32_t v)
+{
+    if (!f->in_packet) {
+        if ((v & 0xFF000000u) != 0x48000000u) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "a6700-gpe%u: core %u unexpected C-FIFO word 0x%08x, not a header\n",
+                          s->id, core, v);
+            return;
+        }
+        f->header = v;
+        f->reg = (v >> 12) & 0xFFF;
+        f->remaining = v & 0xFFF;
+        f->pending_sync = false;
+        f->in_packet = true;
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: core %u packet reg 0x%x count %u\n",
+                      s->id, core, f->reg, f->remaining);
+        if (f->remaining == 0) {
+            a6700_gpe_complete_packet(s, f, core);
+        }
+        return;
+    }
+    if (f->remaining > 0) {
+        if (v == 0xdecafaceu) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "a6700-gpe%u: core %u terminator before %u data words\n",
+                          s->id, core, f->remaining);
+            f->in_packet = false;
+            f->pending_sync = false;
+            return;
+        }
+        s->pe[f->reg] = v;
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: core %u PE[0x%x] <- 0x%08x\n",
+                      s->id, core, f->reg, v);
+        if (f->reg == 0 && v == 1) {
+            f->pending_sync = true;
+        }
+        f->remaining--;
+        return;
+    }
+    if (v == 0xdecafaceu) {
+        a6700_gpe_complete_packet(s, f, core);
+    } else if ((v & 0xFF000000u) == 0x48000000u) {
+        a6700_gpe_complete_packet(s, f, core);
+        a6700_gpe_execute_word(s, f, core, v);
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: core %u expected terminator or header, got 0x%08x\n",
+                      s->id, core, v);
+        f->in_packet = false;
+        f->pending_sync = false;
+    }
+}
+
+static void a6700_gpe_drain(void *opaque)
+{
+    A6700Gpe *s = opaque;
+    unsigned core;
+
+    for (core = 0; core < 2; core++) {
+        A6700GpeFifo *f = &s->cfifo[core];
+
+        while (f->count) {
+            uint32_t v = a6700_gpe_fifo_pop(f);
+
+            if (s->execute) {
+                a6700_gpe_execute_word(s, f, core, v);
+            } else {
+                qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: cfifo%u word 0x%08x (not executed)\n",
+                              s->id, core, v);
+            }
+        }
+    }
+    while (s->sfifo.count) {
+        uint32_t v = a6700_gpe_fifo_pop(&s->sfifo);
+
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
+                      s->id, v);
+    }
+    s->cfill = s->cfifo[0].count + s->cfifo[1].count;
+    s->sfill = s->sfifo.count;
+    if (!s->execute) {
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: drained, NOT executed, no completion\n",
+                      s->id);
+    }
+}
+
+static void a6700_gpe_push(A6700Gpe *s, A6700GpeFifo *f, uint32_t *fill,
+                           const char *port, uint32_t v)
+{
+    if (!a6700_gpe_fifo_push(f, v)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-gpe%u: %s overflow, word 0x%08x dropped\n",
+                      s->id, port, v);
+        return;
+    }
+    (*fill)++;
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: %s word 0x%08x queued\n", s->id, port, v);
+    if (!timer_pending(s->drain)) {
+        timer_mod(s->drain, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_GPE_DRAIN_NS);
+    }
+}
+
+static uint64_t a6700_gpe_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700Gpe *s = opaque;
+
+    switch (off) {
+    case 0x0:   /* not logged: the library polls it */
+        return A6700_GPE_DEPTH - s->cfill;
+    case 0x60:
+        return A6700_GPE_DEPTH - s->sfill;
+    case 0x14:
+    case 0x108:
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: read  +0x%x -> 0x%x (status)\n", s->id,
+                      (unsigned)off, s->status[off == 0x108]);
+        return s->status[off == 0x108];
+    }
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: read  +0x%x -> 0x%x\n", s->id, (unsigned)off,
+                  s->r[off >> 2]);
+    return s->r[off >> 2];
+}
+
+static void a6700_gpe_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700Gpe *s = opaque;
+
+    switch (off) {
+    case 0x0:
+        a6700_gpe_push(s, &s->cfifo[0], &s->cfill, "cfifo0", val);
+        return;
+    case 0x120:
+        a6700_gpe_push(s, &s->cfifo[1], &s->cfill, "cfifo1", val);
+        return;
+    case 0x60:
+        a6700_gpe_push(s, &s->sfifo, &s->sfill, "sfifo", val);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: write +0x%x <- 0x%x\n", s->id, (unsigned)off,
+                  (uint32_t)val);
+    switch (off) {
+    case 0x10:
+    case 0x104:
+        s->status[off == 0x104] &= ~(uint32_t)val;
+        break;
+    case 0x14:
+    case 0x108:
+        return;                      /* status is read-only in the handlers' use */
+    }
+    s->r[off >> 2] = val;
+    a6700_gpe_update(s);
+}
+
+static const MemoryRegionOps a6700_gpe_ops = {
+    .read = a6700_gpe_read,
+    .write = a6700_gpe_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static const VMStateDescription vmstate_a6700_gpe_fifo = {
+    .name = "a6700-gpe-fifo",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(word, A6700GpeFifo, A6700_GPE_DEPTH),
+        VMSTATE_UINT32(head, A6700GpeFifo),
+        VMSTATE_UINT32(tail, A6700GpeFifo),
+        VMSTATE_UINT32(count, A6700GpeFifo),
+        VMSTATE_BOOL(in_packet, A6700GpeFifo),
+        VMSTATE_UINT32(header, A6700GpeFifo),
+        VMSTATE_UINT32(reg, A6700GpeFifo),
+        VMSTATE_UINT32(remaining, A6700GpeFifo),
+        VMSTATE_BOOL(pending_sync, A6700GpeFifo),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_a6700_gpe = {
+    .name = "a6700-gpe",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (VMStateField[]) {
+        VMSTATE_BOOL(execute, A6700Gpe),
+        VMSTATE_UINT32(cfill, A6700Gpe),
+        VMSTATE_UINT32(sfill, A6700Gpe),
+        VMSTATE_UINT32_ARRAY(status, A6700Gpe, 2),
+        VMSTATE_UINT32_ARRAY(r, A6700Gpe, A6700_GPE_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(pe, A6700Gpe, A6700_GPE_PE_REGS),
+        VMSTATE_STRUCT_ARRAY(cfifo, A6700Gpe, 2, 1, vmstate_a6700_gpe_fifo, A6700GpeFifo),
+        VMSTATE_STRUCT(sfifo, A6700Gpe, 1, vmstate_a6700_gpe_fifo, A6700GpeFifo),
+        VMSTATE_TIMER_PTR(drain, A6700Gpe),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id,
+                             hwaddr base, bool execute)
+{
+    A6700Gpe *s = g_new0(A6700Gpe, 1);
+
+    s->id = id;
+    s->execute = execute;
+    s->irq[0] = qdev_get_gpio_in(gic, 22 + 2 * id);
+    s->irq[1] = qdev_get_gpio_in(gic, 23 + 2 * id);
+    s->drain = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_gpe_drain, s);
+    memory_region_init_io(&s->mr, NULL, &a6700_gpe_ops, s, "a6700-gpe", A6700_GPE_SIZE);
+    memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+    vmstate_register(NULL, (int)(base >> 12), &vmstate_a6700_gpe, s);
+}
+
+/*
+ * PBL timer (32-bit register view). Evidence:
+ *  - The kernel writes ctrl 0x1032 to 0xF1043000..0xF1045000 and 0xF1042000 at boot, and
+ *    later 0x20000000/0x2710 to +0x8 with ctrl 0x1132 (E9207, unimp log).
+ *  - A monitor PC sample during the E9207 stall shows the kernel function at
+ *    0xffffff8008320410 reading a per-CPU base from the table at 0xffffff8008686d00 and then
+ *    ldr w0, [base + 0xC]; CPU0's base is 0xfffffffff1042000, so the spin is a kernel counter
+ *    poll, not av-cam 0x12f5c90.
+ *  - av-cam's pbl_timer HAL (0x12f5c38..0x12f6d6c) uses the same 0xF1042000 + ch*0x1000
+ *    window: ctrl +0x0, flags +0x4, compare/reload +0x8, counter +0xC, capture +0x14.
+ *  - The kernel's own platform data (vmlinux.bin file offset 0x640a00) names four devices
+ *    hwtimer0..3, base 0xF1042000..0xF1045000, IRQ 232..235; /proc/interrupts reports them as
+ *    "GIC-0 232..235 Level". The exported driver functions are hwtimer_on (0x0831fbe0),
+ *    hwtimer_intr (0x0831fc10), hwtimer_sync_timers (0x0831fd00) and hwtimer_mod_timer
+ *    (0x0831fde0), all in the identity-matched vmlinux.bin from nflasha3.
+ *
+ * Model: a free-running up counter at 4 MHz >> (ctrl & 3), the CXD4115 family rate (E0037/
+ * E0040, emulators/qemu-a6400/.../cxd4115_timer.c). 0x1132 selects 1 MHz, which matches the
+ * guest's 0x2710 (10,000 = 10 ms) and 0xF4240 (1,000,000 = 1 s) thresholds. Writes to +0x4
+ * are the clear register: bit 0 clears the compare-match flag, bit 4 resets the counter (the
+ * guest writes 0x11 from hwtimer_sync_timers and 1 from hwtimer_intr). Writes to +0x8 store
+ * the compare value. The +0x14 capture value is not modelled.
+ *
+ * The compare match / interrupt contract is opt-in (`-machine sony-a6700,hwtimer-irq=on`)
+ * because it adds events to the default baseline:
+ *  - hwtimer_on writes compare = expire, then ctrl = 0x1132 (START|0x100|0x20|0x10|IRQ|1 MHz).
+ *    hwtimer_intr afterwards writes ctrl = 0x1032, i.e. the same value without 0x100. Bit 8
+ *    is the one-shot compare arm: setting it arms the comparator, a match clears the arm and
+ *    a 0x1032 write neither arms nor cancels (observed race: an ISR 0x1032 write arriving
+ *    after a woken thread re-armed must not lose that wakeup; H's contract cross-check
+ *    confirms 0x100 as the arm bit). A match is (counter - cmp) reaching 0 in 32-bit wrap
+ *    arithmetic, which is how hwtimer_mod_timer computes expiry (0x0831fe38..0x0831ff30).
+ *    On a match the counter keeps running (never reset; timestamps must stay monotonic). The
+ *    match sets flag bit 0 in +0x4 and raises a level IRQ while the flag is set and ctrl
+ *    bit 1 (IRQ enable) is set. hwtimer_intr clears the flag with a +0x4 write of 1.
+ *  - Channels 0..3 drive GIC INTIDs 232..235 (SPI inputs 200..203). The other 12 channels
+ *    keep counters but have no modelled IRQ, matching /proc/interrupts.
+ * Counter reads are not logged: they are polled in tight loops. The counters are reset by
+ * machine reset; VMState keeps their phase across savevm/loadvm.
+ */
+#define A6700_TIMER_BASE      0xF1042000ULL
+#define A6700_TIMER_SIZE      0x10000
+#define A6700_TIMER_NCH       16
+#define A6700_TIMER_BASE_HZ   4000000U
+#define A6700_TIMER_CTRL_START   (1u << 12)
+#define A6700_TIMER_CTRL_COMPARE (1u << 8)
+#define A6700_TIMER_CTRL_IRQ     (1u << 1)
+#define A6700_TIMER_CLR_PENDING  (1u << 0)
+#define A6700_TIMER_CLR_COUNT    (1u << 4)
+#define A6700_TIMER_NCH_IRQ      4
+#define A6700_TIMER_SPI0         200   /* GIC INTID 232 = SPI 200 */
+
+#define TYPE_A6700_TIMER "a6700-timer"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700TimerState, A6700_TIMER)
+
+typedef struct A6700TimerChan {
+    struct A6700TimerState *s;
+    uint32_t ctrl;
+    uint32_t cmp;
+    uint32_t base_count;
+    int64_t base_ns;
+    bool running;
+    bool pending;                /* compare-match flag, +0x4 read */
+    bool armed;                  /* a compare write is waiting for the counter */
+    QEMUTimer *match;            /* armed to the counter reaching cmp */
+    qemu_irq irq;
+} A6700TimerChan;
+
+struct A6700TimerState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    A6700TimerChan ch[A6700_TIMER_NCH];
+    bool compare_irq;            /* opt-in machine property */
+};
+
+static uint32_t a6700_timer_counter(A6700TimerChan *ch)
+{
+    int64_t now;
+    uint32_t hz;
+    uint64_t ticks;
+
+    if (!ch->running) {
+        return ch->base_count;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now <= ch->base_ns) {
+        return ch->base_count;
+    }
+    hz = A6700_TIMER_BASE_HZ >> (ch->ctrl & 3);
+    ticks = muldiv64(now - ch->base_ns, hz, NANOSECONDS_PER_SECOND);
+    return ch->base_count + (uint32_t)ticks;
+}
+
+static void a6700_timer_update_irq(A6700TimerChan *ch)
+{
+    bool level;
+
+    if (!ch->s->compare_irq) {
+        return;
+    }
+    level = ch->pending && (ch->ctrl & A6700_TIMER_CTRL_IRQ);
+    qemu_set_irq(ch->irq, level);
+}
+
+static void a6700_timer_match(void *opaque)
+{
+    A6700TimerChan *ch = opaque;
+
+    ch->pending = true;
+    ch->armed = false;
+    qemu_log_mask(LOG_UNIMP, "a6700-timer%u: compare match cmp=0x%x count=0x%x\n",
+                  (unsigned)(ch - ch->s->ch), ch->cmp, a6700_timer_counter(ch));
+    a6700_timer_update_irq(ch);
+}
+
+static void a6700_timer_rearm(A6700TimerChan *ch)
+{
+    uint32_t now_cnt, delta;
+    uint32_t hz;
+    uint64_t ns;
+
+    if (!ch->s->compare_irq) {
+        return;
+    }
+    if (!ch->running || !(ch->ctrl & A6700_TIMER_CTRL_IRQ) || !ch->armed) {
+        timer_del(ch->match);
+        return;
+    }
+    now_cnt = a6700_timer_counter(ch);
+    delta = ch->cmp - now_cnt;
+    if (delta == 0 || delta >= 0x80000000u) {
+        /* The compare point is at or behind the counter: the match is due now. */
+        ns = 1;
+    } else {
+        hz = A6700_TIMER_BASE_HZ >> (ch->ctrl & 3);
+        ns = muldiv64(delta, NANOSECONDS_PER_SECOND, hz);
+    }
+    timer_mod(ch->match, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
+}
+
+static uint64_t a6700_timer_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700TimerState *s = opaque;
+    unsigned n = off >> 12;
+    hwaddr reg = off & 0xFFF;
+    A6700TimerChan *ch;
+
+    if (n >= A6700_TIMER_NCH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-timer: read +0x%" HWADDR_PRIx " out of range\n",
+                      off);
+        return 0;
+    }
+    ch = &s->ch[n];
+    switch (reg) {
+    case 0x0:
+        return ch->ctrl;
+    case 0x4:
+        return ch->pending ? A6700_TIMER_CLR_PENDING : 0;
+    case 0x8:
+        return ch->cmp;
+    case 0xC:
+        return a6700_timer_counter(ch);
+    case 0x14:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: capture +0x14 read, not modelled\n", n);
+        return 0;
+    default:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: read  +0x%x -> 0\n", n, (unsigned)reg);
+        return 0;
+    }
+}
+
+static void a6700_timer_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700TimerState *s = opaque;
+    unsigned n = off >> 12;
+    hwaddr reg = off & 0xFFF;
+    A6700TimerChan *ch;
+    uint32_t v = (uint32_t)val;
+
+    if (n >= A6700_TIMER_NCH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-timer: write +0x%" HWADDR_PRIx
+                      " <- 0x%x out of range\n", off, v);
+        return;
+    }
+    ch = &s->ch[n];
+    switch (reg) {
+    case 0x0:
+        ch->base_count = a6700_timer_counter(ch);
+        ch->ctrl = v;
+        ch->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        ch->running = !!(v & A6700_TIMER_CTRL_START);
+        if (v & A6700_TIMER_CTRL_COMPARE) {
+            ch->armed = true;   /* bit 8 is the one-shot compare arm */
+        }
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: ctrl <- 0x%x (count 0x%x, %u Hz, %s)\n",
+                      n, v, ch->base_count, A6700_TIMER_BASE_HZ >> (v & 3),
+                      ch->running ? "running" : "stopped");
+        a6700_timer_update_irq(ch);
+        a6700_timer_rearm(ch);
+        break;
+    case 0x4:
+        if (s->compare_irq) {
+            if (v & A6700_TIMER_CLR_PENDING) {
+                ch->pending = false;
+            }
+            if (v & A6700_TIMER_CLR_COUNT) {
+                ch->base_count = 0;
+                ch->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            }
+            qemu_log_mask(LOG_UNIMP, "a6700-timer%u: clear <- 0x%x (pending=%u)\n",
+                          n, v, ch->pending);
+            a6700_timer_update_irq(ch);
+            a6700_timer_rearm(ch);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "a6700-timer%u: flags <- 0x%x (W1C, no source)\n", n, v);
+        }
+        break;
+    case 0x8:
+        ch->cmp = v;
+        if (s->compare_irq) {
+            qemu_log_mask(LOG_UNIMP, "a6700-timer%u: compare <- 0x%x (armed)\n", n, v);
+            a6700_timer_rearm(ch);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "a6700-timer%u: compare <- 0x%x (no reload/irq)\n", n, v);
+        }
+        break;
+    case 0xC:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: counter write 0x%x ignored (read-only)\n",
+                      n, v);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: write +0x%x <- 0x%x ignored\n", n,
+                      (unsigned)reg, v);
+        break;
+    }
+}
+
+static const MemoryRegionOps a6700_timer_ops = {
+    .read = a6700_timer_read,
+    .write = a6700_timer_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a6700_timer_reset(DeviceState *dev)
+{
+    A6700TimerState *s = A6700_TIMER(dev);
+    unsigned i;
+
+    for (i = 0; i < A6700_TIMER_NCH; i++) {
+        A6700TimerChan *ch = &s->ch[i];
+
+        timer_del(ch->match);
+        ch->ctrl = 0;
+        ch->cmp = 0;
+        ch->base_count = 0;
+        ch->base_ns = 0;
+        ch->running = false;
+        ch->pending = false;
+        ch->armed = false;
+        a6700_timer_update_irq(ch);
+    }
+}
+
+static void a6700_timer_init(Object *obj)
+{
+    A6700TimerState *s = A6700_TIMER(obj);
+    unsigned i;
+
+    memory_region_init_io(&s->iomem, obj, &a6700_timer_ops, s, TYPE_A6700_TIMER,
+                          A6700_TIMER_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    for (i = 0; i < A6700_TIMER_NCH; i++) {
+        A6700TimerChan *ch = &s->ch[i];
+
+        ch->s = s;
+        ch->match = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_timer_match, ch);
+        sysbus_init_irq(SYS_BUS_DEVICE(obj), &ch->irq);
+    }
+}
+
+static const VMStateDescription vmstate_a6700_timer_chan = {
+    .name = "a6700-timer-chan",
+    .version_id = 3,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ctrl, A6700TimerChan),
+        VMSTATE_UINT32(cmp, A6700TimerChan),
+        VMSTATE_UINT32(base_count, A6700TimerChan),
+        VMSTATE_INT64(base_ns, A6700TimerChan),
+        VMSTATE_BOOL(running, A6700TimerChan),
+        VMSTATE_BOOL_V(pending, A6700TimerChan, 2),
+        VMSTATE_TIMER_PTR_V(match, A6700TimerChan, 2),
+        VMSTATE_BOOL_V(armed, A6700TimerChan, 3),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_a6700_timer = {
+    .name = "a6700-timer",
+    .version_id = 3,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(ch, A6700TimerState, A6700_TIMER_NCH, 1,
+                             vmstate_a6700_timer_chan, A6700TimerChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property a6700_timer_props[] = {
+    DEFINE_PROP_BOOL("compare-irq", A6700TimerState, compare_irq, false),
+};
+
+static void a6700_timer_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "Sony a6700 PBL timer (counter; optional compare match and IRQ)";
+    dc->vmsd = &vmstate_a6700_timer;
+    device_class_set_props(dc, a6700_timer_props);
+    device_class_set_legacy_reset(dc, a6700_timer_reset);
+}
+
+static const TypeInfo a6700_timer_type = {
+    .name = TYPE_A6700_TIMER,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700TimerState),
+    .instance_init = a6700_timer_init,
+    .class_init = a6700_timer_class_init,
+};
+
+static void a6700_timer_register(void)
+{
+    type_register_static(&a6700_timer_type);
+}
+
+type_init(a6700_timer_register);
+
+static void a6700_create_timer(DeviceState *gic, bool compare_irq)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_TIMER);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    unsigned i;
+
+    qdev_prop_set_bit(dev, "compare-irq", compare_irq);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map_overlap(sbd, 0, A6700_TIMER_BASE, 1);
+    for (i = 0; i < A6700_TIMER_NCH_IRQ; i++) {
+        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(gic, A6700_TIMER_SPI0 + i));
+    }
+}
+
+/*
+ * PBL ADC block at 0xF1040000 (av-cam LIRO "adc" service; the working label
+ * "DMA330" was wrong: the real PL330s are at 0xF1056000/0xF1057000).
+ *
+ * Evidence (av-cam-a6700-v2.elf, all functions decompiled in Ghidra):
+ *  - av-cam's name->function table at 0xffffffc001bfe820 publishes
+ *    pbl_adc_open/close/set_mode/set_repeat/set_func/set_clkctl/set_ch/start/
+ *    get_data/check (0x12edd38..0x12edfa4) under the service name "adc".
+ *  - FUN_12edaf8..FUN_12edd04 are 16-bit read-modify-write accessors at
+ *    0xF1040000 + ch*0x1000 + {0x00,0x04,0x08,0x0C,0x44,0x48,0x4C,0x50}.
+ *  - FUN_12edc64(ch) reads +0x10 bit 0 and treats it as busy: FUN_12ef9f4 and
+ *    FUN_12efb24 poll it up to ten times with a 10 ms OSAL sleep before programming.
+ *  - FUN_12edc34(ch) writes +0x04 |= 1 to start; FUN_12ef5b0(0) then waits for
+ *    DAT_12bc0b80[ch], which the callbacks FUN_12efe40/FUN_12efe50 set.
+ *  - FUN_12edcb8(ch) reads +0x0C bit 0 (done); FUN_12edcd4(ch) clears it with
+ *    +0x0C |= 0x10.  av-cam's interrupt table (0xffffffc001bd8e08, 58 entries)
+ *    installs the handlers 0xffffffc0012efdf4 / 0xffffffc0012efe38 for interrupt
+ *    IDs 0x108/0x109 (264/265); /proc/interrupts reports "GIC-0 264/265 Level
+ *    liro-264/liro-265".  Each handler checks +0x0C bit 0, clears it, then calls
+ *    the registered callback (0x12efe40/0x12efe50).  pbl_adc_start (0x12edf24)
+ *    enables exactly those two IDs.
+ *  - The 26 observed accesses in the E9209 run are exactly the FUN_12ef5b0(0)
+ *    sequence: +0x48=0, +0x4C=1, +0x44=1, +0x0C=0x10, +0x0C=0x100, +0x50=2,
+ *    +0x00=1, +0x08=1, +0x04=1.  No source/destination/length register is
+ *    written; the block is an ADC, not a memory mover.
+ *  - The channel window ends at 0xF1042000, where hwtimer0 begins.  The first
+ *    implementation used a 0x10000 decode and shadowed the timer page: the guest
+ *    then took a synchronous external abort on 0xfffffffff1042000 at 0.758 s.
+ *
+ * The ADC is not required to reach act_tsk(3): the ADC open only changes -7 to 0,
+ * and task 1 continues unconditionally.  This model is therefore opt-in and
+ * secondary (`-machine sony-a6700,adc-complete=on`): a 16-bit register file per
+ * channel.  A write of +0x04 bit 0 starts the channel: busy (+0x10 bit 0) reads 1,
+ * and after A6700_ADC_LATENCY_NS of virtual time the channel sets done
+ * (+0x0C bit 0), clears busy and raises the level IRQ.  A write of +0x0C bit 4
+ * clears done and lowers the IRQ.  Channels 0/1 drive GIC INTIDs 264/265 (inputs
+ * 232/233).  The conversion result and the completion latency are not modelled;
+ * the 1 us delay is an assumption, not an observation.
+ */
+#define A6700_ADC_BASE        0xF1040000ULL
+#define A6700_ADC_SIZE        0x2000   /* channels 0/1; the PBL timer starts at 0xF1042000 */
+#define A6700_ADC_NCH         2
+#define A6700_ADC_REGS        0x1000
+#define A6700_ADC_NCH_IRQ     2
+#define A6700_ADC_INTID0      264
+#define A6700_ADC_GIC_INPUT0  (A6700_ADC_INTID0 - 32)
+#define A6700_ADC_LATENCY_NS  1000
+#define A6700_ADC_START       (1u << 0)   /* +0x04 */
+#define A6700_ADC_DONE        (1u << 0)   /* +0x0C */
+#define A6700_ADC_CLEAR       (1u << 4)   /* +0x0C */
+#define A6700_ADC_BUSY        (1u << 0)   /* +0x10 */
+
+#define TYPE_A6700_ADC "a6700-pbl-adc"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700AdcState, A6700_ADC)
+
+typedef struct A6700AdcChan {
+    struct A6700AdcState *s;
+    uint16_t r[A6700_ADC_REGS / 2];
+    bool busy;
+    bool done;
+    QEMUTimer *complete;
+    qemu_irq irq;
+} A6700AdcChan;
+
+struct A6700AdcState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    A6700AdcChan ch[A6700_ADC_NCH];
+};
+
+static void a6700_adc_update_irq(A6700AdcChan *ch)
+{
+    qemu_set_irq(ch->irq, ch->done);
+}
+
+static void a6700_adc_complete(void *opaque)
+{
+    A6700AdcChan *ch = opaque;
+
+    ch->busy = false;
+    ch->done = true;
+    qemu_log_mask(LOG_UNIMP, "a6700-pbl-adc%u: complete, done=1, irq raised\n",
+                  (unsigned)(ch - ch->s->ch));
+    a6700_adc_update_irq(ch);
+}
+
+static uint64_t a6700_adc_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700AdcState *s = opaque;
+    unsigned n = off >> 12;
+    hwaddr reg = off & 0xFFF;
+    A6700AdcChan *ch;
+    uint16_t v;
+
+    if (n >= A6700_ADC_NCH || (reg & 1) || reg >= A6700_ADC_REGS) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: read +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return 0;
+    }
+    ch = &s->ch[n];
+    v = ch->r[reg >> 1];
+    switch (reg) {
+    case 0x0C:
+        v = (v & ~A6700_ADC_DONE) | (ch->done ? A6700_ADC_DONE : 0);
+        break;
+    case 0x10:
+        v = (v & ~A6700_ADC_BUSY) | (ch->busy ? A6700_ADC_BUSY : 0);
+        break;
+    }
+    return v;
+}
+
+static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700AdcState *s = opaque;
+    unsigned n = off >> 12;
+    hwaddr reg = off & 0xFFF;
+    A6700AdcChan *ch;
+    uint16_t v = (uint16_t)val;
+
+    if (n >= A6700_ADC_NCH || (reg & 1) || reg >= A6700_ADC_REGS) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: write +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return;
+    }
+    ch = &s->ch[n];
+    qemu_log_mask(LOG_UNIMP, "a6700-pbl-adc%u: write +0x%x <- 0x%x\n", n,
+                  (unsigned)reg, v);
+    switch (reg) {
+    case 0x04:
+        ch->r[reg >> 1] = v;
+        if (v & A6700_ADC_START) {
+            ch->busy = true;
+            qemu_log_mask(LOG_UNIMP, "a6700-pbl-adc%u: start, busy=1\n", n);
+            timer_mod(ch->complete,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_ADC_LATENCY_NS);
+        }
+        break;
+    case 0x0C:
+        if (v & A6700_ADC_CLEAR) {
+            ch->done = false;
+        }
+        ch->r[reg >> 1] = v & ~A6700_ADC_DONE;   /* done is read-only */
+        a6700_adc_update_irq(ch);
+        break;
+    case 0x10:
+        ch->r[reg >> 1] = v & ~A6700_ADC_BUSY;   /* busy is read-only */
+        break;
+    default:
+        ch->r[reg >> 1] = v;
+        break;
+    }
+}
+
+static const MemoryRegionOps a6700_adc_ops = {
+    .read = a6700_adc_read,
+    .write = a6700_adc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 2, .max_access_size = 2 },
+    .impl = { .min_access_size = 2, .max_access_size = 2 },
+};
+
+static void a6700_adc_reset(DeviceState *dev)
+{
+    A6700AdcState *s = A6700_ADC(dev);
+    unsigned i;
+
+    for (i = 0; i < A6700_ADC_NCH; i++) {
+        A6700AdcChan *ch = &s->ch[i];
+
+        timer_del(ch->complete);
+        memset(ch->r, 0, sizeof(ch->r));
+        ch->busy = false;
+        ch->done = false;
+        a6700_adc_update_irq(ch);
+    }
+}
+
+static void a6700_adc_init(Object *obj)
+{
+    A6700AdcState *s = A6700_ADC(obj);
+    unsigned i;
+
+    memory_region_init_io(&s->iomem, obj, &a6700_adc_ops, s, TYPE_A6700_ADC,
+                          A6700_ADC_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    for (i = 0; i < A6700_ADC_NCH; i++) {
+        A6700AdcChan *ch = &s->ch[i];
+
+        ch->s = s;
+        ch->complete = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_adc_complete, ch);
+        sysbus_init_irq(SYS_BUS_DEVICE(obj), &ch->irq);
+    }
+}
+
+static const VMStateDescription vmstate_a6700_adc_chan = {
+    .name = "a6700-pbl-adc-chan",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_ARRAY(r, A6700AdcChan, A6700_ADC_REGS / 2),
+        VMSTATE_BOOL(busy, A6700AdcChan),
+        VMSTATE_BOOL(done, A6700AdcChan),
+        VMSTATE_TIMER_PTR(complete, A6700AdcChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_a6700_adc = {
+    .name = "a6700-pbl-adc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(ch, A6700AdcState, A6700_ADC_NCH, 1,
+                             vmstate_a6700_adc_chan, A6700AdcChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void a6700_adc_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "Sony a6700 PBL ADC register block (channel completion, opt-in)";
+    dc->vmsd = &vmstate_a6700_adc;
+    device_class_set_legacy_reset(dc, a6700_adc_reset);
+}
+
+static const TypeInfo a6700_adc_type = {
+    .name = TYPE_A6700_ADC,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700AdcState),
+    .instance_init = a6700_adc_init,
+    .class_init = a6700_adc_class_init,
+};
+
+static void a6700_adc_register(void)
+{
+    type_register_static(&a6700_adc_type);
+}
+
+type_init(a6700_adc_register);
+
+static void a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_ADC);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    unsigned i;
+
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map_overlap(sbd, 0, A6700_ADC_BASE, 2);
+    for (i = 0; i < A6700_ADC_NCH_IRQ; i++) {
+        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(gic, A6700_ADC_GIC_INPUT0 + i));
+    }
+}
+
+/*
+ * emmc.ko (driver v191118p3) starts with CMD13 and its device structure records
+ * rca = 1, ocr = 0x40000000: it expects the card to be left in transfer state by the
+ * boot loader. Reproduce that hand-off (CMD0, CMD1, CMD2, CMD3 rca=1, CMD7 select).
+ */
+static void a6700_emmc_cmd(SDBus *bus, uint8_t cmd, uint32_t arg)
+{
+    SDRequest req = { .cmd = cmd, .arg = arg, .crc = 0 };
+    uint8_t resp[16];
+
+    sdbus_do_command(bus, &req, resp);
+}
+
+static void a6700_emmc_preinit(SDBus *bus)
+{
+    a6700_emmc_cmd(bus, 0, 0);
+    a6700_emmc_cmd(bus, 1, 0x40FF8080);
+    a6700_emmc_cmd(bus, 1, 0x40FF8080);
+    a6700_emmc_cmd(bus, 2, 0);
+    a6700_emmc_cmd(bus, 3, 1 << 16);
+    a6700_emmc_cmd(bus, 7, 1 << 16);
+}
+
+static void a6700_emmc_vm_state(void *opaque, bool running, RunState state)
+{
+    static bool done;
+
+    if (running && !done) {
+        done = true;
+        a6700_emmc_preinit(opaque);
+    }
+}
+
+/*
+ * The camera's kernel never writes the GIC ITARGETSR of SPIs (the bootloader leaves them routed
+ * to CPU0), but QEMU's multi-CPU GIC resets them to 0, so SPIs such as the eMMC SDHCI never
+ * reach any CPU (observed: "gic_set_irq irq 208 ... target 0x0"). Route all SPIs to CPU0 once the
+ * machine starts (after the device reset).
+ */
+static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
+{
+    GICState *s = opaque;
+    unsigned i;
+
+    if (!running) {
+        return;
+    }
+    for (i = GIC_INTERNAL; i < A6700_NUM_IRQS; i++) {
+        s->irq_target[i] = 1;
+    }
+}
+
+typedef struct SonyA6700MachineState {
+    MachineState parent_obj;
+    bool gpe_execute;
+    bool hwtimer_irq;
+    bool adc_complete;
+} SonyA6700MachineState;
+
+static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->gpe_execute;
+}
+
+static void sony_a6700_set_gpe_execute(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->gpe_execute = value;
+}
+
+static bool sony_a6700_get_hwtimer_irq(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->hwtimer_irq;
+}
+
+static void sony_a6700_set_hwtimer_irq(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->hwtimer_irq = value;
+}
+
+static bool sony_a6700_get_adc_complete(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->adc_complete;
+}
+
+static void sony_a6700_set_adc_complete(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->adc_complete = value;
+}
+
+static void sony_a6700_init(MachineState *machine)
+{
+    SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
+    MemoryRegion *sysmem = get_system_memory();
+    unsigned ncpus = machine->smp.cpus;
+    DeviceState *gic;
+    SysBusDevice *gicbus;
+    unsigned i;
+
+    memory_region_add_subregion(sysmem, A6700_RAM_BASE, machine->ram);
+
+    gic = qdev_new(gic_class_name());
+    qdev_prop_set_uint32(gic, "revision", 2);
+    qdev_prop_set_uint32(gic, "num-cpu", ncpus);
+    qdev_prop_set_uint32(gic, "num-irq", A6700_NUM_IRQS);
+    qdev_prop_set_bit(gic, "has-security-extensions", true);
+    gicbus = SYS_BUS_DEVICE(gic);
+    sysbus_realize_and_unref(gicbus, &error_fatal);
+    sysbus_mmio_map(gicbus, 0, A6700_GIC_DIST);
+    sysbus_mmio_map(gicbus, 1, A6700_GIC_CPU);
+    if (ncpus > 1) {
+        qemu_add_vm_change_state_handler(a6700_gic_spi_targets, ARM_GIC_COMMON(gic));
+    }
+
+    for (i = 0; i < ncpus; i++) {
+        Object *cpuobj = object_new(machine->cpu_type);
+        DeviceState *cpudev = DEVICE(cpuobj);
+        int ppibase = A6700_NUM_SPI + i * GIC_INTERNAL + GIC_NR_SGIS;
+
+        object_property_set_int(cpuobj, "mp-affinity", i, &error_abort);
+        object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
+        object_property_set_bool(cpuobj, "has_el3", true, &error_abort);
+        object_property_set_bool(cpuobj, "has_el2", true, &error_abort);
+        object_property_set_int(cpuobj, "cntfrq", 2000000, &error_abort);
+        qdev_realize_and_unref(cpudev, NULL, &error_fatal);
+
+        sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(gicbus, i + ncpus, qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        qdev_connect_gpio_out(cpudev, GTIMER_PHYS,
+                              qdev_get_gpio_in(gic, ppibase + PPI_TIMER_NS_EL1));
+        qdev_connect_gpio_out(cpudev, GTIMER_VIRT,
+                              qdev_get_gpio_in(gic, ppibase + PPI_TIMER_VIRT));
+        qdev_connect_gpio_out(cpudev, GTIMER_HYP,
+                              qdev_get_gpio_in(gic, ppibase + PPI_TIMER_NS_EL2));
+        qdev_connect_gpio_out(cpudev, GTIMER_SEC,
+                              qdev_get_gpio_in(gic, ppibase + PPI_TIMER_S_EL1));
+    }
+
+    /* Unmodelled SoC windows: low priority, read as zero, every access logged. */
+    create_unimplemented_device("a6700-soc", 0xF0000000, 0x02000000);
+    create_unimplemented_device("a6700-fe", 0xFE000000, 0x01000000);
+    /*
+     * 0xF2000000..0xF5FFFFFF was unmapped, so libgpe.so DrawCompGpe1_core0 (im.elf, via a
+     * /dev/mem mapping of 0xF3400080 size 0x900) took a synchronous external abort on its
+     * first store of 0x15 to 0xF3400280 (clock/reset block; same addresses as CXD90045's
+     * 0xF3400000 block). Same policy as a6700-soc: read as zero, every access logged.
+     */
+    create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
+    a6700_create_timer(gic, ms->hwtimer_irq);
+    if (ms->adc_complete) {
+        a6700_create_adc(sysmem, gic);
+    }
+    a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute);
+    a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute);
+    /*
+     * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
+     * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
+     * 0xF11C0000 (inside a6700-soc), and the pcie_i config/range windows. dw_pcie_read
+     * aborted on 0xF7000000 because it was unmapped (E9202 4e).
+     */
+    create_unimplemented_device("a6700-pcie", 0xF6000000, 0x02000000);
+    create_unimplemented_device("a6700-pcie-i-cfg", 0xDFFC0000, 0x00020000);
+    create_unimplemented_device("a6700-pcie-i-range", 0xDFFE0000, 0x00010000);
+    {
+        /* eSRAM, 16 MiB at 0xFE000000 (CXD900XX_ESRAM_BASE/SIZE) */
+        MemoryRegion *esram = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(esram, NULL, "a6700.esram", 16 * MiB, &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, 0xFE000000, esram, 1);
+    }
+    /*
+     * Fuse/OTP window. crypt-emmc.ko reads its key bytes from 0xFFFFB800..0xFFFFBBFF
+     * (observed from the module's disassembly and its data abort). The real fuse
+     * content is not available, so the window is read-only zeros: the key is all
+     * zeros, never a guessed or fabricated value.
+     */
+    {
+        MemoryRegion *otp = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(otp, NULL, "a6700.otp", 0x1000, &error_fatal);
+        memory_region_set_readonly(otp, true);
+        memory_region_add_subregion(sysmem, 0xFFFFB000, otp);
+    }
+    a6700_create_regs(sysmem, "a6700-scu", 0xF1388000, 0x1000, true);
+    a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
+    a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
+    a6700_create_regs(sysmem, "a6700-crypt-emmc", A6700_CRYPT_EMMC_BASE, 0x1000, false);
+    {
+        /*
+         * crypt-emmc.ko PIO data window: it writes and reads 16-byte blocks at
+         * 0xF8000000 + offset (offset checked against 64 MiB). RAM-backed stub:
+         * data passes through unmodified, no AES-XTS is performed.
+         */
+        MemoryRegion *cw = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(cw, NULL, "a6700.crypt-window", 64 * MiB, &error_fatal);
+        memory_region_add_subregion(sysmem, 0xF8000000, cw);
+    }
+
+    for (i = 0; i < A6700_NUM_UARTS; i++) {
+        pl011_create(A6700_UART0 + i * A6700_UART_STRIDE,
+                     qdev_get_gpio_in(gic, A6700_UART_SPI0 + i),
+                     serial_hd(i));
+    }
+
+    /*
+     * DMA view shared by the eMMC SDHCI and the DMA330s (E9202 4d): the DMA330 of the camera is
+     * started with a microcode address of 0x103b4c20, i.e. only the low 32 bits of a DRAM address,
+     * like the SDHCI descriptor data. The view aliases DRAM at 0 as well as the normal map.
+     */
+    MemoryRegion *dma = g_new(MemoryRegion, 1);
+    MemoryRegion *dram_lo = g_new(MemoryRegion, 1);
+    MemoryRegion *all = g_new(MemoryRegion, 1);
+    uint64_t lo_size = MIN(memory_region_size(machine->ram), 0xF0000000ULL);
+
+    memory_region_init(dma, NULL, "a6700.dma-view", 1ULL << 40);
+    memory_region_init_alias(all, NULL, "a6700.dma-view-all", sysmem, 0, 1ULL << 40);
+    memory_region_add_subregion_overlap(dma, 0, all, 0);
+    memory_region_init_alias(dram_lo, NULL, "a6700.dma-view-lo", machine->ram, 0, lo_size);
+    memory_region_add_subregion_overlap(dma, 0, dram_lo, 1);
+
+    a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50);
+    a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71);
+
+    {
+        /*
+         * Arasan-style SDHCI of the eMMC (emmc.ko, "arasan_sdhci.c"): standard registers
+         * observed at 0xF10D6000 (power 0x28, soft reset 0x2E, version 0xFE, capabilities
+         * 0x40). The capabilities advertise ADMA2, SDMA, high speed, 8-bit, 3.3 V and 1.8 V (the driver
+         * switches the bus power to 1.8 V after the first data read and waits for it) ("Not supported ADMA2" otherwise). The interrupt is
+         * SPI 176 (IRQ_EMMC0 = 208 in Sony's irqs.h). The vendor block at 0xF10D7000 is
+         * not yet identified.
+         *
+         * Bit 28 (64-bit system address) is set because the driver's descriptor builder
+         * always writes 12-byte ADMA2-64 descriptors (E9202 4e); without the bit the
+         * driver selects ADMA2-32 (8-byte stride) and QEMU reads the middle of the
+         * first descriptor as a second one.
+         */
+        DeviceState *sd = qdev_new("generic-sdhci");
+        BusState *bus;
+        DeviceState *card;
+        DriveInfo *di = drive_get(IF_SD, 0, 0);
+
+        /*
+         * DMA view of the controller. emmc.ko programs a 32-bit ADMA2 table whose
+         * system address is 0x4_xxxx_xxxx (high word written to 0x5C) but whose
+         * descriptor data addresses are only the low 32 bits of the DRAM address
+         * (observed: table 0x4_0844F800, data 0x08823E00). The Arasan controller
+         * evidently supplies the high word, so the DMA view aliases DRAM at 0 as well
+         * as the normal map.
+         */
+        object_property_set_link(OBJECT(sd), "dma", OBJECT(dma), &error_fatal);
+        qdev_prop_set_uint8(sd, "sd-spec-version", 3);
+        qdev_prop_set_uint64(sd, "capareg", 0x156CC8B0);
+        /* The driver's ADMA2-64 table uses 16-byte entries (E9202 4e). */
+        qdev_prop_set_bit(sd, "adma64-16byte", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd), 0, 0xF10D6000, 1);
+        /* IRQ_EMMC0 = 208 in Sony's irqs.h; global number minus 32 = SPI 176 */
+        sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gic, 176));
+        bus = qdev_get_child_bus(sd, "sd-bus");
+        card = qdev_new("emmc");
+        /*
+         * emmc.ko accepts PARTITION_CONFIG (EXT_CSD[179]) only when (value & ~7) == 0x08,
+         * i.e. boot partition 1 enabled for boot (observed in the module's disassembly;
+         * anything else panics unless its fix-up flag is set). The boot loader
+         * leaves the card in that state.
+         */
+        qdev_prop_set_uint8(card, "boot-config", 0x08);
+        /* emmc.ko supports EXT_CSD revisions 5..8 only (jump table in set_emmc_spec); use 8
+         * (eMMC 5.1). The real card's value is not yet read. Needs install_machine.sh's patch. */
+        qdev_prop_set_uint8(card, "ext-csd-rev", 8);
+        qdev_prop_set_drive_err(card, "drive", di ? blk_by_legacy_dinfo(di) : NULL,
+                                &error_fatal);
+        qdev_realize_and_unref(card, bus, &error_fatal);
+        /* The machine reset returns the card to idle; hand off once the VM starts. */
+        qemu_add_vm_change_state_handler(a6700_emmc_vm_state, SD_BUS(bus));
+    }
+
+    a6700_load_boot(machine);
+}
+
+static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Sony ILCE-6700 (CXD90057) first-boot research machine";
+    mc->init = sony_a6700_init;
+    mc->max_cpus = 4;
+    mc->default_cpus = 1;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a35");
+    mc->default_ram_size = 512 * MiB;
+    mc->default_ram_id = "a6700.ram";
+    mc->no_cdrom = true;
+    mc->no_floppy = true;
+    mc->no_parallel = true;
+
+    object_class_property_add_bool(oc, "gpe-execute",
+                                   sony_a6700_get_gpe_execute,
+                                   sony_a6700_set_gpe_execute);
+    object_class_property_set_description(oc, "gpe-execute",
+                                          "Execute GPE C-FIFO register packets and complete the "
+                                          "PE-unit sync (default: FIFO-only)");
+    object_class_property_add_bool(oc, "hwtimer-irq",
+                                   sony_a6700_get_hwtimer_irq,
+                                   sony_a6700_set_hwtimer_irq);
+    object_class_property_set_description(oc, "hwtimer-irq",
+                                          "Model the PBL timer compare match, flag and hwtimer0..3 "
+                                          "level IRQs on GIC 232..235 (default: counter only)");
+    object_class_property_add_bool(oc, "adc-complete",
+                                   sony_a6700_get_adc_complete,
+                                   sony_a6700_set_adc_complete);
+    object_class_property_set_description(oc, "adc-complete",
+                                          "Model the 0xF1040000 PBL ADC register block and its "
+                                          "channel-completion IRQs 264/265 (default: absent)");
+}
+
+static const TypeInfo sony_a6700_machine_type = {
+    .name       = MACHINE_TYPE_NAME("sony-a6700"),
+    .parent     = TYPE_MACHINE,
+    .instance_size = sizeof(SonyA6700MachineState),
+    .class_init = sony_a6700_machine_class_init,
+};
+
+static void sony_a6700_machine_register(void)
+{
+    type_register_static(&sony_a6700_machine_type);
+}
+
+type_init(sony_a6700_machine_register)

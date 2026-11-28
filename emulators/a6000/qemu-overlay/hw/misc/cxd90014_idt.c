@@ -88,6 +88,7 @@ struct CxdIdtState {
     uint64_t base;
     uint32_t event1_us;
     uint32_t fallback_us;
+    bool ungated;                   /* a6000: events ignore +0x444 */
     bool running;                   /* frame started, event 2 not yet */
     bool ev1_done;
     bool aif_done;                  /* group completion seen this frame */
@@ -103,6 +104,9 @@ static void idt_update(CxdIdtState *s)
 {
     uint32_t st = R(IDT_STATUS), en = R(IDT_ENABLE);
 
+    if (s->ungated) {
+        en = 3;
+    }
     qemu_set_irq(s->irq, ((st & IDT_EV1) && (en & 1)) ||
                          ((st & IDT_EV2) && (en & 2)));
 }
@@ -111,7 +115,7 @@ static void idt_event1(CxdIdtState *s)
 {
     s->ev1_done = true;
     timer_del(s->t_ev1);
-    if (R(IDT_ENABLE) & 1) {
+    if ((R(IDT_ENABLE) & 1) || s->ungated) {
         R(IDT_STATUS) |= IDT_EV1_SET;
     }
     trace_cxd_idt_event(s->frames, 1, R(IDT_STATUS), R(IDT_ENABLE));
@@ -125,8 +129,11 @@ static void idt_event2(CxdIdtState *s, bool fallback)
     }
     s->running = false;
     timer_del(s->t_fallback);
-    if (R(IDT_ENABLE) & 2) {
+    if ((R(IDT_ENABLE) & 2) || s->ungated) {
         R(IDT_STATUS) |= IDT_EV2_SET;
+    }
+    if (s->ungated) {
+        R(IDT_RUN) &= ~1u;          /* the frame is done: run self-clears */
     }
     trace_cxd_idt_event(s->frames, fallback ? 3 : 2, R(IDT_STATUS),
                         R(IDT_ENABLE));
@@ -224,7 +231,7 @@ static void idt_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     case IDT_RUN:
         was = R(w) & 1;
         R(w) = (R(w) & ~m) | (v & m);
-        if (!was && (R(w) & 1) && (R(IDT_ENABLE) & 3)) {
+        if (!was && (R(w) & 1) && ((R(IDT_ENABLE) & 3) || s->ungated)) {
             idt_start(s);
         }
         return;
@@ -273,6 +280,15 @@ static const Property idt_props[] = {
     /* hypothesis: timing, see header */
     DEFINE_PROP_UINT32("event1-us", CxdIdtState, event1_us, 100),
     DEFINE_PROP_UINT32("fallback-us", CxdIdtState, fallback_us, 5000),
+    /*
+     * A6000 (av-cam 3.21): KickFOPD 439E11C0 requests +0x444 = 0 (enable
+     * request 436CDEB8 r0 = 0), like live view, yet StartRdraw_AfterCap
+     * waits for the FOPD callback (flag 22 bit 0x400, setter 43AFF98A) that
+     * IRQ 72's event 2 delivers (ISR 436CD43C, same +0x42C status layout).
+     * hypothesis: on this build +0x444 does not gate the events, and the
+     * run bit clears at the frame end.
+     */
+    DEFINE_PROP_BOOL("ungated", CxdIdtState, ungated, false),
 };
 
 static void idt_class_init(ObjectClass *klass, const void *data)

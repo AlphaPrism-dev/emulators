@@ -116,6 +116,7 @@ struct CamPigState {
     bool input_unit;
     QEMUTimer *vd;
     qemu_irq irq, frame;
+    qemu_irq oneshot;                   /* input unit: still frame ended */
     /* Sgc1 sync generator (input unit) */
     QEMUTimer *sg;
     bool sg_run;
@@ -210,6 +211,7 @@ static void sg_frame_end(CamPigState *s)
     } else {
         R(0x210) &= ~1u;                /* one-shot done */
         s->sg_run = false;
+        qemu_irq_pulse(s->oneshot);     /* A6000: DFE source 9 */
     }
     pig_update(s);
 }
@@ -351,6 +353,7 @@ static void pig_init(Object *obj)
     CamPigState *s = CXD_CAMPIG(obj);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_out(DEVICE(obj), &s->frame, 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->oneshot, "oneshot", 1);
     s->vd = timer_new_ns(QEMU_CLOCK_VIRTUAL, pig_vd, s);
     s->sg = timer_new_ns(QEMU_CLOCK_VIRTUAL, sg_event, s);
 }
