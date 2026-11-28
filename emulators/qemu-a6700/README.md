@@ -70,6 +70,58 @@ no storm was observed through guest uptime 27.90 s (`liro-69` stable at 1), but 
 beyond that window remains unmeasured. `sysv-clock` defaults to off, which leaves the
 `a6700-f2` catch-all reading zero.
 
+### Opt-in ADC result model (`adc-complete`, `adc-released`)
+
+`-machine sony-a6700,adc-complete=on` also latches a released conversion value into
+the twelve result registers at `+0x14 + 4*port` of each unit on START, for the ports
+enabled by `+0x00`; the result registers are read-only and read that latch.
+`adc-released` sets the value (uint16, default 1023 = `0x3FF`). The a6700 BK4 key
+table (Backup.bin backup id `0x01120000`, property 0 at file offset `0x74284`:
+0x2C-byte header, 64-byte records from `0x742B0`) has its first five records
+`0/0x5B -> 0x1AC`, `0x5C/0x111 -> 0x003`, `0x112/0x1B7 -> 0x015`,
+`0x1B8/0x257 -> 0x030`, `0x258/0x304 -> 0x1AF` (refs `0x11/0x12`). That matches
+the a7c `/proc/udm/input` port-F ladder and proves a 10-bit scale with top band
+`0x304`; released is above it, so `0x3FF` is the derived 10-bit full-scale value,
+not a value copied from the a6400. Only those five records are decoded (the
+record has no port field), not the full a6700 key table; GPIO polarity and port
+mapping remain open. av-cam's `0xFFFF` cache init is a software sentinel before
+the first scan, not the device result. Override with
+`-machine sony-a6700,adc-complete=on,adc-released=<value>` if the remaining table
+changes this. The region keeps av-cam's 16-bit access contract (`ldrh`), so a
+4-byte access is rejected rather than split; each result is the low half of its
+own 4-byte-strided slot, so one 32-bit word never carries two ports. The default
+machine (`adc-complete=off`) has no ADC device and is unchanged.
+
+### Opt-in GPIO block (`gpio-model`)
+
+`-machine sony-a6700,gpio-model=on` maps `a6700-gpio` over the 0xF0000000 catch-all
+at `0xF101D000 + 0x1000*port` for 19 ports (0..18). The layout is the Sony GPL
+`platform.h`/`regs-gpio.h` one: DIR `+0x00/+0x04/+0x08`, RDATA `+0x10`, INEN
+`+0x20/+0x24/+0x28`, FUNC `+0x30/+0x34/+0x38`, WDATA `+0x40/+0x44/+0x48`. RDATA reads
+the WDATA latch on DIR=1 (output) pins and the external qdev level on DIR=0 (input)
+pins. Port 17 (GPIO_INT) drives level IRQs: bits 0..23 to GIC inputs 56..79 (INTID
+88..111), bit 24 to input 187 (INTID 219), bit 25 to input 186 (INTID 218). All 19x32
+pins are qdev GPIO inputs. External lines reset low, and
+`gpio-reset-high=17.11:17.12:17.15` (comma, colon or semicolon separated) drives
+the listed lines high at reset. **Hazard:** with `gpio-model=on` and no
+reset-high list, every active-low input reads as pressed (active-low keys, and
+likely the eye sensor). `reset-high`/`gpio-reset-high` is an operator input
+derived from a decoded key table, not a decoded key table itself: the a6700 key
+table is not decoded, and this model invents no key values or polarity. Do not
+treat `gpio-model=on` alone as a "no key" state. `gpio-model=off` is the default
+and creates no GPIO device.
+
+The same `0xF102E000` page is registered twice by the GPL platform: as `gpio_p17`
+(`platform.c:104-127`) and as the FUSB CH0 channel named `usbgpio`
+(`platform.c:341-352`); the kernel's embedded UDIF table has both descriptors for PA
+`0xF102E000`. The observed FUSB VBUS path uses the kernel GPIO API
+(`gpio_get_data_bit(17, 11/12)`), i.e. GPIO RDATA `+0x10`, not a separate FUSB
+register bank. The FUSB `gpioint` base logged at boot is `0xF1030000`, one page past
+this 19-page model. Only the documented GPIO offsets are decoded; all other offsets
+read zero and ignore writes. If the FUSB/OTG probe regresses with `gpio-model=on`,
+fall back to `gpio-model=off` (default) and add a port-17 pass-through or exclusion
+only then.
+
 Boot contract observed from the image (offline and by running it):
 
 - The `Image` starts at **EL3** (its first branch programs `VBAR_EL3`, `SCR_EL3`, `CPTR_EL3`,
