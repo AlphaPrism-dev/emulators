@@ -60,8 +60,10 @@ The SYSV timing sub-block at `0xF3402000` is a separate opt-in model:
 status/enable pair, the 64-bit counter at `+0x108/+0x10c`, the 16-bit phase at `+0x94`, and the
 field parity at `+0x28`. Its `16666667` ns default tick is **[A] a placeholder, not a verified
 a6700 frame period and not a 60 Hz camera claim**; the period register `+0x3c` is stored and
-logged but its unit is unknown. `sysv-clock` defaults to off, which leaves the `a6700-f2`
-catch-all reading zero.
+logged but its unit is unknown. The source enable at `+0x008` resets to `0x100` (bit 8): the
+first interrupt is one-shot and acknowledged by the guest, so no storm occurs. That reset
+value is a run-derived contract, not a hardware measurement. `sysv-clock` defaults to off,
+which leaves the `a6700-f2` catch-all reading zero.
 
 Boot contract observed from the image (offline and by running it):
 

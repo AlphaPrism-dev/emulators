@@ -1465,7 +1465,14 @@ static void a6700_sysv_reset(DeviceState *dev)
     s->counter = 0;
     s->phase = 0;
     s->status = 0;
-    s->enable = 0;
+    /*
+     * Contract derived from the observer-free diagnostic, not a hardware
+     * measurement: the guest makes zero +0x008 writes before the first
+     * interrupt; resetting enable to 0x100 delivers exactly one liro-69, after
+     * which the guest writes +0x000=0x100 and +0x008=0x100 and disables the
+     * line (handler 69 ends dis_int(0x45)); the count stays 1 with no storm.
+     */
+    s->enable = A6700_SYSV_ENABLE_BIT;
     memset(s->regs, 0, sizeof(s->regs));
     a6700_sysv_update_irq(s);
     a6700_sysv_arm(s);
