@@ -226,6 +226,28 @@ reads and `pci_ep_cp.ko`. Contracts found by disassembling the modules and by tr
 Not yet explained: `GIC CPU mask not found`; CPU 1-3 fail to come online (use `maxcpus=1`); the
 `osal_set_cpuset_cpus` cpuset write returns `-28`.
 
+## crypt-eMMC write-order model (opt-in, default off)
+
+`crypt-window-wait=on` models the `0xF8000000` window as a flow-controlled producer. The
+option is off by default; without it the window stays the previous RAM stub and no SDHCI
+callback is installed.
+
+- 64 MiB tracking window at `0xF8000000`; a CTRL `+0x0` write with bit 0 arms it and bit 5
+  selects the write direction.
+- In the write direction the SDHCI card-bound ADMA descriptor is deferred on the existing
+  `transfer_timer` (100 ns) until a write into the window has filled the requested range.
+  The DMA330 or the PIO path can be the producer.
+- A 10 ms virtual-time bound ends a starved deferral with an ADMA error, never a silent
+  success.
+- Build dependency: `install_machine.sh` applies `patch_sdhci_crypt_wait.py` to QEMU 10.0.0
+  (new `SDHCIState` fields plus the deferral and `MemTxAttrs.memory` window workaround).
+
+Verified with a fresh overlay: `nflasha3`/`nflasha8` boot sectors equal the base sector with
+byte `0x25` OR `0x01`; `/system` and `/setting` writes survive `drop_caches` and read back
+exactly; the default-option control still zeroes both boot sectors and returns garbage.
+Limits: ADMA only; the fill mark is a high-water mark (ascending producer writes assumed);
+the window VMState carries the 64 MiB buffer and no cross-version migration is claimed.
+
 ## Backup fixed-area hand-off (resolved offline, 2026-11-28)
 
 `backupfile_init` (`backup.ko` `0x6540`) reads the first 0x100 bytes of `/setting/Backup.bin`, checks the
