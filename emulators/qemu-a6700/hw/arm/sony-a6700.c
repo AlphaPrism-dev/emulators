@@ -291,7 +291,7 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
 }
 
 /*
- * GPE 2D engine register blocks, from libgpe.so (nflasha15 /lib, sha256 f2d0ab0b...; E9204):
+ * GPE 2D engine register blocks, from libgpe.so (nflasha15 /lib, sha256 f2d0ab0b...; E9206):
  * pltInitMC (0x13e38/0x13e74) puts GPE0 at 0xF3090000 and GPE1 at 0xF3190000 (im.elf maps
  * 0x20000; that is the guest mapping granularity, not the decode size). The C-FIFO data port
  * is +0x0 (FIFO 0) / +0x120 (FIFO 1) (put function 0x132ac), and cglWaitCFifoAvailableMC
@@ -302,9 +302,9 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
  * 0x820886..9, posted by the LIRO av-cam interrupt handlers, see below). Every other register
  * stores and returns what was written and is logged.
  *
- * The window is one 4 KiB page: every observed register is below +0x124 (E9204 section 1).
+ * The window is one 4 KiB page: every observed register is below +0x124 (E9206 section 1).
  * The previous 0x20000 covered 0xF30A0000, which is the separate work-DMA fill engine that
- * av-cam's entry_pre programs (E9205 section 4); it must not be logged as GPE.
+ * av-cam's entry_pre programs (E9207 section 4); it must not be logged as GPE.
  */
 #define A6700_GPE_SIZE      0x1000   /* observed registers end at +0x124, see below */
 #define A6700_GPE_DEPTH     64       /* assumption: >= 60, the largest single wait (0x12f44) */
@@ -321,7 +321,7 @@ typedef struct A6700Gpe {
 } A6700Gpe;
 
 /*
- * Interrupt contract from the LIRO image av-cam.bin (nflasha3, sha256 d31bdf03...; E9205): the
+ * Interrupt contract from the LIRO image av-cam.bin (nflasha3, sha256 d31bdf03...; E9207): the
  * handlers at 0xffffffc0012eb988 (core 0) / 0x...ebac8 (core 1) read enable +0x0C / +0x100 and
  * status +0x14 / +0x108, post (enable & status) to OSAL queues 0x820886/0x820888 (GPE1: 0x887/0x889),
  * and write the same bits to clear +0x10 / +0x104. They are registered as Linux IRQ 0x36..0x39
@@ -429,8 +429,8 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
 /*
  * PBL timer (32-bit register view). Evidence:
  *  - The kernel writes ctrl 0x1032 to 0xF1043000..0xF1045000 and 0xF1042000 at boot, and
- *    later 0x20000000/0x2710 to +0x8 with ctrl 0x1132 (E9205, unimp log).
- *  - A monitor PC sample during the E9205 stall shows the kernel function at
+ *    later 0x20000000/0x2710 to +0x8 with ctrl 0x1132 (E9207, unimp log).
+ *  - A monitor PC sample during the E9207 stall shows the kernel function at
  *    0xffffff8008320410 reading a per-CPU base from the table at 0xffffff8008686d00 and then
  *    ldr w0, [base + 0xC]; CPU0's base is 0xfffffffff1042000, so the spin is a kernel counter
  *    poll, not av-cam 0x12f5c90.
