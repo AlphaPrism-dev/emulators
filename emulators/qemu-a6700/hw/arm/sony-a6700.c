@@ -15,6 +15,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
@@ -1295,6 +1296,262 @@ static void a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic)
 }
 
 /*
+ * 0xF3402000 SYSV timing sub-block, opt-in (`-machine sony-a6700,sysv-clock=on`).
+ *
+ * [O] The av-cam register table at 0xffffffc0013868e8 lists 0xF3402000/0x26c. Its
+ *     INTID 69 handler (0xffffffc0011b6280) writes +0x00 bit 8 (W1C status), sets
+ *     +0x08 bit 8 (source IRQ enable), reads +0x108/+0x094/+0x028/+0x010 through
+ *     FUN_12a28ac, and calls dis_int(0x45) (GICD_ICENABLER2 bit 5). Task 2
+ *     (0xffffffc0011b5b60) calls clr_pic(0x45) and ena_int(0x45)
+ *     (GICD_ISENABLER2 bit 5), so INTID 69 = SPI 37 is the only source.
+ * [O] +0x108/+0x10c (64-bit counter) are read at all 11 literal access sites in
+ *     av-cam and written at none; +0x03c is written by FUN_12a2540 as
+ *     sign/magnitude plus flag bits. The period unit and the real frame rate are
+ *     unknown.
+ * [I] The counter free-runs once the generator is started; the exact start
+ *     condition (+0x84 strobe, +0x70 bit 31, +0x110) is not proven.
+ * [A] This model free-runs while sysv-clock=on (it is not gated by +0x70 bit 31,
+ *     +0x84, or +0x110), advances the counter by 1 and the phase by 1 per tick,
+ *     wraps the phase at 0xA9 (the handler logs INT_SYSV_DELAY above 0xA8), and
+ *     toggles +0x028 bit 0 on every tick. The 16,666,667 ns default tick is a
+ *     placeholder, not a verified a6700 rate and not a claim that the camera runs
+ *     at 60 Hz; override it with sysv-tick-ns=<u64>.
+ * Not modelled: the 0xF3400000 clock/reset block, 0xF3410000 (no occurrence in
+ * av-cam, vmlinux or the DTB), GPIO port 17, FUSB gpioint, USB, display scanout,
+ * and INTID 70 (+0x34 is plain storage).
+ */
+#define A6700_SYSV_BASE        0xF3402000ULL
+#define A6700_SYSV_SIZE        0x1000
+#define A6700_SYSV_REGS        (A6700_SYSV_SIZE / 4)
+#define A6700_SYSV_INTID       69
+#define A6700_SYSV_GIC_INPUT   (A6700_SYSV_INTID - 32)
+#define A6700_SYSV_TICK_NS_DEFAULT 16666667ULL   /* [A] placeholder, not a6700 rate */
+#define A6700_SYSV_STATUS_BIT  (1u << 8)         /* +0x00, W1C */
+#define A6700_SYSV_ENABLE_BIT  (1u << 8)         /* +0x08 */
+#define A6700_SYSV_FIELD_BIT   (1u << 0)         /* +0x28 */
+#define A6700_SYSV_PHASE_LAST  0xA8
+
+#define TYPE_A6700_SYSV "a6700-sysv"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700SysvState, A6700_SYSV)
+
+struct A6700SysvState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    QEMUTimer *tick;
+    qemu_irq irq;
+    uint64_t tick_ns;
+    uint64_t counter;
+    uint16_t phase;
+    uint32_t status;
+    uint32_t enable;
+    uint32_t regs[A6700_SYSV_REGS];
+};
+
+static void a6700_sysv_update_irq(A6700SysvState *s)
+{
+    qemu_set_irq(s->irq,
+                 (s->status & A6700_SYSV_STATUS_BIT) &&
+                 (s->enable & A6700_SYSV_ENABLE_BIT));
+}
+
+static void a6700_sysv_arm(A6700SysvState *s)
+{
+    if (s->tick_ns) {
+        timer_mod(s->tick,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->tick_ns);
+    }
+}
+
+static void a6700_sysv_tick(void *opaque)
+{
+    A6700SysvState *s = opaque;
+
+    s->counter++;
+    s->phase++;
+    if (s->phase > A6700_SYSV_PHASE_LAST) {
+        s->phase = 0;
+    }
+    s->regs[0x028 / 4] ^= A6700_SYSV_FIELD_BIT;
+    s->status |= A6700_SYSV_STATUS_BIT;
+    a6700_sysv_update_irq(s);
+    a6700_sysv_arm(s);
+}
+
+static uint64_t a6700_sysv_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700SysvState *s = opaque;
+
+    if ((off & 3) || off >= A6700_SYSV_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-sysv: read +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return 0;
+    }
+    switch (off) {
+    case 0x000:
+        return s->status;
+    case 0x008:
+        return s->enable;
+    case 0x094:
+        return s->phase;
+    case 0x108:
+        return (uint32_t)s->counter;
+    case 0x10c:
+        return (uint32_t)(s->counter >> 32);
+    default:
+        return s->regs[off >> 2];
+    }
+}
+
+static void a6700_sysv_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700SysvState *s = opaque;
+    uint32_t v = (uint32_t)val;
+
+    if ((off & 3) || off >= A6700_SYSV_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-sysv: write +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return;
+    }
+    switch (off) {
+    case 0x000:
+        /* Bit 8 is W1C; every other bit is plain storage. */
+        if (v & A6700_SYSV_STATUS_BIT) {
+            s->status &= ~A6700_SYSV_STATUS_BIT;
+        }
+        s->status = (s->status & A6700_SYSV_STATUS_BIT) |
+                    (v & ~A6700_SYSV_STATUS_BIT);
+        a6700_sysv_update_irq(s);
+        break;
+    case 0x008:
+        s->enable = v;
+        a6700_sysv_update_irq(s);
+        break;
+    case 0x03c:
+        s->regs[off >> 2] = v;
+        qemu_log_mask(LOG_UNIMP, "a6700-sysv: period +0x3c <- 0x%08x "
+                      "(unit unknown, storage only)\n", v);
+        break;
+    case 0x084:
+        s->regs[off >> 2] = v;
+        qemu_log_mask(LOG_UNIMP, "a6700-sysv: start strobe +0x84 <- 0x%08x "
+                      "(logged, no completion)\n", v);
+        break;
+    case 0x094:
+    case 0x108:
+    case 0x10c:
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-sysv: write to read-only "
+                      "+0x%" HWADDR_PRIx " <- 0x%" PRIx64 " ignored\n",
+                      off, val);
+        break;
+    default:
+        s->regs[off >> 2] = v;
+        break;
+    }
+}
+
+static const MemoryRegionOps a6700_sysv_ops = {
+    .read = a6700_sysv_read,
+    .write = a6700_sysv_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a6700_sysv_reset(DeviceState *dev)
+{
+    A6700SysvState *s = A6700_SYSV(dev);
+
+    timer_del(s->tick);
+    s->counter = 0;
+    s->phase = 0;
+    s->status = 0;
+    s->enable = 0;
+    memset(s->regs, 0, sizeof(s->regs));
+    a6700_sysv_update_irq(s);
+    a6700_sysv_arm(s);
+}
+
+static void a6700_sysv_realize(DeviceState *dev, Error **errp)
+{
+    a6700_sysv_arm(A6700_SYSV(dev));
+}
+
+static void a6700_sysv_init(Object *obj)
+{
+    A6700SysvState *s = A6700_SYSV(obj);
+
+    memory_region_init_io(&s->iomem, obj, &a6700_sysv_ops, s,
+                          TYPE_A6700_SYSV, A6700_SYSV_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_sysv_tick, s);
+}
+
+static int a6700_sysv_post_load(void *opaque, int version_id)
+{
+    a6700_sysv_update_irq(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_a6700_sysv = {
+    .name = TYPE_A6700_SYSV,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = a6700_sysv_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(counter, A6700SysvState),
+        VMSTATE_UINT16(phase, A6700SysvState),
+        VMSTATE_UINT32(status, A6700SysvState),
+        VMSTATE_UINT32(enable, A6700SysvState),
+        VMSTATE_UINT32_ARRAY(regs, A6700SysvState, A6700_SYSV_REGS),
+        VMSTATE_TIMER_PTR(tick, A6700SysvState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property a6700_sysv_properties[] = {
+    DEFINE_PROP_UINT64("tick-ns", A6700SysvState, tick_ns,
+                       A6700_SYSV_TICK_NS_DEFAULT),
+};
+
+static void a6700_sysv_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "Sony a6700 0xF3402000 SYSV frame-clock block (opt-in)";
+    dc->vmsd = &vmstate_a6700_sysv;
+    dc->realize = a6700_sysv_realize;
+    device_class_set_props(dc, a6700_sysv_properties);
+    device_class_set_legacy_reset(dc, a6700_sysv_reset);
+}
+
+static const TypeInfo a6700_sysv_type = {
+    .name = TYPE_A6700_SYSV,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700SysvState),
+    .instance_init = a6700_sysv_init,
+    .class_init = a6700_sysv_class_init,
+};
+
+static void a6700_sysv_register(void)
+{
+    type_register_static(&a6700_sysv_type);
+}
+
+type_init(a6700_sysv_register);
+
+static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_SYSV);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    qdev_prop_set_uint64(dev, "tick-ns", tick_ns);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map_overlap(sbd, 0, A6700_SYSV_BASE, 1);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, A6700_SYSV_GIC_INPUT));
+}
+
+/*
  * emmc.ko (driver v191118p3) starts with CMD13 and its device structure records
  * rca = 1, ocr = 0x40000000: it expects the card to be left in transfer state by the
  * boot loader. Reproduce that hand-off (CMD0, CMD1, CMD2, CMD3 rca=1, CMD7 select).
@@ -1352,6 +1609,8 @@ typedef struct SonyA6700MachineState {
     bool sfifo_complete;
     bool hwtimer_irq;
     bool adc_complete;
+    bool sysv_clock;
+    uint64_t sysv_tick_ns;
 } SonyA6700MachineState;
 
 static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
@@ -1408,6 +1667,50 @@ static void sony_a6700_set_adc_complete(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->adc_complete = value;
+}
+
+static bool sony_a6700_get_sysv_clock(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->sysv_clock;
+}
+
+static void sony_a6700_set_sysv_clock(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->sysv_clock = value;
+}
+
+static void sony_a6700_get_sysv_tick_ns(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint64_t value = s->sysv_tick_ns;
+
+    if (!value) {
+        value = A6700_SYSV_TICK_NS_DEFAULT;
+    }
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void sony_a6700_set_sysv_tick_ns(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (value == 0) {
+        error_setg(errp, "sysv-tick-ns must be non-zero");
+        return;
+    }
+    s->sysv_tick_ns = value;
 }
 
 static void sony_a6700_init(MachineState *machine)
@@ -1468,6 +1771,14 @@ static void sony_a6700_init(MachineState *machine)
      * 0xF3400000 block). Same policy as a6700-soc: read as zero, every access logged.
      */
     create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
+    if (ms->sysv_clock) {
+        uint64_t tick_ns = ms->sysv_tick_ns;
+
+        if (!tick_ns) {
+            tick_ns = A6700_SYSV_TICK_NS_DEFAULT;
+        }
+        a6700_create_sysv(gic, tick_ns);
+    }
     a6700_create_timer(gic, ms->hwtimer_irq);
     if (ms->adc_complete) {
         a6700_create_adc(sysmem, gic);
@@ -1644,6 +1955,20 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "adc-complete",
                                           "Model the 0xF1040000 PBL ADC register block and its "
                                           "channel-completion IRQs 264/265 (default: absent)");
+    object_class_property_add_bool(oc, "sysv-clock",
+                                   sony_a6700_get_sysv_clock,
+                                   sony_a6700_set_sysv_clock);
+    object_class_property_set_description(oc, "sysv-clock",
+                                          "Model the 0xF3402000 SYSV frame-clock block and its "
+                                          "INTID 69 (SPI 37) level IRQ (default: off, so the "
+                                          "a6700-f2 catch-all keeps reading zero)");
+    object_class_property_add(oc, "sysv-tick-ns", "uint64",
+                              sony_a6700_get_sysv_tick_ns,
+                              sony_a6700_set_sysv_tick_ns, NULL, NULL);
+    object_class_property_set_description(oc, "sysv-tick-ns",
+                                          "SYSV virtual tick period in ns; the 16666667 ns "
+                                          "default is [A] a placeholder, not a verified a6700 "
+                                          "rate and not a 60 Hz camera claim");
 }
 
 static const TypeInfo sony_a6700_machine_type = {
