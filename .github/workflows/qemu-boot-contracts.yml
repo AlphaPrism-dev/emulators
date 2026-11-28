@@ -21,12 +21,37 @@ on:
       - '.github/workflows/qemu-boot-contracts.yml'
 
 jobs:
-  boot-layout:
+  select-runners:
+    name: Select Runners
     runs-on: ubuntu-latest
+    outputs:
+      linux: ${{ steps.pick.outputs.linux }}
+    steps:
+      - name: Check self-hosted runner availability
+        id: pick
+        env:
+          RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: |
+          LINUX='"ubuntu-latest"'
+          if [ -n "$RUNNER_STATUS_TOKEN" ]; then
+            RESP=$(curl -fsSL \
+              -H "Authorization: Bearer $RUNNER_STATUS_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runners" || true)
+            if [ -n "$RESP" ] && echo "$RESP" | jq -e '.runners[] | select(.status == "online" and (.labels | map(.name) | index("self-hosted") and index("Linux") and index("X64")))' >/dev/null; then
+              LINUX='["self-hosted", "Linux", "X64"]'
+            fi
+          fi
+          echo "linux=$LINUX" >> "$GITHUB_OUTPUT"
+
+  boot-layout:
+    needs: select-runners
+    runs-on: ${{ fromJSON(needs.select-runners.outputs.linux) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install native build dependencies
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential git ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev python3-venv
