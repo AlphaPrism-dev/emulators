@@ -36,8 +36,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  boot-layout:
+  select-runners:
+    name: Select Runners
     runs-on: ubuntu-latest
+    outputs:
+      linux: ${{ steps.pick.outputs.linux }}
+    steps:
+      - name: Check self-hosted runner availability
+        id: pick
+        env:
+          RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: |
+          LINUX='"ubuntu-latest"'
+          if [ -n "$RUNNER_STATUS_TOKEN" ]; then
+            RESP_FILE=$(mktemp)
+            HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+              -H "Authorization: Bearer $RUNNER_STATUS_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runners" || echo "000")
+            echo "Runner API HTTP status: $HTTP_CODE"
+            if [ "$HTTP_CODE" = "200" ] && jq -e '.runners[] | select(.status == "online" and (.labels | map(.name) | index("self-hosted") and index("Linux") and index("X64")))' "$RESP_FILE" >/dev/null; then
+              LINUX='["self-hosted", "Linux", "X64"]'
+            fi
+            rm -f "$RESP_FILE"
+          else
+            echo "RUNNER_STATUS_TOKEN not set; falling back to GitHub-hosted runners."
+          fi
+          echo "Selected linux=$LINUX"
+          echo "linux=$LINUX" >> "$GITHUB_OUTPUT"
+
+  boot-layout:
+    needs: select-runners
+    runs-on: ${{ fromJSON(needs.select-runners.outputs.linux) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
@@ -49,11 +79,14 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install native build dependencies and Python test dependencies
+      - name: Install native build dependencies (GitHub-hosted)
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential ccache dosfstools git ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev python3-venv
-          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Install Python test dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: Restore ccache for QEMU
         uses: actions/cache@v4
@@ -72,7 +105,11 @@ jobs:
       - name: Build ARM system emulator
         run: |
           cd "$RUNNER_TEMP/sony-qemu/build"
-          CC="ccache cc" CXX="ccache c++" ../configure --target-list=arm-softmmu --disable-docs --disable-werror --disable-gtk --disable-sdl
+          if command -v ccache >/dev/null 2>&1; then
+            CC="ccache cc" CXX="ccache c++" ../configure --target-list=arm-softmmu --disable-docs --disable-werror --disable-gtk --disable-sdl
+          else
+            ../configure --target-list=arm-softmmu --disable-docs --disable-werror --disable-gtk --disable-sdl
+          fi
           ninja -j"$(nproc)" qemu-system-arm
           ccache -s || true
 
