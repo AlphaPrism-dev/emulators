@@ -86,6 +86,769 @@ index b3593fe..bfa2abe 100644
 +
 +config CXD90014_HDMI
 +    bool
+diff --git a/hw/display/dmp_shader.c b/hw/display/dmp_shader.c
+index b67fd6e..aeeab56 100644
+--- a/hw/display/dmp_shader.c
++++ b/hw/display/dmp_shader.c
+@@ -59,6 +59,7 @@
+ #include "hw/display/dmp_shader.h"
+ 
+ #define SH_NREG       DMP_SH_NUM_FUNIF
++#define SH_NW         16      /* writable registers */
+ #define SH_NV         16
+ #define SH_MAX_STEPS  20000
+ #define SH_STACK      8
+@@ -66,8 +67,15 @@
+ static const float sh_rom[4] = { 0.0f, 0.5f, 1.0f, 2.0f };
+ 
+ typedef struct ShCtx {
+-    DmpVec4 x[SH_NREG];
+-    DmpVec4 y[SH_NREG];
++    /*
++     * Only registers 0..15 can be written (dst index w1[11:8]); above that
++     * X and Y always hold the constant file, so the banks keep just the
++     * writable part and reads above it come from funif.  Copying all 256
++     * entries of both banks per invocation (8 KB per pixel) was most of
++     * the GPU model's time.
++     */
++    DmpVec4 x[SH_NW];
++    DmpVec4 y[SH_NW];
+     DmpVec4 v[SH_NV];           /* inputs (attributes / varyings) */
+     DmpVec4 o[SH_NV];           /* outputs */
+     const DmpShaderProg *p;
+@@ -123,6 +131,9 @@ static const float *sh_src1(ShCtx *c, uint32_t w0, uint32_t w1)
+     if (w1 & 0x80) {
+         return c->p->funif[idx].v;
+     }
++    if (idx >= SH_NW) {
++        return c->p->funif[idx].v;
++    }
+     return (sel & 1) ? c->y[idx].v : c->x[idx].v;
+ }
+ 
+@@ -132,13 +143,13 @@ static const float *sh_src2(ShCtx *c, uint32_t w0)
+ 
+     switch ((w0 >> 21) & 7) {
+     case 1:
+-        return c->y[idx].v;
++        return idx < SH_NW ? c->y[idx].v : c->p->funif[idx].v;
+     case 2:
+         return c->v[idx & (SH_NV - 1)].v;
+     case 4:
+         return c->p->funif[idx].v;
+     default:
+-        return c->x[idx].v;
++        return idx < SH_NW ? c->x[idx].v : c->p->funif[idx].v;
+     }
+ }
+ 
+@@ -223,6 +234,7 @@ bool dmp_shader_run(DmpShaderStage stage, const DmpShaderProg *prog,
+     memset(c.cond, 0, sizeof(c.cond));
+     memcpy(c.x, prog->funif, sizeof(c.x));
+     memcpy(c.y, prog->funif, sizeof(c.y));
++    QEMU_BUILD_BUG_ON(SH_NV > SH_NW);   /* varyings live in the writable bank */
+     memset(c.v, 0, sizeof(c.v));
+     for (unsigned i = 0; i < nin && i < SH_NV; i++) {
+         c.v[i] = in[i];
+diff --git a/hw/display/dmp_smaph.c b/hw/display/dmp_smaph.c
+index bdcfd86..ff56ee5 100644
+--- a/hw/display/dmp_smaph.c
++++ b/hw/display/dmp_smaph.c
+@@ -50,9 +50,12 @@
+ #include "hw/core/sysbus.h"
+ #include "hw/core/irq.h"
+ #include "migration/vmstate.h"
++#include "hw/core/qdev-properties.h"
+ #include "qemu/log.h"
+ #include "qemu/units.h"
+ #include "qemu/module.h"
++#include "qemu/thread.h"
++#include "qemu/main-loop.h"
+ #include "qom/object.h"
+ #include "system/address-spaces.h"
+ #include "system/memory.h"
+@@ -81,25 +84,76 @@ OBJECT_DECLARE_SIMPLE_TYPE(SmaphState, DMP_SMAPH)
+ 
+ #define P3D_NREG 0x1000
+ 
++/*
++ * With the "async" property, jobs run on a worker thread, in submission
++ * order, outside the BQL: a full-screen draw takes tens of milliseconds of
++ * host time, and run inside the guest's MMIO write it stalls every vCPU.
++ * The kick snapshots the registers the job reads; completion sets the
++ * status bit and the IRQ from a bottom half.  The P3D register file and
++ * shader memory are only touched by the worker (command lists).  Completion
++ * then follows host time, so runs are not reproducible under -icount; the
++ * default (off) runs each job inside the MMIO write as before.
++ */
++typedef struct SmaphJob {
++    unsigned kind;              /* 0 PSC fill, 1 PPF, 2 P3D list */
++    uint32_t done;              /* status bit set on completion */
++    uint32_t arg;               /* P3D list length */
++    uint32_t reg[0x1810 / 4];   /* snapshot of the MMIO registers */
++} SmaphJob;
++
+ struct SmaphState {
+     SysBusDevice parent_obj;
+     MemoryRegion mr;
+     uint32_t reg[0x4000 / 4];
+     uint32_t status;
+     qemu_irq irq;
++    /* opt-in properties; the defaults keep the ILCE-6400 behaviour */
++    bool long_sublists;         /* sub-list call length is hdr >> 3 */
++    uint32_t threads;           /* host threads shading one large draw */
++    bool async;                 /* run jobs on a worker thread */
++    /* worker ("async") */
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond cond;              /* job queued / worker idle */
++    GQueue *jobs;
++    bool busy, quit;
++    uint32_t done_bits;         /* atomic: completions not yet in status */
++    QEMUBH *done_bh;
+     /* P3D */
+     uint32_t p3d[P3D_NREG];
+     DmpShaderProg *prog;        /* shared code / opdesc / uniform memory */
+     uint32_t code_idx, opd_idx, unif_idx;
+     uint64_t ndraw, npix;
+-    /* texture LOD: coordinate of fetch k at (x+1, y) / (x, y+1) */
+-    unsigned tex_rec;           /* 0 = normal run, 1/2 = recording dx/dy */
+-    unsigned tex_call;          /* fetch counter of the current run */
++    /*
++     * Kept for the migration stream only: the per-draw texture state they
++     * used to hold lives in P3dTex now and does not outlive a draw.
++     */
++    unsigned tex_rec;
++    unsigned tex_call;
+     bool tex_have_deriv;
+     float tex_coord[2][16][2];
+     uint32_t mig_funif[DMP_SH_NUM_FUNIF * 4];
+     uint32_t mig_tex_coord[2 * 16 * 2];
+ };
++
++/*
++ * Per-thread texture state of a draw (each band of a parallel draw has its
++ * own): LOD recording runs and the host mappings of the textures.
++ */
++typedef struct P3dTex {
++    /* texture LOD: coordinate of fetch k at (x+1, y) / (x, y+1) */
++    unsigned rec;               /* 0 = normal run, 1/2 = recording dx/dy */
++    unsigned call;              /* fetch counter of the current run */
++    bool have_deriv;
++    float coord[2][16][2];
++    /* host mapping of each unit's texture (p3d_tex_ptr) */
++    struct {
++        hwaddr base, len;
++        uint8_t *p;
++    } map[8];
++} P3dTex;
++
++static __thread P3dTex *p3d_tex;    /* state of the band being shaded */
+ #define P3D_TEX_REC 16
+ 
+ static void smaph_update(SmaphState *s)
+@@ -107,10 +161,10 @@ static void smaph_update(SmaphState *s)
+     qemu_set_irq(s->irq, s->status != 0);
+ }
+ 
+-static void psc_fill(SmaphState *s)
++static void psc_fill(SmaphState *s, const uint32_t *reg)
+ {
+-    hwaddr a = (hwaddr)s->reg[0x10 / 4] << 3, e = (hwaddr)s->reg[0x14 / 4] << 3;
+-    uint32_t v = s->reg[0x18 / 4], w = (s->reg[0x1C / 4] >> 8) & 3;
++    hwaddr a = (hwaddr)reg[0x10 / 4] << 3, e = (hwaddr)reg[0x14 / 4] << 3;
++    uint32_t v = reg[0x18 / 4], w = (reg[0x1C / 4] >> 8) & 3;
+     unsigned bpp = w == 2 ? 4 : w == 1 ? 3 : 2;
+     if (e <= a || e - a > 64 * MiB) {
+         return;
+@@ -168,14 +222,14 @@ static size_t tiled_index(unsigned x, unsigned y, unsigned w)
+     return ((size_t)(y / 8) * (w / 8) + x / 8) * 64 + m;
+ }
+ 
+-static void ppf_run(SmaphState *s)
++static void ppf_run(SmaphState *s, const uint32_t *reg)
+ {
+-    hwaddr src = (hwaddr)s->reg[0xC00 / 4] << 2, dst = (hwaddr)s->reg[0xC04 / 4] << 2;
+-    uint32_t flags = s->reg[0xC10 / 4];
++    hwaddr src = (hwaddr)reg[0xC00 / 4] << 2, dst = (hwaddr)reg[0xC04 / 4] << 2;
++    uint32_t flags = reg[0xC10 / 4];
+     AddressSpace *as = &address_space_memory;
+ 
+     if (flags & 8) {                    /* texture copy: plain byte copy */
+-        uint32_t size = s->reg[0xC20 / 4];
++        uint32_t size = reg[0xC20 / 4];
+         if (size && size < 64 * MiB) {
+             g_autofree uint8_t *b = g_malloc(size);
+             address_space_read(as, src, MEMTXATTRS_UNSPECIFIED, b, size);
+@@ -184,8 +238,8 @@ static void ppf_run(SmaphState *s)
+         trace_dmp_smaph_job("ppf-copy", dst, size);
+         return;
+     }
+-    unsigned iw = s->reg[0xC08 / 4] & 0xffff, ih = s->reg[0xC08 / 4] >> 16;
+-    unsigned ow = s->reg[0xC0C / 4] & 0xffff, oh = s->reg[0xC0C / 4] >> 16;
++    unsigned iw = reg[0xC08 / 4] & 0xffff, ih = reg[0xC08 / 4] >> 16;
++    unsigned ow = reg[0xC0C / 4] & 0xffff, oh = reg[0xC0C / 4] >> 16;
+     unsigned ifmt = (flags >> 8) & 7, ofmt = (flags >> 12) & 7;
+     bool to_tiled = flags & 2, flip = flags & 1;
+     unsigned w = MIN(iw, ow), h = MIN(ih, oh);
+@@ -280,8 +334,20 @@ static void p3d_run_list(SmaphState *s, hwaddr pa, uint32_t n, int depth)
+         uint32_t hdr = le32_to_cpu(w[2 * i]), val = le32_to_cpu(w[2 * i + 1]);
+         unsigned reg = (hdr >> 16) & 0xfff, mask = (hdr >> 12) & 0xf;
+         i++;
+-        if (hdr & 1) {                          /* call sub-list */
+-            p3d_run_list(s, val, (hdr >> 3) & 0x1ff, depth + 1);
++        if (hdr & 1) {
++            /*
++             * call sub-list: header = (8 * len) | 1.  The driver does not
++             * limit the length to 9 bits (ILCE-6000 3.21 libGLESv2_dmp.so
++             * __cnv_generate_command, clear_SW), and the GLES1 package
++             * upload is 913 entries (libGLESv1_CM_dmp.so
++             * _gl_gles11_initialize_shader): cut to 401, the fixed-function
++             * vertex program runs past its END into the fragment program
++             * and Android SurfaceView layers come out with alpha 0.
++             * "long-sublists" takes the whole field; the default keeps
++             * the 9-bit length.
++             */
++            p3d_run_list(s, val, s->long_sublists ? hdr >> 3 :
++                         (hdr >> 3) & 0x1ff, depth + 1);
+             continue;
+         }
+         if (hdr & 4) {                          /* burst (sub_5FC790) */
+@@ -415,6 +481,51 @@ static hwaddr p3d_tex_level(const uint32_t *t, unsigned level,
+     return base;
+ }
+ 
++/*
++ * Host pointer to len bytes of guest memory at base for unit, mapped once
++ * per draw (a guest-memory lookup per texel was a large part of the time
++ * of every textured draw).  NULL if it is not plain RAM; callers then read
++ * through the address space.
++ */
++static const uint8_t *p3d_tex_ptr(SmaphState *s, unsigned unit, hwaddr base,
++                                  hwaddr len)
++{
++    typeof(p3d_tex->map[0]) *m = &p3d_tex->map[unit & 7];
++
++    if (m->p && m->base == base && m->len >= len) {
++        return m->p;
++    }
++    if (m->p) {
++        address_space_unmap(&address_space_memory, m->p, m->len, false, 0);
++        m->p = NULL;
++    }
++    hwaddr got = len;
++    void *p = address_space_map(&address_space_memory, base, &got, false,
++                                MEMTXATTRS_UNSPECIFIED);
++    if (!p) {
++        return NULL;
++    }
++    if (got < len) {
++        address_space_unmap(&address_space_memory, p, got, false, 0);
++        return NULL;
++    }
++    m->p = p;
++    m->base = base;
++    m->len = len;
++    return p;
++}
++
++static void p3d_tex_unmap(P3dTex *x)
++{
++    for (unsigned u = 0; u < 8; u++) {
++        if (x->map[u].p) {
++            address_space_unmap(&address_space_memory, x->map[u].p,
++                                x->map[u].len, false, 0);
++            x->map[u].p = NULL;
++        }
++    }
++}
++
+ /*
+  * Texel (x, y) of a mip level of unit; x or y < 0 = border colour
+  * (0x585+11u = r << 24 | g << 16 | b << 8 | a, sub_5FD100).
+@@ -444,7 +555,11 @@ static void p3d_texel(SmaphState *s, unsigned unit, unsigned level, int x,
+     y = MIN(y, (int)ah - 1);
+     /* bit12: texture object +48 (sub_637740: "not tiled") [hypothesis] */
+     i = (t[10] & 0x1000) ? (size_t)y * aw + x : tiled_index(x, y, aw);
+-    if (bpp) {
++    const uint8_t *hp = p3d_tex_ptr(s, unit, base,
++                                    (hwaddr)aw * ah * bpp);
++    if (bpp && hp) {
++        memcpy(p, hp + i * bpp, bpp);
++    } else if (bpp) {
+         address_space_read(&address_space_memory, base + i * bpp,
+                            MEMTXATTRS_UNSPECIFIED, p, bpp);
+     }
+@@ -567,7 +682,7 @@ static unsigned p3d_tex_maxlevel(SmaphState *s, unsigned unit)
+  *
+  * The level of detail needs screen-space derivatives.  For draws that
+  * have a unit with max level > 0 the rasteriser runs the fragment program
+- * once more at (x+1, y) and (x, y+1) with s->tex_rec set; those runs only
++ * once more at (x+1, y) and (x, y+1) with p3d_tex->rec set; those runs only
+  * record the coordinate of every fetch (call order k), and the real run
+  * then derives d(u,v)/dx and d(u,v)/dy per fetch (p3d_shade_pixel).
+  */
+@@ -575,7 +690,7 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
+                            float rgba[4])
+ {
+     SmaphState *s = opaque;
+-    unsigned k = s->tex_call++;
++    unsigned k = p3d_tex->call++;
+ 
+     if (unit >= 8) {
+         rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0;
+@@ -585,21 +700,21 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
+     uint32_t lod = s->p3d[0x588 + 11 * unit];
+     unsigned maxl = (lod >> 24) & 0xf, minl = MIN((lod >> 16) & 0xf, maxl);
+ 
+-    if (s->tex_rec && k < P3D_TEX_REC) {
+-        s->tex_coord[s->tex_rec - 1][k][0] = coord[0];
+-        s->tex_coord[s->tex_rec - 1][k][1] = coord[1];
++    if (p3d_tex->rec && k < P3D_TEX_REC) {
++        p3d_tex->coord[p3d_tex->rec - 1][k][0] = coord[0];
++        p3d_tex->coord[p3d_tex->rec - 1][k][1] = coord[1];
+     }
+-    if (s->tex_rec || !maxl || k >= P3D_TEX_REC || !s->tex_have_deriv) {
++    if (p3d_tex->rec || !maxl || k >= P3D_TEX_REC || !p3d_tex->have_deriv) {
+         /* no mip chain (or a recording pass): level 0, mag/min filter */
+         p3d_tex_filter(s, unit, minl, smp & (maxl ? 4 : 2), coord, rgba);
+         return;
+     }
+     const uint32_t *t = &s->p3d[0x585 + 11 * unit];
+     float w = t[2] >> 16, h = t[2] & 0xffff;
+-    float dux = (s->tex_coord[0][k][0] - coord[0]) * w;
+-    float dvx = (s->tex_coord[0][k][1] - coord[1]) * h;
+-    float duy = (s->tex_coord[1][k][0] - coord[0]) * w;
+-    float dvy = (s->tex_coord[1][k][1] - coord[1]) * h;
++    float dux = (p3d_tex->coord[0][k][0] - coord[0]) * w;
++    float dvx = (p3d_tex->coord[0][k][1] - coord[1]) * h;
++    float duy = (p3d_tex->coord[1][k][0] - coord[0]) * w;
++    float dvy = (p3d_tex->coord[1][k][1] - coord[1]) * h;
+     float rho = MAX(sqrtf(dux * dux + dvx * dvx),
+                     sqrtf(duy * duy + dvy * dvy));
+     int bias = (int)(lod & 0x1fff) - ((lod & 0x1000) ? 0x2000 : 0);
+@@ -952,6 +1067,8 @@ typedef struct P3dDraw {
+     uint32_t fs_entry;
+     unsigned cull;              /* reg 0x41 bits 0-1: 1 cull CCW, 2 cull CW */
+     bool lod;                   /* a bound unit has mip levels (LOD needed) */
++    uint64_t npix;              /* pixels shaded (per band) */
++    P3dTex tex;
+ } P3dDraw;
+ 
+ /*
+@@ -996,21 +1113,20 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
+     uint8_t src[4];
+     float z;
+ 
+-    s->prog->entry = d->fs_entry;
+-    s->tex_have_deriv = false;
++    p3d_tex->have_deriv = false;
+     if (ndx && ndy) {
+         for (unsigned r = 1; r <= 2; r++) {
+             memset(out, 0, sizeof(out));
+-            s->tex_rec = r;
+-            s->tex_call = 0;
++            p3d_tex->rec = r;
++            p3d_tex->call = 0;
+             dmp_shader_run(DMP_SH_FRAGMENT, s->prog, r == 1 ? ndx : ndy,
+                            P3D_NVARY, out, DMP_SH_NUM_OUTPUT);
+         }
+-        s->tex_rec = 0;
+-        s->tex_have_deriv = true;
++        p3d_tex->rec = 0;
++        p3d_tex->have_deriv = true;
+     }
+     memset(out, 0, sizeof(out));
+-    s->tex_call = 0;
++    p3d_tex->call = 0;
+     if (!dmp_shader_run(DMP_SH_FRAGMENT, s->prog, vary, P3D_NVARY,
+                         out, DMP_SH_NUM_OUTPUT)) {
+         return;
+@@ -1028,7 +1144,7 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
+      */
+     z = out[P3D_VS_OUT_POS].v[2] + (s->p3d[0x4A] & 0xffffff) / 16777000.0f;
+     p3d_fragment_ops(s, &d->t, src, tiled_index(x, y, d->t.w), z);
+-    s->npix++;
++    d->npix++;
+ }
+ 
+ static void p3d_triangle(P3dDraw *d, const P3dVtx *a, const P3dVtx *b,
+@@ -1179,6 +1295,134 @@ static void p3d_vertex(SmaphState *s, uint32_t idx, P3dVtx *v)
+     v->ok = true;
+ }
+ 
++/* rasterise the primitives of a draw (within d->t's scissor) */
++static void p3d_raster(P3dDraw *d, P3dVtx *vt, uint32_t count, unsigned prim,
++                       unsigned topo)
++{
++    if (prim == 0 || prim == 0x10 || prim == 0x802) {
++        static bool logged;
++        if (!logged) {
++            logged = true;
++            qemu_log_mask(LOG_UNIMP, "dmp-smaph: point/line primitive 0x%x "
++                          "rasterised without the geometry stage\n", prim);
++        }
++    }
++    if (prim == 0) {
++        for (uint32_t i = 0; i < count; i++) {
++            p3d_point(d, &vt[i]);
++        }
++        topo = 3;
++    } else if (prim == 0x10 || prim == 0x802) {
++        for (uint32_t i = 0; i + 1 < count; i += topo == 1 ? 1 : 2) {
++            p3d_line(d, &vt[i], &vt[i + 1], false);
++        }
++        topo = 3;
++    }
++    switch (topo) {
++    case 3:
++        break;
++    case 0:
++        for (uint32_t i = 0; i + 2 < count; i += 3) {
++            p3d_triangle(d, &vt[i], &vt[i + 1], &vt[i + 2]);
++        }
++        break;
++    case 1:
++        for (uint32_t i = 0; i + 2 < count; i++) {
++            if (i & 1) {
++                p3d_triangle(d, &vt[i + 1], &vt[i], &vt[i + 2]);
++            } else {
++                p3d_triangle(d, &vt[i], &vt[i + 1], &vt[i + 2]);
++            }
++        }
++        break;
++    case 2:
++        for (uint32_t i = 1; i + 1 < count; i++) {
++            p3d_triangle(d, &vt[0], &vt[i], &vt[i + 1]);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "dmp-smaph: topology %u\n", topo);
++        break;
++    }
++}
++
++typedef struct P3dBand {
++    P3dDraw d;
++    P3dVtx *vt;
++    uint32_t count;
++    unsigned prim, topo;
++    QemuThread th;
++} P3dBand;
++
++static void *p3d_band_run(void *opaque)
++{
++    P3dBand *b = opaque;
++
++    p3d_tex = &b->d.tex;
++    p3d_raster(&b->d, b->vt, b->count, b->prim, b->topo);
++    p3d_tex_unmap(&b->d.tex);
++    p3d_tex = NULL;
++    return NULL;
++}
++
++/*
++ * Large triangle draws are shaded by several host threads, each over its
++ * own band of rows: every band runs all primitives in order, so the result
++ * is the same as one pass (no pixel is touched by two threads).  Full-screen
++ * compositing (Android SurfaceFlinger: two 640x480 passes per frame) was
++ * the frame-rate limit with one thread.  The "threads" property (default 1 =
++ * off) sets the number of bands.
++ */
++#define P3D_MAX_BANDS 8
++static void p3d_raster_bands(P3dDraw *d, P3dVtx *vt, uint32_t count,
++                             unsigned prim, unsigned topo)
++{
++    int nth = MIN(MAX((int)d->s->threads, 1), P3D_MAX_BANDS);
++    float x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
++    for (uint32_t i = 0; i < count; i++) {
++        if (vt[i].ok) {
++            x0 = MIN(x0, vt[i].wx); x1 = MAX(x1, vt[i].wx);
++            y0 = MIN(y0, vt[i].wy); y1 = MAX(y1, vt[i].wy);
++        }
++    }
++    int by0 = MAX((int)floorf(y0), d->t.sy0), by1 = MIN((int)ceilf(y1), d->t.sy1);
++    int bx0 = MAX((int)floorf(x0), d->t.sx0), bx1 = MIN((int)ceilf(x1), d->t.sx1);
++    bool tri = prim == 0x3020 || prim == 0x20;
++    int n = (tri && by1 - by0 >= 2 * nth && x1 >= x0 &&
++             (int64_t)(bx1 - bx0) * (by1 - by0) >= 32768) ? nth : 1;
++
++    if (n == 1) {
++        p3d_raster(d, vt, count, prim, topo);
++        d->s->npix += d->npix;
++        return;
++    }
++    P3dBand b[P3D_MAX_BANDS];
++    for (int k = 0; k < n; k++) {
++        b[k].d = *d;
++        memset(&b[k].d.tex, 0, sizeof(b[k].d.tex));
++        b[k].d.t.sy0 = by0 + (by1 - by0) * k / n;
++        b[k].d.t.sy1 = by0 + (by1 - by0) * (k + 1) / n;
++        b[k].vt = vt;
++        b[k].count = count;
++        b[k].prim = prim;
++        b[k].topo = topo;
++    }
++    for (int k = 1; k < n; k++) {
++        qemu_thread_create(&b[k].th, "dmp-smaph-band", p3d_band_run, &b[k],
++                           QEMU_THREAD_JOINABLE);
++    }
++    p3d_band_run(&b[0]);
++    p3d_tex = &d->tex;
++    for (int k = 1; k < n; k++) {
++        qemu_thread_join(&b[k].th);
++    }
++    for (int k = 0; k < n; k++) {
++        d->s->npix += b[k].d.npix - d->npix;
++        d->t.dirty |= b[k].d.t.dirty;
++        d->t.zdirty |= b[k].d.t.zdirty;
++    }
++}
++
+ static void p3d_draw(SmaphState *s, uint32_t kick)
+ {
+     const uint32_t *r = s->p3d;
+@@ -1216,6 +1460,8 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
+         s->prog->extra[i] = r[0x440 + i];
+     }
+     s->prog->tex_sample = p3d_tex_sample;
++    /* the vertex stage can fetch textures too, so this covers both */
++    p3d_tex = &d.tex;
+     s->prog->tex_opaque = s;
+ 
+     g_autofree uint8_t *ib = NULL;
+@@ -1244,51 +1490,10 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
+             p3d_vertex(s, idx, &vt[i]);
+         }
+     }
+-    if (prim == 0 || prim == 0x10 || prim == 0x802) {
+-        static bool logged;
+-        if (!logged) {
+-            logged = true;
+-            qemu_log_mask(LOG_UNIMP, "dmp-smaph: point/line primitive 0x%x "
+-                          "rasterised without the geometry stage\n", prim);
+-        }
+-    }
+-    if (prim == 0) {
+-        for (uint32_t i = 0; i < count; i++) {
+-            p3d_point(&d, &vt[i]);
+-        }
+-        topo = 3;
+-    } else if (prim == 0x10 || prim == 0x802) {
+-        for (uint32_t i = 0; i + 1 < count; i += topo == 1 ? 1 : 2) {
+-            p3d_line(&d, &vt[i], &vt[i + 1], false);
+-        }
+-        topo = 3;
+-    }
+-    switch (topo) {
+-    case 3:
+-        break;
+-    case 0:
+-        for (uint32_t i = 0; i + 2 < count; i += 3) {
+-            p3d_triangle(&d, &vt[i], &vt[i + 1], &vt[i + 2]);
+-        }
+-        break;
+-    case 1:
+-        for (uint32_t i = 0; i + 2 < count; i++) {
+-            if (i & 1) {
+-                p3d_triangle(&d, &vt[i + 1], &vt[i], &vt[i + 2]);
+-            } else {
+-                p3d_triangle(&d, &vt[i], &vt[i + 1], &vt[i + 2]);
+-            }
+-        }
+-        break;
+-    case 2:
+-        for (uint32_t i = 1; i + 1 < count; i++) {
+-            p3d_triangle(&d, &vt[0], &vt[i], &vt[i + 1]);
+-        }
+-        break;
+-    default:
+-        qemu_log_mask(LOG_UNIMP, "dmp-smaph: topology %u\n", topo);
+-        break;
+-    }
++    s->prog->entry = d.fs_entry;    /* every vertex has been run */
++    p3d_raster_bands(&d, vt, count, prim, topo);
++    p3d_tex_unmap(&d.tex);
++    p3d_tex = NULL;
+     trace_dmp_smaph_job("p3d-draw", d.t.pa, count);
+     p3d_target_close(&d.t);
+ }
+@@ -1356,6 +1561,92 @@ static uint64_t smaph_read(void *opaque, hwaddr off, unsigned size)
+     return s->reg[off / 4];
+ }
+ 
++static void smaph_run_job(SmaphState *s, unsigned kind, const uint32_t *reg,
++                          uint32_t arg)
++{
++    switch (kind) {
++    case 0:
++        psc_fill(s, reg);
++        break;
++    case 1:
++        ppf_run(s, reg);
++        break;
++    case 2:
++        trace_dmp_smaph_job("p3d-list", reg[0x1804 / 4], arg);
++        p3d_run_list(s, reg[0x1804 / 4], arg, 0);
++        break;
++    }
++}
++
++static void *smaph_worker(void *opaque)
++{
++    SmaphState *s = opaque;
++
++    qemu_mutex_lock(&s->lock);
++    for (;;) {
++        while (!s->quit && g_queue_is_empty(s->jobs)) {
++            qemu_cond_wait(&s->cond, &s->lock);
++        }
++        if (s->quit) {
++            break;
++        }
++        SmaphJob *j = g_queue_pop_head(s->jobs);
++        s->busy = true;
++        qemu_mutex_unlock(&s->lock);
++        smaph_run_job(s, j->kind, j->reg, j->arg);
++        qatomic_or(&s->done_bits, j->done);
++        qemu_bh_schedule(s->done_bh);
++        g_free(j);
++        qemu_mutex_lock(&s->lock);
++        s->busy = false;
++        qemu_cond_broadcast(&s->cond);
++    }
++    qemu_mutex_unlock(&s->lock);
++    return NULL;
++}
++
++static void smaph_done_bh(void *opaque)
++{
++    SmaphState *s = opaque;
++
++    s->status |= qatomic_xchg(&s->done_bits, 0);
++    smaph_update(s);
++}
++
++static void smaph_submit(SmaphState *s, unsigned kind, uint32_t done,
++                         uint32_t arg)
++{
++    SmaphJob *j;
++
++    if (!s->async) {
++        smaph_run_job(s, kind, s->reg, arg);
++        s->status |= done;
++        return;
++    }
++    j = g_new(SmaphJob, 1);
++    j->kind = kind;
++    j->done = done;
++    j->arg = arg;
++    memcpy(j->reg, s->reg, sizeof(j->reg));
++    qemu_mutex_lock(&s->lock);
++    g_queue_push_tail(s->jobs, j);
++    qemu_cond_broadcast(&s->cond);
++    qemu_mutex_unlock(&s->lock);
++}
++
++/* wait until every queued job has finished (reset, migration) */
++static void smaph_drain(SmaphState *s)
++{
++    if (!s->async) {
++        return;
++    }
++    qemu_mutex_lock(&s->lock);
++    while (s->busy || !g_queue_is_empty(s->jobs)) {
++        qemu_cond_wait(&s->cond, &s->lock);
++    }
++    qemu_mutex_unlock(&s->lock);
++}
++
+ static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+ {
+     SmaphState *s = opaque;
+@@ -1363,24 +1654,20 @@ static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+     switch (off) {
+     case 0x1C:
+         if (v & 1) {
+-            psc_fill(s);
+-            s->status |= ST_PSC0;
++            smaph_submit(s, 0, ST_PSC0, 0);
+         } else if (v == 0) {
+             s->status &= ~ST_PSC0;
+         }
+         break;
+     case 0xC18:
+         if (v) {
+-            ppf_run(s);
+-            s->status |= ST_PPF;
++            smaph_submit(s, 1, ST_PPF, 0);
+         } else {
+             s->status &= ~ST_PPF;
+         }
+         break;
+     case 0x1800:
+-        trace_dmp_smaph_job("p3d-list", s->reg[0x1804 / 4], v);
+-        p3d_run_list(s, s->reg[0x1804 / 4], v, 0);
+-        s->status |= ST_P3D;
++        smaph_submit(s, 2, ST_P3D, v);
+         break;
+     case 0x1000:
+         s->status &= ~ST_P3D;
+@@ -1402,6 +1689,11 @@ static const MemoryRegionOps smaph_ops = {
+ static void smaph_reset(DeviceState *dev)
+ {
+     SmaphState *s = DMP_SMAPH(dev);
++    smaph_drain(s);
++    qatomic_set(&s->done_bits, 0);
++    if (s->done_bh) {
++        qemu_bh_cancel(s->done_bh);
++    }
+     memset(s->reg, 0, sizeof(s->reg));
+     memset(s->p3d, 0, sizeof(s->p3d));
+     memset(s->prog, 0, sizeof(*s->prog));
+@@ -1421,6 +1713,8 @@ static void smaph_init(Object *obj)
+ static int smaph_pre_save(void *opaque)
+ {
+     SmaphState *s = opaque;
++    smaph_drain(s);
++    s->status |= qatomic_xchg(&s->done_bits, 0);
+     memcpy(s->mig_funif, s->prog->funif, sizeof(s->mig_funif));
+     memcpy(s->mig_tex_coord, s->tex_coord, sizeof(s->mig_tex_coord));
+     return 0;
+@@ -1478,10 +1772,33 @@ static const VMStateDescription vmstate_dmp_smaph = {
+     }
+ };
+ 
++static void smaph_realize(DeviceState *dev, Error **errp)
++{
++    SmaphState *s = DMP_SMAPH(dev);
++
++    if (!s->async) {
++        return;
++    }
++    s->jobs = g_queue_new();
++    qemu_mutex_init(&s->lock);
++    qemu_cond_init(&s->cond);
++    s->done_bh = qemu_bh_new(smaph_done_bh, s);
++    qemu_thread_create(&s->thread, "dmp-smaph", smaph_worker, s,
++                       QEMU_THREAD_DETACHED);
++}
++
++static const Property smaph_props[] = {
++    DEFINE_PROP_BOOL("long-sublists", SmaphState, long_sublists, false),
++    DEFINE_PROP_UINT32("threads", SmaphState, threads, 1),
++    DEFINE_PROP_BOOL("async", SmaphState, async, false),
++};
++
+ static void smaph_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     dc->vmsd = &vmstate_dmp_smaph;
++    dc->realize = smaph_realize;
++    device_class_set_props(dc, smaph_props);
+     device_class_set_legacy_reset(dc, smaph_reset);
+ }
+ 
 diff --git a/hw/display/meson.build b/hw/display/meson.build
 index ffecedb..a727228 100644
 --- a/hw/display/meson.build

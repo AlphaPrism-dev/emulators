@@ -2284,7 +2284,11 @@ static void a6k_init(MachineState *ms)
     sysbus_create_simple("cxd90014-ddrc", 0xF0104000, NULL);
 
     /* DMP SMAPH-S30 GPU (grm_gles.ko + libObj rm_*), GIC 76 */
-    sysbus_create_simple("dmp-smaph-s30", 0xF1000000, pic[GIC_ID(76)]);
+    dev = qdev_new("dmp-smaph-s30");
+    qdev_set_id(dev, g_strdup("gpu"), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF1000000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(76)]);
 
     /* BOSS LDEC LZ77 decoder (memory mode, /dev/ldec), GIC 171 */
     dev = qdev_new("cxd90014-ldec");
@@ -2800,9 +2804,23 @@ static void a6k_set_prov(Object *o, const char *v, Error **errp)
     A6K_MACHINE(o)->provision = g_strdup(v);
 }
 
+/*
+ * Opt-in properties of the shared GPU model that this machine turns on.
+ * They are machine defaults, so "-global dmp-smaph-s30.NAME=VALUE" still
+ * overrides them (and can set "async=on", which is left off because the
+ * documented run uses -icount).
+ */
+static GlobalProperty a6k_gpu_defaults[] = {
+    { "dmp-smaph-s30", "long-sublists", "on" },
+    { "dmp-smaph-s30", "threads", "4" },
+};
+
 static void a6k_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    compat_props_add(mc->compat_props, a6k_gpu_defaults,
+                     G_N_ELEMENTS(a6k_gpu_defaults));
 
     object_class_property_add_bool(oc, "submicro", a6k_get_smc, a6k_set_smc);
     object_class_property_set_description(oc, "submicro",
