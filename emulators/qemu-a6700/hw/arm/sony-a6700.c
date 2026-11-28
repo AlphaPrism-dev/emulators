@@ -310,6 +310,25 @@ static void a6700_emmc_vm_state(void *opaque, bool running, RunState state)
     }
 }
 
+/*
+ * The camera's kernel never writes the GIC ITARGETSR of SPIs (the bootloader leaves them routed
+ * to CPU0), but QEMU's multi-CPU GIC resets them to 0, so SPIs such as the eMMC SDHCI never
+ * reach any CPU (observed: "gic_set_irq irq 208 ... target 0x0"). Route all SPIs to CPU0 once the
+ * machine starts (after the device reset).
+ */
+static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
+{
+    GICState *s = opaque;
+    unsigned i;
+
+    if (!running) {
+        return;
+    }
+    for (i = GIC_INTERNAL; i < A6700_NUM_IRQS; i++) {
+        s->irq_target[i] = 1;
+    }
+}
+
 static void sony_a6700_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -329,6 +348,9 @@ static void sony_a6700_init(MachineState *machine)
     sysbus_realize_and_unref(gicbus, &error_fatal);
     sysbus_mmio_map(gicbus, 0, A6700_GIC_DIST);
     sysbus_mmio_map(gicbus, 1, A6700_GIC_CPU);
+    if (ncpus > 1) {
+        qemu_add_vm_change_state_handler(a6700_gic_spi_targets, ARM_GIC_COMMON(gic));
+    }
 
     for (i = 0; i < ncpus; i++) {
         Object *cpuobj = object_new(machine->cpu_type);
