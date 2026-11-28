@@ -95,6 +95,7 @@ struct P2SState {
     uint64_t base;
     uint32_t channel_id;
     bool trace_transfers;
+    bool mode2_kick;
     bool frame_sync_gated;
     bool waiting_frame_sync;
     unsigned trace_count;
@@ -348,6 +349,16 @@ static void p2s_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     P2SState *s = opaque;
 
     switch (off) {
+    case 0x808:
+    case 0xE08: {
+        uint32_t prev = R(off);
+        R(off) = v;
+        if (s->mode2_kick && !(prev & 1) && (v & 1) &&
+            (R(off - 8) & 3) == 2 && !s->busy) {
+            p2s_start(s, off - 8);
+        }
+        return;
+    }
     case 0x904:
     case 0xF04:
         s->status &= ~v;
@@ -453,6 +464,7 @@ static const Property p2s_props[] = {
     DEFINE_PROP_UINT64("base", P2SState, base, P2S_DEFAULT_BASE),
     DEFINE_PROP_UINT32("channel-id", P2SState, channel_id, 0),
     DEFINE_PROP_BOOL("trace-transfers", P2SState, trace_transfers, false),
+    DEFINE_PROP_BOOL("mode2-kick", P2SState, mode2_kick, false),
     DEFINE_PROP_BOOL("frame-sync-gated", P2SState, frame_sync_gated, false),
 };
 

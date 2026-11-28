@@ -216,7 +216,10 @@ struct Cxd90045CamPigState {
     SysBusDevice parent_obj;
     MemoryRegion mr;
     QEMUTimer *timer;
+    QEMUTimer *sgc2_timer;
+    QEMUTimer *sgc3_timer;
     QEMUTimer *iif_timer;
+    QEMUTimer *sub_sgc_timer;
     qemu_irq irq;
     qemu_irq frame_done;
 
@@ -232,6 +235,7 @@ struct Cxd90045CamPigState {
 
     /* properties */
     bool is_sg;
+    bool still_capture;
     uint32_t mmio_size;
     const Cxd90045LiveViewSource *lv_src;
 };
@@ -314,7 +318,7 @@ static void iif_vd_tick(void *opaque)
 {
     Cxd90045CamPigState *s = opaque;
 
-    if (!(s->regs[0x210 >> 2] & 1u)) {
+    if (!s->still_capture && !(s->regs[0x210 >> 2] & 1u)) {
         s->regs[0x410 >> 2] &= ~1u;
     }
     timer_mod(s->iif_timer,
@@ -335,7 +339,9 @@ static void sgc1_tick(void *opaque)
     }
 
     /* Latch B after A is acknowledged; the raster itself has ended. */
-    s->regs[0x410 >> 2] &= ~1u;
+    if (!s->still_capture) {
+        s->regs[0x410 >> 2] &= ~1u;
+    }
     if (s->st48 & s->regs[0x50 >> 2] & 1u) {
         s->sg_hold = true;
     } else {
@@ -348,6 +354,124 @@ static void sgc1_tick(void *opaque)
     } else {
         s->regs[0x210 >> 2] &= ~1u;
         s->regs[0x218 >> 2] = 0x3fff3fffu;
+    }
+}
+
+static void sgc2_start_frame(Cxd90045CamPigState *s, int64_t now)
+{
+    uint32_t vh = s->regs[0x320 >> 2];
+    uint64_t lines = ((vh >> 16) & 0x3fff) + 1;
+    uint64_t hclks = (vh & 0x3fff) + 1;
+
+    if (!vh) {
+        s->regs[0x310 >> 2] &= ~1u;
+        s->regs[0x318 >> 2] = 0x3fff3fffu;
+        return;
+    }
+
+    s->regs[0x318 >> 2] = 0x00800080u;
+    timer_mod(s->sgc2_timer, now +
+              DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
+                           SGC1_CLOCK_HZ));
+}
+
+static void sgc2_tick(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    s->st4c |= (s->regs[0x54 >> 2] & 0x7Eu);
+    if (s->regs[0x50 >> 2] & 0x7Eu) {
+        s->st48 |= (s->regs[0x50 >> 2] & 0x7Eu);
+    }
+    campig_update_irq(s);
+    qemu_irq_pulse(s->frame_done);
+    if (s->regs[0x310 >> 2] & 0x100u) {
+        sgc2_start_frame(s, now);
+    } else {
+        s->regs[0x310 >> 2] &= ~1u;
+        s->regs[0x318 >> 2] = 0x3fff3fffu;
+    }
+}
+
+static void sgc3_start_frame(Cxd90045CamPigState *s, int64_t now)
+{
+    uint32_t vh = s->regs[0x420 >> 2];
+    int64_t dur_ns = 5 * SCALE_MS;
+
+    if (vh) {
+        uint64_t lines = ((vh >> 16) & 0x3fff) + 1;
+        uint64_t hclks = (vh & 0x3fff) + 1;
+        int64_t calc = DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
+                                    SGC1_CLOCK_HZ);
+        dur_ns = MIN(calc, 5 * SCALE_MS);
+    }
+
+    s->regs[0x418 >> 2] = 0x00800080u;
+    timer_mod(s->sgc3_timer, now + dur_ns);
+}
+
+static void sgc3_tick(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    s->st4c |= (s->regs[0x54 >> 2] & ~1u);
+    s->st48 |= (s->regs[0x50 >> 2] & ~1u);
+    campig_update_irq(s);
+    qemu_irq_pulse(s->frame_done);
+    if (s->regs[0x410 >> 2] & 0x100u) {
+        sgc3_start_frame(s, now);
+    } else {
+        s->regs[0x410 >> 2] &= ~1u;
+        s->regs[0x418 >> 2] = 0x3fff3fffu;
+    }
+}
+
+static void campig_maybe_cancel_sub_sgc_timer(Cxd90045CamPigState *s)
+{
+    if (!(s->regs[0x410 >> 2] & 1u) && !(s->regs[0x810 >> 2] & 1u) &&
+        !(s->regs[0x910 >> 2] & 1u) && !(s->regs[0xC10 >> 2] & 1u)) {
+        timer_del(s->sub_sgc_timer);
+    }
+}
+
+/*
+ * Opt-in still-capture HLE stub: complete sub-SGC timers and latch enabled
+ * status bits into st48/st4c so capture pipelines advance without full sensor
+ * timing hardware.
+ */
+static void campig_sub_sgc_tick(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    static const hwaddr sub_bases[4] = { 0x400, 0x800, 0x900, 0xC00 };
+    bool any_active = false;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(sub_bases); i++) {
+        hwaddr b = sub_bases[i];
+        if (s->regs[(b + 0x10) >> 2] & 1u) {
+            any_active = true;
+            if (!(s->regs[(b + 0x10) >> 2] & 0x100u)) {
+                s->regs[(b + 0x10) >> 2] &= ~1u;
+                s->regs[(b + 0x18) >> 2] = 0x3fff3fffu;
+            }
+        }
+    }
+    if (!any_active) {
+        return;
+    }
+
+    uint32_t m48 = s->regs[0x50 >> 2] & ~0x0F000001u;
+    uint32_t m4c = s->regs[0x54 >> 2];
+    if (m48 || m4c) {
+        s->st48 |= m48;
+        s->st4c |= m4c;
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.campig: sub_sgc tick st48=0x%08x st4c=0x%08x "
+                      "en50=0x%08x en54=0x%08x\n",
+                      s->st48, s->st4c,
+                      s->regs[0x50 >> 2], s->regs[0x54 >> 2]);
+        campig_update_irq(s);
     }
 }
 
@@ -399,12 +523,27 @@ static uint64_t campig_read(void *opaque, hwaddr off, unsigned size)
             break;
         case 0x210:
         case 0x310:
-        case 0x410:
             v = s->is_sg ? (s->regs[w >> 2] & ~0x10000u) : s->regs[w >> 2];
+            break;
+        case 0x410:
+            v = (s->is_sg || s->still_capture)
+                ? (s->regs[w >> 2] & ~0x10000u) : s->regs[w >> 2];
+            break;
+        case 0x810:
+        case 0x910:
+        case 0xC10:
+            v = (!s->is_sg && s->still_capture)
+                ? (s->regs[w >> 2] & ~0x10000u) : s->regs[w >> 2];
             break;
         case 0x214:
         case 0x314:
             v = s->is_sg ? 0 : s->regs[w >> 2];
+            break;
+        case 0x414:
+        case 0x814:
+        case 0x914:
+        case 0xC14:
+            v = (!s->is_sg && s->still_capture) ? 0 : s->regs[w >> 2];
             break;
         default:
             v = s->regs[w >> 2];
@@ -447,10 +586,26 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         campig_update_irq(s);
         break;
     case 0x50:
-    case 0x54:
+    case 0x54: {
+        uint32_t old = s->regs[w >> 2];
         s->regs[w >> 2] = v;
+        if (s->still_capture && (v & 0x0F000000u)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.campig: is_sg=%d wr +0x%02x = 0x%08x "
+                          "(armed=0x%08x st48=0x%08x)\n",
+                          s->is_sg, (unsigned)w, v, s->armed, s->st48);
+        }
         campig_update_irq(s);
+        if (!s->is_sg && s->still_capture &&
+            ((w == 0x50 && (v & ~old & ~0x0F000000u)) ||
+             (w == 0x54 && (v & ~old))) &&
+            ((s->regs[0x410 >> 2] & 1u) || (s->regs[0x810 >> 2] & 1u) ||
+             (s->regs[0x910 >> 2] & 1u) || (s->regs[0xC10 >> 2] & 1u))) {
+            timer_mod(s->sub_sgc_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+        }
         break;
+    }
     case 0x200:
         s->regs[w >> 2] = v;
         if (s->is_sg && !(v & 1u)) {
@@ -490,14 +645,23 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     case 0x300:
         s->regs[w >> 2] = v;
         if (s->is_sg && !(v & 1u)) {
+            timer_del(s->sgc2_timer);
             s->regs[0x310 >> 2] &= ~1u;
             s->regs[0x318 >> 2] = 0x3fff3fffu;
         }
         break;
     case 0x310:
-        s->regs[w >> 2] = v;
         if (s->is_sg) {
-            s->regs[0x318 >> 2] = (v & 1u) ? 0x00800080u : 0x3fff3fffu;
+            bool was_running = (s->regs[w >> 2] & 1u) != 0;
+            s->regs[w >> 2] = v & 0x101u;
+            if (!(v & 1u)) {
+                timer_del(s->sgc2_timer);
+                s->regs[0x318 >> 2] = 0x3fff3fffu;
+            } else if (!was_running) {
+                sgc2_start_frame(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
+        } else {
+            s->regs[w >> 2] = v;
         }
         break;
     case 0x314:
@@ -505,6 +669,82 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             s->regs[w >> 2] = v & ~1u;
             s->regs[0x318 >> 2] = (s->regs[0x310 >> 2] & 1u) ?
                                   0x00800080u : 0x3fff3fffu;
+        } else {
+            s->regs[w >> 2] = v;
+        }
+        break;
+    case 0x400:
+        s->regs[w >> 2] = v;
+        if (s->is_sg && s->still_capture && !(v & 1u)) {
+            timer_del(s->sgc3_timer);
+            s->regs[0x410 >> 2] &= ~1u;
+            s->regs[0x418 >> 2] = 0x3fff3fffu;
+        } else if (!s->is_sg && s->still_capture && !(v & 1u)) {
+            s->regs[0x410 >> 2] &= ~1u;
+            s->regs[0x418 >> 2] = 0x3fff3fffu;
+            campig_maybe_cancel_sub_sgc_timer(s);
+        }
+        break;
+    case 0x800:
+    case 0x900:
+    case 0xC00:
+        s->regs[w >> 2] = v;
+        if (!s->is_sg && s->still_capture && !(v & 1u)) {
+            s->regs[(w + 0x10) >> 2] &= ~1u;
+            s->regs[(w + 0x18) >> 2] = 0x3fff3fffu;
+            campig_maybe_cancel_sub_sgc_timer(s);
+        }
+        break;
+    case 0x410:
+        if (s->is_sg && s->still_capture) {
+            bool was_running = (s->regs[w >> 2] & 1u) != 0;
+            s->regs[w >> 2] = v & 0x101u;
+            if (!(v & 1u)) {
+                timer_del(s->sgc3_timer);
+                s->regs[0x418 >> 2] = 0x3fff3fffu;
+            } else if (!was_running) {
+                sgc3_start_frame(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
+        } else if (!s->is_sg && s->still_capture) {
+            s->regs[w >> 2] = v & 0x101u;
+            if (v & 1u) {
+                s->regs[0x418 >> 2] = 0x00800080u;
+                timer_mod(s->sub_sgc_timer,
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+            } else {
+                s->regs[0x418 >> 2] = 0x3fff3fffu;
+                campig_maybe_cancel_sub_sgc_timer(s);
+            }
+        } else {
+            s->regs[w >> 2] = v;
+        }
+        break;
+    case 0x810:
+    case 0x910:
+    case 0xC10:
+        if (!s->is_sg && s->still_capture) {
+            s->regs[w >> 2] = v & 0x101u;
+            if (v & 1u) {
+                s->regs[(w + 8) >> 2] = 0x00800080u;
+                timer_mod(s->sub_sgc_timer,
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+            } else {
+                s->regs[(w + 8) >> 2] = 0x3fff3fffu;
+                campig_maybe_cancel_sub_sgc_timer(s);
+            }
+        } else {
+            s->regs[w >> 2] = v;
+        }
+        break;
+    case 0x414:
+    case 0x814:
+    case 0x914:
+    case 0xC14:
+        if ((s->is_sg && w == 0x414 && s->still_capture) ||
+            (!s->is_sg && s->still_capture)) {
+            s->regs[w >> 2] = v & ~1u;
+            s->regs[(w + 4) >> 2] = (s->regs[(w - 4) >> 2] & 1u) ?
+                                    0x00800080u : 0x3fff3fffu;
         } else {
             s->regs[w >> 2] = v;
         }
@@ -530,10 +770,11 @@ static void campig_reset(DeviceState *dev)
 {
     Cxd90045CamPigState *s = CXD90045_CAMPIG(dev);
 
-    if (s->is_sg) {
-        timer_del(s->timer);
-        timer_del(s->iif_timer);
-    }
+    timer_del(s->timer);
+    timer_del(s->sgc2_timer);
+    timer_del(s->sgc3_timer);
+    timer_del(s->iif_timer);
+    timer_del(s->sub_sgc_timer);
     memset(s->regs, 0, sizeof(s->regs));
     s->st48 = 0;
     s->st4c = 0;
@@ -545,8 +786,14 @@ static void campig_reset(DeviceState *dev)
     if (s->is_sg) {
         s->regs[0x218 >> 2] = 0x3fff3fffu;
         s->regs[0x318 >> 2] = 0x3fff3fffu;
+        s->regs[0x418 >> 2] = 0x3fff3fffu;
         timer_mod(s->iif_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CAMPIG_FRAME_NS);
+    } else if (s->still_capture) {
+        s->regs[0x418 >> 2] = 0x3fff3fffu;
+        s->regs[0x818 >> 2] = 0x3fff3fffu;
+        s->regs[0x918 >> 2] = 0x3fff3fffu;
+        s->regs[0xC18 >> 2] = 0x3fff3fffu;
     }
     campig_update_irq(s);
 }
@@ -568,10 +815,24 @@ static void campig_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
     qdev_init_gpio_out_named(dev, &s->frame_done, "frame", 1);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgc1_tick, s);
+    s->sgc2_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgc2_tick, s);
+    s->sgc3_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgc3_tick, s);
     s->iif_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, iif_vd_tick, s);
+    s->sub_sgc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, campig_sub_sgc_tick, s);
     if (!s->is_sg) {
         qdev_init_gpio_in_named(dev, campig_input_frame, "input-frame", 1);
     }
+}
+
+static void campig_unrealize(DeviceState *dev)
+{
+    Cxd90045CamPigState *s = CXD90045_CAMPIG(dev);
+
+    timer_free(s->timer);
+    timer_free(s->sgc2_timer);
+    timer_free(s->sgc3_timer);
+    timer_free(s->iif_timer);
+    timer_free(s->sub_sgc_timer);
 }
 
 void cxd90045_campig_set_source(DeviceState *dev,
@@ -584,7 +845,27 @@ void cxd90045_campig_set_source(DeviceState *dev,
 
 static const Property campig_props[] = {
     DEFINE_PROP_BOOL("is-sg", Cxd90045CamPigState, is_sg, false),
+    DEFINE_PROP_BOOL("still-capture", Cxd90045CamPigState, still_capture, false),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045CamPigState, mmio_size, 0x20000),
+};
+
+static bool campig_still_needed(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    return s->still_capture;
+}
+
+static const VMStateDescription vmstate_cxd90045_campig_still = {
+    .name = "cxd90045-campig/still",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = campig_still_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(sgc2_timer, Cxd90045CamPigState),
+        VMSTATE_TIMER_PTR(sgc3_timer, Cxd90045CamPigState),
+        VMSTATE_TIMER_PTR(sub_sgc_timer, Cxd90045CamPigState),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static const VMStateDescription vmstate_cxd90045_campig = {
@@ -604,6 +885,10 @@ static const VMStateDescription vmstate_cxd90045_campig = {
         VMSTATE_TIMER_PTR(timer, Cxd90045CamPigState),
         VMSTATE_TIMER_PTR(iif_timer, Cxd90045CamPigState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd90045_campig_still,
+        NULL
     }
 };
 
@@ -612,6 +897,7 @@ static void campig_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = campig_realize;
+    dc->unrealize = campig_unrealize;
     dc->vmsd = &vmstate_cxd90045_campig;
     device_class_set_legacy_reset(dc, campig_reset);
     device_class_set_props(dc, campig_props);
@@ -632,7 +918,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045AifState, CXD90045_AIF)
 
 #define AIF_MAX_CH       6
 #define AIF_MAX_MMIO_SZ  0x2000
-#define AIF_DONE_NS      2000000ULL /* Experimental virtual transfer time. */
+#define AIF_DONE_NS          2000000ULL /* Experimental virtual transfer time. */
+#define AIF_VFX1_DONE_NS     (20ULL * SCALE_US) /* VFX1 drain stage. */
+#define AIF_VFX_SRAM_DONE_NS (20ULL * SCALE_US) /* VFX-F380/F390 SRAM drain stage. */
 #define AIF_CH_BIT(ch)   (1u << (4 * (ch)))
 
 struct Cxd90045AifState {
@@ -654,6 +942,7 @@ struct Cxd90045AifState {
     int32_t liveview_ch;
     uint32_t irq0_mask;
     uint32_t irq1_mask;
+    uint64_t mmio_base;
     const Cxd90045LiveViewSource *lv_src;
 };
 
@@ -663,6 +952,23 @@ static void aif_update_irq(Cxd90045AifState *s)
 
     qemu_set_irq(s->irq[0], (p & s->irq0_mask) != 0);
     qemu_set_irq(s->irq[1], (p & s->irq1_mask) != 0);
+}
+
+static bool aif_dram_range_ok(uint32_t base, uint64_t span)
+{
+    if (span == 0) {
+        return false;
+    }
+    if (base >= 0x04000000u && (uint64_t)base + span <= 0x40000000ULL) {
+        return true;
+    }
+    if (base >= 0x80000000u && (uint64_t)base + span <= 0xBF800000ULL) {
+        return true;
+    }
+    if (base >= 0xFE060000u && (uint64_t)base + span <= 0xFE800000ULL) {
+        return true;
+    }
+    return false;
 }
 
 static bool aif_write_liveview_plane(Cxd90045AifState *s, unsigned ch)
@@ -685,8 +991,8 @@ static bool aif_write_liveview_plane(Cxd90045AifState *s, unsigned ch)
         return false;
     }
     span = pitch * (lines - 1u) + lb;
-    /* Restrict DMA writes strictly to guest heap/framebuffers in RAM0. */
-    if (base < 0x04800000u || (uint64_t)base + span > 0x40000000ULL) {
+    /* Restrict DMA writes strictly to guest heap/framebuffers in RAM0/RAM1. */
+    if (base < 0x04800000u || !aif_dram_range_ok(base, span)) {
         qemu_log_mask(LOG_GUEST_ERROR, "cxd90045-aif: invalid Y8 PA %#x\n",
                       base);
         return false;
@@ -721,9 +1027,10 @@ static bool aif_write_liveview_plane(Cxd90045AifState *s, unsigned ch)
  * resample/copy UYVY macropixels into every armed DRAM-WRITE channel instead
  * of stripping ch0 or overwriting with the live-view grayscale ramp.
  */
+
 static int aif_find_dram_read_ch(const Cxd90045AifState *s, uint32_t mask)
 {
-    for (unsigned ch = 0; ch < MIN(2u, s->nch); ch++) {
+    for (unsigned ch = 0; ch < s->nch; ch++) {
         if (!(mask & AIF_CH_BIT(ch))) {
             continue;
         }
@@ -731,9 +1038,32 @@ static int aif_find_dram_read_ch(const Cxd90045AifState *s, uint32_t mask)
         uint32_t ctrl = s->regs[(cb + 0x00) >> 2];
         uint32_t base = s->regs[(cb + 0x20) >> 2];
         uint32_t lb = s->regs[(cb + 0x24) >> 2];
-        if ((ctrl & 0x800u) && base >= 0x04000000u && base < 0x40000000u &&
-            lb >= 4 && lb <= 32768) {
+        if ((ctrl & 0x800u) && lb >= 4 && lb <= 32768 &&
+            aif_dram_range_ok(base, lb)) {
             return (int)ch;
+        }
+    }
+    /* 4-channel RC AIFs (e.g. RC1 0xF3981000): still develop ch0 -> ch1. */
+    if (s->nch == 4 &&
+        (mask & (AIF_CH_BIT(0) | AIF_CH_BIT(1))) == (AIF_CH_BIT(0) | AIF_CH_BIT(1)) &&
+        !(mask & AIF_CH_BIT(3))) {
+        uint32_t ctrl = s->regs[0x200 >> 2];
+        uint32_t base = s->regs[0x220 >> 2];
+        uint32_t lb = s->regs[0x224 >> 2];
+        if (lb >= 4 && lb <= 32768 && aif_dram_range_ok(base, lb)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.aif[0x%08" HWADDR_PRIx
+                          "]: rc still ch0 ctrl=0x%x base=0x%08x lb=0x%x\n",
+                          s->mmio_base, ctrl, base, lb);
+            return 0;
+        }
+    }
+    /* 2-channel VFX/resizer AIF (e.g. 0xF30A1000): ch0 is DRAM read, ch1 is DRAM write. */
+    if (s->nch == 2 && (mask & AIF_CH_BIT(0))) {
+        uint32_t base = s->regs[0x220 >> 2];
+        uint32_t lb = s->regs[0x224 >> 2];
+        if (lb >= 4 && lb <= 32768 && aif_dram_range_ok(base, lb)) {
+            return 0;
         }
     }
     return -1;
@@ -749,14 +1079,15 @@ static void aif_copy_dram_to_dram(Cxd90045AifState *s, unsigned src_ch,
     uint32_t src_lines = (s->regs[(src_cb + 0x2C) >> 2] & 0x3fffu) + 1u;
     uint64_t src_pitch = (uint64_t)src_lb + src_skip;
 
-    if (!src_lines || src_lines > 8192 || src_pitch > 65536 ||
-        (uint64_t)src_base + src_pitch * (src_lines - 1) + src_lb > 0x40000000ULL) {
+    if (!src_lb || src_lb > 32768 || !src_lines || src_lines > 8192 ||
+        src_pitch > 65536 ||
+        !aif_dram_range_ok(src_base, src_pitch * (src_lines - 1) + src_lb)) {
         return;
     }
 
     g_autofree uint8_t *srow = g_malloc(src_lb);
-    for (unsigned dst_ch = 2; dst_ch < s->nch; dst_ch++) {
-        if (!(mask & AIF_CH_BIT(dst_ch))) {
+    for (unsigned dst_ch = 0; dst_ch < s->nch; dst_ch++) {
+        if (dst_ch == src_ch || !(mask & AIF_CH_BIT(dst_ch))) {
             continue;
         }
         hwaddr dst_cb = 0x200 + 0x80 * dst_ch;
@@ -767,10 +1098,9 @@ static void aif_copy_dram_to_dram(Cxd90045AifState *s, unsigned src_ch,
         uint32_t dst_lines = (s->regs[(dst_cb + 0x2C) >> 2] & 0x3fffu) + 1u;
         uint64_t dst_pitch = (uint64_t)dst_lb + dst_skip;
 
-        if ((dst_ctrl & 0x800u) || dst_base < 0x04000000u || !dst_lb ||
-            dst_lb > 32768 || !dst_lines || dst_lines > 8192 ||
-            dst_pitch > 65536 ||
-            (uint64_t)dst_base + dst_pitch * (dst_lines - 1) + dst_lb > 0x40000000ULL) {
+        if ((dst_ctrl & 0x800u) || !dst_lb || dst_lb > 32768 ||
+            !dst_lines || dst_lines > 8192 || dst_pitch > 65536 ||
+            !aif_dram_range_ok(dst_base, dst_pitch * (dst_lines - 1) + dst_lb)) {
             continue;
         }
         g_autofree uint8_t *drow = g_malloc(dst_lb);
@@ -825,6 +1155,10 @@ static void aif_copy_dram_to_dram(Cxd90045AifState *s, unsigned src_ch,
                                 (hwaddr)dst_base + (uint64_t)dy * dst_pitch,
                                 MEMTXATTRS_UNSPECIFIED, drow, dst_lb);
         }
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.aif: copy ch%u(0x%08x %ux%u) -> ch%u(0x%08x %ux%u)\n",
+                      src_ch, src_base, src_lb, src_lines,
+                      dst_ch, dst_base, dst_lb, dst_lines);
     }
 }
 
@@ -843,7 +1177,7 @@ static void aif_fill_bayer_if_still(Cxd90045AifState *s, uint32_t mask)
         uint64_t pitch = (uint64_t)lb + skip;
         if ((ctrl & 0x800u) || base < 0x04800000u || lb < 2048 || lb > 16384 ||
             lines < 512 || lines > 6000 ||
-            (uint64_t)base + pitch * (lines - 1) + lb > 0x40000000ULL) {
+            !aif_dram_range_ok(base, pitch * (lines - 1) + lb)) {
             continue;
         }
         /* Populate 14-bit RGGB color-bar Bayer rows for still sensor readout */
@@ -873,32 +1207,167 @@ static void aif_fill_bayer_if_still(Cxd90045AifState *s, uint32_t mask)
     }
 }
 
-static uint32_t aif_liveview_pair(Cxd90045AifState *s)
+static void aif_fill_rc1_still_uyvy(Cxd90045AifState *s, uint32_t mask)
 {
-    return s->liveview_ch < 0 ? 0 : AIF_CH_BIT(0) | AIF_CH_BIT(s->liveview_ch);
+    /* ITU-R BT.601 8-bar SMPTE UYVY macropixels (Cb, Y0, Cr, Y1) */
+    static const uint8_t bar_uyvy[8][4] = {
+        { 128, 235, 128, 235 }, /* white */
+        {  16, 210, 146, 210 }, /* yellow */
+        { 166, 170,  16, 170 }, /* cyan */
+        {  54, 145,  34, 145 }, /* green */
+        { 202, 106, 222, 106 }, /* magenta */
+        {  90,  81, 240,  81 }, /* red */
+        { 240,  41, 110,  41 }, /* blue */
+        { 128,  16, 128,  16 }, /* black */
+    };
+
+    for (unsigned ch = 0; ch < s->nch; ch++) {
+        if (!(mask & AIF_CH_BIT(ch))) {
+            continue;
+        }
+        hwaddr cb = 0x200 + 0x80 * ch;
+        uint32_t ctrl = s->regs[(cb + 0x00) >> 2];
+        uint32_t base = s->regs[(cb + 0x20) >> 2];
+        uint32_t lb = s->regs[(cb + 0x24) >> 2];
+        uint32_t skip = s->regs[(cb + 0x28) >> 2];
+        uint32_t lines = (s->regs[(cb + 0x2C) >> 2] & 0x3fffu) + 1u;
+        uint64_t pitch = (uint64_t)lb + skip;
+
+        if ((ctrl & 0x800u) || lb < 256 || lb > 32768 || (lb & 3u) ||
+            lines < 64 || lines > 8192 || pitch > 65536 ||
+            !aif_dram_range_ok(base, pitch * (lines - 1u) + lb)) {
+            continue;
+        }
+
+        uint32_t full_px = MAX((uint32_t)(pitch / 2u), lb / 2u);
+        uint32_t x0_px = ((base & 0xFFFFFu) < pitch ? (base & 0xFFFFFu) : 0u) / 2u;
+        uint32_t strip_mp = lb / 4u;
+        g_autofree uint8_t *row = g_malloc(lb);
+
+        for (uint32_t y = 0; y < lines; y++) {
+            for (uint32_t m = 0; m < strip_mp; m++) {
+                uint32_t gx = x0_px + m * 2u;
+                if (s->lv_src && s->lv_src->kind == CXD90045_LV_PGM) {
+                    uint8_t y0 = cxd90045_liveview_sample(s->lv_src, gx, y,
+                                                          full_px, lines);
+                    uint8_t y1 = cxd90045_liveview_sample(s->lv_src, gx + 1u, y,
+                                                          full_px, lines);
+                    row[m * 4 + 0] = 128;
+                    row[m * 4 + 1] = y0;
+                    row[m * 4 + 2] = 128;
+                    row[m * 4 + 3] = y1;
+                } else {
+                    unsigned bar = ((uint64_t)gx * 8u) / full_px;
+                    if (bar > 7u) {
+                        bar = 7u;
+                    }
+                    memcpy(row + m * 4, bar_uyvy[bar], 4);
+                }
+            }
+            address_space_write(&address_space_memory,
+                                (hwaddr)base + (uint64_t)y * pitch,
+                                MEMTXATTRS_UNSPECIFIED, row, lb);
+        }
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.aif[0xf3981000]: fill still uyvy ch%u "
+                      "base=0x%08x lb=0x%x skip=0x%x lines=%u x0=%u\n",
+                      ch, base, lb, skip, lines, x0_px);
+    }
 }
 
 static uint32_t aif_ready_mask(Cxd90045AifState *s)
 {
-    if (aif_find_dram_read_ch(s, s->pending) >= 0) {
+    uint32_t en = s->regs[0x08 >> 2];
+    int src_ch = aif_find_dram_read_ch(s, s->pending);
+    if (src_ch >= 0) {
         /* DRAM-to-DRAM RcDriver copy/resize: wait until at least one write ch is armed */
-        for (unsigned ch = 2; ch < s->nch; ch++) {
-            if (s->pending & AIF_CH_BIT(ch)) {
+        for (unsigned ch = 0; ch < s->nch; ch++) {
+            if ((int)ch != src_ch && (s->pending & AIF_CH_BIT(ch)) &&
+                !(s->regs[(0x200 + 0x80 * ch) >> 2] & 0x800u)) {
                 return s->pending;
             }
         }
         return 0;
     }
-    uint32_t pair = aif_liveview_pair(s);
-
-    return (s->pending & pair) == pair ? s->pending : s->pending & ~pair;
+    if (s->liveview_ch >= 0) {
+        if (s->nch >= 4 && (en & 0x0FF0u)) {
+            uint32_t ready = s->pending;
+            if (en & 0x00F0u) {
+                uint32_t pair0 = AIF_CH_BIT(0) | AIF_CH_BIT(1);
+                if ((ready & pair0) != pair0) {
+                    ready &= ~pair0;
+                }
+            }
+            if (en & 0x0F00u) {
+                uint32_t pair1 = AIF_CH_BIT(2) | AIF_CH_BIT(3);
+                if ((ready & pair1) != pair1) {
+                    ready &= ~pair1;
+                }
+            }
+            return ready;
+        }
+        uint32_t pair = AIF_CH_BIT(0) | AIF_CH_BIT(s->liveview_ch);
+        return (s->pending & pair) == pair ? s->pending : (s->pending & ~pair);
+    }
+    if (s->mmio_base == 0xF3501000ULL && s->nch >= 4) {
+        uint32_t ready = s->pending;
+        if ((en & 0x00FFu) == 0x00FFu) {
+            uint32_t pair0 = AIF_CH_BIT(0) | AIF_CH_BIT(1);
+            if ((ready & pair0) != pair0) {
+                ready &= ~pair0;
+            }
+        }
+        if ((en & 0xFF00u) == 0xFF00u) {
+            uint32_t pair1 = AIF_CH_BIT(2) | AIF_CH_BIT(3);
+            if ((ready & pair1) != pair1) {
+                ready &= ~pair1;
+            }
+        }
+        return ready;
+    }
+    if (s->mmio_base == 0xF3981000ULL && s->nch >= 4) {
+        uint32_t ready = s->pending;
+        if (en & 0x00F0u) {
+            uint32_t pair0 = AIF_CH_BIT(0) | AIF_CH_BIT(1);
+            if ((ready & pair0) != pair0) {
+                ready &= ~pair0;
+            }
+        }
+        if (en & 0xF000u) {
+            uint32_t pair1 = AIF_CH_BIT(2) | AIF_CH_BIT(3);
+            if ((ready & pair1) != pair1) {
+                ready &= ~pair1;
+            }
+        }
+        return ready;
+    }
+    if (s->mmio_base == 0xF30B1000ULL && s->nch >= 2 && (en & 0x00F0u)) {
+        uint32_t pair0 = AIF_CH_BIT(0) | AIF_CH_BIT(1);
+        return (s->pending & pair0) == pair0 ? s->pending : 0;
+    }
+    if (s->mmio_base == 0xF3800000ULL || s->mmio_base == 0xF3900000ULL) {
+        uint32_t req = en & 0x00011111u;
+        if (req && (s->pending & req) != req) {
+            return 0;
+        }
+    }
+    return s->pending;
 }
 
 static void aif_schedule(Cxd90045AifState *s)
 {
+    uint64_t delay_ns = AIF_DONE_NS;
+
+    if (s->mmio_base == 0xF30B1000ULL) {
+        delay_ns = AIF_VFX1_DONE_NS;
+    } else if (s->mmio_base == 0xF3800000ULL ||
+               s->mmio_base == 0xF3900000ULL) {
+        delay_ns = AIF_VFX_SRAM_DONE_NS;
+    }
+
     if (aif_ready_mask(s)) {
         timer_mod(s->done_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AIF_DONE_NS);
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
     } else {
         timer_del(s->done_timer);
     }
@@ -907,19 +1376,112 @@ static void aif_schedule(Cxd90045AifState *s)
 static void aif_complete_mask(Cxd90045AifState *s, uint32_t mask)
 {
     int src_ch = aif_find_dram_read_ch(s, mask);
-    uint32_t pair = aif_liveview_pair(s);
+    uint32_t en = s->regs[0x08 >> 2];
+    uint32_t lv_bits = 0;
+    if (s->liveview_ch >= 0) {
+        lv_bits = AIF_CH_BIT(0) | AIF_CH_BIT(s->liveview_ch);
+        if (s->nch >= 4 && (en & 0x0FF0u)) {
+            lv_bits = 0;
+            if (en & 0x00F0u) {
+                lv_bits |= AIF_CH_BIT(0) | AIF_CH_BIT(1);
+            }
+            if (en & 0x0F00u) {
+                lv_bits |= AIF_CH_BIT(2) | AIF_CH_BIT(3);
+            }
+        }
+    }
 
     if (src_ch >= 0) {
         aif_copy_dram_to_dram(s, (unsigned)src_ch, mask);
-    } else if ((mask & pair) && !aif_write_liveview_plane(s, s->liveview_ch)) {
-        mask &= ~pair;
+        if (s->nch == 2 && src_ch == 0 && (mask & 0x11u) == 0x11u &&
+            s->mmio_base != 0) {
+            uint32_t lli = 0;
+            if (cxd90045_gpdmac1_consume_pbl_lli(s->mmio_base & ~0xFFFFULL,
+                                                 &lli)) {
+                uint32_t lli_dst =
+                    (uint32_t)((s->mmio_base & ~0xFFFFULL) + 0x9000ULL);
+                for (unsigned node = 0;
+                     node < 16 && lli >= 0x04000000u &&
+                     lli <= 0x40000000u - 16u;
+                     node++) {
+                    uint32_t l[4];
+                    if (address_space_read(&address_space_memory, lli,
+                                           MEMTXATTRS_UNSPECIFIED, l,
+                                           sizeof(l)) != MEMTX_OK) {
+                        break;
+                    }
+                    uint32_t l_src = le32_to_cpu(l[0]);
+                    uint32_t l_dst = le32_to_cpu(l[1]);
+                    uint32_t l_next = le32_to_cpu(l[2]);
+                    uint32_t l_ctrl = le32_to_cpu(l[3]);
+                    if (l_dst == lli_dst && (l_ctrl & 0xFFFu) >= 10u &&
+                        l_src >= 0x04000000u &&
+                        l_src <= 0x40000000u - 40u) {
+                        uint32_t w[10];
+                        if (address_space_read(&address_space_memory, l_src,
+                                               MEMTXATTRS_UNSPECIFIED, w,
+                                               sizeof(w)) == MEMTX_OK) {
+                            uint32_t sb = le32_to_cpu(w[1]);
+                            uint32_t slb = le32_to_cpu(w[2]);
+                            uint32_t db = le32_to_cpu(w[6]);
+                            uint32_t dlb = le32_to_cpu(w[7]);
+                            if (sb >= 0x04000000u && sb < 0x40000000u &&
+                                slb >= 4u && slb <= 32768u &&
+                                db >= 0x04000000u && db < 0x40000000u &&
+                                dlb >= 4u && dlb <= 32768u) {
+                                s->regs[0x220 >> 2] = sb;
+                                s->regs[0x224 >> 2] = slb;
+                                s->regs[0x228 >> 2] = le32_to_cpu(w[3]);
+                                s->regs[0x22C >> 2] = le32_to_cpu(w[4]);
+                                s->regs[0x2A0 >> 2] = db;
+                                s->regs[0x2A4 >> 2] = dlb;
+                                s->regs[0x2A8 >> 2] = le32_to_cpu(w[8]);
+                                s->regs[0x2AC >> 2] = le32_to_cpu(w[9]);
+                                aif_copy_dram_to_dram(s, 0, 0x11u);
+                            }
+                        }
+                    }
+                    if (l_next == 0) {
+                        break;
+                    }
+                    lli = l_next;
+                }
+            }
+        }
+    } else if (lv_bits && (mask & lv_bits)) {
+        if ((mask & AIF_CH_BIT(s->liveview_ch)) &&
+            !aif_write_liveview_plane(s, (unsigned)s->liveview_ch) &&
+            !(s->nch >= 4 && (en & 0x0F00u))) {
+            mask &= ~(AIF_CH_BIT(0) | AIF_CH_BIT(s->liveview_ch));
+        }
+        if (s->nch >= 2 && (en & 0x00F0u) && (mask & AIF_CH_BIT(1))) {
+            (void)aif_write_liveview_plane(s, 1);
+        }
     } else if (s->frame_sync) {
         aif_fill_bayer_if_still(s, mask);
+    } else if (s->mmio_base == 0xF3981000ULL && !(mask & lv_bits)) {
+        aif_fill_rc1_still_uyvy(s, mask);
     }
     for (unsigned ch = 0; ch < s->nch; ch++) {
         uint32_t bit = AIF_CH_BIT(ch);
         if (mask & bit) {
             hwaddr cb = 0x200 + 0x80 * ch;
+            uint32_t ctrl = s->regs[(cb + 0x00) >> 2];
+            uint32_t base = s->regs[(cb + 0x20) >> 2];
+            uint32_t lb = s->regs[(cb + 0x24) >> 2];
+            uint32_t skip = s->regs[(cb + 0x28) >> 2];
+            uint32_t lines = (s->regs[(cb + 0x2C) >> 2] & 0x3fffu) + 1u;
+            if ((!(ctrl & 0x800u) && base >= 0x04000000u) ||
+                s->mmio_base == 0xF3981000ULL ||
+                s->mmio_base == 0xF3800000ULL ||
+                s->mmio_base == 0xF3900000ULL) {
+                qemu_log_mask(LOG_UNIMP,
+                              "cxd90045.aif[0x%08" HWADDR_PRIx
+                              "]: %s ch%u ctrl=0x%x base=0x%08x lb=0x%x skip=0x%x lines=%u st=0x%x en=0x%x\n",
+                              s->mmio_base, (ctrl & 0x800u) ? "rd" : "wr",
+                              ch, ctrl, base, lb, skip, lines, s->st | mask,
+                              s->regs[0x08 >> 2]);
+            }
             s->regs[cb >> 2] &= ~1u;
             s->regs[(cb + 4) >> 2] &= ~0x80000000u;
         }
@@ -990,6 +1552,9 @@ static void aif_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (w == 0x08 || w == 0x0C) {
         s->regs[w >> 2] = v;
         aif_update_irq(s);
+        if (w == 0x08 && !s->frame_sync && s->pending != 0) {
+            aif_schedule(s);
+        }
         return;
     }
     /* FE-AIF RCRAW slice channels ch0..2 (0x750..0x774, IRQs 70..72) */
@@ -1031,6 +1596,21 @@ static void aif_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                     s->armed |= bit;
                 } else {
                     s->pending |= bit;
+                    if (s->mmio_base == 0xF3881000ULL ||
+                        s->mmio_base == 0xF3501000ULL ||
+                        s->mmio_base == 0xF3981000ULL ||
+                        s->mmio_base == 0xF30B1000ULL ||
+                        s->mmio_base == 0xF3800000ULL ||
+                        s->mmio_base == 0xF3900000ULL) {
+                        qemu_log_mask(LOG_UNIMP,
+                                      "cxd90045.aif[0x%08" HWADDR_PRIx
+                                      "]: arm ch%u ctrl=0x%x base=0x%08x lb=0x%x lines=%u "
+                                      "pending=0x%x\n",
+                                      s->mmio_base, ch, v, s->regs[(w + 0x20) >> 2],
+                                      s->regs[(w + 0x24) >> 2],
+                                      (s->regs[(w + 0x2c) >> 2] & 0x3fffu) + 1u,
+                                      s->pending);
+                    }
                     aif_schedule(s);
                 }
             } else if (!(v & 1u) && was) {
@@ -1110,6 +1690,19 @@ void cxd90045_aif_set_source(DeviceState *dev,
     s->lv_src = src;
 }
 
+void cxd90045_aif_trigger_pipe1(DeviceState *dev)
+{
+    Cxd90045AifState *s = CXD90045_AIF(dev);
+    uint32_t en = s->regs[0x08 >> 2];
+
+    if (s->nch < 4 || (en & 0xFF00u) != 0xFF00u ||
+        (s->st & 0x1100u) != 0 || (s->pending & 0x1100u) != 0) {
+        return;
+    }
+    s->pending |= AIF_CH_BIT(2) | AIF_CH_BIT(3);
+    aif_schedule(s);
+}
+
 static const Property aif_props[] = {
     DEFINE_PROP_UINT32("nch", Cxd90045AifState, nch, 4),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045AifState, mmio_size, 0x800),
@@ -1117,6 +1710,7 @@ static const Property aif_props[] = {
     DEFINE_PROP_INT32("liveview-ch", Cxd90045AifState, liveview_ch, -1),
     DEFINE_PROP_UINT32("irq0-mask", Cxd90045AifState, irq0_mask, 0x000000F0u),
     DEFINE_PROP_UINT32("irq1-mask", Cxd90045AifState, irq1_mask, 0x0000F000u),
+    DEFINE_PROP_UINT64("mmio-base", Cxd90045AifState, mmio_base, 0),
 };
 
 static const VMStateDescription vmstate_cxd90045_aif = {
@@ -1152,13 +1746,369 @@ static const TypeInfo aif_info = {
 };
 
 /* -------------------------------------------------------------------------
- * SIF monotonic timing counters (0xF3122000)
+ * Opt-in still-capture F381/F391 post-processor engine (0xF3810000 / 0xF3910000,
+ * GIC 81 / 82)
  * ------------------------------------------------------------------------- */
+
+OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045F381State, CXD90045_F381)
+
+#define F381_MMIO_SZ 0x1000
+
+struct Cxd90045F381State {
+    SysBusDevice parent_obj;
+    MemoryRegion mr;
+    QEMUTimer *done_timer;
+    qemu_irq irq;
+
+    uint32_t regs[F381_MMIO_SZ / 4];
+    uint32_t irq_st;
+    uint32_t irq_en;
+    uint64_t mmio_base;
+};
+
+static void f381_update_irq(Cxd90045F381State *s)
+{
+    qemu_set_irq(s->irq, (s->irq_st & s->irq_en) != 0);
+}
+
+static void f381_done_cb(void *opaque)
+{
+    Cxd90045F381State *s = opaque;
+    uint32_t bits = s->irq_en & 0x00011010u;
+
+    s->regs[0x20 >> 2] &= ~1u;
+    if (!bits) {
+        bits = 0x00011010u;
+    }
+    s->irq_st |= bits;
+    f381_update_irq(s);
+    qemu_log_mask(LOG_UNIMP,
+                  "cxd90045.f381[0x%08" HWADDR_PRIx
+                  "]: done st=0x%08x en=0x%08x\n",
+                  s->mmio_base, s->irq_st, s->irq_en);
+}
+
+static uint64_t f381_read(void *opaque, hwaddr off, unsigned size)
+{
+    Cxd90045F381State *s = opaque;
+    hwaddr w = off & ~3ULL;
+    unsigned sh = (off & 3) * 8;
+    uint32_t v = 0;
+
+    if (w < F381_MMIO_SZ) {
+        if (w == 0x10) {
+            v = s->irq_st;
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.f381[0x%08" HWADDR_PRIx "]: rd st=0x%08x\n",
+                          s->mmio_base, v);
+        } else if (w == 0x14) {
+            v = 0;
+        } else if (w == 0x18) {
+            v = s->irq_en;
+        } else {
+            v = s->regs[w >> 2];
+        }
+    }
+    return size == 4 ? v : (v >> sh) & ((1u << (size * 8)) - 1);
+}
+
+static void f381_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    Cxd90045F381State *s = opaque;
+    hwaddr w = off & ~3ULL;
+    unsigned sh = (off & 3) * 8;
+    uint32_t m = size == 4 ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1) << sh;
+    uint32_t v;
+
+    if (w >= F381_MMIO_SZ) {
+        return;
+    }
+    v = (s->regs[w >> 2] & ~m) | (((uint32_t)val << sh) & m);
+
+    if (w == 0x14) {
+        s->irq_st &= ~(((uint32_t)val << sh) & m);
+        f381_update_irq(s);
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.f381[0x%08" HWADDR_PRIx "]: wr +0x%02" HWADDR_PRIx
+                      " = 0x%08x (st=0x%08x en=0x%08x)\n",
+                      s->mmio_base, w, v, s->irq_st, s->irq_en);
+        return;
+    }
+    if (w == 0x18) {
+        s->irq_en = v;
+        f381_update_irq(s);
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.f381[0x%08" HWADDR_PRIx "]: wr +0x%02" HWADDR_PRIx
+                      " = 0x%08x (st=0x%08x en=0x%08x)\n",
+                      s->mmio_base, w, v, s->irq_st, s->irq_en);
+        return;
+    }
+    s->regs[w >> 2] = v;
+    if (w == 0x20 && (v & 1u)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.f381[0x%08" HWADDR_PRIx "]: wr +0x%02" HWADDR_PRIx
+                      " = 0x%08x (st=0x%08x en=0x%08x)\n",
+                      s->mmio_base, w, v, s->irq_st, s->irq_en);
+        timer_mod(s->done_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200 * SCALE_US);
+    }
+}
+
+static const MemoryRegionOps f381_ops = {
+    .read = f381_read,
+    .write = f381_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void f381_reset(DeviceState *dev)
+{
+    Cxd90045F381State *s = CXD90045_F381(dev);
+
+    timer_del(s->done_timer);
+    memset(s->regs, 0, sizeof(s->regs));
+    s->irq_st = 0;
+    s->irq_en = 0;
+    f381_update_irq(s);
+}
+
+static void f381_realize(DeviceState *dev, Error **errp)
+{
+    Cxd90045F381State *s = CXD90045_F381(dev);
+
+    memory_region_init_io(&s->mr, OBJECT(dev), &f381_ops, s,
+                          "cxd90045.f381", F381_MMIO_SZ);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mr);
+    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
+    s->done_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, f381_done_cb, s);
+}
+
+static void f381_unrealize(DeviceState *dev)
+{
+    Cxd90045F381State *s = CXD90045_F381(dev);
+
+    timer_free(s->done_timer);
+}
+
+static const Property f381_props[] = {
+    DEFINE_PROP_UINT64("mmio-base", Cxd90045F381State, mmio_base, 0),
+};
+
+static const VMStateDescription vmstate_cxd90045_f381 = {
+    .name = "cxd90045-f381",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Cxd90045F381State, F381_MMIO_SZ / 4),
+        VMSTATE_UINT32(irq_st, Cxd90045F381State),
+        VMSTATE_UINT32(irq_en, Cxd90045F381State),
+        VMSTATE_TIMER_PTR(done_timer, Cxd90045F381State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void f381_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = f381_realize;
+    dc->unrealize = f381_unrealize;
+    dc->vmsd = &vmstate_cxd90045_f381;
+    device_class_set_legacy_reset(dc, f381_reset);
+    device_class_set_props(dc, f381_props);
+}
+
+static const TypeInfo f381_info = {
+    .name = TYPE_CXD90045_F381,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(Cxd90045F381State),
+    .class_init = f381_class_init,
+};
+
+/* -------------------------------------------------------------------------
+ * Opt-in CXD90045 CCNR engine (0xF3850000 GIC 74 / 0xF3950000 GIC 75)
+ * ------------------------------------------------------------------------- */
+
+OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045CcnrState, CXD90045_CCNR)
+
+#define CCNR_MMIO_SZ 0x5000u
+
+struct Cxd90045CcnrState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr;
+    QEMUTimer *done_timer;
+    qemu_irq irq;
+
+    uint32_t regs[CCNR_MMIO_SZ / 4];
+    uint32_t irq_st;
+    uint32_t irq_en;
+    uint64_t mmio_base;
+};
+
+static bool ccnr_is_idle_poll_reg(hwaddr w)
+{
+    return w == 0x0700 || w == 0x07C8 || w == 0x07CC || w == 0x07D0 ||
+           w == 0x07D4 || w == 0x07E8 || w == 0x07EC;
+}
+
+static void ccnr_update_irq(Cxd90045CcnrState *s)
+{
+    qemu_set_irq(s->irq, (s->irq_st & s->irq_en) != 0);
+}
+
+static void ccnr_done_cb(void *opaque)
+{
+    Cxd90045CcnrState *s = opaque;
+
+    s->regs[0x0500 >> 2] &= ~1u;
+    s->irq_st |= 1u;
+    ccnr_update_irq(s);
+    qemu_log_mask(LOG_UNIMP,
+                  "cxd90045.ccnr[0x%08" HWADDR_PRIx
+                  "]: done st=0x%08x en=0x%08x\n",
+                  s->mmio_base, s->irq_st, s->irq_en);
+}
+
+static uint64_t ccnr_read(void *opaque, hwaddr off, unsigned size)
+{
+    Cxd90045CcnrState *s = opaque;
+    hwaddr w = off & ~3ULL;
+    unsigned sh = (off & 3) * 8;
+    uint32_t v = 0;
+
+    if (w < CCNR_MMIO_SZ) {
+        if (w == 0x0604 || w == 0x0610) {
+            v = s->irq_st;
+        } else if (w == 0x0614) {
+            v = s->irq_en;
+        } else if (ccnr_is_idle_poll_reg(w)) {
+            v = 0;
+        } else {
+            v = s->regs[w >> 2];
+        }
+    }
+    return size == 4 ? v : (v >> sh) & ((1u << (size * 8)) - 1);
+}
+
+static void ccnr_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    Cxd90045CcnrState *s = opaque;
+    hwaddr w = off & ~3ULL;
+    unsigned sh = (off & 3) * 8;
+    uint32_t m = size == 4 ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1) << sh;
+    uint32_t prev;
+    uint32_t v;
+
+    if (w >= CCNR_MMIO_SZ) {
+        return;
+    }
+    prev = s->regs[w >> 2];
+    v = (prev & ~m) | (((uint32_t)val << sh) & m);
+
+    if (w == 0x0610) {
+        s->irq_st &= ~(((uint32_t)val << sh) & m);
+        ccnr_update_irq(s);
+        return;
+    }
+    if (w == 0x0614) {
+        s->irq_en = (s->irq_en & ~m) | (((uint32_t)val << sh) & m);
+        ccnr_update_irq(s);
+        return;
+    }
+    if (ccnr_is_idle_poll_reg(w)) {
+        return;
+    }
+    s->regs[w >> 2] = v;
+    if (w == 0x0500 && (v & 1u) && !(prev & 1u)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.ccnr[0x%08" HWADDR_PRIx
+                      "]: kick val=0x%08x en=0x%08x\n",
+                      s->mmio_base, v, s->irq_en);
+        timer_mod(s->done_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200 * SCALE_US);
+    }
+}
+
+static const MemoryRegionOps ccnr_ops = {
+    .read = ccnr_read,
+    .write = ccnr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void ccnr_reset(DeviceState *dev)
+{
+    Cxd90045CcnrState *s = CXD90045_CCNR(dev);
+
+    timer_del(s->done_timer);
+    memset(s->regs, 0, sizeof(s->regs));
+    s->irq_st = 0;
+    s->irq_en = 0;
+    ccnr_update_irq(s);
+}
+
+static void ccnr_realize(DeviceState *dev, Error **errp)
+{
+    Cxd90045CcnrState *s = CXD90045_CCNR(dev);
+
+    memory_region_init_io(&s->mr, OBJECT(dev), &ccnr_ops, s,
+                          "cxd90045.ccnr", CCNR_MMIO_SZ);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mr);
+    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
+    s->done_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ccnr_done_cb, s);
+    (void)errp;
+}
+
+static void ccnr_unrealize(DeviceState *dev)
+{
+    Cxd90045CcnrState *s = CXD90045_CCNR(dev);
+
+    timer_free(s->done_timer);
+}
+
+static const Property ccnr_props[] = {
+    DEFINE_PROP_UINT64("mmio-base", Cxd90045CcnrState, mmio_base, 0),
+};
+
+static const VMStateDescription vmstate_cxd90045_ccnr = {
+    .name = "cxd90045-ccnr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Cxd90045CcnrState, CCNR_MMIO_SZ / 4),
+        VMSTATE_UINT32(irq_st, Cxd90045CcnrState),
+        VMSTATE_UINT32(irq_en, Cxd90045CcnrState),
+        VMSTATE_TIMER_PTR(done_timer, Cxd90045CcnrState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void ccnr_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ccnr_realize;
+    dc->unrealize = ccnr_unrealize;
+    dc->vmsd = &vmstate_cxd90045_ccnr;
+    device_class_set_legacy_reset(dc, ccnr_reset);
+    device_class_set_props(dc, ccnr_props);
+}
+
+static const TypeInfo ccnr_info = {
+    .name = TYPE_CXD90045_CCNR,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(Cxd90045CcnrState),
+    .class_init = ccnr_class_init,
+};
 
 static void cxd90045_cam_register_types(void)
 {
     type_register_static(&campig_info);
     type_register_static(&aif_info);
+    type_register_static(&f381_info);
+    type_register_static(&ccnr_info);
 }
 
 type_init(cxd90045_cam_register_types)

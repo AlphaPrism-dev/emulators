@@ -35,7 +35,7 @@ index 510fbb0..f56f9c8 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -114,3 +114,5 @@ arm_common_ss.add(files('boot.c'))
- arm_common_ss.add(when: 'CONFIG_SONY_A6400', if_true: files('sony_a6400.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../display/cxd90045_hdmi_cec.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../misc/cxd90045_camcore.c', '../misc/cxd90045_i2c.c', '../misc/cxd90045_tpu.c', '../misc/cxd90045_touch.c', '../misc/cxd90045_bcm4339.c', '../misc/cxd90045_audio.c', '../misc/cxd90045_lens.c', '../usb/cxd90045_dwc3.c', '../misc/cxd90045_cam.c', '../misc/cxd90045_jpeg.c', '../misc/cxd90045_dfe.c'))
+ arm_common_ss.add(when: 'CONFIG_SONY_A6400', if_true: files('sony_a6400.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../display/cxd90045_hdmi_cec.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../misc/cxd90045_camcore.c', '../misc/cxd90045_i2c.c', '../misc/cxd90045_tpu.c', '../misc/cxd90045_touch.c', '../misc/cxd90045_bcm4339.c', '../misc/cxd90045_audio.c', '../misc/cxd90045_lens.c', '../usb/cxd90045_dwc3.c', '../misc/cxd90045_cam.c', '../misc/cxd90045_jpeg.c', '../misc/cxd90045_dfe.c', '../misc/cxd90045_imola.c', '../misc/cxd90045_fe.c'))
  
  hw_common_arch += {'arm': arm_common_ss}
 +# sony-a6000 (CXD90014) shares these device models with sony-a6400
@@ -1294,7 +1294,7 @@ index d87d14c..4902eb4 100644
  
  static void gpio_class_init(ObjectClass *klass, const void *data)
 diff --git a/hw/misc/cxd90014_sa.c b/hw/misc/cxd90014_sa.c
-index efccbff..1e6af27 100644
+index 14641a8..d3e82c0 100644
 --- a/hw/misc/cxd90014_sa.c
 +++ b/hw/misc/cxd90014_sa.c
 @@ -75,6 +75,7 @@
@@ -1305,10 +1305,10 @@ index efccbff..1e6af27 100644
  #include "qapi/error.h"
  #include "qemu/rcu.h"
  #include "qemu/timer.h"
-@@ -131,6 +132,12 @@ struct CxdSaState {
-     uint32_t venc_es_size;
-     uint32_t venc_es_wp;
-     uint32_t venc_frames;
+@@ -173,6 +174,12 @@ struct CxdSaState {
+     uint16_t tanz_dri;
+     uint8_t tanz_q_luma[64];
+     uint8_t tanz_q_chroma[64];
 +    /* command hook (cxd90014_sa_set_command_hle), not migrated */
 +    CxdSaCommandFn cmd_hle;
 +    void *cmd_opaque;
@@ -1318,10 +1318,10 @@ index efccbff..1e6af27 100644
  
      /* properties */
      uint32_t index;
-@@ -611,7 +618,17 @@ static void sa_done(void *opaque)
+@@ -1447,7 +1454,17 @@ static void sa_done(void *opaque)
+             s->mbox_out_a[0] = 1;
+         }
      }
-     s->zma1_ready = s->completion_factor == SA_ZMA1_BOOT_FACTOR &&
-                     (R(SA_RUN) & 1);
 -    s->factor[0] |= s->completion_factor;
 +    if (s->cmd_hle && s->mask[0] && !(s->mask[0] & 0x01)) {
 +        /*
@@ -1334,11 +1334,11 @@ index efccbff..1e6af27 100644
 +    } else {
 +        s->factor[0] |= s->completion_factor;
 +    }
-     if (s->starts <= 8) {
-         fprintf(stderr, "[SA%u] done start#%u factorA=0x%02x maskA=0x%02x\n",
-                 s->index, s->starts, s->factor[0], s->mask[0]);
-@@ -619,6 +636,50 @@ static void sa_done(void *opaque)
-     sa_update(s);
+     if (s->movie_codec_hle && (s->index == 2 || s->index == 3) &&
+         s->completion_factor == SA_ZMA1_BOOT_FACTOR &&
+         s->mask[2] == SA_ZMA1_BOOT_FACTOR) {
+@@ -1504,6 +1521,50 @@ static void sa_done_c(void *opaque)
+     }
  }
  
 +/* +0x00C send bits of sources A, B, C */
@@ -1388,7 +1388,7 @@ index efccbff..1e6af27 100644
  static uint8_t sa_start_factor(CxdSaState *s)
  {
      uint32_t entry = R(SA_ENTRY);
-@@ -746,6 +807,15 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
+@@ -1648,6 +1709,15 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
          return;
      case SA_SEND_A:
          R(w) = (R(w) & ~m) | (v & m);
@@ -1401,26 +1401,26 @@ index efccbff..1e6af27 100644
 +            }
 +            return;
 +        }
-         if ((m & 0xff) == 0xff && (v & 0xff) == 1) {
+         if ((m & 0xffu) == 0xffu && (v & 0x01u)) {
              uint32_t command = R(SA_MBOX_A);
              uint32_t op = command & 0x00ffffffu;
-@@ -852,6 +922,8 @@ static void sa_reset(DeviceState *dev)
+@@ -1816,6 +1886,8 @@ static void sa_reset(DeviceState *dev)
      CxdSaState *s = CXD_SA(dev);
  
      timer_del(s->done);
 +    timer_del(s->cmd_done);
 +    s->cmd_pending = 0;
-     memset(s->r, 0, sizeof(s->r));
-     memset(s->mbox_out_a, 0, sizeof(s->mbox_out_a));
-     memset(s->factor, 0, sizeof(s->factor));
-@@ -889,6 +961,7 @@ static void sa_init(Object *obj)
+     timer_del(s->done_b);
+     timer_del(s->done_c);
+     timer_del(s->aud_enc_timer);
+@@ -1896,6 +1968,7 @@ static void sa_init(Object *obj)
          sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
      }
      s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done, s);
 +    s->cmd_done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_cmd_done, s);
- }
- 
- static const Property sa_props[] = {
+     s->done_b = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done_b, s);
+     s->done_c = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done_c, s);
+     s->aud_enc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_aud_enc_tick, s);
 diff --git a/hw/misc/cxd90014_sio.c b/hw/misc/cxd90014_sio.c
 index 2b1cff3..a9e6681 100644
 --- a/hw/misc/cxd90014_sio.c

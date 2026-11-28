@@ -635,6 +635,62 @@ bool cxd90045_jpeg_decode_to_uyvy(const uint8_t *jpeg, size_t jpeg_len,
     return true;
 }
 
+bool cxd90045_jpeg_decode_ecs_to_uyvy(const uint8_t *ecs, size_t ecs_len,
+                                      uint32_t src_w, uint32_t src_h,
+                                      bool is_420, uint16_t dri_mcus,
+                                      const uint8_t q_luma[64],
+                                      const uint8_t q_chroma[64],
+                                      uint8_t *dst_uyvy, uint32_t dst_w,
+                                      uint32_t dst_h,
+                                      uint32_t dst_stride_bytes,
+                                      const Cxd90045JpegCrop *crop)
+{
+    if (!ecs || ecs_len == 0 || ecs_len > (32u << 20) || !src_w || !src_h ||
+        src_w > 8192 || src_h > 8192 || !q_luma || !q_chroma) {
+        return false;
+    }
+
+    g_autoptr(GByteArray) arr = g_byte_array_sized_new(256 + ecs_len);
+    const uint8_t soi[2] = { 0xFF, 0xD8 };
+    const uint8_t dqt0[5] = { 0xFF, 0xDB, 0x00, 0x43, 0x00 };
+    const uint8_t dqt1[5] = { 0xFF, 0xDB, 0x00, 0x43, 0x01 };
+    const uint8_t sof0[19] = {
+        0xFF, 0xC0, 0x00, 0x11, 0x08,
+        (uint8_t)(src_h >> 8), (uint8_t)(src_h & 0xFF),
+        (uint8_t)(src_w >> 8), (uint8_t)(src_w & 0xFF),
+        0x03,
+        0x01, is_420 ? 0x22 : 0x21, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    };
+    const uint8_t sos[14] = {
+        0xFF, 0xDA, 0x00, 0x0C, 0x03,
+        0x01, 0x00, 0x02, 0x11, 0x03, 0x11,
+        0x00, 0x3F, 0x00,
+    };
+
+    g_byte_array_append(arr, soi, sizeof(soi));
+    g_byte_array_append(arr, dqt0, sizeof(dqt0));
+    g_byte_array_append(arr, q_luma, 64);
+    g_byte_array_append(arr, dqt1, sizeof(dqt1));
+    g_byte_array_append(arr, q_chroma, 64);
+    g_byte_array_append(arr, sof0, sizeof(sof0));
+    if (dri_mcus > 0) {
+        const uint8_t dri[6] = {
+            0xFF, 0xDD, 0x00, 0x04,
+            (uint8_t)(dri_mcus >> 8), (uint8_t)(dri_mcus & 0xFF),
+        };
+        g_byte_array_append(arr, dri, sizeof(dri));
+    }
+    g_byte_array_append(arr, sos, sizeof(sos));
+    g_byte_array_append(arr, ecs, (guint)ecs_len);
+
+    bool ok = cxd90045_jpeg_decode_to_uyvy(arr->data, arr->len, dst_uyvy,
+                                           dst_w, dst_h, dst_stride_bytes,
+                                           crop);
+    return ok;
+}
+
 typedef struct BitWriter {
     GByteArray *arr;
     uint32_t bitbuf;

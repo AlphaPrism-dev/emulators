@@ -26,6 +26,7 @@
 #include "qapi/visitor.h"
 #include "hw/core/sysbus.h"
 #include "hw/misc/cxd90045_peripherals.h"
+#include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -38,6 +39,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045AudioState, CXD90045_AUDIO)
 #define AUDIOIP_BASE        0xF3420000ULL
 #define AUDIOIP_SIZE        0x00009000ULL /* Covers 0xF3420000..0xF3428FFF */
 #define AUDIOIP_WORDS       (AUDIOIP_SIZE >> 2)
+
+/* 3-channel hardware capture DMA engine at +0x1000, +0x1400, +0x1800 */
+#define AUDIO_DMA_CH_COUNT  3u
+#define AUDIO_DMA_CH_BASE   0x1000u
+#define AUDIO_DMA_CH_STRIDE 0x0400u
+#define AUDIO_CH_REG_BASE   0x00u
+#define AUDIO_CH_REG_SIZE   0x04u
+#define AUDIO_CH_REG_INIT   0x0Cu
+#define AUDIO_CH_REG_WP     0x14u
+#define AUDIO_CH_REG_STATUS 0x1Cu
+#define AUDIO_CH_REG_APPLY  0x2Cu
+#define AUDIO_CH_REG_CTL    0x30u
+#define AUDIO_CH_REG_START  0x38u
 
 /* 48 kHz stereo 16-bit PCM = 192 bytes per ms -> 1920 bytes per 10 ms tick */
 #define AUDIO_TICK_NS       (10 * 1000 * 1000LL)
@@ -60,6 +74,8 @@ struct Cxd90045AudioState {
     int input_mode;
     bool mic_plugged;
     uint32_t sine_phase;
+    bool ch_active[AUDIO_DMA_CH_COUNT];
+    uint32_t ch_pos[AUDIO_DMA_CH_COUNT];
 
     /* Telemetry */
     uint64_t capture_frames;
@@ -102,6 +118,47 @@ static void audio_parse_mode(Cxd90045AudioState *s, const char *mode)
     }
 }
 
+static void audio_fill_pcm_ring(Cxd90045AudioState *s, uint32_t base,
+                                uint32_t size, uint32_t cur, uint32_t step)
+{
+    if (s->input_mode == AUDIO_IN_NONE || !audio_pa_in_dram(base, size)) {
+        return;
+    }
+
+    uint8_t pcm[AUDIO_BYTES_TICK];
+    int32_t peak = 0;
+
+    for (unsigned i = 0; i < step / 4u; i++) {
+        int16_t l = 0, r = 0;
+        if (s->input_mode == AUDIO_IN_SINE440) {
+            /* 440 Hz @ 48 kHz: phase step = 440 * 32 / 48000 */
+            uint32_t idx = (s->sine_phase >> 10) & 31u;
+            l = sine32[idx];
+            r = sine32[(idx + 8u) & 31u]; /* 90-deg stereo phase */
+            s->sine_phase += (440u * 32u * 1024u) / 48000u;
+        }
+        stw_le_p(&pcm[4u * i], (uint16_t)l);
+        stw_le_p(&pcm[4u * i + 2u], (uint16_t)r);
+        if (abs(l) > peak) {
+            peak = abs(l);
+        }
+    }
+
+    uint32_t first = MIN(step, size - cur);
+    address_space_write(&address_space_memory, base + cur,
+                        MEMTXATTRS_UNSPECIFIED, pcm, first);
+    if (first < step) {
+        address_space_write(&address_space_memory, base,
+                            MEMTXATTRS_UNSPECIFIED, pcm + first,
+                            step - first);
+    }
+    s->last_peak_l = peak;
+    s->last_peak_r = peak;
+    /* Expose VU peak level in +0x3C00 / +0x3C04 */
+    s->regs[0x3C00 >> 2] = (uint32_t)peak;
+    s->regs[0x3C04 >> 2] = (uint32_t)peak;
+}
+
 static void audio_dma_tick(void *opaque)
 {
     Cxd90045AudioState *s = opaque;
@@ -113,47 +170,35 @@ static void audio_dma_tick(void *opaque)
     uint32_t cap_size = s->regs[0x3008 >> 2];
     uint32_t cap_pos  = s->regs[0x300C >> 2];
 
-    if ((cap_ctl & 1u) && cap_size >= 64 && (cap_size & 3u) == 0) {
+    if ((cap_ctl & 1u) && cap_size >= 64 && cap_size <= AUDIO_MAX_RING &&
+        (cap_size & 3u) == 0) {
         active = true;
         uint32_t step = MIN(AUDIO_BYTES_TICK, cap_size);
-        if (s->input_mode != AUDIO_IN_NONE &&
-            audio_pa_in_dram(cap_base, cap_size)) {
-            uint8_t pcm[AUDIO_BYTES_TICK];
-            int32_t peak = 0;
-
-            for (unsigned i = 0; i < step / 4; i++) {
-                int16_t l = 0, r = 0;
-                if (s->input_mode == AUDIO_IN_SINE440) {
-                    /* 440 Hz @ 48 kHz: phase step = 440 * 32 / 48000 */
-                    uint32_t idx = (s->sine_phase >> 10) & 31u;
-                    l = sine32[idx];
-                    r = sine32[(idx + 8) & 31u]; /* 90-deg stereo phase */
-                    s->sine_phase += (440u * 32u * 1024u) / 48000u;
-                }
-                stw_le_p(&pcm[4 * i], (uint16_t)l);
-                stw_le_p(&pcm[4 * i + 2], (uint16_t)r);
-                if (abs(l) > peak) {
-                    peak = abs(l);
-                }
-            }
-
-            uint32_t cur = cap_pos % cap_size;
-            uint32_t first = MIN(step, cap_size - cur);
-            address_space_write(&address_space_memory, cap_base + cur,
-                                MEMTXATTRS_UNSPECIFIED, pcm, first);
-            if (first < step) {
-                address_space_write(&address_space_memory, cap_base,
-                                    MEMTXATTRS_UNSPECIFIED, pcm + first,
-                                    step - first);
-            }
-            s->last_peak_l = peak;
-            s->last_peak_r = peak;
-            /* Expose VU peak level in +0x3C00 / +0x3C04 */
-            s->regs[0x3C00 >> 2] = (uint32_t)peak;
-            s->regs[0x3C04 >> 2] = (uint32_t)peak;
-        }
-        s->regs[0x300C >> 2] = (cap_pos + step) % cap_size;
+        uint32_t cur = cap_pos % cap_size;
+        audio_fill_pcm_ring(s, cap_base, cap_size, cur, step);
+        s->regs[0x300C >> 2] = (cur + step) % cap_size;
         s->capture_frames += step / 4;
+    }
+
+    /* 3-channel hardware capture DMA (+0x1000, +0x1400, +0x1800) */
+    for (unsigned ch = 0; ch < AUDIO_DMA_CH_COUNT; ch++) {
+        if (!s->ch_active[ch]) {
+            continue;
+        }
+        active = true;
+        uint32_t cb = AUDIO_DMA_CH_BASE + ch * AUDIO_DMA_CH_STRIDE;
+        uint32_t base = s->regs[(cb + AUDIO_CH_REG_BASE) >> 2];
+        uint32_t size = s->regs[(cb + AUDIO_CH_REG_SIZE) >> 2];
+        if (size >= 64u && size <= AUDIO_MAX_RING && (size & 3u) == 0u) {
+            uint32_t step = MIN(AUDIO_BYTES_TICK, size);
+            uint32_t cur = s->ch_pos[ch] % size;
+            audio_fill_pcm_ring(s, base, size, cur, step);
+            cur = (cur + step) % size;
+            s->ch_pos[ch] = cur;
+            s->regs[(cb + AUDIO_CH_REG_WP) >> 2] =
+                base + (uint32_t)(((uint64_t)cur + size - 4u) % size);
+            s->capture_frames += step / 4u;
+        }
     }
 
     /* Playback DMA channel (+0x3100..+0x310C) */
@@ -162,12 +207,13 @@ static void audio_dma_tick(void *opaque)
     uint32_t pb_size = s->regs[0x3108 >> 2];
     uint32_t pb_pos  = s->regs[0x310C >> 2];
 
-    if ((pb_ctl & 1u) && pb_size >= 64 && (pb_size & 3u) == 0) {
+    if ((pb_ctl & 1u) && pb_size >= 64 && pb_size <= AUDIO_MAX_RING &&
+        (pb_size & 3u) == 0) {
         active = true;
         uint32_t step = MIN(AUDIO_BYTES_TICK, pb_size);
+        uint32_t cur = pb_pos % pb_size;
         if (audio_pa_in_dram(pb_base, pb_size)) {
             uint8_t out_pcm[AUDIO_BYTES_TICK];
-            uint32_t cur = pb_pos % pb_size;
             uint32_t n = MIN(step, pb_size - cur);
             address_space_read(&address_space_memory, pb_base + cur,
                                MEMTXATTRS_UNSPECIFIED, out_pcm, n);
@@ -187,7 +233,7 @@ static void audio_dma_tick(void *opaque)
                 s->last_peak_r = p_r;
             }
         }
-        s->regs[0x310C >> 2] = (pb_pos + step) % pb_size;
+        s->regs[0x310C >> 2] = (cur + step) % pb_size;
         s->playback_frames += step / 4;
     }
 
@@ -249,6 +295,49 @@ static void audioip_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AUDIO_TICK_NS);
         }
     }
+
+    if ((off & ~3ULL) >= AUDIO_DMA_CH_BASE &&
+        (off & ~3ULL) < AUDIO_DMA_CH_BASE + AUDIO_DMA_CH_COUNT * AUDIO_DMA_CH_STRIDE) {
+        unsigned ch = (unsigned)(((off & ~3ULL) - AUDIO_DMA_CH_BASE) /
+                                 AUDIO_DMA_CH_STRIDE);
+        uint32_t reg = (uint32_t)((off & ~3ULL) % AUDIO_DMA_CH_STRIDE);
+        uint32_t cb = AUDIO_DMA_CH_BASE + ch * AUDIO_DMA_CH_STRIDE;
+
+        if (reg == AUDIO_CH_REG_APPLY && (off & 3u) == 0u && (val & 1u)) {
+            uint32_t ctl30 = s->regs[(cb + AUDIO_CH_REG_CTL) >> 2];
+            if ((ctl30 & 0x40u) == 0u) {
+                if (s->ch_active[ch]) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "cxd90045.audio: ch%u STOP ctl30=0x%08x\n",
+                                  ch, ctl30);
+                }
+                s->ch_active[ch] = false;
+                s->regs[(cb + AUDIO_CH_REG_STATUS) >> 2] = 0u;
+            }
+        } else if (reg == AUDIO_CH_REG_START && (off & 3u) == 0u && (val & 1u)) {
+            uint32_t base = s->regs[(cb + AUDIO_CH_REG_BASE) >> 2];
+            uint32_t ring_sz = s->regs[(cb + AUDIO_CH_REG_SIZE) >> 2];
+            uint32_t init = s->regs[(cb + AUDIO_CH_REG_INIT) >> 2];
+            uint32_t ctl30 = s->regs[(cb + AUDIO_CH_REG_CTL) >> 2];
+            uint32_t cur = 0u;
+
+            if (ring_sz >= 64u && ring_sz <= AUDIO_MAX_RING &&
+                init >= base && (init - base) < ring_sz) {
+                cur = (init - base) & ~3u;
+            }
+            s->ch_active[ch] = true;
+            s->ch_pos[ch] = cur;
+            s->regs[(cb + AUDIO_CH_REG_STATUS) >> 2] = 1u;
+            if (ring_sz >= 64u) {
+                s->regs[(cb + AUDIO_CH_REG_WP) >> 2] = base + cur;
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.audio: ch%u START base=0x%08x size=0x%08x init=0x%08x ctl30=0x%08x\n",
+                          ch, base, ring_sz, init, ctl30);
+            timer_mod(s->dma_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AUDIO_TICK_NS);
+        }
+    }
 }
 
 static const MemoryRegionOps audioip_ops = {
@@ -266,6 +355,8 @@ static void audioip_reset(DeviceState *dev)
     timer_del(s->dma_timer);
     memset(s->regs, 0, sizeof(s->regs));
     s->sine_phase = 0;
+    memset(s->ch_active, 0, sizeof(s->ch_active));
+    memset(s->ch_pos, 0, sizeof(s->ch_pos));
 }
 
 static void audioip_realize(DeviceState *dev, Error **errp)
@@ -277,6 +368,28 @@ static void audioip_realize(DeviceState *dev, Error **errp)
                           "cxd90045.audio-io", AUDIOIP_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 }
+
+static void audioip_unrealize(DeviceState *dev)
+{
+    Cxd90045AudioState *s = CXD90045_AUDIO(dev);
+
+    timer_free(s->dma_timer);
+    s->dma_timer = NULL;
+}
+
+static const VMStateDescription vmstate_cxd90045_audio = {
+    .name = TYPE_CXD90045_AUDIO,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Cxd90045AudioState, AUDIOIP_WORDS),
+        VMSTATE_UINT32(sine_phase, Cxd90045AudioState),
+        VMSTATE_BOOL_ARRAY(ch_active, Cxd90045AudioState, AUDIO_DMA_CH_COUNT),
+        VMSTATE_UINT32_ARRAY(ch_pos, Cxd90045AudioState, AUDIO_DMA_CH_COUNT),
+        VMSTATE_TIMER_PTR(dma_timer, Cxd90045AudioState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static bool audio_get_mic_plugged(Object *obj, Error **errp)
 {
@@ -311,6 +424,8 @@ static void audioip_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = audioip_realize;
+    dc->unrealize = audioip_unrealize;
+    dc->vmsd = &vmstate_cxd90045_audio;
     device_class_set_legacy_reset(dc, audioip_reset);
     object_class_property_add_bool(klass, "mic-plugged",
                                    audio_get_mic_plugged,

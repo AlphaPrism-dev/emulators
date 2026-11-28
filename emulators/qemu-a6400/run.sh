@@ -155,6 +155,8 @@ elif [ -n "${A6400_PACKAGED_DATA_DIR:-}" ]; then
         exit 1
     fi
     PACKAGED=1
+elif [ -f "$D/manifest.json" ]; then
+    PACKAGED=1
 fi
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["qemu"]["version"])' "$E/../../tools/toolchain.json")"
 Q="${A6400_QEMU_DIR:-$HOME/sony-a6400-qemu-$VERSION}"
@@ -208,10 +210,15 @@ if [ -n "${IDT_CAM:-}" ]; then
             9d51ab60df8246f10cb2afb12fb504d7f148fae437ee404f5b9837cc3b8f85ca "$D/nflasha3-Image" \
             | sha256_check; then
             AVCAM_OK=1
+        elif printf '%s  %s\n' \
+            90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e "$AVCAM" \
+            12eeec829407595e28265f7d0db3b88c56f63a9f0fdd725c9c53c66a49643707 "$D/nflasha3-Image" \
+            | sha256_check; then
+            AVCAM_OK=1
         fi
     fi
     if [ "$AVCAM_OK" != 1 ]; then
-        echo 'IDT_CAM requires the verified captured ILCE-6400 or ILCE-6400A kernel and av-cam.' >&2
+        echo 'IDT_CAM requires the verified captured or packaged ILCE-6400 / ILCE-6400A kernel and av-cam.' >&2
         exit 1
     fi
     if [ ! -f "$IDT_CAM" ] || [ "$(file_size "$IDT_CAM")" != 176528 ] ||
@@ -484,9 +491,6 @@ fi
 if [ "${REMOTE_SUSPEND_BYPASS:-0}" = 1 ]; then
     MACHINE="$MACHINE,remote-suspend-bypass=on"
 fi
-if [ "${SD_UHS_U3:-0}" = 1 ]; then
-    MACHINE="$MACHINE,sd-uhs-u3=on"
-fi
 if [ "${STILL_CAPTURE:-0}" = 1 ]; then
     MACHINE="$MACHINE,still-capture=on"
 fi
@@ -527,6 +531,7 @@ if [ "${ZMA1_JPEG_DECODE:-0}" = 1 ]; then
     SA+=(-global cxd90014-sa.zma1-jpeg-decode=on)
 fi
 if [ "${MOVIE_CODEC_HLE:-0}" = 1 ]; then
+    MACHINE="$MACHINE,movie-codec-hle=on"
     SA+=(-global cxd90014-sa.movie-codec-hle=on)
 fi
 

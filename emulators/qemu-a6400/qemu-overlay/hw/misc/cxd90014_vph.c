@@ -260,10 +260,8 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
         uint32_t yuv_h = (size_reg >> 16) & 0x1fffu;
         if (base && lb && lb <= 8192 && lines < 4096) {
             g_autofree uint8_t *row = g_malloc(lb);
-            uint32_t skip = R(AIF(ky) + 0x28);
             bool is_uyvy = (yuv_w >= 2 && lb >= yuv_w * 2) ||
-                           (yuv_w == 0 && skip == 0 && lb >= 1280 &&
-                            (lb & 1u) == 0);
+                           (yuv_w == 0 && lb >= 1280 && (lb & 1u) == 0);
             uint32_t eff_w = yuv_w >= 2 ? yuv_w : (lb >> 1);
             uint32_t src_lines = (is_uyvy && yuv_h > 0 && yuv_h <= lines)
                                  ? yuv_h : lines;

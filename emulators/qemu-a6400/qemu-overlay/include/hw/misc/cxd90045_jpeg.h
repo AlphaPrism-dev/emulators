@@ -30,6 +30,21 @@ bool cxd90045_jpeg_decode_to_uyvy(const uint8_t *jpeg, size_t jpeg_len,
                                   const Cxd90045JpegCrop *crop);
 
 /*
+ * Decode a raw JPEG entropy-coded scan (ECS) with caller-supplied baseline
+ * parameters and zig-zag quantization tables (using standard Annex K Huffman
+ * tables) into packed UYVY at [dst_uyvy].
+ */
+bool cxd90045_jpeg_decode_ecs_to_uyvy(const uint8_t *ecs, size_t ecs_len,
+                                      uint32_t src_w, uint32_t src_h,
+                                      bool is_420, uint16_t dri_mcus,
+                                      const uint8_t q_luma[64],
+                                      const uint8_t q_chroma[64],
+                                      uint8_t *dst_uyvy, uint32_t dst_w,
+                                      uint32_t dst_h,
+                                      uint32_t dst_stride_bytes,
+                                      const Cxd90045JpegCrop *crop);
+
+/*
  * Encode packed UYVY [src_uyvy] (width x height, row stride src_stride_bytes)
  * into a baseline JPEG entropy-coded scan (ECS) + FF D9 (EOI) using the
  * caller-supplied zig-zag quantization tables q_luma[64] and q_chroma[64],

@@ -12,7 +12,7 @@ index c3a505e..9aacc66 100644
  
  /*
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 6f5b2ad..87c4133 100644
+index 6f5b2ad..9e6577c 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
 @@ -727,3 +727,15 @@ config ARMSSE
@@ -32,14 +32,14 @@ index 6f5b2ad..87c4133 100644
 +    select UNIMP
 +    select CXD4115_TIMER
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 4233a80..f0bc619 100644
+index 4233a80..133a9ad 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -111,5 +111,6 @@ arm_common_ss.add(when: 'CONFIG_VERSATILE', if_true: files('versatilepb.c'))
  arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
  
  arm_common_ss.add(files('boot.c'))
-+arm_common_ss.add(when: 'CONFIG_SONY_A6400', if_true: files('sony_a6400.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../display/cxd90045_hdmi_cec.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../misc/cxd90045_camcore.c', '../misc/cxd90045_i2c.c', '../misc/cxd90045_tpu.c', '../misc/cxd90045_touch.c', '../misc/cxd90045_bcm4339.c', '../misc/cxd90045_audio.c', '../misc/cxd90045_lens.c', '../usb/cxd90045_dwc3.c', '../misc/cxd90045_cam.c', '../misc/cxd90045_jpeg.c', '../misc/cxd90045_dfe.c'))
++arm_common_ss.add(when: 'CONFIG_SONY_A6400', if_true: files('sony_a6400.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../display/cxd90045_hdmi_cec.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../misc/cxd90045_camcore.c', '../misc/cxd90045_i2c.c', '../misc/cxd90045_tpu.c', '../misc/cxd90045_touch.c', '../misc/cxd90045_bcm4339.c', '../misc/cxd90045_audio.c', '../misc/cxd90045_lens.c', '../usb/cxd90045_dwc3.c', '../misc/cxd90045_cam.c', '../misc/cxd90045_jpeg.c', '../misc/cxd90045_dfe.c', '../misc/cxd90045_imola.c', '../misc/cxd90045_fe.c'))
  
  hw_common_arch += {'arm': arm_common_ss}
 diff --git a/hw/cpu/a9mpcore.c b/hw/cpu/a9mpcore.c
@@ -58,6 +58,44 @@ index 2127f95..6898ead 100644
          error_setg(errp,
                     "Cortex-A9MPCore peripheral can only use Cortex-A9 CPU");
          return;
+diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
+index 5a8df39..f4b433e 100644
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -424,7 +424,7 @@ static inline uint8_t pl330_fifo_tag(PL330Fifo *s)
+ 
+ /* Returns non-zero if tag TAG is present in fifo or zero otherwise */
+ 
+-static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
++static int G_GNUC_UNUSED pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+ {
+     int i, n;
+ 
+@@ -443,9 +443,10 @@ static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+ static void pl330_fifo_tagged_remove(PL330Fifo *s, uint8_t tag)
+ {
+     int i, t, n;
++    int orig_num = s->num;
+ 
+     t = i = s->head;
+-    for (n = 0; n < s->num; n++) {
++    for (n = 0; n < orig_num; n++) {
+         if (s->tag[i] != tag) {
+             s->buf[t] = s->buf[i];
+             s->tag[t] = s->tag[i];
+@@ -646,9 +647,9 @@ static void pl330_dmaend(PL330Chan *ch, uint8_t opcode,
+     PL330State *s = ch->parent;
+ 
+     if (ch->state == pl330_chan_executing && !ch->is_manager) {
+-        /* Wait for all transfers to complete */
+-        if (pl330_fifo_has_tag(&s->fifo, ch->tag) ||
+-            pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
++        /* Wait for all queued transfers to complete; remaining MFIFO
++         * lookahead bytes are discarded below per ARM PL330 TRM DMAEND. */
++        if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
+             pl330_queue_find_insn(&s->write_queue, ch->tag, false) != NULL) {
+ 
+             ch->stall = 1;
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
 index 780e9f6..85f89e6 100644
 --- a/hw/sd/sd.c

@@ -1,5 +1,14 @@
 # QEMU `sony-a6400`: findings and next steps
 
+## All 4 Stock WBI Media Flows Verified on Packaged `ILCE-6400` 2.00 Inputs (2026-11-28 / E0786)
+
+On reproducible packaged-updater `ILCE-6400` 2.00 inputs (`emulators/qemu-a6400/data/`, zero force probes, zero guest patches) and a single clean `qemu-system-arm` binary, all 4 interactive stock WBI media flows pass offline while preserving default `-M sony-a6400`, `L0108`/`E0761` (`0xF304`), and `E0757` `dfe-sensor` baselines:
+- **`2a` Playback:** `worst_channel_mae.inserted = 4.786 <= 12` (`image_box = [20, 0, 620, 480]`).
+- **`2b` `Setup5 -> Format`:** `sentinel_present = false`, `file_count = 9` (`AVF_INFO/*`, `PRIVATE/*`), `sha_before != sha_after`.
+- **`2c` Still Capture + Fresh-Restart Reopen (`5/6` overall, `4/4` determinism batch):** `DSC00001.JPG` (`6000x4000`, `819,200 B`, `b23f44be...`), fresh-restart `reopened_sha256` match, and reopen playback `MAE = 5.793 <= 12` after fixing CAIF `SM_STROBE` parity/deferral (`sony_a6400.c`) and VFX/RC1 AIF channel-pair gating (`cxd90045_cam.c`).
+- **`2d` `XAVC S` Movie Recording:** `C0001.MP4` (`4,197,977 B`, `ftyp`/`uuid`/`mdat`/`moov`/`meta`), `C0001M01.XML`, and `MEDIAPRO.XML` via opt-in `cxd90045-imola` (`0xF4000000` IRQ 58) and `cxd90045-fe`.
+- **Verification:** Focused QEMU suites (`102/102`), `L0108`/`E0761` `test_qemu_f304` (`22/22`), `L0128b` `test_qemu_l0128b_f290e`, `bash -n emulators/qemu-a6400/run.sh`, and `ci_check --summary` (`6/6`). See [E0786](../../docs/evidence/0786-qemu-f01-packaged-fsys-media-flows.md).
+
 **Declared stimulus:** opt-in, default-off `gate-force-probe=on` (`GATE_FORCE_PROBE=1`) one-shot patches the exact av-cam step-26 producer cbz at PA `0x03874fd0` to a NOP (`cond. PROBE gate-force`), not a fix.
 **Declared stimulus:** opt-in, default-off `entry-force-probe=on` (`ENTRY_FORCE_PROBE=1`) makes the first av-cam entry take the r0 = 1 path while the camera-control state is 240 (`cond. PROBE entry-force`), not a fix.
 
