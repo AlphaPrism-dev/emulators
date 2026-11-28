@@ -53,6 +53,8 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/sd/sdhci.h"
 #include "hw/misc/cxd90014_adc.h"
+#include "hw/misc/cxd90014_sa.h"
+#include "hw/misc/cxd90014_zima.h"
 #include "hw/misc/cxd90014_jog.h"
 #include "ui/input.h"
 #include "hw/misc/cxd90014_sio.h"
@@ -81,6 +83,9 @@
 #define A6K_STUB_ADDR       0x80025000ULL
 #define A6K_STUB_ENTRY      28  /* word: ldr pc literal (kernel entry) */
 #define A6K_STUB_TABLE      29  /* word: ITARGETSR table */
+/* still-capture: SIO completion interrupt after the start of a transfer */
+#define A6K_SIO_DONE_US     150
+#define A6K_SIO_BYTE_US     1
 #define A6K_HANDOFF_RTC_LOST 0x800210E4ULL  /* docs/reference/RE_RTC.md section 2 */
 /* hand-off page (wbimem=0x1000@0x80021000), docs/reference/RE_WARM_RESUME.md 1.2 */
 #define A6K_HANDOFF_PAGE    0x80021000ULL
@@ -185,6 +190,29 @@ struct A6KMachineState {
     QEMUTimer *submicro_t;
     int submicro_step;
     bool submicro;
+    bool still_capture;             /* simulated still capture (opt-in) */
+    char *still_source;             /* its picture: file:PATH or NULL */
+    /* capture handshake (CAIF, category 3), a6k_caif_* */
+    struct { uint8_t cat, cmd, dir; uint16_t len; } caif_q[16];
+    unsigned caif_head, caif_tail;
+    bool caif_active, caif_hdr_sent, caif_s2req;
+    uint16_t caif_rem;
+    uint8_t caif_cat, caif_cmd, caif_dir;
+    uint16_t caif_len;
+    QEMUTimer *caif_t;
+    QEMUTimer *caif_exp_t;
+    QEMUTimer *caif_fall_t;
+    bool caif_slot_b_due;               /* CPU sent slot A, B outstanding */
+    bool caif_frame_open;               /* a frame waits for its read-out */
+    bool caif_start_pending;            /* S2REQ rose during that frame */
+    unsigned caif_b_tries;
+    int64_t link_busy_until;            /* a channel-3 transfer is in flight */
+    int64_t caif_idle_until;
+    bool caif_cmd_mode;                 /* link may still be in 1/0 */
+    unsigned caif_unanswered;
+    int caif_exp_step;
+    uint32_t caif_exp_reads;            /* port 0 reads at the last step */
+    unsigned caif_exp_wait;
     uint8_t *submicro_frames;
     int adc_key[4];                 /* qcode holding each ADC key ladder */
     int mode_dial;                  /* A6000 KEY_POS_MODE_DIAL value, 0 = none */
@@ -828,16 +856,387 @@ static void a6k_submicro_slot_b(A6KMachineState *s, uint8_t *tx, uint8_t *out)
     }
 }
 
+/*
+ * Capture handshake (CAIF, link category 3), docs/reference/RE_SUBMICRO_LINK.md
+ * sections 1.3/2/2.1.  The micro drives the mechanical shutter; av-cam's
+ * CaptureUtilityCAIF talks to it with link command exchanges: the micro
+ * raises the request line p3.17 and edges the strobe p0.12; the CPU clocks
+ * an 8-byte header {x, cat, cmd, dir, len LE, 0, 0} on SIO ch3; dir 2 asks
+ * the CPU for its queued data; for len != 0 the next strobe edge starts
+ * the data phase (<= 128-byte segments).
+ * Rows (av-cam 3.21: (cat, cmd) -> row table 0x43C900FE, row handlers
+ * 0x43FE87F0, trace names 0x43FE82B8; minimum lengths from the rows'
+ * allocate handlers).  Order from CaptureUtilityCAIF's error strings
+ * ("[CA->EN]CAIF Recieve Error! Focal Length", CommandID check):
+ *   S2REQ p10.3 high (CAP_REQ)      CPU   on the full press
+ *   (3, 0)  CaptureStartRes  7      micro
+ *   (3, 1)  CaptureSetting   poll   CPU   22 bytes in practice
+ *   (3, 2)  FocalLength      75     micro
+ *   (3, 10) PupilPosition    2      micro
+ *   (3, 11) DefocusValue     poll   CPU
+ *   EXP_READY p7.15 high            CPU   -> p0.16 edges, (3, 3)
+ *   (3, 3)  ExposureEnd      2      micro (START_END)
+ *   READ_START p7.13 high           CPU   -> (3, 5), (3, 12)
+ *   (3, 5)  CaptureDataComm  1536   micro
+ *   (3, 12) EBCCalcNotify    6      micro
+ * Lengths: a row's allocate handler (436B8BC4 for (3, 0), table 43FE87F4)
+ * allocates max(len, MIN) bytes and has the link store the len data bytes
+ * at +8, so the real payload is at most MIN - 8 (MIN = 15, 83, 10, 10,
+ * 1544, 14 for commands 0, 2, 3, 10, 5, 12).  Sent with len = MIN or more,
+ * the data ran 8 bytes past its buffer: the 20-byte CaptureStartRes sat in
+ * a 32-byte block of the OS message pool and zeroed the free-list link of
+ * the next block.  The pool then ran dry as soon as the firmware used that
+ * many blocks at once, every small allocation failed (0xFFFFFC01) and the
+ * camera hung, in that capture or any time after it.
+ * Line names from the link trace table (Backup F9045D/5E = p7.15,
+ * F90457/58 = p7.13).  hypothesis: the payloads (all zero here), the
+ * 50 ms exposure and the p0.16 edge order; the payload layouts are not
+ * decoded.  The a6400 still-capture HLE (bionz-x-research qemu-a6400,
+ * sony_a6400.c) uses the same category-3 commands.
+ */
+/*
+ * The micro's side of the link, following av-cam 3.21's link task (table
+ * machine, dispatcher 436BC140, state object 43E777E4 +0xE/+0xF; from
+ * static analysis in Kagander/a6k-emulator, not re-derived here).  Its
+ * events: 0 = strobe (one per p0.12 pulse),
+ * 1 = SIO transfer done, 2 = request from another task, 4 = tick per V.
+ *   4/1 idle      tick: start slot A (needs p10.3 low, p0.12 low) -> 4/2
+ *                 strobe: p3.17 high -> 1/0 and header; low -> slot B
+ *   4/2 slot A    done -> 4/3             (a strobe is latched)
+ *   4/3           strobe: p3.17 low -> slot B -> 4/4; high: refused
+ *   4/4 slot B    done -> 4/1
+ *   1/0 command   strobe -> 8-byte header -> 3/1;  tick with p3.17 and
+ *                 p10.3 low -> 4/1
+ *   3/1 header    done; with len != 0 ONE strobe (before or after the
+ *                 completion) starts the whole data phase, the driver
+ *                 chains the <= 128-byte segments itself -> 3/2 -> 1/0;
+ *                 direction 2 (poll) -> 2/2: strobe and a request queued
+ *                 by the capture task, then the CPU sends -> 2/3 -> 1/0
+ * The link has no timeouts.  So the micro gives exactly one pulse per
+ * step, after the previous transfer has completed, and looks at what the
+ * CPU clocks to know where the link is.  The timer only repeats a request
+ * that got no answer for half a second (a tick can start slot A in the
+ * same moment).
+ */
+/* run a6k_link_step after delay_us, and not before the transfer in flight
+ * has completed */
+static void a6k_link_at(A6KMachineState *s, int64_t delay_us)
+{
+    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                delay_us * SCALE_US;
+    timer_mod(s->caif_t, MAX(t, s->link_busy_until));
+}
+
+static void a6k_caif_fall(void *opaque)
+{
+    A6KMachineState *s = opaque;
+    s->submicro_step = 0;
+    qemu_set_irq(qdev_get_gpio_in(s->gpio, 0 * 32 + 12), 0);
+}
+
+/* one link event 0: a 200 us pulse on p0.12 (the rising edge interrupts) */
+static void a6k_link_strobe(A6KMachineState *s, bool request)
+{
+    qemu_set_irq(qdev_get_gpio_in(s->gpio, 3 * 32 + 17), request);
+    s->submicro_step = 1;
+    qemu_set_irq(qdev_get_gpio_in(s->gpio, 0 * 32 + 12), 1);
+    timer_mod(s->caif_fall_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              200 * SCALE_US);
+}
+
+static void a6k_link_step(void *opaque)
+{
+    A6KMachineState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (now < s->link_busy_until) {
+        timer_mod(s->caif_t, s->link_busy_until);
+        return;
+    }
+    if (s->caif_slot_b_due) {
+        /* the CPU clocked slot A and waits in 4/3: slot B, request low */
+        a6k_link_strobe(s, false);
+        if (++s->caif_b_tries > 3) {
+            s->caif_slot_b_due = false;     /* it is not waiting for one */
+        }
+        a6k_link_at(s, 100000);
+        return;
+    }
+    if (!s->caif_active) {
+        if (s->caif_head == s->caif_tail) {
+            return;
+        }
+        if (now < s->caif_idle_until) {
+            /* the capture task has to take the previous message first */
+            timer_mod(s->caif_t, s->caif_idle_until);
+            return;
+        }
+        s->caif_cat = s->caif_q[s->caif_head].cat;
+        s->caif_cmd = s->caif_q[s->caif_head].cmd;
+        s->caif_dir = s->caif_q[s->caif_head].dir;
+        s->caif_len = s->caif_rem = s->caif_q[s->caif_head].len;
+        s->caif_head = (s->caif_head + 1) % ARRAY_SIZE(s->caif_q);
+        s->caif_active = true;
+        s->caif_hdr_sent = false;
+        s->caif_unanswered = 0;
+        info_report("sony-a6000: CAIF %s (%u, %u) len 0x%x",
+                    s->caif_dir == 2 ? "poll CPU ->" : "micro -> CPU",
+                    s->caif_cat, s->caif_cmd, s->caif_len);
+    }
+    if (!s->caif_hdr_sent) {
+        /* 4/1 or 1/0: request high and a strobe give the header.  Without
+         * an answer the link may sit in 4/3 after a slot A the model did
+         * not see as one: every other try is a slot-B strobe. */
+        a6k_link_strobe(s, !(s->caif_unanswered++ & 1));
+        /* Not sooner: the link has no timeout and answers late while the
+         * CPU encodes earlier frames of a burst.  Every extra strobe is one
+         * more event; one that is replayed in 1/0 after the message starts
+         * a header exchange the micro has nothing to say in (the fourth
+         * frame of a burst stalled after such retries at 20 ms). */
+        a6k_link_at(s, 500000);
+    } else if (s->caif_rem == s->caif_len) {
+        /* header done: the one strobe of the data phase.  Repeating it is
+         * harmless in 3/1 and 2/2 (a poll also waits for the capture
+         * task's data), not once the data moves. */
+        a6k_link_strobe(s, true);
+        a6k_link_at(s, 500000);
+    }
+}
+
+static void a6k_caif_kick(A6KMachineState *s)
+{
+    if (!s->caif_active && !timer_pending(s->caif_t)) {
+        a6k_link_at(s, 150);
+    }
+}
+
+
+static void a6k_caif_send(A6KMachineState *s, uint8_t cat, uint8_t cmd,
+                          uint8_t dir, uint16_t len)
+{
+    unsigned next = (s->caif_tail + 1) % ARRAY_SIZE(s->caif_q);
+    if (next == s->caif_head) {
+        return;
+    }
+    s->caif_q[s->caif_tail].cat = cat;
+    s->caif_q[s->caif_tail].cmd = cmd;
+    s->caif_q[s->caif_tail].dir = dir;
+    s->caif_q[s->caif_tail].len = len;
+    s->caif_tail = next;
+    a6k_caif_kick(s);
+}
+
+static void a6k_caif_s2req(void *opaque, int n, int level)
+{
+    A6KMachineState *s = opaque;
+    bool rise = level && !s->caif_s2req;
+    s->caif_s2req = level;
+    s->caif_cmd_mode = true;
+    info_report("sony-a6000: S2REQ %s", level ? "high" : "low");
+    if (rise && s->caif_frame_open) {
+        /* Continuous shooting and Sweep Panorama: the CPU requests the next
+         * frame right after ExposureEnd, before it has started the read-out
+         * of the current one.  Answered at once, the CaptureStartRes and the
+         * settings poll of the next frame went out ahead of CaptureDataComm
+         * and the capture task, which waits for that, never answered the
+         * poll.  The next frame starts when READ_START has fallen.
+         * hypothesis: that this is where the real micro resumes. */
+        s->caif_start_pending = true;
+    } else if (rise) {
+        /*
+         * The micro needs time to react.  Answering within 150 us reached
+         * the link's receive handler before the capture task waited for
+         * the message, and the link then stayed in state 3/2 in about half
+         * of the runs.  hypothesis: 20 ms.
+         */
+        s->caif_frame_open = true;
+        s->caif_idle_until = MAX(s->caif_idle_until,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
+        a6k_caif_send(s, 3, 0, 0, 7);       /* >CaptureStartRes */
+    }
+}
+
+/*
+ * Exposure: the micro runs the mechanical shutter and reports through
+ * p0.16 (GIC 144, av-cam's link logs "ExpBefore" / "ExpStartComp" on its
+ * edges), then sends >ExposureEndNotify (3, 3).  hypothesis: the edge
+ * order and the 50 ms exposure (the real shutter time is in the
+ * CaptureSettingNotfy payload, not decoded).
+ */
+uint32_t cxd90014_gpio_in_reads(DeviceState *dev, int port);
+
+static void a6k_caif_exposure(void *opaque)
+{
+    A6KMachineState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t reads = cxd90014_gpio_in_reads(s->gpio, 0);
+
+    /* The two p0.16 edges are separate link events and the firmware reads
+     * the level for each.  On timers alone both could fire back to back
+     * after the guest had been held up (the model encoding a JPEG, a busy
+     * host): one interrupt, one level, and the capture task waited for the
+     * other event for good (bursts stalled after ExposureEnd).  So each
+     * step also waits until the firmware has read port 0 since the last
+     * one, for at most half a second. */
+    if (s->caif_exp_step && reads == s->caif_exp_reads &&
+        s->caif_exp_wait++ < 100) {
+        timer_mod(s->caif_exp_t, now + 5 * SCALE_MS);
+        return;
+    }
+    s->caif_exp_reads = reads;
+    s->caif_exp_wait = 0;
+    switch (s->caif_exp_step++) {
+    case 0:                             /* ExpBefore */
+        qemu_set_irq(qdev_get_gpio_in(s->gpio, 0 * 32 + 16), 1);
+        timer_mod(s->caif_exp_t, now + 10 * SCALE_MS);
+        break;
+    case 1:                             /* ExpStartComp */
+        qemu_set_irq(qdev_get_gpio_in(s->gpio, 0 * 32 + 16), 0);
+        timer_mod(s->caif_exp_t, now + 50 * SCALE_MS);
+        break;
+    default:
+        a6k_caif_send(s, 3, 3, 0, 2);       /* >ExposureEndNotify */
+        break;
+    }
+}
+
+/* the micro's next step after a completed message */
+static void a6k_caif_done(A6KMachineState *s, uint8_t cat, uint8_t cmd)
+{
+    if (cat != 3) {
+        return;
+    }
+    switch (cmd) {
+    case 0:                             /* >CaptureStartRes sent */
+        a6k_caif_send(s, 3, 1, 2, 0x80);    /* poll <CaptureSettingNotfy */
+        break;
+    case 1:                             /* got the capture settings */
+        a6k_caif_send(s, 3, 2, 0, 75);      /* >FocalLengthNotify */
+        break;
+    case 2:                             /* >FocalLengthNotify sent */
+        a6k_caif_send(s, 3, 10, 0, 2);      /* >PupilPositionNotify */
+        break;
+    case 10:
+        a6k_caif_send(s, 3, 11, 2, 0x80);   /* poll <DefocusValueNotify */
+        break;
+    }
+}
+
+/* EXP_READY (p7.15, CPU -> micro): run the shutter, then START_END */
+static void a6k_caif_exp_ready(void *opaque, int n, int level)
+{
+    A6KMachineState *s = opaque;
+    info_report("sony-a6000: EXP_READY %s", level ? "high" : "low");
+    if (level) {
+        s->caif_exp_step = 0;
+        timer_mod(s->caif_exp_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  SCALE_MS);
+    }
+}
+
+/* READ_START (p7.13, CPU -> micro): image read-out data and EBC */
+static void a6k_caif_read_start(void *opaque, int n, int level)
+{
+    A6KMachineState *s = opaque;
+    info_report("sony-a6000: READ_START %s", level ? "high" : "low");
+    if (level) {
+        s->caif_idle_until = MAX(s->caif_idle_until,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
+        a6k_caif_send(s, 3, 5, 0, 1536);   /* >CaptureDataComm */
+        a6k_caif_send(s, 3, 12, 0, 6);     /* >EBCCalcNotify */
+    } else {
+        s->caif_frame_open = false;
+        if (s->caif_start_pending) {
+            s->caif_start_pending = false;
+            if (s->caif_s2req) {
+                s->caif_frame_open = true;
+                s->caif_idle_until = MAX(s->caif_idle_until,
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
+                a6k_caif_send(s, 3, 0, 0, 7);
+            }
+        }
+    }
+}
+
+/* SIO transfer while a CAIF message is in flight; true if handled */
+static bool a6k_caif_xfer(A6KMachineState *s, uint8_t *buf, int len)
+{
+    if (!s->caif_active) {
+        return false;
+    }
+    if (!s->caif_hdr_sent) {
+        if (len != 8) {
+            return false;               /* a frame: a6k_submicro_xfer */
+        }
+        uint8_t hdr[8] = { 0, s->caif_cat, s->caif_cmd, s->caif_dir,
+                           s->caif_len & 0xff, s->caif_len >> 8, 0, 0 };
+        memcpy(buf, hdr, 8);
+        s->caif_hdr_sent = true;
+        s->caif_unanswered = 0;
+        qemu_set_irq(qdev_get_gpio_in(s->gpio, 3 * 32 + 17), 1);
+        if (s->caif_len) {
+            a6k_link_at(s, 0);          /* data strobe after the header */
+            return true;
+        }
+    } else {
+        int take = MIN(len, s->caif_rem);
+        if (s->caif_dir != 2) {
+            memset(buf, 0, len);        /* micro -> CPU payload */
+        } else if (len < 128) {
+            take = s->caif_rem;         /* CPU sent its last segment */
+        }
+        s->caif_rem -= take;
+        if (s->caif_rem) {
+            return true;                /* the driver chains the segments */
+        }
+    }
+    s->caif_active = false;
+    /* EBC follows CAP_DATA only after the capture task has taken it */
+    s->caif_idle_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (s->caif_cmd == 5 ? 80 : 30) * SCALE_MS;
+    s->caif_cmd_mode = true;
+    qemu_set_irq(qdev_get_gpio_in(s->gpio, 3 * 32 + 17), 0);
+    a6k_caif_done(s, s->caif_cat, s->caif_cmd);
+    timer_mod(s->caif_t, s->caif_idle_until);
+    return true;
+}
+
 static void a6k_submicro_xfer(void *opaque, int ch, uint8_t *buf, int len)
 {
     A6KMachineState *s = opaque;
     uint8_t out[256];
 
+    if (ch == 3 && s->still_capture) {
+        /* no strobe before the completion interrupt of this transfer */
+        s->link_busy_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+            (A6K_SIO_DONE_US + A6K_SIO_BYTE_US * len + 200) * SCALE_US;
+    }
+    /* The capture handshake runs on the link channel (3) only.  The CPU
+     * also clocks 2 bytes on channel 0 about every 66 ms; taken as
+     * handshake data, such a transfer ended a poll early and the link then
+     * waited in 2/2 for good. */
+    if (ch == 3 && s->still_capture && a6k_caif_xfer(s, buf, len)) {
+        return;
+    }
     if (len < 128 || !s->submicro_frames) {
         memset(buf, 0, len);            /* 8-byte header phase: nothing */
         return;
     }
+    if (ch == 3 && s->still_capture) {
+        /* a 128-byte slot A leaves the link in 4/3 until the strobe for
+         * slot B; a message waits until that frame is through */
+        s->caif_slot_b_due = len == 128 && buf[0] != 0x31;
+        s->caif_b_tries = 0;
+        s->caif_unanswered = 0;
+        if (s->caif_slot_b_due || s->caif_active ||
+            s->caif_head != s->caif_tail) {
+            a6k_link_at(s, 0);
+        }
+    }
     /* buf holds the CPU's TX packet(s) until it is overwritten below */
+    if (buf[0] != 0x31 && !s->caif_active && !s->caif_s2req) {
+        s->caif_cmd_mode = false;       /* CPU slot A: back in frame mode */
+    }
     if (buf[0] == 0x31) {
         a6k_submicro_slot_b(s, buf, out);
     } else {
@@ -857,15 +1256,35 @@ static void a6k_submicro_tick(void *opaque)
     if (!s->gpio) {
         return;
     }
-    /* p0.12 must be LOW when the engine tick samples it, otherwise the CPU
-     * skips its slot-A exchange ("FrtComSkip"): give a 1 ms strobe every
-     * 50 ms (each edge is a link event 0; the trailing one is ignored in
-     * the states it lands in). */
-    qemu_set_irq(qdev_get_gpio_in(s->gpio, 3 * 32 + 17), 0); /* request low */
-    s->submicro_step ^= 1;
-    qemu_set_irq(qdev_get_gpio_in(s->gpio, 0 * 32 + 12), s->submicro_step);
+    if (!s->still_capture) {
+        /* p0.12 must be LOW when the engine tick samples it, otherwise the
+         * CPU skips its slot-A exchange ("FrtComSkip"): give a 1 ms strobe
+         * every 50 ms (each edge is a link event 0; the trailing one is
+         * ignored in the states it lands in). */
+        qemu_set_irq(qdev_get_gpio_in(s->gpio, 3 * 32 + 17), 0);
+        s->submicro_step ^= 1;
+        qemu_set_irq(qdev_get_gpio_in(s->gpio, 0 * 32 + 12),
+                     s->submicro_step);
+        timer_mod(s->submicro_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (s->submicro_step ? SCALE_MS : 49 * SCALE_MS));
+        return;
+    }
     timer_mod(s->submicro_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              (s->submicro_step ? SCALE_MS : 49 * SCALE_MS));
+              50 * SCALE_MS);
+    if (s->caif_s2req || s->caif_active || s->caif_cmd_mode ||
+        s->caif_slot_b_due || s->caif_head != s->caif_tail ||
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->link_busy_until) {
+        /* No status strobe while the link is or may be in command mode: in
+         * 1/0 it starts a header exchange, and answered with zeros that
+         * left the link in 3/2.  The link stays in 1/0 after the last
+         * message until its own tick sees p3.17 and S2REQ low and clocks
+         * a slot-A frame, which clears caif_cmd_mode. */
+        return;
+    }
+    /* status strobe: in 4/1 the CPU answers with a slot-B exchange.  p0.12
+     * is low again long before the next tick samples it (a high level
+     * makes the CPU skip its slot A, "FrtComSkip"). */
+    a6k_link_strobe(s, false);
 }
 
 /*
@@ -886,6 +1305,7 @@ static void a6k_submicro_tick(void *opaque)
  *   sub-micro slot A byte 28 bit 2 MENU (0x1AB), bit 1 PLAY (0x1F7)
  *   GPIO p0.1/p0.11 S1 (0x1F1), p1.5/p0.13 S2 (0xA7), all active low
  * Host keys: arrows, Enter = centre, M = MENU, P = PLAY, O = power lever,
+ * [ / ] = control wheel CCW / CW, , / . = top control dial CCW / CW,
  * Delete/Backspace = delete, R = MOVIE, T/W = zoom tele/wide (slow; with
  * Shift held = fast), S = shutter half press, Shift+S or S+Space = full.
  * Band mid-points are used.
@@ -942,6 +1362,15 @@ static void a6k_apply_mode_dial(A6KMachineState *s)
 
     if (!s->adc[1]) {
         return;
+    }
+    if (s->adc[0] && s->still_capture) {
+        /* Posture sensor: av-cam's judge 43A0B9C0 reads ADC unit 0
+         * channels 6 and 7 and compares them with two thresholds
+         * (0x1D1 / 0x210).  Both low = camera held level (Exif
+         * orientation 1); with both at full scale every photo is tagged
+         * as rotated by 180 degrees. */
+        cxd90014_adc_set_idle(s->adc[0], 6, 0);
+        cxd90014_adc_set_idle(s->adc[0], 7, 0);
     }
     cxd90014_adc_set_idle(s->adc[1], 2, 1023);
     cxd90014_adc_set_idle(s->adc[1], 3, 1023);
@@ -1689,6 +2118,13 @@ static void a6k_boot_reset(void *opaque)
 out:
     s->lens_pwr_req = false;
     s->rtc_ack = 0;
+    s->caif_active = false;
+    s->caif_frame_open = s->caif_start_pending = false;
+    s->caif_head = s->caif_tail = 0;
+    if (s->caif_t) {
+        timer_del(s->caif_t);
+        timer_del(s->caif_exp_t);
+    }
     if (s->submicro_t && s->submicro) {
         s->submicro_step = 0;
         timer_mod(s->submicro_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -1958,6 +2394,21 @@ static void a6k_init(MachineState *ms)
     /* GPIO ports p0..p17; pin IRQs p0.0-15 -> 121+, p0.16 -> 144,
      * p1.0-6 -> 137+ */
     dev = qdev_new("cxd90014-gpio");
+    if (s->still_capture) {
+        /*
+         * P10.3 = S2REQ reads back its output latch although its direction
+         * bit is clear: av-cam sets it through the latch only (dir10 =
+         * 0x40, out10 = 0x48 during a capture) and its link task reads it
+         * back to decide whether to stay in command mode.  P0.12, the link
+         * strobe, interrupts on its rising edge only (one link event per
+         * pulse) [hypothesis: rising, not falling].  "rearm-pulse" drops
+         * the interrupt line before raising it, so an edge-configured GIC
+         * input latches every pin edge, also one inside the hold time.
+         */
+        qdev_prop_set_string(dev, "latch-readback", "10.3");
+        qdev_prop_set_string(dev, "rising-only", "0.12");
+        qdev_prop_set_bit(dev, "rearm-pulse", true);
+    }
     if (!s->lens || !strcmp(s->lens, "none")) {
         s->lens_ekit = false;
     } else if (!strcmp(s->lens, "ekit")) {
@@ -2000,6 +2451,19 @@ static void a6k_init(MachineState *ms)
     }
     s->gpio = dev;
     s->submicro_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6k_submicro_tick, s);
+    s->caif_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6k_link_step, s);
+    s->caif_exp_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6k_caif_exposure, s);
+    s->caif_fall_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6k_caif_fall, s);
+    if (s->still_capture) {
+        /* S2REQ p10.3, EXP_READY p7.15, READ_START p7.13 -> simulated
+         * sub-micro capture handshake */
+        qdev_connect_gpio_out_named(dev, "out", 10 * 32 + 3,
+            qemu_allocate_irq(a6k_caif_s2req, s, 0));
+        qdev_connect_gpio_out_named(dev, "out", 7 * 32 + 15,
+            qemu_allocate_irq(a6k_caif_exp_ready, s, 0));
+        qdev_connect_gpio_out_named(dev, "out", 7 * 32 + 13,
+            qemu_allocate_irq(a6k_caif_read_start, s, 0));
+    }
     /* power-off line p0.10 -> sub-micro (power cycle / power off) */
     if (!s->poff || !strcmp(s->poff, "auto")) {
         s->poff_mode = A6K_POFF_AUTO;
@@ -2041,6 +2505,11 @@ static void a6k_init(MachineState *ms)
 
     /* SIO ch0..4, GIC 201..205; sub-micro link on ch0 (frames) / ch3 */
     dev = qdev_new("cxd90014-sio");
+    if (s->still_capture) {
+        /* completion after the driver has recorded the transfer */
+        qdev_prop_set_uint32(dev, "done-us", A6K_SIO_DONE_US);
+        qdev_prop_set_uint32(dev, "done-byte-us", A6K_SIO_BYTE_US);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     if (s->submicro) {
         gsize flen;
@@ -2084,6 +2553,8 @@ static void a6k_init(MachineState *ms)
     dev = qdev_new("cxd90014-vph");
     qdev_set_id(dev, g_strdup("vph"), &error_fatal);
     qdev_prop_set_bit(dev, "scan-without-arm", true);
+    /* Playback and histogram layers are packed 4:2:2 */
+    qdev_prop_set_bit(dev, "uyvy-by-shape", s->still_capture);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF3440000);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0xF3402000);
@@ -2116,11 +2587,37 @@ static void a6k_init(MachineState *ms)
          * av-cam 3.21 drives the imager through P2S DFE0 (0xFC088000)
          * during the high-speed live-view sequence of a half press.
          */
+        /* ZMA still/JPEG codec units (GIC 81 / 82), hw/misc/cxd90014_zma.c */
+        for (int u = 0; s->still_capture && u < 2; u++) {
+            DeviceState *zma = qdev_new("cxd90014-zma");
+            qdev_prop_set_uint32(zma, "index", u);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(zma), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(zma), 0,
+                                    0xF3810000 + u * 0x100000, -500);
+            sysbus_connect_irq(SYS_BUS_DEVICE(zma), 0, pic[GIC_ID(81 + u)]);
+        }
+        /* still pipeline units 0xF3850000 / 0xF3950000 (GIC 74 / 75),
+         * hw/misc/cxd90014_ppu.c */
+        for (int u = 0; s->still_capture && u < 2; u++) {
+            DeviceState *ppu = qdev_new("cxd90014-ppu");
+            qdev_prop_set_uint32(ppu, "index", u);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(ppu), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ppu), 0,
+                                    0xF3850000 + u * 0x100000, -500);
+            sysbus_connect_irq(SYS_BUS_DEVICE(ppu), 0, pic[GIC_ID(74 + u)]);
+        }
+
         DeviceState *dfe = qdev_new("cxd90014-dfe");
+        qdev_prop_set_bit(dfe, "still", s->still_capture);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dfe), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dfe), 0, 0xFC01F000, -500);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dfe), 1, 0xFC0A0000, -500);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dfe), 2, 0xFC099000, -500);
+        if (s->still_capture) {
+            /* HDMAC completions (DFE sources 4..7) */
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dfe), 3, 0xFC01D000,
+                                    -500);
+        }
         sysbus_connect_irq(SYS_BUS_DEVICE(dfe), 0, pic[GIC_ID(136)]);
         for (int u = 0; u < 2; u++) {
             DeviceState *p2s = qdev_new("cxd90014-p2s");
@@ -2150,7 +2647,8 @@ static void a6k_init(MachineState *ms)
             { 0xF30B1000, 2, 47 }, { 0xF31A1000, 2, 48 },
             { 0xF31B1000, 2, 49 }, { 0xF31C1000, 2, 50 },
             { 0xF3811000, 3 }, { 0xF3911000, 3 },
-            { 0xF3800000, 5 }, { 0xF3900000, 5 }, { 0xF31D0000, 3 },
+            { 0xF3800000, 5, 0, 77 }, { 0xF3900000, 5, 0, 78 },
+            { 0xF31D0000, 3 },
         };
         DeviceState *aif[ARRAY_SIZE(aifg)];
         for (int i = 0; i < ARRAY_SIZE(aifg); i++) {
@@ -2158,6 +2656,25 @@ static void a6k_init(MachineState *ms)
             qdev_prop_set_uint64(aif[i], "base", aifg[i].base);
             qdev_prop_set_uint32(aif[i], "nch", aifg[i].nch);
             qdev_prop_set_bit(aif[i], "frame-sync", i < 2);
+            if (s->still_capture &&
+                (aifg[i].base == 0xF3800000 || aifg[i].base == 0xF3900000 ||
+                 (aifg[i].base >= 0xF30A1000 &&
+                  aifg[i].base <= 0xF31C1000))) {
+                /* VFX and SRC strip transfers of the still pipeline: the
+                 * last strips of SDF CCNR_ENCODE are started back to back.
+                 * A VFX start while the previous transfer is still running
+                 * fails with VFX driver error 2.  The SRC channels (the
+                 * driver takes a free unit of 0xF30A1000..0xF31C1000) are
+                 * stopped about 1 ms after the last start, which loses a
+                 * slower completion (CallbackSrc never comes). */
+                qdev_prop_set_uint32(aif[i], "delay-us", 100);
+            }
+            /* scaler units: Playback resizes the decoded JPEG from DRAM
+             * into the display buffer */
+            qdev_prop_set_bit(aif[i], "m2m", s->still_capture &&
+                              aifg[i].base >= 0xF30A1000 &&
+                              aifg[i].base <= 0xF31C1000);
+            qdev_prop_set_bit(aif[i], "lv-black", s->still_capture);
             if (aifg[i].base == 0xF3881000) {
                 /* RC output ch26 = nibble 3 writes the ch51 live-view
                  * buffer; debug lv-source frames go there only
@@ -2170,7 +2687,8 @@ static void a6k_init(MachineState *ms)
                 sysbus_connect_irq(SYS_BUS_DEVICE(aif[i]), 1,
                                    pic[GIC_ID(aifg[i].irq1)]);
             }
-            if (aifg[i].irq3) {
+            if (aifg[i].irq3 && (s->still_capture || aifg[i].irq3 < 77 ||
+                                 aifg[i].irq3 > 78)) {
                 sysbus_connect_irq(SYS_BUS_DEVICE(aif[i]), 3,
                                    pic[GIC_ID(aifg[i].irq3)]);
             }
@@ -2180,12 +2698,25 @@ static void a6k_init(MachineState *ms)
          * the completion of AIF group 0xF3020000 = aif[3]; OPD units
          * 0xF3030000 (IRQs 67-70).  docs/reference/RE_RAW_DEVELOP.md §7.2-§7.3 */
         dev = qdev_new("cxd90014-idt");
+        qdev_prop_set_bit(dev, "ungated", s->still_capture);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF3020400);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(72)]);
         qdev_connect_gpio_out_named(aif[3], "done", 0,
                                     qdev_get_gpio_in(dev, 0));
+        /* front-end unit 0xF3040000 (IRQ 73): its job ends with AIF group
+         * 0xF3041000 = aif[4], hw/misc/cxd90014_pre.c */
+        if (s->still_capture) {
+            dev = qdev_new("cxd90014-pre");
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, 0xF3040000,
+                                    -500);
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(73)]);
+            qdev_connect_gpio_out_named(aif[4], "done", 0,
+                                        qdev_get_gpio_in(dev, 0));
+        }
         dev = qdev_new("cxd90014-opd");
+        qdev_prop_set_bit(dev, "still-grid", s->still_capture);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF3030000);
         for (int k = 0; k < 4; k++) {
@@ -2209,6 +2740,10 @@ static void a6k_init(MachineState *ms)
             qdev_connect_gpio_out(dev, 0, i < 2 ?
                                   qdev_get_gpio_in(aif[i], 0) :
                                   qdev_get_gpio_in(sif, 0));
+            if (i == 2 && s->still_capture) {
+                qdev_connect_gpio_out_named(dev, "oneshot", 0,
+                    qdev_get_gpio_in_named(dfe, "still-end", 0));
+            }
         }
     }
 
@@ -2233,6 +2768,11 @@ static void a6k_init(MachineState *ms)
             qdev_prop_set_uint64(dev, "base", sa[i].base);
             qdev_prop_set_string(dev, "core-id", sa[i].id);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            if (s->still_capture && i < 2) {
+                /* ZIMA still JPEG commands, simulated (cxd90014_zima.c) */
+                cxd90014_sa_set_command_hle(dev, cxd90014_zima_command,
+                    cxd90014_zima_new(i, s->still_source));
+            }
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, sa[i].base);
             for (int k = 0; k < 3; k++) {
                 sysbus_connect_irq(SYS_BUS_DEVICE(dev), k,
@@ -2286,6 +2826,9 @@ static void a6k_init(MachineState *ms)
     /* DMP SMAPH-S30 GPU (grm_gles.ko + libObj rm_*), GIC 76 */
     dev = qdev_new("dmp-smaph-s30");
     qdev_set_id(dev, g_strdup("gpu"), &error_fatal);
+    /* Playback index thumbnails: YUV sheet texture and its programs */
+    qdev_prop_set_bit(dev, "tex-yuv422", s->still_capture);
+    qdev_prop_set_bit(dev, "shader-accum-bank", s->still_capture);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF1000000);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(76)]);
@@ -2793,6 +3336,27 @@ static void a6k_set_nandsnap(Object *o, bool v, Error **errp)
     A6K_MACHINE(o)->nand_snapshot = v;
 }
 
+static bool a6k_get_stillcap(Object *o, Error **errp)
+{
+    return A6K_MACHINE(o)->still_capture;
+}
+
+static void a6k_set_stillcap(Object *o, bool v, Error **errp)
+{
+    A6K_MACHINE(o)->still_capture = v;
+}
+
+static char *a6k_get_stillsrc(Object *o, Error **errp)
+{
+    return g_strdup(A6K_MACHINE(o)->still_source);
+}
+
+static void a6k_set_stillsrc(Object *o, const char *v, Error **errp)
+{
+    g_free(A6K_MACHINE(o)->still_source);
+    A6K_MACHINE(o)->still_source = g_strdup(v);
+}
+
 static char *a6k_get_prov(Object *o, Error **errp)
 {
     return g_strdup(A6K_MACHINE(o)->provision);
@@ -2855,6 +3419,18 @@ static void a6k_class_init(ObjectClass *oc, const void *data)
                                    a6k_set_nandsnap);
     object_class_property_set_description(oc, "nand-snapshot",
         "open the nand= file read-only and discard guest writes on exit");
+    object_class_property_add_bool(oc, "still-capture", a6k_get_stillcap,
+                                   a6k_set_stillcap);
+    object_class_property_set_description(oc, "still-capture",
+        "Simulated still capture and Playback decode: the sub-micro's "
+        "capture handshake with zero payloads, completions of the still "
+        "pipeline units and a JPEG codec that renders a test picture "
+        "(default off)");
+    object_class_property_add_str(oc, "still-source", a6k_get_stillsrc,
+                                  a6k_set_stillsrc);
+    object_class_property_set_description(oc, "still-source",
+        "still-capture: file:PATH of a binary PGM/PPM rendered as the "
+        "shot (default: colour bars)");
     object_class_property_add_str(oc, "nand", a6k_get_nand, a6k_set_nand);
     object_class_property_set_description(oc, "nand",
         "Raw NAND backing file (created erased if missing)");

@@ -60,7 +60,11 @@
  * channel's own address generator (+0x20 address, +0x24 bytes per line,
  * +0x28 skip after each line, +0x2C lines - 1, outer loops +0x30..+0x44).
  * file: is a binary PGM (P5, maxval <= 255), scaled nearest-neighbour to
- * the programmed geometry.  Default (empty): nothing is written.
+ * the programmed geometry.  Default (empty): nothing is written; with the
+ * "lv-black" property, a black frame on the lv-ch instance, as from a
+ * capped lens.  Without any frame the live-view buffer keeps whatever the
+ * firmware last used that memory for, and after a shot the LCD shows bands
+ * of noise behind the shooting screen.
  */
 
 #include "qemu/osdep.h"
@@ -91,6 +95,8 @@ struct AifState {
     uint64_t base;
     uint32_t nch;
     uint32_t delay_us;
+    bool m2m;                       /* resize unit: memory-to-memory jobs */
+    bool lv_black;                  /* no lv-source: write a black frame */
     bool frame_sync;
     QEMUTimer *done;
     qemu_irq irq[AIF_MAXCH];
@@ -105,7 +111,7 @@ struct AifState {
     bool lv_c_warned;
 };
 
-enum { LV_NONE, LV_BARS, LV_RAMP, LV_FILE };
+enum { LV_NONE, LV_BARS, LV_RAMP, LV_FILE, LV_BLACK };
 
 #define R(o) (s->r[(o) / 4])
 
@@ -167,18 +173,25 @@ static void aif_lv_inject(AifState *s, int k)
     }
     trace_cxd_aif_inject(s->base, k, a, sz, (uint32_t)lines);
 
-    g_autofree uint8_t *row = g_malloc(sz);
+    /* A native-size input frame already contains each output luma byte. */
+    bool native = s->lv_mode == LV_FILE && sz == s->lv_w && lines == s->lv_h;
+    g_autofree uint8_t *row = native ? NULL : g_malloc(sz);
     uint64_t addr = 0x80000000ull + a;
     uint32_t y = 0;
     for (uint32_t i3 = 0; i3 < cnt[3]; i3++) {
         for (uint32_t i2 = 0; i2 < cnt[2]; i2++) {
             for (uint32_t i1 = 0; i1 < cnt[1]; i1++) {
                 for (uint32_t i0 = 0; i0 < cnt[0]; i0++, y++) {
-                    for (uint32_t x = 0; x < sz; x++) {
-                        row[x] = lv_sample(s, x, y, sz, (uint32_t)lines);
+                    const uint8_t *pixels = row;
+                    if (native) {
+                        pixels = s->lv_img + (size_t)y * sz;
+                    } else {
+                        for (uint32_t x = 0; x < sz; x++) {
+                            row[x] = lv_sample(s, x, y, sz, (uint32_t)lines);
+                        }
                     }
                     address_space_write(&address_space_memory, addr,
-                                        MEMTXATTRS_UNSPECIFIED, row, sz);
+                                        MEMTXATTRS_UNSPECIFIED, pixels, sz);
                     addr += sz + (int64_t)ofs[0];
                 }
                 addr += (int64_t)ofs[1];
@@ -188,6 +201,82 @@ static void aif_lv_inject(AifState *s, int k)
         addr += (int64_t)ofs[3];
     }
     s->lv_frame++;
+}
+
+/*
+ * Memory-to-memory job of a resize unit (property m2m, set by the board
+ * for the scaler groups; Playback: the picture the JPEG
+ * codec decoded is scaled into the display buffer): channel 0 reads and
+ * channel 1 writes DRAM, both without the IIB bit 0x800, both packed
+ * 4:2:2 (U Y V Y).  The scaler itself is not decoded; the read window is
+ * mapped onto the write window, nearest neighbour, in pixel pairs.
+ * av-cam programs one job with a window of 1784 -> 960 pixels for a
+ * picture of 3000 -> 1616 while the display layer then shows 1664 pixels
+ * of each line, so the same mapping is continued to the end of the read
+ * and write lines (window plus the "skip" part).
+ * hypothesis: that continuation (how the hardware covers the rest of the
+ * line is not known).
+ */
+static void aif_m2m(AifState *s)
+{
+    uint32_t ia, ilb, ipitch, il, oa, olb, opitch, ol;
+    g_autofree uint8_t *in = NULL, *out = NULL;
+
+    if (!s->m2m || s->frame_sync || s->nch < 2 || (s->busy & 3) != 3 ||
+        ((R(CH(0)) | R(CH(1))) & 0x800)) {
+        return;
+    }
+    ia = R(CH(0) + 0x20); ilb = R(CH(0) + 0x24);
+    ipitch = ilb + R(CH(0) + 0x28); il = R(CH(0) + 0x2C) + 1;
+    oa = R(CH(1) + 0x20); olb = R(CH(1) + 0x24);
+    opitch = olb + R(CH(1) + 0x28); ol = R(CH(1) + 0x2C) + 1;
+    if (!ia || !oa || ilb < 4 || olb < 4 || ipitch > 32768 ||
+        opitch > 32768 || il > 8192 || ol > 8192) {
+        return;
+    }
+    in = g_malloc(ipitch);
+    out = g_malloc(opitch);
+    for (uint32_t y = 0; y < ol; y++) {
+        uint32_t sy = (uint64_t)y * il / ol, n = 0;
+
+        if (address_space_read(&address_space_memory,
+                               (hwaddr)(ia | 0x80000000u) +
+                               (uint64_t)sy * ipitch,
+                               MEMTXATTRS_UNSPECIFIED, in,
+                               ipitch) != MEMTX_OK) {
+            return;
+        }
+        if (!(R(CH(1)) & 0x2000)) {
+            /* The write channel without bit 0x2000 (read 0x2001, write
+             * 0x1): a small picture inside a larger buffer (Playback
+             * histogram view 1620 -> 210 pixels at x 144 of a 640 pixel
+             * layer, index thumbnails 160 -> 134 on a 1280 pixel sheet,
+             * the zoom navigator).  Same U Y V Y pairs; only the window
+             * is written, the rest of the line belongs to others.
+             * hypothesis: that this is what bit 0x2000 selects. */
+            for (uint32_t x = 0; x < olb / 4; x++, n += 4) {
+                uint64_t sx = (uint64_t)x * (ilb / 4) / (olb / 4);
+                memcpy(out + 4 * x, in + 4 * sx, 4);
+            }
+            address_space_write(&address_space_memory,
+                                (hwaddr)(oa | 0x80000000u) +
+                                (uint64_t)y * opitch,
+                                MEMTXATTRS_UNSPECIFIED, out, n);
+            continue;
+        }
+        for (uint32_t x = 0; x < opitch / 4; x++, n += 4) {
+            uint64_t sx = (uint64_t)x * (ilb / 4) / (olb / 4);
+
+            if (4 * sx + 4 > ipitch) {
+                stl_le_p(out + 4 * x, 0x10801080);      /* black */
+                continue;
+            }
+            memcpy(out + 4 * x, in + 4 * sx, 4);
+        }
+        address_space_write(&address_space_memory,
+                            (hwaddr)(oa | 0x80000000u) + (uint64_t)y * opitch,
+                            MEMTXATTRS_UNSPECIFIED, out, n);
+    }
 }
 
 static void aif_complete(AifState *s)
@@ -209,6 +298,7 @@ static void aif_complete(AifState *s)
         }
         aif_lv_inject(s, s->lv_ch);
     }
+    aif_m2m(s);
     for (int k = 0; k < s->nch; k++) {
         if (s->busy & (1u << k)) {
             R(CH(k)) &= ~1u;
@@ -279,6 +369,11 @@ static void aif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
             }
         } else if (!(v & 1) && was) {
             /* stopped by the driver (43896614) */
+            if (!s->frame_sync) {
+                qemu_log_mask(LOG_UNIMP, "cxd90014-aif: 0x%08" PRIx64
+                              " ch%d stopped (busy 0x%x)\n", s->base, k,
+                              s->busy);
+            }
             s->busy &= ~(1u << k);
             R(off + 4) &= ~0x80000000u;
         }
@@ -388,7 +483,7 @@ static void aif_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "cxd90014-aif: nch must be 1..%d", AIF_MAXCH);
         return;
     }
-    s->lv_mode = LV_NONE;
+    s->lv_mode = s->lv_ch >= 0 && s->lv_black ? LV_BLACK : LV_NONE;
     if (s->lv_source && *s->lv_source) {
         const char *path;
         if (!strcmp(s->lv_source, "bars")) {
@@ -428,6 +523,8 @@ static const Property aif_props[] = {
     DEFINE_PROP_UINT64("base", AifState, base, 0),      /* log only */
     DEFINE_PROP_UINT32("nch", AifState, nch, AIF_MAXCH),
     DEFINE_PROP_UINT32("delay-us", AifState, delay_us, 2000),
+    DEFINE_PROP_BOOL("m2m", AifState, m2m, false),
+    DEFINE_PROP_BOOL("lv-black", AifState, lv_black, false),
     DEFINE_PROP_BOOL("frame-sync", AifState, frame_sync, false),
     /* debug, not hardware: live-view frame source (see header) */
     DEFINE_PROP_STRING("lv-source", AifState, lv_source),

@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * Written for the sony-a6000 machine of this directory (first published
+ * in Kagander/a6k-emulator); not part of voxivoid/a6000-qemu.
+ */
+/*
+ * CXD90014 still pipeline unit at 0xF3850000 / 0xF3950000 (GIC 74 / 75),
+ * command level only.
+ *
+ * av-cam 3.21 (VA = file offset + 0x43541000): register accessors
+ * 436BFAA4.. (+0x000..), 436C01B8.. (+0x500), 436C12C0 / 436C12E8
+ * (+0x610).  The strip ("tanzaku") stage of SDF CCNR_ENCODE programs the
+ * strip geometry (+0x024 = lines, +0x028 = width), a source address
+ * (+0x4A0) and an IIB destination (+0x4A4 = 0x6000xxxx), then writes
+ * +0x500 = 0, 1.
+ *   ISR 436BD2A8 (IRQ table {2, 74}) / 436BD2E8 ({2, 75}): reads +0x610,
+ *   writes the value back (W1C), calls the two registered callbacks with
+ *   error = (status & 0x0F000000) != 0.
+ * Model: +0x500 bit 0 = 1 sets status bit 0 after done-us; the interrupt
+ * is asserted while +0x610 != 0.  Everything else reads back.  No data is
+ * moved.
+ * hypothesis: status bit 0 as the "done" bit (the ISR only tests the error
+ * bits), the delay, and that +0x500 is the start strobe.
+ */
+
+#include "qemu/osdep.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "qemu/timer.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qom/object.h"
+
+#define TYPE_CXD_PPU "cxd90014-ppu"
+OBJECT_DECLARE_SIMPLE_TYPE(CxdPpuState, CXD_PPU)
+
+#define PPU_SIZE    0x2000
+#define PPU_START   0x500
+#define PPU_STATUS  0x610
+
+struct CxdPpuState {
+    SysBusDevice parent_obj;
+    MemoryRegion mr;
+    uint32_t r[PPU_SIZE / 4];
+    uint32_t index;
+    uint32_t done_us;
+    QEMUTimer *done;
+    qemu_irq irq;
+};
+
+#define R(o) (s->r[(o) / 4])
+
+static void ppu_update(CxdPpuState *s)
+{
+    qemu_set_irq(s->irq, R(PPU_STATUS) != 0);
+}
+
+static void ppu_done(void *opaque)
+{
+    CxdPpuState *s = opaque;
+
+    R(PPU_STATUS) |= 1;
+    ppu_update(s);
+}
+
+static uint64_t ppu_read(void *opaque, hwaddr off, unsigned size)
+{
+    CxdPpuState *s = opaque;
+
+    qemu_log_mask(LOG_UNIMP, "ppu%u: rd 0x%03" HWADDR_PRIx " -> 0x%x\n",
+                  s->index, off, R(off));
+    return R(off);
+}
+
+static void ppu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    CxdPpuState *s = opaque;
+
+    qemu_log_mask(LOG_UNIMP, "ppu%u: wr 0x%03" HWADDR_PRIx " = 0x%" PRIx64
+                  "\n", s->index, off, v);
+    switch (off) {
+    case PPU_STATUS:
+        R(off) &= ~(uint32_t)v;
+        ppu_update(s);
+        return;
+    case PPU_START:
+        R(off) = v;
+        if (v & 1) {
+            timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)s->done_us * SCALE_US);
+        }
+        return;
+    }
+    R(off) = v;
+}
+
+static const MemoryRegionOps ppu_ops = {
+    .read = ppu_read, .write = ppu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void ppu_reset(DeviceState *dev)
+{
+    CxdPpuState *s = CXD_PPU(dev);
+
+    memset(s->r, 0, sizeof(s->r));
+    timer_del(s->done);
+    ppu_update(s);
+}
+
+static void ppu_init(Object *obj)
+{
+    CxdPpuState *s = CXD_PPU(obj);
+
+    memory_region_init_io(&s->mr, obj, &ppu_ops, s, "cxd90014-ppu", PPU_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mr);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, ppu_done, s);
+}
+
+static const Property ppu_props[] = {
+    DEFINE_PROP_UINT32("index", CxdPpuState, index, 0),
+    DEFINE_PROP_UINT32("done-us", CxdPpuState, done_us, 1000),
+};
+
+static void ppu_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    device_class_set_legacy_reset(dc, ppu_reset);
+    device_class_set_props(dc, ppu_props);
+}
+
+static const TypeInfo ppu_info = {
+    .name = TYPE_CXD_PPU,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(CxdPpuState),
+    .instance_init = ppu_init,
+    .class_init = ppu_class_init,
+};
+
+static void ppu_register(void)
+{
+    type_register_static(&ppu_info);
+}
+type_init(ppu_register)
