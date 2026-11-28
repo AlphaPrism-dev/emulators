@@ -55,6 +55,14 @@ pushes later commands instead of stalling. The static analysis and the default-m
 control are in `artifacts/a6700-boot/analysis/sfifo-implementation.md` and
 `run-hwt-clean-1` (5 queued words, no sync completion).
 
+The SYSV timing sub-block at `0xF3402000` is a separate opt-in model:
+`-machine sony-a6700,sysv-clock=on[,sysv-tick-ns=<u64>]`. It provides the INTID 69 (SPI 37)
+status/enable pair, the 64-bit counter at `+0x108/+0x10c`, the 16-bit phase at `+0x94`, and the
+field parity at `+0x28`. Its `16666667` ns default tick is **[A] a placeholder, not a verified
+a6700 frame period and not a 60 Hz camera claim**; the period register `+0x3c` is stored and
+logged but its unit is unknown. `sysv-clock` defaults to off, which leaves the `a6700-f2`
+catch-all reading zero.
+
 Boot contract observed from the image (offline and by running it):
 
 - The `Image` starts at **EL3** (its first branch programs `VBAR_EL3`, `SCR_EL3`, `CPTR_EL3`,
