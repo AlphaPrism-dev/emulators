@@ -56,6 +56,13 @@
 #define A6700_KERNEL_OFFSET 0x80000ULL      /* text_offset of the arm64 Image header */
 #define A6700_INITRD_OFFSET 0x10000000ULL
 #define A6700_DTB_OFFSET    0x2000ULL           /* the image's own EL3 stub hands the kernel RAM_BASE+0x2000 */
+/*
+ * The DT has cpu-release-addr = 0 (the camera's boot loader patches it). The Image's own EL3
+ * stub parks every CPU with MPIDR.Aff0 != 0 in a wfe loop polling the zero-initialised word at
+ * image offset 0x60ee50 (found by disassembly) and then enters secondary_holding_pen, so that
+ * word is the release address.
+ */
+#define A6700_CPU_RELEASE_ADDR (A6700_RAM_BASE + A6700_KERNEL_OFFSET + 0x60ee50ULL)
 
 /*
  * The image enters at EL3, which arm_load_kernel() refuses for AArch64. A tiny reset
@@ -91,6 +98,12 @@ static void a6700_load_boot(MachineState *machine)
         }
         qemu_fdt_setprop_sized_cells(fdt, "/memory@400000000", "reg", 2,
                                      A6700_RAM_BASE, 2, machine->ram_size);
+        for (unsigned n = 1; n < 4; n++) {
+            char *cpu = g_strdup_printf("/cpus/cpu@%u", n);
+
+            qemu_fdt_setprop_u64(fdt, cpu, "cpu-release-addr", A6700_CPU_RELEASE_ADDR);
+            g_free(cpu);
+        }
         if (machine->kernel_cmdline) {
             qemu_fdt_setprop_string(fdt, "/chosen", "bootargs", machine->kernel_cmdline);
         }

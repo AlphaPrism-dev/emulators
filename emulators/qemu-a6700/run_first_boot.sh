@@ -11,13 +11,15 @@ B="$1"; K="$2"; T="${3:-30}"; E="$4"
 [ -x "$B/qemu-system-aarch64" ] && [ -f "$K/vmlinux.bin" ] && [ -f "$K/kemco.txt" ] || { echo "usage: $0 qemu-build kernel-dir [seconds]" >&2; exit 2; }
 # the camera logs to ttynull; route the console to UART0 for the emulator
 sed 's/console=ttynull0/console=ttyAMA0,460800 earlycon=pl011,0xf1000000/' "$K/kemco.txt" > kemco.emu.txt
+# env SMP: CPU count (default 1); the command line never carries maxcpus
+SMP="${SMP:-1}"
 # optional local eMMC image (4 GiB, see build_emmc_image.py)
 if [ -n "$E" ]; then
   set -- -drive "if=sd,format=raw,file=$E"
 else
   set --
 fi
-timeout "$T" "$B/qemu-system-aarch64" -M sony-a6700 -m 4G -display none -no-reboot \
+timeout "$T" "$B/qemu-system-aarch64" -M sony-a6700 -smp "$SMP" -m 4G -display none -no-reboot \
   -serial file:uart0.log -monitor none \
   -kernel "$K/vmlinux.bin" -dtb "$K/cxd90057.dtb" \
   -device loader,file=kemco.emu.txt,addr=0x400001000,force-raw=on \
