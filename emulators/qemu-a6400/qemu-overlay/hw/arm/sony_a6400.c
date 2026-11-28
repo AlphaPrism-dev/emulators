@@ -40,6 +40,7 @@
 #include "hw/misc/cxd90014_sio.h"
 #include "hw/misc/cxd90014_adc.h"
 #include "hw/misc/cxd90045_cam.h"
+#include "hw/misc/cxd90045_dfe.h"
 #include "hw/misc/cxd90045_i2c.h"
 #include "hw/misc/cxd90045_jpeg.h"
 #include "hw/misc/cxd90045_peripherals.h"
@@ -1409,7 +1410,11 @@ typedef struct CxdDdrbControl {
     bool allow_self_refresh;
 } CxdDdrbControl;
 
-static bool sony_a6400_ddrb_control;
+/* Default on since L0128 (human decision 2026-11-25): the native DDR-B
+ * idle/active sequence (E0650) is state-neutral for the boot (F-0091) and
+ * serves the rank-idle poll at +0xA0. ddrb-control=off restores the old
+ * unmodelled behaviour. */
+static bool sony_a6400_ddrb_control = true;
 
 static uint64_t cxd90045_ddrb_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -2980,12 +2985,14 @@ static const MemoryRegionOps cxd90045_sif_ops = {
 typedef enum Cxd90045F292Kind {
     CXD90045_F292_ZERO, /* read 0 (status never written, or write-only) */
     CXD90045_F292_RF,   /* read back the last value written */
+    CXD90045_F292_CONST, /* read a captured constant; writes do not change it */
 } Cxd90045F292Kind;
 
 typedef struct Cxd90045F292Rule {
     uint32_t off;
     Cxd90045F292Kind kind;
     const char *why;
+    uint32_t value;      /* CXD90045_F292_CONST only */
 } Cxd90045F292Rule;
 
 /* Kernel FUSB/OTG window 0xF2920000..0xF2922FFF (F-0099). */
@@ -3695,6 +3702,10 @@ static const Cxd90045F292Rule cxd90045_f303_rules[] = {
  * certified catch-all reply.  Writes are stored for every offset.  Unruled
  * offsets inside the window still log as cxd90045.f304.unmodelled, so the
  * window is not a blanket zero.
+ *
+ * L0179 DECLARED ASSUMPTION: a 4-byte write of 0 to +0x100 clears the stored
+ * +0x110 value (the firmware's own stop-and-wait sequence; no hardware
+ * capture).
  */
 static const Cxd90045F292Rule cxd90045_f304_rules[] = {
     { 0x0004, CXD90045_F292_ZERO,
@@ -3773,14 +3784,18 @@ static const Cxd90045F292Rule cxd90045_f022_rules[] = {
  * clkrst3 clock/reset bank at PA 0xF2900000, size 0x1000 (F-0104, L0116).
  * The kernel clk-init and av-cam clock code write these offsets; the reads
  * the catch-all used to answer are 0, and the rows below keep that value.
- * Every row is ZERO (read 0, writes stored and never read back), so the
- * guest sees no change.  +0x030 gets NO row on purpose: its read is
- * branched on (F-0104), so a constant would be a guess, and it must still
- * log as cxd90045.f290.unmodelled.  The 4 KiB page is the only range this
+ * Every ZERO row reads 0 and stores writes that are never read back, so the
+ * guest sees no change.  +0x030 is read and branched on (F-0104).  It returns
+ * the value observed on an ILCE-6100 (idle, no lens; a different camera and
+ * kernel build from the emulated ILCE-6400), a post-init observation, not a
+ * reset value.  The 4 KiB page is the only range this
  * window covers; the LDEC page at 0xF2903000 and the 0xF2800000 regfile are
  * separate.  Unruled offsets still log, so the window is not a blanket zero.
  */
 static const Cxd90045F292Rule cxd90045_f290_rules[] = {
+    { 0x030, CXD90045_F292_CONST,
+      "PCIe power-save status; captured 0x008E56FC, observed on ILCE-6100, "
+      "idle", 0x008e56fc },
     { 0x004, CXD90045_F292_ZERO,
       "write/read pair; read returns 0, the catch-all value (F-0104) (L0116)" },
     { 0x008, CXD90045_F292_ZERO,
@@ -3799,6 +3814,20 @@ static const Cxd90045F292Rule cxd90045_f290_rules[] = {
       "write-only; the value is stored but never read back (F-0104) (L0116)" },
     { 0x0C4, CXD90045_F292_ZERO,
       "kernel clk-init write/read pair; read returns 0 (F-0104) (L0116)" },
+};
+
+/*
+ * L0128b: with ddrb-control on by default the UPM/DFS chain (E0650) writes
+ * these three clock/reset-group words; write-only in the captured boot
+ * (F-0128).  Each value is the one write from the L0128b boot log.
+ */
+static const Cxd90045F292Rule cxd90045_f290e_rules[] = {
+    { 0x004, CXD90045_F292_ZERO,
+      "write-only in the captured L0128 boot (one write 0); read returns 0, the catch-all value (L0128b)" },
+    { 0x008, CXD90045_F292_ZERO,
+      "write-only in the captured L0128 boot (one write 0); read returns 0, the catch-all value (L0128b)" },
+    { 0x210, CXD90045_F292_ZERO,
+      "write-only in the captured L0128 boot (one write 0); read returns 0, the catch-all value (L0128b)" },
 };
 
 /*
@@ -3941,6 +3970,8 @@ static uint64_t cxd90045_f292_read(void *opaque, hwaddr off, unsigned size)
         cxd90045_f292_log_unlisted(s, false, off, size, 0);
     } else if (r->kind == CXD90045_F292_RF) {
         v = s->regs[w >> 2];
+    } else if (r->kind == CXD90045_F292_CONST) {
+        v = r->value;
     }
     /* ZERO and unlisted offsets read 0, as the certified catch-all did. */
     v >>= (off & 3) * 8;
@@ -3963,6 +3994,16 @@ static void cxd90045_f292_write(void *opaque, hwaddr off, uint64_t v,
         cxd90045_f292_log_unlisted(s, true, off, size, v);
     }
     s->regs[w >> 2] = (old & ~mask) | (((uint32_t)v << sh) & mask);
+    /*
+     * L0179 DECLARED ASSUMPTION (no hardware capture): the av-cam stop-and-
+     * wait sequence writes 0 to +0x100 and then polls +0x110 for 0
+     * (CPU2 loop 0x637881D2).  A 4-byte write of 0 to +0x100 clears the
+     * stored +0x110 value so that wait can exit.  Only the cxd90045.f304
+     * window is affected; writes to +0x110 still read back.
+     */
+    if (s->base == 0xF3040000ULL && w == 0x100 && size == 4 && v == 0) {
+        s->regs[0x110 >> 2] = 0;
+    }
 }
 
 static const MemoryRegionOps cxd90045_f292_ops = {
@@ -5625,6 +5666,37 @@ static void sony_set_still_capture(Object *obj, bool enabled, Error **errp)
     sony_a6400_still_capture = enabled;
 }
 
+static bool sony_a6400_dfe_sensor;
+static bool sony_a6400_sysv_cold;
+
+static bool sony_get_dfe_sensor(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_sensor;
+}
+
+static void sony_set_dfe_sensor(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-sensor is a startup option");
+        return;
+    }
+    sony_a6400_dfe_sensor = enabled;
+}
+
+static bool sony_get_sysv_cold(Object *obj, Error **errp)
+{
+    return sony_a6400_sysv_cold;
+}
+
+static void sony_set_sysv_cold(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "sysv-cold is a startup option");
+        return;
+    }
+    sony_a6400_sysv_cold = enabled;
+}
+
 /*
  * Stationary 6-axis MEMS IMU responder on SIO channel 4 (0xF2405800, IRQ 205)
  * for IBIS and active-gyro bodies (ZV-E10, ILCE-6600, ILCE-7C, ILCE-7M3,
@@ -6215,6 +6287,15 @@ static void sony_a6400_init(MachineState *machine)
                          ARRAY_SIZE(cxd90045_f290_rules));
 
     /*
+     * L0128b: three write-only clock/reset-group words in the 0xF290E000
+     * page exposed by DDR-B control (F-0128).  One page window with ZERO
+     * rows retires them; any other offset in the page still logs.
+     */
+    cxd90045_f292_create(sysmem, 0xF290E000ULL, 0x1000ULL,
+                         "cxd90045.f290e", cxd90045_f290e_rules,
+                         ARRAY_SIZE(cxd90045_f290e_rules));
+
+    /*
      * L0118: clock/reset-group pages beside f2a_clk, ZERO-only, priority -600.
      * The f2a_clk siblings at 0xF2A01000/0xF2A11000/... are separate pages.
      */
@@ -6434,6 +6515,9 @@ static void sony_a6400_init(MachineState *machine)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, CXD90045_GPIO_BASE);
         for (i = 0; i <= 16; i++) {
+            if (sony_a6400_dfe_sensor && (i == 14 || i == 15)) {
+                continue;
+            }
             sysbus_connect_irq(SYS_BUS_DEVICE(gpio), i,
                                pic[(i < 16 ? 121 + i : 144) - 32]);
         }
@@ -6563,6 +6647,7 @@ static void sony_a6400_init(MachineState *machine)
          */
         DeviceState *vph = qdev_new("cxd90014-vph");
         DeviceState *ev = qdev_new("cxd90014-evsel");
+        qdev_prop_set_bit(vph, "sysv-cold", sony_a6400_sysv_cold);
         qdev_set_id(vph, g_strdup("vph"), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(vph), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(vph), 0, 0xF3440000ULL);
@@ -6711,10 +6796,25 @@ static void sony_a6400_init(MachineState *machine)
         DeviceState *p2s1 = qdev_new("cxd90014-p2s");
         qdev_prop_set_uint64(p2s1, "base", 0xFC088000ULL);
         qdev_prop_set_uint32(p2s1, "channel-id", 1);
+        if (sony_a6400_dfe_sensor) {
+            qdev_prop_set_bit(p2s1, "frame-sync-gated", true);
+        }
         object_property_add_child(OBJECT(machine), "cxd90014-p2s-ch1",
                                   OBJECT(p2s1));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(p2s1), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(p2s1), 0, 0xFC088000ULL, -400);
+
+        if (sony_a6400_dfe_sensor) {
+            if (!liveview) {
+                cxd90045_liveview_source_parse(&sony_a6400_lv_src,
+                                               sony_a6400_liveview_source,
+                                               &error_fatal);
+            }
+            cxd90045_dfe_create(machine, sysmem, p2s1, vph_dev,
+                                &sony_a6400_lv_src,
+                                pic[CXD90045_DFE_IRQ_MAIN_GIC - 32],
+                                pic[CXD90045_DFE_IRQ_ERR_GIC - 32]);
+        }
     }
 
     /*
@@ -6974,7 +7074,8 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_add_bool(OBJECT_CLASS(mc), "ddrb-control",
                                    sony_get_ddrb_control, sony_set_ddrb_control);
     object_class_property_set_description(OBJECT_CLASS(mc), "ddrb-control",
-        "Model the DDR-B controller's initialized idle/active-mode sequence");
+        "Model the DDR-B controller's initialized idle/active-mode sequence "
+        "(on by default; ddrb-control=off disables it)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "dfs-control",
                                    sony_get_dfs_control, sony_set_dfs_control);
     object_class_property_set_description(OBJECT_CLASS(mc), "dfs-control",
@@ -7096,6 +7197,18 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "still-capture",
         "Enable post-boot Sub-Micro CAIF shutter/exposure link, active "
         "0xF3030000 IDT/RCRAW cRAW2 codec (IRQ 88), and FE-AIF IRQs 70..72");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-sensor",
+                                   sony_get_dfe_sensor,
+                                   sony_set_dfe_sensor);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-sensor",
+        "Enable stateful CXD90045 DFE sensor front-end (Leo CRG, DFE mailbox, "
+        "DfeTop, SyncSeq, DrvSGC0/1, P2S frame-sync gate, SLVS-EC, RdcW0)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "sysv-cold",
+                                   sony_get_sysv_cold,
+                                   sony_set_sysv_cold);
+    object_class_property_set_description(OBJECT_CLASS(mc), "sysv-cold",
+        "Hold SYSV 0xF3402000 master V-clock stopped at cold reset until the "
+        "guest writes non-zero to SYSV control (+0x010/+0x020/+0x02C/+0x030/+0x100)");
 }
 
 #define DEFINE_SONY_CXD90045_BODY(fn_suffix, mname, mdesc)                  \
