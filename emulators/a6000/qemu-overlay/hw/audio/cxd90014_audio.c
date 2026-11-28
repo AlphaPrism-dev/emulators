@@ -64,7 +64,7 @@
  * Everything else in the block (input paths, the filter coefficients at
  * +0x3800, the three PCM ring channels at +0x1000/+0x1400/+0x1800 that
  * movie sound would use) keeps register-file behaviour: reads return the
- * last value written.
+ * last value written, and each access is logged with LOG_UNIMP.
  */
 
 #include "qemu/osdep.h"
@@ -82,6 +82,7 @@
 #define TYPE_CXD90014_AUDIO "cxd90014-audio"
 OBJECT_DECLARE_SIMPLE_TYPE(CXDAudioState, CXD90014_AUDIO)
 
+#define AIP_BASE        0xF3420000u     /* for log lines only */
 #define AIP_SIZE        0x4000
 #define SN_BASE         0x1C00
 #define SN_SIZE         0x1C04
@@ -312,6 +313,34 @@ static void sn_command(CXDAudioState *s)
     }
 }
 
+/*
+ * The registers this model gives a meaning to.  Every other offset of the
+ * block is only stored, and each access to it is logged with LOG_UNIMP in
+ * the format of the catch-all register file (cxd90014-regfile) that
+ * covered the block before, so -d unimp still shows the traffic to the
+ * parts that are not modelled.
+ */
+static bool aip_modelled(hwaddr w)
+{
+    switch (w) {
+    case SN_BASE:
+    case SN_SIZE:
+    case SN_START:
+    case SN_POS:
+    case SN_END:
+    case SN_STAT:
+    case SN_EN:
+    case SN_CMD:
+    case SN_PEND:
+    case SN_CTRL:
+    case SN_GAIN:
+    case SN_MUTE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static uint64_t aip_read(void *opaque, hwaddr off, unsigned size)
 {
     CXDAudioState *s = opaque;
@@ -319,6 +348,11 @@ static uint64_t aip_read(void *opaque, hwaddr off, unsigned size)
 
     if (size < 4) {
         v >>= (off & 3) * 8;
+        v &= (1u << (size * 8)) - 1;
+    }
+    if (!aip_modelled(off & ~3)) {
+        qemu_log_mask(LOG_UNIMP, "cxd90014-audio: rd%u 0x%08" HWADDR_PRIx
+                      " -> 0x%x\n", size, AIP_BASE + off, v);
     }
     return v;
 }
@@ -328,6 +362,10 @@ static void aip_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     CXDAudioState *s = opaque;
     hwaddr w = (off & (AIP_SIZE - 1)) & ~3;
 
+    if (!aip_modelled(w)) {
+        qemu_log_mask(LOG_UNIMP, "cxd90014-audio: wr%u 0x%08" HWADDR_PRIx
+                      " = 0x%" PRIx64 "\n", size, AIP_BASE + off, val);
+    }
     if (size < 4) {
         uint32_t sh = (off & 3) * 8, m = ((1ULL << (size * 8)) - 1) << sh;
         val = (s->regs[w / 4] & ~m) | (((uint32_t)val << sh) & m);
