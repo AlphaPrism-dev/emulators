@@ -309,7 +309,17 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
  * sync when that exact packet finishes and sets 0x01000000 for the FIFO's core. It is the only
  * register write that produces a status bit; no other command is claimed executed. The LIRO
  * handler (below) forwards (enable & status) to OSAL queue 0x820888, which is the completion
- * path the library consumes. The S-FIFO is still queued and logged but not executed.
+ * path the library consumes.
+ *
+ * The S-FIFO payload is still queued and logged but not executed. Its completion is a separate
+ * opt-in (`-machine sony-a6700,sfifo-complete=on`): libgpe's cglWriteSPCReg1MC (0xec34),
+ * cglWriteSPCRegsMC (0xed2c), cglInitSPCRegsMC (0x12a3c) and cglReadbackSPCDataMC (0x100d8)
+ * enable status bit 0x10000000 through cglWaitIntrOnMC, write the S-FIFO sync word 0xd000
+ * (cslSendSPSyncMC 0x153cc, optional 0xdecaface terminator), then block in IntrWaitBitCore
+ * (0x15558) on OSAL queue 0x820888 until the GPE interrupt handler forwards that bit. With the
+ * option enabled the model parses the S-FIFO word stream (0xb000 | reg << 16 | count - 1, count
+ * data words, optional terminator; 0xd000 sync) and sets 0x10000000 for core 0 when the sync
+ * word is drained. It does not apply the SP register writes.
  *
  * The window is one 4 KiB page: every observed register is below +0x124 (E9206 section 1).
  * The previous 0x20000 covered 0xF30A0000, which is the separate work-DMA fill engine that
@@ -320,6 +330,10 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
 #define A6700_GPE_DRAIN_NS   1000     /* assumption: fixed drain latency, not a timing model */
 #define A6700_GPE_PE_REGS    0x1000   /* 12-bit PE register field in the C-FIFO header */
 #define A6700_GPE_SYNC_BIT   0x01000000u
+#define A6700_GPE_SPC_SYNC_BIT 0x10000000u /* libgpe waits on it after the S-FIFO 0xd000 */
+#define A6700_GPE_SFIFO_WRITE  0xB000u     /* SP register write, low nibble count - 1 */
+#define A6700_GPE_SFIFO_SYNC   0xD000u     /* SP sync, completed with SPC_SYNC_BIT */
+#define A6700_GPE_SFIFO_TERM   0xdecafaceu
 
 typedef struct A6700GpeFifo {
     uint32_t word[A6700_GPE_DEPTH];
@@ -336,8 +350,10 @@ typedef struct A6700Gpe {
     QEMUTimer *drain;
     unsigned id;
     bool execute;
+    bool sfifo_complete;             /* opt-in: acknowledge the S-FIFO SP sync */
+    uint32_t sfifo_remaining;        /* SP data words left in the current 0xb command */
     uint32_t cfill, sfill;           /* words accepted and not yet drained */
-    uint32_t status[2];              /* per core; only an executed PE-unit sync sets a bit */
+    uint32_t status[2];              /* per core; PE sync or (opt-in) S-FIFO SP sync sets a bit */
     qemu_irq irq[2];
     uint32_t r[A6700_GPE_SIZE / 4];
     uint32_t pe[A6700_GPE_PE_REGS];
@@ -455,9 +471,54 @@ static void a6700_gpe_execute_word(A6700Gpe *s, A6700GpeFifo *f, unsigned core, 
     }
 }
 
+/*
+ * S-FIFO word stream, from the libgpe writers above: 0xb000 | (reg << 16) | (count - 1)
+ * followed by count 32-bit data words, then the optional 0xdecaface terminator; 0xd000 is the
+ * SP sync, also followed by the optional terminator. Other words are logged and dropped.
+ * Returns true when the sync word was seen. Payload words are never applied to SPC state.
+ */
+static bool a6700_gpe_sfifo_word(A6700Gpe *s, uint32_t v)
+{
+    if (s->sfifo_remaining) {
+        if (v == A6700_GPE_SFIFO_TERM) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "a6700-gpe%u: sfifo terminator before %u SP data words\n",
+                          s->id, s->sfifo_remaining);
+            s->sfifo_remaining = 0;
+            return false;
+        }
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo SP data 0x%08x (not executed)\n",
+                      s->id, v);
+        s->sfifo_remaining--;
+        return false;
+    }
+    if (v == A6700_GPE_SFIFO_TERM) {
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo terminator\n", s->id);
+        return false;
+    }
+    if ((v & 0xFFF0u) == A6700_GPE_SFIFO_WRITE) {
+        unsigned reg = (v >> 16) & 0xF;
+        unsigned count = (v & 0xF) + 1;
+
+        qemu_log_mask(LOG_UNIMP,
+                      "a6700-gpe%u: sfifo SP reg 0x%x count %u (not executed)\n",
+                      s->id, reg, count);
+        s->sfifo_remaining = count;
+        return false;
+    }
+    if (v == A6700_GPE_SFIFO_SYNC) {
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo SP sync\n", s->id);
+        return true;
+    }
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
+                  s->id, v);
+    return false;
+}
+
 static void a6700_gpe_drain(void *opaque)
 {
     A6700Gpe *s = opaque;
+    bool spc_sync = false;
     unsigned core;
 
     for (core = 0; core < 2; core++) {
@@ -477,12 +538,23 @@ static void a6700_gpe_drain(void *opaque)
     while (s->sfifo.count) {
         uint32_t v = a6700_gpe_fifo_pop(&s->sfifo);
 
-        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
-                      s->id, v);
+        if (s->sfifo_complete) {
+            spc_sync |= a6700_gpe_sfifo_word(s, v);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
+                          s->id, v);
+        }
+    }
+    if (spc_sync) {
+        s->status[0] |= A6700_GPE_SPC_SYNC_BIT;
+        qemu_log_mask(LOG_UNIMP,
+                      "a6700-gpe%u: core 0 SP-sync complete, status |= 0x%08x\n",
+                      s->id, A6700_GPE_SPC_SYNC_BIT);
+        a6700_gpe_update(s);
     }
     s->cfill = s->cfifo[0].count + s->cfifo[1].count;
     s->sfill = s->sfifo.count;
-    if (!s->execute) {
+    if (!s->execute && !s->sfifo_complete) {
         qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: drained, NOT executed, no completion\n",
                       s->id);
     }
@@ -580,10 +652,12 @@ static const VMStateDescription vmstate_a6700_gpe_fifo = {
 
 static const VMStateDescription vmstate_a6700_gpe = {
     .name = "a6700-gpe",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (VMStateField[]) {
         VMSTATE_BOOL(execute, A6700Gpe),
+        VMSTATE_BOOL_V(sfifo_complete, A6700Gpe, 2),
+        VMSTATE_UINT32_V(sfifo_remaining, A6700Gpe, 2),
         VMSTATE_UINT32(cfill, A6700Gpe),
         VMSTATE_UINT32(sfill, A6700Gpe),
         VMSTATE_UINT32_ARRAY(status, A6700Gpe, 2),
@@ -597,12 +671,13 @@ static const VMStateDescription vmstate_a6700_gpe = {
 };
 
 static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id,
-                             hwaddr base, bool execute)
+                             hwaddr base, bool execute, bool sfifo_complete)
 {
     A6700Gpe *s = g_new0(A6700Gpe, 1);
 
     s->id = id;
     s->execute = execute;
+    s->sfifo_complete = sfifo_complete;
     s->irq[0] = qdev_get_gpio_in(gic, 22 + 2 * id);
     s->irq[1] = qdev_get_gpio_in(gic, 23 + 2 * id);
     s->drain = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_gpe_drain, s);
@@ -1274,6 +1349,7 @@ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
 typedef struct SonyA6700MachineState {
     MachineState parent_obj;
     bool gpe_execute;
+    bool sfifo_complete;
     bool hwtimer_irq;
     bool adc_complete;
 } SonyA6700MachineState;
@@ -1290,6 +1366,20 @@ static void sony_a6700_set_gpe_execute(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->gpe_execute = value;
+}
+
+static bool sony_a6700_get_sfifo_complete(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->sfifo_complete;
+}
+
+static void sony_a6700_set_sfifo_complete(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->sfifo_complete = value;
 }
 
 static bool sony_a6700_get_hwtimer_irq(Object *obj, Error **errp)
@@ -1382,8 +1472,10 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->adc_complete) {
         a6700_create_adc(sysmem, gic);
     }
-    a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute);
-    a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute);
+    a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute,
+                     ms->sfifo_complete);
+    a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute,
+                     ms->sfifo_complete);
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
@@ -1533,6 +1625,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "gpe-execute",
                                           "Execute GPE C-FIFO register packets and complete the "
                                           "PE-unit sync (default: FIFO-only)");
+    object_class_property_add_bool(oc, "sfifo-complete",
+                                   sony_a6700_get_sfifo_complete,
+                                   sony_a6700_set_sfifo_complete);
+    object_class_property_set_description(oc, "sfifo-complete",
+                                          "Acknowledge the GPE S-FIFO SP sync (0xd000) with "
+                                          "status bit 0x10000000; payloads stay unexecuted "
+                                          "(default: off)");
     object_class_property_add_bool(oc, "hwtimer-irq",
                                    sony_a6700_get_hwtimer_irq,
                                    sony_a6700_set_hwtimer_irq);
