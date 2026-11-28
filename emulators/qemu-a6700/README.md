@@ -9,9 +9,12 @@ windows, and starts `im.elf` in user space. With the local live settings image i
 other fstab partitions; `Backup.bin` at PA `0x404000000` supplies the fixed-area state the MWF
 monitor needs, and `av-cam.bin` at PA `0x401000000` lets LIRO run `entry_pre`/`entry_main`. The
 PBL timer and the SCU PLL lock carry the boot to `CGL-VERSION` and the full 73-packet GPE init;
-the next boundary is the GPE PE-sync status bit `0x01000000`, which is not injected.**
+the opt-in `gpe-execute` model executes the C-FIFO register writes and completes the PE-unit sync,
+but the guest still does not enable the GPE IRQ because the av-cam command service never
+registers `liro init gpe0`. The default machine keeps the previous not-executed FIFO behaviour.**
 No UI, USB or TCP debugger exists yet. Inputs are camera-derived and stay under the
-git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202, E9208.
+git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202, E9208,
+E9209.
 
 The ILCE-6700 is an AArch64 SoC (`CXD90057`, four Cortex-A35), so it needs a new machine
 rather than a `TargetProfile` entry of the BIONZ X (`CXD90045`, ARM32) emulators.
@@ -76,6 +79,9 @@ errors; with them it loads.
 ```sh
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0        # tarball SHA-256 22c07560...3896
 sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
+# opt-in GPE command model (executes the C-FIFO register writes and the PE-unit sync)
+GPE_EXECUTE=1 EXTRA_QEMU="-device loader,file=/path/to/av-cam.bin,addr=0x401000000,force-raw=on" \
+  sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
 ```
 
 ## Result (about 10 s of guest time, one CPU)

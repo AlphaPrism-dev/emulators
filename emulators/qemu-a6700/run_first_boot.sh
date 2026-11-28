@@ -13,6 +13,9 @@ B="$1"; K="$2"; T="${3:-30}"; E="$4"
 sed 's/console=ttynull0/console=ttyAMA0,460800 earlycon=pl011,0xf1000000/' "$K/kemco.txt" > kemco.emu.txt
 # env SMP: CPU count (default 1); the command line never carries maxcpus
 SMP="${SMP:-1}"
+# env GPE_EXECUTE=1 turns on the opt-in GPE C-FIFO command model (PE-unit sync completion)
+MACHINE="${MACHINE:-sony-a6700}"
+[ "${GPE_EXECUTE:-0}" = 1 ] && MACHINE="$MACHINE,gpe-execute=on"
 # SMP>1 corrupts guest page contents when virtual time follows host time (8/8 icount runs clean);
 # deterministic virtual time is the workaround until the guest ordering assumption is found. NOICOUNT=1 disables it.
 ICOUNT=""; [ "$SMP" -gt 1 ] && [ -z "$NOICOUNT" ] && ICOUNT="-icount shift=1,sleep=off"
@@ -22,7 +25,7 @@ if [ -n "$E" ]; then
 else
   set --
 fi
-timeout "$T" "$B/qemu-system-aarch64" -M sony-a6700 -smp "$SMP" -m 4G -display none -no-reboot \
+timeout "$T" "$B/qemu-system-aarch64" -M "$MACHINE" -smp "$SMP" -m 4G -display none -no-reboot \
   -serial file:uart0.log -monitor none \
   -kernel "$K/vmlinux.bin" -dtb "$K/cxd90057.dtb" \
   -device loader,file=kemco.emu.txt,addr=0x400001000,force-raw=on \
