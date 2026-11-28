@@ -43,6 +43,18 @@ stateful models are the PBL timer at `0xF1042000` (16 channels, control/compare/
 SCU PLL lock bit at `0xF1388100`, and the GPE0/GPE1 C-FIFO/S-FIFO/IRQ blocks at
 `0xF3090000`/`0xF3190000` (E9206-E9208).
 
+The GPE S-FIFO sync acknowledgement is opt-in: `-machine sony-a6700,sfifo-complete=on`
+(default off). It parses the `0xb000`/count/data/`0xdecaface`/`0xd000` stream, sets the
+GPE0 core-0 status bit 28 (`0x10000000`) after the drain that pops the sync, and raises
+the line only when the guest enabled that bit. SP register payloads are not executed.
+With the option off the drain logs the previous `a6700-gpe0: sfifo word ... (not
+executed)` lines and sets no bit. Observer-free receipt `run-sfifo-1` (models binary
+`1312f050...`): 37 queued S-FIFO words, 8 `core 0 SP-sync complete` lines, 9
+`irq core0=1` lines, first register 0x1 and then 0x3/0x4/0x5/0x6/0x7/0x7, and the guest
+pushes later commands instead of stalling. The static analysis and the default-machine
+control are in `artifacts/a6700-boot/analysis/sfifo-implementation.md` and
+`run-hwt-clean-1` (5 queued words, no sync completion).
+
 Boot contract observed from the image (offline and by running it):
 
 - The `Image` starts at **EL3** (its first branch programs `VBAR_EL3`, `SCR_EL3`, `CPTR_EL3`,
