@@ -9,12 +9,15 @@ windows, and starts `im.elf` in user space. With the local live settings image i
 other fstab partitions; `Backup.bin` at PA `0x404000000` supplies the fixed-area state the MWF
 monitor needs, and `av-cam.bin` at PA `0x401000000` lets LIRO run `entry_pre`/`entry_main`. The
 PBL timer and the SCU PLL lock carry the boot to `CGL-VERSION` and the full 73-packet GPE init;
-the opt-in `gpe-execute` model executes the C-FIFO register writes and completes the PE-unit sync,
-but the guest still does not enable the GPE IRQ because the av-cam command service never
-registers `liro init gpe0`. The default machine keeps the previous not-executed FIFO behaviour.**
+the opt-in `gpe-execute` model executes the C-FIFO register writes and completes the PE-unit sync.
+The GPE0 handler is already registered (INTNO 54 -> `0x12eb988`, CPU 1) but stays masked: the
+kernel's `IRQ_NOAUTOEN` path skips `irq_startup`, and the firmware-owned `ena_int` runs only from
+`liro init gpe0`, downstream of task 3. Task 1 currently blocks in the 999-unit PBL ADC wait,
+whose `utimer` sleep needs a hwtimer compare IRQ that the `0xF1042000` model does not emit
+(E9210). The default machine keeps the previous not-executed FIFO behaviour.**
 No UI, USB or TCP debugger exists yet. Inputs are camera-derived and stay under the
 git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202, E9208,
-E9209.
+E9209, E9210.
 
 The ILCE-6700 is an AArch64 SoC (`CXD90057`, four Cortex-A35), so it needs a new machine
 rather than a `TargetProfile` entry of the BIONZ X (`CXD90045`, ARM32) emulators.
