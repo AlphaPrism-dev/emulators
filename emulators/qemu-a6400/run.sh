@@ -90,6 +90,8 @@
 # verified, so the override is one declared file each, not a replacement data dir. With INITRD set
 # the cmdline's initrd=0x...,size token is rewritten to the file's real size.
 # SERIAL (QEMU -serial backend for ttyAM0; default mon:stdio). The mod tools use a unix socket.
+# BACKUP_PICK_NEWER=1 (with a reused PERSIST_EMMC_OVERLAY: preload /setting/Backup.bin or
+#   /setting/Backup.bak, whichever backup.ko's own Data_check load rule picks; E0797).
 # SETTING_FILES ("HOST_PATH:NAME ..." added to /setting on the run's disposable overlay only;
 # host paths must not contain spaces). Mod development stages the guard and request this way.
 # The machine models 4 Cortex-A5 cores by default (E0522); -smp 1 still works.
@@ -276,10 +278,14 @@ fi
 # so stage the preload inputs under $R.
 SET_OFF=$((0x1000000)); SET_LEN=$((0x1400000))
 if [ "$OVERLAY_REUSED" = 1 ]; then
-    "$Q/build/qemu-img" dd -f qcow2 -O raw bs=1M skip=$((SET_OFF >> 20)) count=$((SET_LEN >> 20)) \
-        if="$EMMC_OVERLAY" of="$R/setting-part.img"
+    # qemu-img dd counts input blocks from the start of the image, skipped blocks included.
+    "$Q/build/qemu-img" dd -f qcow2 -O raw bs=1M skip=$((SET_OFF >> 20)) \
+        count=$(((SET_OFF + SET_LEN) >> 20)) if="$EMMC_OVERLAY" of="$R/setting-part.img"
+    BACKUP_PICK=bin
+    if [ "${BACKUP_PICK_NEWER:-0}" = 1 ]; then BACKUP_PICK=newer; fi
     (cd "$E/../.." && python3 -m tools.research.qemu_media extract-setting-backup \
-        --part-image "$R/setting-part.img" --out "$R/Backup.bin" >/dev/null)
+        --part-image "$R/setting-part.img" --out "$R/Backup.bin" --pick "$BACKUP_PICK") \
+        | grep -E '"(source|save_count|sha256)"' >&2
 else
     tar xOf "$D/setting.tar" ./Backup.bin > "$R/Backup.bin"
 fi
@@ -325,7 +331,9 @@ if [ -n "${SNAPSHOT_OVERLAY:-}" ]; then
         echo "SNAPSHOT_OVERLAY is missing or unreadable: $SNAPSHOT_OVERLAY" >&2
         exit 1
     fi
-    cp --reflink=auto -- "$SNAPSHOT_OVERLAY" "$EMMC_OVERLAY"
+    # GNU cp can clone; BSD/macOS cp has no --reflink.
+    cp --reflink=auto -- "$SNAPSHOT_OVERLAY" "$EMMC_OVERLAY" 2>/dev/null ||
+        cp -- "$SNAPSHOT_OVERLAY" "$EMMC_OVERLAY"
     chmod u+w "$EMMC_OVERLAY"
 else
 # /setting/ulogio.bin (E0525): without it osal_ulogio.ko fails, nobody serves

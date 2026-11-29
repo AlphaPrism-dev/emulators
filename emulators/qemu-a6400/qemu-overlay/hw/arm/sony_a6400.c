@@ -4784,6 +4784,8 @@ typedef struct Cxd90045F292 {
     uint64_t size;
     const char *name;
     uint8_t *written;    /* idt-reg-readback: one flag per word, else NULL */
+    uint32_t mig_nregs;  /* migration: number of words in regs */
+    uint32_t mig_nwritten; /* migration: bytes in written (0 when NULL) */
 } Cxd90045F292;
 
 static const Cxd90045F292Rule *cxd90045_f292_rule(const Cxd90045F292 *s,
@@ -4877,6 +4879,57 @@ static const MemoryRegionOps cxd90045_f292_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/*
+ * Snapshot state: the stored words of every rule window (RF reads them back) and, when
+ * idt-reg-readback allocated it, the per-word "written" flags. Without this a loadvm
+ * restored the guest RAM but left these words 0 (E0797: av-cam's 0xF30317C4 read-back
+ * faulted again after resuming a snapshot taken on the shooting screen).
+ */
+static bool cxd90045_f292_written_needed(void *opaque)
+{
+    Cxd90045F292 *s = opaque;
+
+    return s->written != NULL;
+}
+
+static int cxd90045_f292_pre_save(void *opaque)
+{
+    Cxd90045F292 *s = opaque;
+
+    s->mig_nwritten = s->written ? s->mig_nregs : 0;
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxd90045_f292_written = {
+    .name = "cxd90045-f292/written",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxd90045_f292_written_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(mig_nwritten, Cxd90045F292),
+        VMSTATE_VBUFFER_ALLOC_UINT32(written, Cxd90045F292, 0, NULL,
+                                     mig_nwritten),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_cxd90045_f292 = {
+    .name = "cxd90045-f292",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = cxd90045_f292_pre_save,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(mig_nregs, Cxd90045F292),
+        VMSTATE_VARRAY_UINT32(regs, Cxd90045F292, mig_nregs, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd90045_f292_written,
+        NULL
+    }
+};
+
 static Cxd90045F292 *cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
                                            uint64_t size, const char *name,
                                            const Cxd90045F292Rule *rules,
@@ -4890,8 +4943,11 @@ static Cxd90045F292 *cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
     s->rules = rules;
     s->nrules = nrules;
     s->regs = g_new0(uint32_t, size / sizeof(uint32_t));
+    s->mig_nregs = (uint32_t)(size / sizeof(uint32_t));
     memory_region_init_io(&s->mmio, NULL, &cxd90045_f292_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mmio, -600);
+    /* Instance ids follow creation order: two windows share 0xF2931000. */
+    vmstate_register(NULL, VMSTATE_INSTANCE_ID_ANY, &vmstate_cxd90045_f292, s);
     return s;
 }
 
