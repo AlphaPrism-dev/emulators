@@ -640,6 +640,260 @@ static void sony_set_pcie_rootport(Object *obj, bool enabled, Error **errp)
     sony_a6400_pcie_rootport = enabled;
 }
 
+/*
+ * Opt-in polled Front-End DMAC (fe-dmac-poll=on, default off).
+ *
+ * ILCE-7M3 4.04 av-cam.bin (ORIL at 0x635C6000): the channel dispatcher
+ * 0x637AB50C (ch, desc, cb, cb_arg, flags) programs channel ch at
+ * 0xFC01D000 + ch * 0x10: it refuses a start while +0x10 bit 31 is set,
+ * clears +0x10/+0x14, writes 0x80000000 to 0xFC01D000, src = desc[0] to +0x18,
+ * dst = desc[4] to +0x1C, +0x14 = flags | 0x08000000 (| 0x00180000 when a
+ * callback is given), then +0x10 = 0xA0800000 | (desc[8] / 4 - 1).  Channels
+ * above 4 are accepted only without a callback (error 0x11 otherwise).  With
+ * no callback it tail-calls the poll loop 0x63CE8CCA, which has no timeout: it
+ * reads +0x14 until a bit of 0x00070000 is set (it returns 8 at once when
+ * 0x00180000 is set), clears +0x10/+0x14, and the classifier 0x63CE8C6A maps
+ * status (+0x14 >> 16) & 7 == 5 to success (0); 1, 2, 3, 4, 7 are returned as
+ * error codes, 6 as 0xFF.
+ *
+ * Observed (TCG probe, packaged 4.04 boot): the only call before the boot
+ * stalls is 0x637A67B8, an indirect register read: channel 5, src 0x0101C0E8,
+ * dst 0x0103BFF0, 4 bytes, flags 0 (FE-local window 0x01000000..0x011FFFFF =
+ * 0xFC000000..0xFC1FFFFF), after which it reads 0xFC03BFF0.  Without a model
+ * the address falls into the generic 0xFC000000 register file, the loop spins
+ * forever, and when it lands on CPU 0 it starves the eMMC IRQ thread (GIC 227).
+ *
+ * Model: channels 0..5.  A polled start (+0x14 & 0x00180000 == 0) whose src
+ * and dst both lie in the FE-local window copies the words synchronously,
+ * clears +0x10 bit 31 and sets +0x14 status to 5.  [assumption] The copy is
+ * synchronous and status 5 is the hardware's success code (inferred from the
+ * classifier, not from a camera register trace).  Every other start (callback
+ * mode, addresses outside the FE-local window, channel > 5) is logged as
+ * LOG_UNIMP and left busy, as before.  This overlaps the still-capture /
+ * movie-codec-hle Front-End model and is refused together with it.
+ */
+#define CXD90045_FE_DMAC_BASE       0xFC01D000ULL
+#define CXD90045_FE_DMAC_CHANS      6u
+#define CXD90045_FE_LOCAL_LO        0x01000000u
+#define CXD90045_FE_LOCAL_SIZE      0x00200000u
+#define CXD90045_FE_LOCAL_BUS       0xFC000000u
+#define CXD90045_FE_DMAC_IRQ_MODE   0x00180000u
+#define CXD90045_FE_DMAC_STATUS     0x00070000u
+#define CXD90045_FE_DMAC_STATUS_OK  0x00050000u
+
+typedef struct CxdFeDmacPoll {
+    MemoryRegion mmio;
+    uint32_t regs[0x100 / 4];
+} CxdFeDmacPoll;
+
+static bool sony_a6400_fe_dmac_poll;
+
+static bool cxd90045_fe_local(uint32_t pa, uint32_t len)
+{
+    return pa >= CXD90045_FE_LOCAL_LO && len <= CXD90045_FE_LOCAL_SIZE &&
+           pa - CXD90045_FE_LOCAL_LO <= CXD90045_FE_LOCAL_SIZE - len;
+}
+
+static uint64_t cxd90045_fe_dmac_poll_read(void *opaque, hwaddr off,
+                                           unsigned size)
+{
+    CxdFeDmacPoll *s = opaque;
+
+    return s->regs[(off & 0xFC) >> 2] >> ((off & 3) * 8);
+}
+
+static void cxd90045_fe_dmac_poll_start(CxdFeDmacPoll *s, unsigned ch,
+                                        uint32_t ctrl)
+{
+    uint32_t *r = &s->regs[(0x10 + ch * 0x10) >> 2];
+    uint32_t cfg = r[1], src = r[2], dst = r[3];
+    uint32_t bytes = ((ctrl & 0xFFFFFu) + 1u) * 4u;
+    uint8_t buf[256];
+
+    if ((cfg & CXD90045_FE_DMAC_IRQ_MODE) || !cxd90045_fe_local(src, bytes) ||
+        !cxd90045_fe_local(dst, bytes)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.fe-dmac-poll: unmodelled start ch=%u "
+                      "ctrl=0x%08x cfg=0x%08x src=0x%08x dst=0x%08x\n",
+                      ch, ctrl, cfg, src, dst);
+        return;
+    }
+    for (uint32_t pos = 0; pos < bytes; pos += sizeof(buf)) {
+        uint32_t n = MIN(bytes - pos, (uint32_t)sizeof(buf));
+        hwaddr from = src - CXD90045_FE_LOCAL_LO + CXD90045_FE_LOCAL_BUS + pos;
+        hwaddr to = dst - CXD90045_FE_LOCAL_LO + CXD90045_FE_LOCAL_BUS + pos;
+
+        if (address_space_read(&address_space_memory, from,
+                               MEMTXATTRS_UNSPECIFIED, buf, n) != MEMTX_OK ||
+            address_space_write(&address_space_memory, to,
+                                MEMTXATTRS_UNSPECIFIED, buf, n) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "cxd90045.fe-dmac-poll: bus error ch=%u pos=0x%x\n",
+                          ch, pos);
+            return;
+        }
+    }
+    r[0] = ctrl & ~0x80000000u;
+    r[1] = (cfg & ~CXD90045_FE_DMAC_STATUS) | CXD90045_FE_DMAC_STATUS_OK;
+}
+
+static void cxd90045_fe_dmac_poll_write(void *opaque, hwaddr off,
+                                        uint64_t val, unsigned size)
+{
+    CxdFeDmacPoll *s = opaque;
+    unsigned idx = (off & 0xFC) >> 2;
+    uint32_t v = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+
+    s->regs[idx] = v;
+    if ((off & ~3) >= 0x10 && (off & ~3) < 0x10 + CXD90045_FE_DMAC_CHANS * 0x10 &&
+        (off & 0xC) == 0 && (v & 0x80000000u)) {
+        cxd90045_fe_dmac_poll_start(s, ((off & ~3) - 0x10) >> 4, v);
+    }
+}
+
+static const MemoryRegionOps cxd90045_fe_dmac_poll_ops = {
+    .read = cxd90045_fe_dmac_poll_read,
+    .write = cxd90045_fe_dmac_poll_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_fe_dmac_poll_reset(void *opaque)
+{
+    CxdFeDmacPoll *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem)
+{
+    CxdFeDmacPoll *s = g_new0(CxdFeDmacPoll, 1);
+
+    memory_region_init_io(&s->mmio, NULL, &cxd90045_fe_dmac_poll_ops, s,
+                          "cxd90045.fe-dmac-poll", 0x100);
+    memory_region_add_subregion_overlap(sysmem, CXD90045_FE_DMAC_BASE,
+                                        &s->mmio, -400);
+    qemu_register_reset(cxd90045_fe_dmac_poll_reset, s);
+}
+
+/*
+ * Opt-in DFE DDR3 ready flags (dfe-ddr-ready=on, default off).
+ *
+ * ILCE-7M3 4.04 av-cam.bin "DFE DDR3 Init" (0x637A7100..0x637A7420) polls,
+ * each with a 2000001-tick timeout on the 0xF3C30000 +0xE0 counter:
+ *   - pollingWait_Denali_0E8 (0x637A6840, id, mask): reads the Cadence Denali
+ *     DDR controller's INT_STATUS 0xFC01C0E8 through the polled Front-End DMAC
+ *     (0x637A67B8, channel 5) until (value & mask) != 0; id 0 waits for
+ *     mask 0x8, ids 1/2/3 for 0x10000.
+ *   - pollingWait_DdyPhy_F20 (0x637A6884, id): reads 0xFC02CF20 directly
+ *     while bit 0 is set (tst #1 / beq exit) after the init sequence writes
+ *     1 there, i.e. a self-clearing start/busy bit (8 call sites).
+ * The ILCE-7C bring-up (qemu-a7c sony_a7c.c, a7c_denali_read) models the same
+ * Denali block as +0x0E8 bit 16 set.  Without ready flags each poll spins on
+ * one CPU for 2 s of guest time; on CPU 0 that starves the eMMC IRQ thread.
+ *
+ * Model: plain storage at 0xFC01C000 (4 KiB) and 0xFC02CF00 (256 B); +0x0E8
+ * reads with bits 16 and 3 set, +0xF20 reads with bit 0 clear (the busy bit
+ * completes at once).
+ * [assumption] The DDR3 behind the controller is not modelled and the flags
+ * never clear; anything that relies on DFE DRAM contents is the next stop.
+ */
+#define CXD90045_DFE_DENALI_BASE    0xFC01C000ULL
+#define CXD90045_DFE_DENALI_INT     0x0E8
+#define CXD90045_DFE_DENALI_DONE    0x00010008u
+#define CXD90045_DFE_DDYPHY_BASE    0xFC02CF00ULL
+#define CXD90045_DFE_DDYPHY_F20     0x020
+#define CXD90045_DFE_DDYPHY_BUSY    0x00000001u
+
+typedef struct CxdDfeDdrReady {
+    MemoryRegion mmio;
+    uint32_t ready_off;
+    uint32_t ready_set;
+    uint32_t ready_clear;
+    uint32_t regs[0x1000 / 4];
+} CxdDfeDdrReady;
+
+static bool sony_a6400_dfe_ddr_ready;
+
+static uint64_t cxd90045_dfe_ddr_ready_read(void *opaque, hwaddr off,
+                                            unsigned size)
+{
+    CxdDfeDdrReady *s = opaque;
+    uint32_t v = s->regs[(off & ~3) >> 2];
+
+    if ((off & ~3) == s->ready_off) {
+        v = (v | s->ready_set) & ~s->ready_clear;
+    }
+    return v >> ((off & 3) * 8);
+}
+
+static void cxd90045_dfe_ddr_ready_write(void *opaque, hwaddr off,
+                                         uint64_t val, unsigned size)
+{
+    CxdDfeDdrReady *s = opaque;
+    unsigned idx = (off & ~3) >> 2;
+
+    s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+}
+
+static const MemoryRegionOps cxd90045_dfe_ddr_ready_ops = {
+    .read = cxd90045_dfe_ddr_ready_read,
+    .write = cxd90045_dfe_ddr_ready_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_dfe_ddr_ready_reset(void *opaque)
+{
+    CxdDfeDdrReady *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static void cxd90045_create_dfe_ddr_ready_block(MemoryRegion *sysmem,
+                                                const char *name, hwaddr base,
+                                                uint64_t size, uint32_t off,
+                                                uint32_t set, uint32_t clear)
+{
+    CxdDfeDdrReady *s = g_new0(CxdDfeDdrReady, 1);
+
+    s->ready_off = off;
+    s->ready_set = set;
+    s->ready_clear = clear;
+    memory_region_init_io(&s->mmio, NULL, &cxd90045_dfe_ddr_ready_ops, s,
+                          name, size);
+    memory_region_add_subregion_overlap(sysmem, base, &s->mmio, -400);
+    qemu_register_reset(cxd90045_dfe_ddr_ready_reset, s);
+}
+
+static bool sony_get_dfe_ddr_ready(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_ddr_ready;
+}
+
+static void sony_set_dfe_ddr_ready(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-ddr-ready is a startup option");
+        return;
+    }
+    sony_a6400_dfe_ddr_ready = enabled;
+}
+
+static bool sony_get_fe_dmac_poll(Object *obj, Error **errp)
+{
+    return sony_a6400_fe_dmac_poll;
+}
+
+static void sony_set_fe_dmac_poll(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "fe-dmac-poll is a startup option");
+        return;
+    }
+    sony_a6400_fe_dmac_poll = enabled;
+}
+
 static bool sony_get_pcie_linkup(Object *obj, Error **errp)
 {
     return sony_a6400_pcie_linkup;
@@ -8096,6 +8350,25 @@ static void sony_a6400_init(MachineState *machine)
     if (sony_a6400_pcie_linkup) {
         cxd90045_create_pcie_shells(sysmem, pic);
     }
+    if (sony_a6400_fe_dmac_poll &&
+        (sony_a6400_still_capture || sony_a6400_movie_codec_hle)) {
+        error_report("fe-dmac-poll=on overlaps the still-capture / "
+                     "movie-codec-hle Front-End DMAC model");
+        exit(1);
+    }
+    if (sony_a6400_fe_dmac_poll) {
+        cxd90045_create_fe_dmac_poll(sysmem);
+    }
+    if (sony_a6400_dfe_ddr_ready) {
+        cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-denali",
+                                            CXD90045_DFE_DENALI_BASE, 0x1000,
+                                            CXD90045_DFE_DENALI_INT,
+                                            CXD90045_DFE_DENALI_DONE, 0);
+        cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-ddyphy",
+                                            CXD90045_DFE_DDYPHY_BASE, 0x100,
+                                            CXD90045_DFE_DDYPHY_F20,
+                                            0, CXD90045_DFE_DDYPHY_BUSY);
+    }
 
     if (sony_a6400_pl310) {
         DeviceState *l2x0 = qdev_new("l2x0");
@@ -8524,6 +8797,18 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "Map plain-storage PCIe RC0/RC1 DBI shells at 0xF0140000/0xF0180000 "
         "whose control word +0x20000 reports link up (bit 30); empty bus, "
         "no root port or endpoint (ILCE-7M3 pcie_ctl_start contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-ddr-ready",
+                                   sony_get_dfe_ddr_ready, sony_set_dfe_ddr_ready);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-ddr-ready",
+        "Map DFE DDR3 status blocks: Denali 0xFC01C000 +0x0E8 reads bits 16 "
+        "and 3 set, DdyPhy 0xFC02CF00 +0x020 busy bit 0 reads clear (ILCE-7M3 av-cam "
+        "DFE DDR3 Init; qemu-a7c Denali contract); DRAM not modelled");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "fe-dmac-poll",
+                                   sony_get_fe_dmac_poll, sony_set_fe_dmac_poll);
+    object_class_property_set_description(OBJECT_CLASS(mc), "fe-dmac-poll",
+        "Map a polled Front-End DMAC at 0xFC01D000 (channels 0..5): starts "
+        "without IRQ mode between FE-local addresses copy at once and report "
+        "status 5 in +0x14 (ILCE-7M3 av-cam 0x637AB50C contract)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-card-reader",
                                    sony_get_pcie_card_reader,
                                    sony_set_pcie_card_reader);
