@@ -68,6 +68,8 @@
 #   value instead of 0; ILCE-7M3 av-cam reads +0x17C4 at 0x63B3EB4E; an assumption, never-written words read 0).
 # NFC_RFDET_IDLE=1 (opt-in NFC RF-detect input P0.6 idle high, no reader field: without it nfc.ko
 # sees a phone, starts an NFC transfer no modelled chip answers and BUGs at nfc_event.c:319 at ~34 s).
+# HDMI_LWAITSTAT=1 (with HDMI_CEC=1 or PERIPHERALS=1: 0xF292C160 bit 0, hdmi.ko's oLWAITSTAT, reads 1 also
+#   with no HDMI sink; an assumption; unplugged, the HDMI TX worker otherwise deadlocks after 21 retries).
 # MISCREG=1 (opt-in CXD90045 EFUSE_CHIPID 0xF2915000, MODEREAD 0xF2915010, and ASV 0xF2927000, E0643).
 # LINUX_BOOT=1 (opt-in standard ARMv7 Linux ATAGS/DTB boot contract on 1..4 cores with initrd at
 # 0x10000000; optional DTB=/path/to/board.dtb passes -dtb "$DTB").
@@ -537,6 +539,9 @@ if [ "${IDT_REG_READBACK:-0}" = 1 ]; then
 fi
 if [ "${NFC_RFDET_IDLE:-0}" = 1 ]; then
     MACHINE="$MACHINE,nfc-rfdet-idle=on"
+fi
+if [ "${HDMI_LWAITSTAT:-0}" = 1 ]; then
+    MACHINE="$MACHINE,hdmi-lwaitstat=on"
 fi
 if [ "${MISCREG:-0}" = 1 ]; then
     MACHINE="$MACHINE,miscreg=on"
