@@ -2001,19 +2001,21 @@ static void sony_a6400_load_boot_contract(MachineState *machine,
 static DeviceState *sony_a6400_gpio;
 static QEMUTimer *sony_a6400_sm_timer;
 static int sony_a6400_sm_step;
+static bool sony_a6400_sm_in_pulse;
 static bool sony_a6400_caif_rx_active;
 static bool sony_a6400_caif_tx_active;
 static bool sony_a6400_caif_is_busy(void);
 
 static void sony_a6400_submicro_tick(void *opaque)
 {
-    if (sony_a6400_sm_step == 0 && sony_a6400_caif_is_busy()) {
+    if (!sony_a6400_sm_in_pulse && sony_a6400_caif_is_busy()) {
         timer_mod(sony_a6400_sm_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_MS);
         return;
     }
     qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, CXD90045_SM_REQ_LINE), 0);
     sony_a6400_sm_step ^= 1;
+    sony_a6400_sm_in_pulse = (sony_a6400_sm_step != 0);
     qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, CXD90045_SM_STROBE_LINE),
                  sony_a6400_sm_step);
     timer_mod(sony_a6400_sm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -4305,12 +4307,8 @@ static bool cxd90045_rcraw_idt_fill_opd_result(uint32_t out_pa)
                                sizeof(buf)) == MEMTX_OK;
 }
 
-static void cxd90045_rcraw_idt_ch_cb(void *opaque)
+static void cxd90045_rcraw_idt_fire_ch(Cxd90045RcrawIdtState *s, uint32_t ch)
 {
-    Cxd90045RcrawIdtState *s = opaque;
-    uint32_t ch = s->pending_ch_mask;
-
-    s->pending_ch_mask = 0;
     s->regs[0x000C >> 2] &= ~(ch & ((1u << 2) | (1u << 3) | (1u << 4)));
     qemu_log_mask(LOG_UNIMP, "cxd90045.rcraw-idt: ch_cb fire ch=0x%x\n", ch);
     /* +0x00C bit 2 -> bank 3 (+0x300, IRQ 91); bit 3 -> bank 4 (IRQ 92); bit 4 -> bank 5 (IRQ 93) */
@@ -4341,6 +4339,26 @@ static void cxd90045_rcraw_idt_ch_cb(void *opaque)
     cxd90045_rcraw_idt_update_irq(s);
 }
 
+static void cxd90045_rcraw_idt_ch_cb(void *opaque)
+{
+    Cxd90045RcrawIdtState *s = opaque;
+    uint32_t ch = s->pending_ch_mask;
+
+    s->pending_ch_mask = 0;
+    cxd90045_rcraw_idt_fire_ch(s, ch);
+}
+
+static bool rcraw_pa_valid(uint32_t pa, size_t len)
+{
+    if (pa >= 0x04000000u && (uint64_t)pa + len <= 0x40000000ULL) {
+        return true;
+    }
+    if (pa >= 0x80000000u && (uint64_t)pa + len <= 0xC0000000ULL) {
+        return true;
+    }
+    return false;
+}
+
 static void cxd90045_rcraw_idt_exec(Cxd90045RcrawIdtState *s)
 {
     uint32_t cmd = s->regs[0x110 >> 2];
@@ -4353,13 +4371,15 @@ static void cxd90045_rcraw_idt_exec(Cxd90045RcrawIdtState *s)
         s->factor[0] |= 0x02u;
     } else if ((cmd & 0xFFFFFFFEu) == 0x00060000u) {
         uint32_t dst_pa = s->regs[0x1180 >> 2];
-        if (dst_pa < 0x04000000u || dst_pa >= 0x40000000u) {
+        if (!rcraw_pa_valid(dst_pa, 1)) {
             dst_pa = s->regs[0x1164 >> 2];
         }
         uint32_t w_px = 6000, h_ln = 4000;
         size_t total_bytes = (size_t)w_px * h_ln; /* 1 byte/px in ARW 2.3 cRAW2 */
-        if (dst_pa >= 0x04000000u &&
-            (uint64_t)dst_pa + total_bytes <= 0x40000000ULL) {
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.rcraw-idt: exec cmd=0x%08x dst=0x%08x bytes=%zu\n",
+                      cmd, dst_pa, total_bytes);
+        if (rcraw_pa_valid(dst_pa, total_bytes)) {
             static const uint16_t bars[8][3] = {
                 { 14800, 14800, 14800 }, { 14800, 14800,  1024 },
                 {  1024, 14800, 14800 }, {  1024, 14800,  1024 },
@@ -4512,9 +4532,8 @@ static void cxd90045_rcraw_idt_write(void *opaque, hwaddr off, uint64_t val,
                           bank, v, s->regs[0x000C >> 2]);
             if (v != 0 && bank >= 3 && bank <= 5 &&
                 (s->regs[0x000C >> 2] & (1u << (bank - 1)))) {
-                s->pending_ch_mask |= (1u << (bank - 1));
-                timer_mod(s->ch_timer,
-                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
+                cxd90045_rcraw_idt_fire_ch(s, 1u << (bank - 1));
+                return;
             }
         }
         cxd90045_rcraw_idt_update_irq(s);
@@ -4554,9 +4573,7 @@ static void cxd90045_rcraw_idt_write(void *opaque, hwaddr off, uint64_t val,
             trig |= (1u << 4);
         }
         if (trig) {
-            s->pending_ch_mask |= trig;
-            timer_mod(s->ch_timer,
-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
+            cxd90045_rcraw_idt_fire_ch(s, trig);
         }
     }
 }
@@ -4870,6 +4887,7 @@ static void cxd90045_caif_reset(void *opaque)
     c->exp_pulse_step = 0;
     sony_a6400_caif_rx_active = false;
     sony_a6400_caif_tx_active = false;
+    sony_a6400_sm_in_pulse = false;
 }
 
 static int cxd90045_caif_post_load(void *opaque, int version_id)
@@ -4992,7 +5010,7 @@ static void caif_enqueue(Cxd90045CaifState *c, uint8_t cat, uint8_t sub,
     }
     c->queue[c->q_tail] = (CaifMsg){ .cat = cat, .subcmd = sub, .len = len };
     c->q_tail = next;
-    caif_kick_next_rx(c, sony_a6400_sm_step != 0 ? 2000 : 500);
+    caif_kick_next_rx(c, sony_a6400_sm_in_pulse ? 2000 : 500);
 }
 
 static void caif_exp_tick(void *opaque)
@@ -5027,7 +5045,7 @@ static void caif_on_s2req_gpio(void *opaque, int n, int level)
     c->last_s2req = level;
     if (prev_s2req == 0 && level == 1) {
         qemu_log_mask(LOG_UNIMP, "cxd90045.caif: s2req 0->1 -> enqueue (3,0)+(3,2)+(3,10)\n");
-        if (sony_a6400_sm_timer && sony_a6400_sm_step == 0) {
+        if (sony_a6400_sm_timer && !sony_a6400_sm_in_pulse) {
             timer_mod(sony_a6400_sm_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_MS);
         }
@@ -6027,7 +6045,7 @@ static void sony_a6400_submicro_xfer(void *opaque, int ch, uint32_t mode,
                     timer_del(c->strobe_timer);
                     qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio,
                                                   CXD90045_SM_REQ_LINE), 0);
-                    caif_kick_next_rx(c, sony_a6400_sm_step == 0 ? 200 : 500);
+                    caif_kick_next_rx(c, 2000);
                 }
                 return;
             }
@@ -6173,6 +6191,7 @@ static int sony_a6400_board_post_load(void *opaque, int version_id)
 {
     SonyA6400BoardMig *m = opaque;
     sony_a6400_sm_step = m->sm_step;
+    sony_a6400_sm_in_pulse = (!sony_a6400_caif_is_busy() && sony_a6400_sm_step != 0);
     memcpy(sony_a6400_sm_frames, m->sm_frames, sizeof(m->sm_frames));
     sony_a6400_sm_loaded = m->sm_loaded;
     sony_a6400_front_pressed = m->front_pressed;
