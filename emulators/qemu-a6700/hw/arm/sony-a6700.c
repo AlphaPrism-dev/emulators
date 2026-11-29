@@ -435,6 +435,27 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         qemu_log_mask(LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- 0x%x\n", (unsigned)off, v);
     }
 
+    /*
+     * [O] The pcie_i at the end of the DBI block is a write-1-to-clear error
+     * status. dw_plat_pcie_err_clr (vmlinux 0xffffff80082ca6d0) writes
+     * 0xFFFFFFFF to 0x104 before every config access below the root bus, and
+     * dw_plat_pcie_err_stat (0xffffff80082ca6f8) reads it back, logs and
+     * returns -1 while it is non-zero; dw_pcie_rd_conf (0xffffff80082c76a8,
+     * 0x7838-0x7850) then reports 0xffffffff for the read. Storing the clear
+     * value verbatim would make every bus-1 config read look like a failed
+     * transfer. No error source is modelled, so the latch always reads 0.
+     */
+    if (s->base == 0xF7000000ULL && (off & ~3ULL) == 0x104) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t bits = (uint32_t)val << shift;
+
+        if (size < 4) {
+            bits &= MAKE_64BIT_MASK(0, size * 8) << shift;
+        }
+        s->r[off >> 2] &= ~bits;
+        return;
+    }
+
     if (size != 4) {
         unsigned shift = (off & 3) * 8;
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
@@ -2318,6 +2339,7 @@ struct A6700GpioState {
     char *reset_high;
     uint32_t ext_reset[A6700_GPIO_NPORT];
     bool rdata_logged[A6700_GPIO_NPORT];
+    bool doorbell_logged;
 };
 
 static uint32_t a6700_gpio_pin_in(A6700GpioState *s, unsigned p)
@@ -2430,6 +2452,23 @@ static void a6700_gpio_write(void *opaque, hwaddr off, uint64_t val,
         case 0x4: *bank |= v; break;
         case 0x8: *bank &= ~v; break;
         }
+        /*
+         * [O] pcie-if's doorbell is the P18.9 / P18.8 toggle through the out
+         * latch: SET 0xF1030044 or CLR 0xF1030048 with mask 1<<9 (channel 0) or
+         * 1<<8 (channel 1) - pcieif-ring-protocol.md §2, table .rodata+0x138
+         * (port 0x12, pins 9 and 8). Log only the first toggle so a send
+         * attempt is visible without following every message. No GPIO
+         * semantics change: the latch is updated above as before.
+         */
+        if (p == 18 && (o == 0x44 || o == 0x48) && !s->doorbell_logged) {
+            unsigned bit = (v & BIT(9)) ? 9 : (v & BIT(8)) ? 8 : 32;
+
+            if (bit != 32) {
+                s->doorbell_logged = true;
+                qemu_log_mask(LOG_UNIMP, "a6700-gpio18: first P18.%u doorbell "
+                              "toggle (pcie-if send attempt)\n", bit);
+            }
+        }
         a6700_gpio_update(s, p, out_before);
         return;
     }
@@ -2467,6 +2506,7 @@ static void a6700_gpio_reset(DeviceState *dev)
     memset(s->func, 0, sizeof(s->func));
     memset(s->out, 0, sizeof(s->out));
     memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
+    s->doorbell_logged = false;
     memcpy(s->ext, s->ext_reset, sizeof(s->ext));
     for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
         qemu_set_irq(s->out_line[i], 0);
@@ -2656,6 +2696,8 @@ typedef struct SonyA6700MachineState {
     char *gpio_reset_high;
     bool crypt_window_wait;
     bool cp_stub;
+    bool pcie_ep;
+    bool pciedma;
 } SonyA6700MachineState;
 
 /*
@@ -2671,7 +2713,7 @@ typedef struct SonyA6700MachineState {
  *  - answers exactly one request: dst 0x912503D0, 8 bytes, word0 4
  *    (libupdaterufp udtr_ufp_exit) with the decoded 8-byte reply {4, 0} and at
  *    the same time delivers it as a CP->AP message (descriptor in the next slot,
- *    +0x3CE8 = 1, P17.4 pulse).
+ *    +0x3CE8 = 1, send ack +0x1CE8 = 1, P17.4 pulse).
  *
  * Any other destination, length, payload, or a ring state it does not
  * understand stops without writing anything and logs once.  The default
@@ -2683,7 +2725,7 @@ typedef struct A6700CpStub {
     AddressSpace *as;
     uint64_t start_ns;
     bool handshake_pulsed;
-    bool log_bad;
+    unsigned unmodelled;    /* requests refused, for first/Nth logging */
     unsigned replies;
 } A6700CpStub;
 
@@ -2692,6 +2734,7 @@ typedef struct A6700CpStub {
 #define A6700_CP_TAIL       0x2004
 #define A6700_CP_SLOTS      0x2020
 #define A6700_CP_DONE       0x3CE8
+#define A6700_CP_SEND_ACK   0x1CE8    /* [O] pcieif-ring-protocol.md §2/§6 */
 #define A6700_CP_SCRATCH    0x10000     /* unused second half of the 128 KiB page */
 #define A6700_CP_UFP_QID    0x912503D0U
 #define A6700_CP_UFP_CMD    4U
@@ -2764,20 +2807,28 @@ static void a6700_cp_stub_tick(void *opaque)
     memcpy(&src, desc + 0x10, 4);
 
     if (dst != A6700_CP_UFP_QID || len != 8) {
-        if (!s->log_bad) {
-            s->log_bad = true;
+        /*
+         * [O] Fail closed and stay visible: the first refusal and every 100th
+         * one after it, so a stuck ring keeps reporting instead of going quiet
+         * after a single line.
+         */
+        s->unmodelled++;
+        if (s->unmodelled == 1 || s->unmodelled % 100 == 0) {
             error_printf("a6700-cp: unmodelled request dst=0x%08x len=%u "
-                         "(head=%u tail=%u); no reply\n", dst, len, head, tail);
+                         "(head=%u tail=%u, count %u); no reply\n",
+                         dst, len, head, tail, s->unmodelled);
         }
         timer_mod(s->timer, now + 5 * 1000000ULL);
         return;
     }
     a6700_cp_read(s->as, pa, payload, sizeof(payload));
     if (memcmp(payload, &(uint32_t){A6700_CP_UFP_CMD}, 4) != 0) {
-        if (!s->log_bad) {
-            s->log_bad = true;
-            error_printf("a6700-cp: unmodelled cmd-4 payload %02x%02x%02x%02x; "
-                         "no reply\n", payload[3], payload[2], payload[1], payload[0]);
+        s->unmodelled++;
+        if (s->unmodelled == 1 || s->unmodelled % 100 == 0) {
+            error_printf("a6700-cp: unmodelled cmd-4 payload %02x%02x%02x%02x "
+                         "(count %u); no reply\n",
+                         payload[3], payload[2], payload[1], payload[0],
+                         s->unmodelled);
         }
         timer_mod(s->timer, now + 5 * 1000000ULL);
         return;
@@ -2798,6 +2849,17 @@ static void a6700_cp_stub_tick(void *opaque)
                    desc, sizeof(desc));
     a6700_cp_write(s->as, page + A6700_CP_TAIL, &(uint32_t){head + 1}, 4);
     a6700_cp_write(s->as, page + A6700_CP_DONE, &(uint32_t){1}, 4);
+    /*
+     * [O] pcieif-ring-protocol.md §2/§6: the CP completes the AP's send by
+     * writing 1 to the low window's flag page+0x1CE8. The INTID 92 handler runs
+     * pcieif_snd_int, which reads and clears it and wakes the end-send thread
+     * (FUN_00102238, copies the status into desc+0x14 and frees the request).
+     * The same pulse delivers the reply through page+0x3CE8 (pcieif_rcv_int).
+     * [O] §3 shows the AP itself writing page+0x1CE8 when it acks a CP->AP
+     * message (const 1 page+0x3CE0 -> page+0x1CE8), so the stub adds no write
+     * for that direction and must not consume it.
+     */
+    a6700_cp_write(s->as, page + A6700_CP_SEND_ACK, &(uint32_t){1}, 4);
     qemu_set_irq(s->p17_4, 1);
     qemu_set_irq(s->p17_4, 0);
 
@@ -2805,6 +2867,658 @@ static void a6700_cp_stub_tick(void *opaque)
     error_printf("a6700-cp: replied cmd 4 to 0x%08x (reply %u, head=%u tail=%u)\n",
                  src, s->replies, head, tail);
     timer_mod(s->timer, now + 5 * 1000000ULL);
+}
+
+/*
+ * Opt-in PCIe endpoint behind pcie_i (pcie-ep=on).
+ *
+ * The CP message transport needs one PCI function: pci_ep_cp.ko binds
+ * 1556:1100 and its probe calls pcidma_connect(0,1), the only located arming
+ * path for channel 0 (pciedma-contract.md §2/§8). That probe is
+ * pci_enable_device + pcidma_connect, with no ioremap, and the module's id
+ * table masks class and subsystem ids (pci_ep_cp.ko .rodata: 1556, 1100,
+ * 0xffffffff, 0xffffffff), so no BAR and no capability beyond the id is used.
+ *
+ * Two windows, transplanted from the a7c/a7m3 machines
+ * (artifacts/a6700-boot/analysis/a7c-pcie-port-reuse.md §3):
+ *
+ *  - 0xF7000000: DBI/ctrl storage, byte-merge A6700Regs like the rest of the
+ *    machine. The guest hand-over writes vendor/device 0x104d:0x911d, class
+ *    0x0604, bus numbers 0/1/0xff, command 0x107 and all eight iATU viewports
+ *    itself (run-gpio-1/unimp.log:12871-12981); with storage those words read
+ *    back, and the CTRL_2 read-back at +0x908 that produces
+ *    "outbound iATU is not being enabled" (run-applog-13/uart0.log:189)
+ *    returns the enable bit the guest wrote. Only words the guest never writes
+ *    are preloaded, below. One word is not plain storage: +0x104 is the
+ *    write-1-to-clear error status that dw_plat_pcie_err_clr/err_stat use to
+ *    fail a config access (see a6700_regs_write).
+ *  - 0xDFFC0000: config window, one static type-0 endpoint at 0000:01:00.0
+ *    with no BAR. Every other offset reads zero and ignores writes.
+ *  - 0xF11E0000: one PHY page that reports link up, the bit dw_pcie_valid_config
+ *    needs before it allows any access below the root bus (see below).
+ *
+ * No INTA line and no hot-plug slot: enumeration and the probe need no
+ * interrupt, and the completion path is the DMA engine's INTID 198.
+ */
+#define A6700_PCIE_I_DBI_BASE    0xF7000000ULL  /* DT pcie_i ctrlreg [O] */
+#define A6700_PCIE_I_DBI_SIZE    0x1000        /* observed registers end at +0x92C [O] */
+#define A6700_PCIE_I_CFG_BASE    0xDFFC0000ULL   /* DT pcie_i "config" [O] */
+#define A6700_PCIE_I_CFG_SIZE    0x00020000     /* DT size, cfg0 + cfg1 halves [O] */
+#define A6700_PCIE_I_CFG_HALF    0x00010000     /* cfg1_base = cfg0_base + half [O] */
+/* iATU outbound window, region 1, as dw_pcie_prog_outbound_atu writes it [O]. */
+#define A6700_PCIE_I_ATU_VIEWPORT 0x900   /* [O] 0x5fd4: region index */
+#define A6700_PCIE_I_ATU_TYPE     0x904   /* [O] 0x606c: 4 = cfg0, 5 = cfg1 */
+#define A6700_PCIE_I_ATU_ENABLE   0x908   /* [O] 0x6084: bit 31 enables */
+#define A6700_PCIE_I_ATU_BASE_LO  0x90C   /* [O] 0x5fec: cfgX_base low */
+#define A6700_PCIE_I_ATU_BASE_HI  0x910   /* [O] 0x6004: cfgX_base high */
+#define A6700_PCIE_I_ATU_TARGET   0x918   /* [O] 0x603c: bus<<24|dev<<19|fn<<16 */
+#define A6700_PCIE_I_ATU_TARGET_HI 0x91C  /* [O] 0x6050: upper target */
+
+/*
+ * Endpoint config space, dwords 0x00..0x3C (pciedma-contract.md §8,
+ * a7c-pcie-port-reuse.md §3 item 4). [O] vendor/device from pci_ep_cp.ko's id
+ * table and .rodata. [U] the class word: the a7c report has no value, the id
+ * table masks class and the probe never reads the field, so it stays 0 instead
+ * of a fabricated class. [I] the report's PCIe cap at 0x34 and INTA at 0x3C
+ * overlap (a 0x34-aligned PCIe cap would own 0x34..0x47); neither driver walks
+ * past the cap id, so the layout follows the report word for word.
+ */
+static const uint32_t a6700_pcie_ep_cfg[16] = {
+    0x11001556,     /* 0x00 vendor 0x1556, device 0x1100 [O pci_ep_cp.ko] */
+    0x00100000,     /* 0x04 command 0, status: capabilities list [O report] */
+    0x00000000,     /* 0x08 class code/revision [U] */
+    0x00000000,     /* 0x0C header type 0x00 (type-0 endpoint), BIST 0 */
+    0x00000000,     /* 0x10 BAR0  \                                    */
+    0x00000000,     /* 0x14 BAR1   | no BAR is claimed: the probe never   */
+    0x00000000,     /* 0x18 BAR2   | ioremaps one and pci_enable_resources  */
+    0x00000000,     /* 0x1C BAR3   | then has nothing to enable           */
+    0x00000000,     /* 0x20 BAR4   |                                       */
+    0x00000000,     /* 0x24 BAR5  /                                       */
+    0x00000000,     /* 0x28 cardbus CIS pointer */
+    0x00000000,     /* 0x2C subsystem vendor/device ids [O masked by the id table] */
+    0x00000000,     /* 0x30 expansion ROM base */
+    0x00020010,     /* 0x34 PCIe cap: id 0x10, next 0, version 2, endpoint [O report] */
+    0x00000000,     /* 0x38 device capabilities */
+    0x00000100,     /* 0x3C INTA: interrupt line 0, pin 1 [O report item 4] */
+};
+
+typedef struct A6700PcieEp {
+    MemoryRegion mr;
+    A6700Regs *dbi;     /* DBI storage, for the iATU window shadow */
+    uint32_t unowned;   /* config accesses that are not 0000:01:00.0 */
+} A6700PcieEp;
+
+/*
+ * Does the config window address 0000:01:00.0?
+ *
+ * [O] The guest's config accesses are not ECAM. dw_pcie_rd_conf
+ * (vmlinux 0xffffff80082c76a8) and dw_pcie_wr_conf (0xffffff80082c7518) put
+ * the bus in the iATU target instead of the CPU address, so the only window
+ * offset is `where`:
+ *
+ *  0x76e8  bl   dw_pcie_valid_device.isra.2   link-up gate, dev 0 only
+ *  0x7724  b.eq bus->number == pci->root_bus_nr -> dw_pcie_rd_own_conf
+ *                                             (DBI, never this window)
+ *  0x7730  bl   dw_plat_check_prsnt           0 -> 0xffffffff, no access
+ *  0x7784  ubfiz w21, w21, #19, #5            dev  = (devfn >> 3) & 0x1f
+ *  0x778c  ubfiz w4, w22, #16, #3             fn   = devfn & 7
+ *  0x779c  orr  w4, w4, w0, lsl #24           bus  = bus->number
+ *  0x77b8  and  x4, x4, #0xffff0000           target = bus<<24|dev<<19|fn<<16
+ *  0x7858  (parent == root bus) type 4, cpu_addr = cfg0_base, size = cfg0_size
+ *  0x77a8  (deeper bus)         type 5, cpu_addr = cfg1_base, size = cfg1_size
+ *  0x77c4  bl   dw_pcie_prog_outbound_atu     index = 1
+ *  0x77d0  add  x0, x19, w24, sxtw            read  = cfgX_va + where
+ *  0x77dc  bl   dw_pcie_read                  size = the access size
+ *
+ * dw_pcie_prog_outbound_atu (0xffffff80082c5f78) writes the DBI ATU window
+ * around the viewport register, exactly as A6700Regs stores it:
+ *  0x5fd4         0x900 <- index 1 (outbound)       [VIEWPORT]
+ *  0x5fec         0x90C <- lower_32(cpu_addr)       [LOWER_BASE]
+ *  0x6004         0x910 <- upper_32(cpu_addr)       [UPPER_BASE]
+ *  0x6020         0x914 <- cpu_addr + size - 1      [LIMIT]
+ *  0x603c         0x918 <- lower_32(pci_addr)       [LOWER_TARGET]
+ *  0x6050         0x91C <- upper_32(pci_addr)       [UPPER_TARGET]
+ *  0x606c         0x904 <- type 4 (cfg0) / 5 (cfg1) [CR1]
+ *  0x6084         0x908 <- 0x80000000               [CR2, enable]
+ *  0x608c..0x60b4 5x read of 0x908, bit 31 = accepted
+ * The other ATU block (0x60e0: 0x300000 + index*0x200) is only used when
+ * pci->iatu_unroll_enabled is set, which dw_pcie_setup_rc derives from
+ * DBI+0x900 reading 0xffffffff (0x8570-0x8580); the storage here reads 0,
+ * so the DBI window above is what the guest programs.
+ *
+ * dw_pcie_host_init splits the DT "config" reg (0xDFFC0000+0x20000) in half:
+ * cfg0_base 0xDFFC0000 and cfg1_base 0xDFFD0000 (0x7ad0-0x7b20).
+ *
+ * So a window access belongs to 0000:01:00.0 only while the ATU really holds
+ * an outbound cfg transfer for bus 1, dev 0, fn 0 through the matching half.
+ * Anything else, including a stale region-0 MEM window, keeps reading 0.
+ */
+static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
+{
+    uint32_t viewport, type, ctrl2, base_lo, base_hi, tgt_lo, tgt_hi;
+    hwaddr where;
+
+    if (!s->dbi) {
+        return false;
+    }
+    viewport = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_VIEWPORT);
+    type     = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TYPE);
+    ctrl2    = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_ENABLE);
+    base_lo  = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_BASE_LO);
+    base_hi  = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_BASE_HI);
+    tgt_lo   = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TARGET);
+    tgt_hi   = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TARGET_HI);
+
+    /* [O] 0x900 = PCIE_ATU_REGION_OUTBOUND | 1, 0x908 bit 31 = enabled. */
+    if (viewport != 1 || !(ctrl2 & BIT(31))) {
+        return false;
+    }
+    /* [O] 0x918 = bus<<24 | dev<<19 | fn<<16 must name bus 1, dev 0, fn 0. */
+    if (tgt_lo != 0x01000000 || tgt_hi != 0) {
+        return false;
+    }
+    /* [O] type 4 pairs with cfg0_base, type 5 with cfg1_base. */
+    if (type == 4) {
+        if (base_lo != (uint32_t)A6700_PCIE_I_CFG_BASE || base_hi != 0) {
+            return false;
+        }
+        where = off;
+    } else if (type == 5) {
+        if (base_lo != (uint32_t)(A6700_PCIE_I_CFG_BASE +
+                                  A6700_PCIE_I_CFG_HALF) || base_hi != 0) {
+            return false;
+        }
+        if (off < A6700_PCIE_I_CFG_HALF) {
+            return false;
+        }
+        where = off - A6700_PCIE_I_CFG_HALF;
+    } else {
+        return false;
+    }
+    /* [O] `where` is the 0..0xFFF config dword offset inside one function. */
+    return where < 0x1000;
+}
+
+static uint64_t a6700_pcie_cfg_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700PcieEp *s = opaque;
+    hwaddr reg = off & 0xFFF;
+    uint32_t v = 0;
+
+    if (a6700_pcie_ep_owns(s, off)) {
+        /* Words above the 0x40-byte type-0 header are unimplemented: read 0. */
+        if (reg < 0x40) {
+            v = a6700_pcie_ep_cfg[reg >> 2];
+        }
+    } else {
+        /*
+         * [O] Fail closed and stay visible: log the first access that the ATU
+         * does not attribute to 0000:01:00.0, then every 1000th, so a scan
+         * that keeps probing empty slots cannot hide behind one line.
+         */
+        s->unowned++;
+        if (s->unowned == 1 || s->unowned % 1000 == 0) {
+            error_printf("a6700-pcie-ep: config read +0x%x is no modelled "
+                         "device (count %u); reads 0\n",
+                         (unsigned)off, s->unowned);
+        }
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    A6700PcieEp *s = opaque;
+
+    /*
+     * The header is static: no command, BAR or capability write changes it,
+     * which is exactly what "no BAR" means for this endpoint.
+     */
+    (void)val;
+    (void)size;
+    if (!a6700_pcie_ep_owns(s, off)) {
+        s->unowned++;
+        if (s->unowned == 1 || s->unowned % 1000 == 0) {
+            error_printf("a6700-pcie-ep: config write +0x%x is no modelled "
+                         "device (count %u); ignored\n",
+                         (unsigned)off, s->unowned);
+        }
+    }
+}
+
+static const MemoryRegionOps a6700_pcie_cfg_ops = {
+    .read = a6700_pcie_cfg_read,
+    .write = a6700_pcie_cfg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * The PCIe PHY page behind the driver's link-up callback. Sony's
+ * dw_plat_pcie_linkup reads PHY+0x201B8 and returns bit 1
+ * (vmlinux 0xffffff80082c9330: readl through the PHY base at pci+0x160, then
+ * ubfx #1); the same PHY base is what the boot's 0xF11E0xxx accesses go to.
+ * dw_pcie_valid_config refuses every bus other than the root bus while
+ * dw_pcie_link_up is false (vmlinux 0xffffff80082c74b0), so without this bit
+ * the endpoint on bus 1 can never be read.
+ *
+ * This page changes exactly one dword compared with the a6700-soc catch-all:
+ * every other PHY offset still reads zero and every write is still dropped, so
+ * no other PHY behaviour is claimed. Link-up alone says nothing about training,
+ * width or speed.
+ */
+#define A6700_PCIE_I_PHY_BASE    0xF11E0000ULL  /* PHY 0xF11C0000 + 0x20000 [O] */
+#define A6700_PCIE_I_PHY_SIZE    0x1000
+#define A6700_PCIE_I_PHY_LINKUP  0x1B8     /* PHY+0x201B8, bit 1 = link up [O] */
+
+static uint64_t a6700_pcie_phy_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v = (off & ~3ULL) == A6700_PCIE_I_PHY_LINKUP ? BIT(1) : 0;
+
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_pcie_phy_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    /* No PHY write is modelled; the catch-all drop is kept. */
+}
+
+static const MemoryRegionOps a6700_pcie_phy_ops = {
+    .read = a6700_pcie_phy_read,
+    .write = a6700_pcie_phy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a6700_create_pcie_ep(MemoryRegion *sysmem)
+{
+    A6700PcieEp *s = g_new0(A6700PcieEp, 1);
+    A6700Regs *dbi = a6700_create_regs(sysmem, "a6700-pcie-i-dbi",
+                                       A6700_PCIE_I_DBI_BASE,
+                                       A6700_PCIE_I_DBI_SIZE, false);
+
+    /*
+     * Preload only what the guest never writes. The guest itself writes
+     * vendor/device, class, revision, bus numbers, command and the iATU
+     * viewports through this window (a7c-pcie-port-reuse.md §2), so those
+     * words keep their storage semantics.
+     */
+    dbi->r[0x0C / 4] = 0x00010000;      /* header type 1: PCI-PCI bridge [O a7c:1412] */
+    dbi->r[0x34 / 4] = 0x70;            /* capabilities pointer [O a7c:1413] */
+    dbi->r[0x70 / 4] = 0x01420010;      /* PCIe cap v2, root port [O a7c:1423] */
+    dbi->r[0x74 / 4] = 0x00008000;      /* device cap: role-based err report [O a7c:1434] */
+    dbi->r[0x7C / 4] = 0x00100011;      /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435] */
+    dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    /*
+     * Link-up gates bus-1 config: dw_pcie_valid_config refuses every bus other
+     * than the root bus while the link is down (vmlinux 0xffffff80082c74b0 ->
+     * dw_pcie_link_up). The a7c machines force the equivalent bit on read
+     * (sony_a7c.c:1548); here the DBI word the guest never writes is preloaded
+     * for the generic dw_pcie_link_up fallback (PHY debug R1, bit 4:
+     * (val & 0x20000010) == 0x10, vmlinux 0xffffff80082c6788), and the PHY page
+     * carries the bit Sony's dw_plat_pcie_linkup reads [O].
+     */
+    dbi->r[0x72C / 4] = 0x10;           /* PHY debug R1 bit 4: link up [O] */
+
+    s->dbi = dbi;
+    memory_region_init_io(&s->mr, NULL, &a6700_pcie_cfg_ops, s,
+                          "a6700-pcie-i-cfg", A6700_PCIE_I_CFG_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_CFG_BASE,
+                                        &s->mr, 1);
+    {
+        MemoryRegion *phy = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(phy, NULL, &a6700_pcie_phy_ops, NULL,
+                              "a6700-pcie-i-phy", A6700_PCIE_I_PHY_SIZE);
+        memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_PHY_BASE,
+                                            phy, 1);
+    }
+    error_printf("a6700-pcie-ep: 1556:1100 at 0000:01:00.0 (no BAR, no IRQ)\n");
+}
+
+/*
+ * Opt-in pcidma channel-0 engine (pciedma=on, requires pcie-ep=on).
+ *
+ * Register contract from pciedma-contract.md §4/§5/§8. Only the bank A/B issue
+ * registers 0x010/0x030 start work: they are the last writes of dma_start
+ * (kick[q], slot fields, issue = q), so the slot is complete when they land.
+ * The engine copies synchronously in the write handler; its only consumer today
+ * is pcie-if's send path, which then waits for the DMA callback.
+ *
+ * Fail closed: a segment outside guest DRAM, an unknown command or an unknown
+ * segment kind copies nothing and raises the error bit 16+q instead of bit q, so
+ * the driver sees status -1 rather than a fabricated success; an issue value
+ * that is not a queue index is only logged and programs nothing. Undecoded
+ * offsets are logged once and ignored.
+ */
+#define A6700_PCIEDMA_BASE       0xF7380000ULL  /* pcie_dmacs ch0 +0x1248 [O] */
+#define A6700_PCIEDMA_SIZE       0x1000        /* one channel block, contract §8 [O] */
+#define A6700_PCIEDMA_INTID      198            /* DT pcie_i <0 0xa6 4> [O] */
+#define A6700_PCIEDMA_GIC_INPUT  (A6700_PCIEDMA_INTID - 32)
+
+#define A6700_PCIEDMA_ENABLE_A   0x00C   /* IRQ enable latch, bank A [O] */
+#define A6700_PCIEDMA_ENABLE_B   0x02C   /* IRQ enable latch, bank B [O] */
+#define A6700_PCIEDMA_ISSUE_A    0x010   /* issue/select = queue index [O] */
+#define A6700_PCIEDMA_ISSUE_B    0x030   /* same, bank B [O] */
+#define A6700_PCIEDMA_STATUS_A   0x04C   /* latched done 0..7 / error 16..23 [O] */
+#define A6700_PCIEDMA_STATUS_B   0x0A0   /* same, bank B [O] */
+#define A6700_PCIEDMA_ACK_A      0x058   /* per-bit W1C ack [O] */
+#define A6700_PCIEDMA_ACK_B      0x0AC   /* same, bank B [O] */
+#define A6700_PCIEDMA_KICK_A     0x128   /* +4q, written first, no effect [O] */
+#define A6700_PCIEDMA_KICK_B     0x168   /* +4q, bank B [O] */
+#define A6700_PCIEDMA_ARM_A      0x090   /* host_cb writes 0x00FF0000 [O] */
+#define A6700_PCIEDMA_ARM_B      0x0C4   /* host_cb writes 0x00FF0000, bank B [O] */
+#define A6700_PCIEDMA_DROP_A     0x054   /* intr0 writes 0xffffffff [O] */
+#define A6700_PCIEDMA_DROP_B     0x0A8   /* same, bank B [O] */
+#define A6700_PCIEDMA_SLOT_A(q)  (0x200 + 0x200 * (q))   /* slot RAM, bank A [O] */
+#define A6700_PCIEDMA_SLOT_B(q)  (0x300 + 0x200 * (q))   /* slot RAM, bank B [O] */
+#define A6700_PCIEDMA_SLOT_WORDS (0x24 / 4)  /* command slot, 0x24 bytes [O] */
+#define A6700_PCIEDMA_CMD_COPY   0x008   /* slot +0x00: plain copy [O] */
+#define A6700_PCIEDMA_CMD_LIST   0x300   /* slot +0x00: run command list [O] */
+#define A6700_PCIEDMA_KIND_COPY  1       /* list entry +0x00 [O] */
+#define A6700_PCIEDMA_KIND_END   6       /* list terminator [O] */
+#define A6700_PCIEDMA_LIST_MAX   4       /* 0x60 bytes / 0x18 [O contract §8] */
+#define A6700_PCIEDMA_LIST_ENTRY 0x18    /* kind, len, src lo/hi, dst lo/hi [O] */
+/*
+ * [O] pcie-if rejects payload lengths above 0x100000 (pcieif-ring-protocol.md
+ * §3); the same bound keeps a bogus descriptor from spinning a synchronous
+ * copy far past the ring payloads this engine serves today.
+ */
+#define A6700_PCIEDMA_MAX_COPY   0x100000
+
+typedef struct A6700Pciedma {
+    MemoryRegion mr;
+    qemu_irq irq;
+    uint32_t *r;            /* register and slot RAM, 0x1000 bytes */
+    uint32_t status[2];     /* latched 0x04C (bank A) / 0x0A0 (bank B) */
+    uint64_t ram_base;
+    uint64_t ram_size;
+    bool bad_logged;        /* first refused command */
+    bool copy_logged;       /* first successful segment copy */
+    uint32_t undecoded;     /* writes outside the decoded register map */
+    /*
+     * Diagnostic counters (no semantics): a retry loop around a refused or
+     * successful command is a primary stall signature, so the first few
+     * occurrences of every event class are logged instead of only the first.
+     */
+    uint32_t bad_count;
+    uint32_t issue_count;
+    bool enable_logged[2];
+} A6700Pciedma;
+
+static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
+{
+    return pa >= s->ram_base && len <= s->ram_size &&
+           pa - s->ram_base <= s->ram_size - len;
+}
+
+static uint32_t a6700_pciedma_ld32(uint64_t pa)
+{
+    uint8_t b[4];
+
+    address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                     b, sizeof(b), false);
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static uint64_t a6700_pciedma_ld64(uint64_t pa)
+{
+    return a6700_pciedma_ld32(pa) | ((uint64_t)a6700_pciedma_ld32(pa + 4) << 32);
+}
+
+static uint32_t a6700_pciedma_word(A6700Pciedma *s, hwaddr off)
+{
+    return off + 4 <= A6700_PCIEDMA_SIZE ? s->r[off >> 2] : 0;
+}
+
+static void a6700_pciedma_copy(uint64_t src, uint64_t dst, uint32_t len)
+{
+    uint8_t buf[512];
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint32_t n = MIN(len - done, (uint32_t)sizeof(buf));
+
+        address_space_rw(&address_space_memory, src + done,
+                         MEMTXATTRS_UNSPECIFIED, buf, n, false);
+        address_space_rw(&address_space_memory, dst + done,
+                         MEMTXATTRS_UNSPECIFIED, buf, n, true);
+        done += n;
+    }
+}
+
+static void a6700_pciedma_update_irq(A6700Pciedma *s)
+{
+    uint32_t pend = (s->status[0] & s->r[A6700_PCIEDMA_ENABLE_A >> 2]) |
+                    (s->status[1] & s->r[A6700_PCIEDMA_ENABLE_B >> 2]);
+
+    qemu_set_irq(s->irq, pend != 0);
+}
+
+static void a6700_pciedma_bad(A6700Pciedma *s, const char *what, uint64_t a,
+                              uint64_t b, uint32_t len)
+{
+    s->bad_count++;
+    if (s->bad_count <= 16 || s->bad_count % 1000 == 0) {
+        error_printf("a6700-pciedma: %s (src=0x%" PRIx64 " dst=0x%" PRIx64
+                     " len=0x%x, count %u); error bit set, no copy\n",
+                     what, a, b, len, s->bad_count);
+    }
+}
+
+/* Returns true when the segment was copied, false when it was rejected. */
+static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
+                                  uint32_t len, uint64_t src, uint64_t dst)
+{
+    if (kind != A6700_PCIEDMA_KIND_COPY) {
+        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
+        return false;
+    }
+    if (len > A6700_PCIEDMA_MAX_COPY || !a6700_pciedma_in_ram(s, src, len) ||
+        !a6700_pciedma_in_ram(s, dst, len)) {
+        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
+        return false;
+    }
+    a6700_pciedma_copy(src, dst, len);
+    /*
+     * [O] Positive gate marker: the first segment the transport really moved
+     * says the ring DMA path is live, which the refusal lines cannot show.
+     */
+    if (!s->copy_logged) {
+        s->copy_logged = true;
+        error_printf("a6700-pciedma: first copy q=%u len=%u src=%" PRIx64
+                     " dst=%" PRIx64 "\n", q, len, src, dst);
+    }
+    return true;
+}
+
+static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
+{
+    hwaddr base;
+    uint32_t cmd;
+    bool ok = true;
+
+    if (q > 7) {
+        /* [O] contract §4: the issue value is the queue index 0..7. */
+        if (!s->bad_logged) {
+            s->bad_logged = true;
+            error_printf("a6700-pciedma: issue value 0x%x is not a queue index; "
+                         "nothing programmed\n", q);
+        }
+        return;
+    }
+    base = bank ? A6700_PCIEDMA_SLOT_B(q) : A6700_PCIEDMA_SLOT_A(q);
+    if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE) {
+        /* Slot RAM beyond the modelled 0x1000 window is not decoded. */
+        a6700_pciedma_bad(s, "slot outside the modelled register window",
+                          base, 0, 0);
+        s->status[bank] |= BIT(16 + q);
+        a6700_pciedma_update_irq(s);
+        return;
+    }
+    /* [O] contract §4: the completion handler owns and clears bit 3. */
+    cmd = a6700_pciedma_word(s, base) & ~BIT(3);
+    if (cmd == A6700_PCIEDMA_CMD_COPY) {
+        uint32_t len = a6700_pciedma_word(s, base + 0x08);
+        uint64_t src = a6700_pciedma_ld64(base + 0x0C);
+        uint64_t dst = a6700_pciedma_ld64(base + 0x14);
+
+        ok = a6700_pciedma_segment(s, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
+    } else if (cmd == A6700_PCIEDMA_CMD_LIST) {
+        uint64_t list = a6700_pciedma_ld64(base + 0x1C);
+        unsigned i;
+
+        if (!a6700_pciedma_in_ram(s, list, A6700_PCIEDMA_LIST_ENTRY *
+                                  A6700_PCIEDMA_LIST_MAX)) {
+            a6700_pciedma_bad(s, "command list outside guest DRAM",
+                              list, 0, 0);
+            ok = false;
+        } else {
+            for (i = 0; i < A6700_PCIEDMA_LIST_MAX; i++) {
+                uint64_t e = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+                uint32_t kind = a6700_pciedma_ld32(e);
+                uint32_t len = a6700_pciedma_ld32(e + 0x04);
+                uint64_t src = a6700_pciedma_ld64(e + 0x08);
+                uint64_t dst = a6700_pciedma_ld64(e + 0x10);
+
+                if (kind == A6700_PCIEDMA_KIND_END) {
+                    break;
+                }
+                if (!a6700_pciedma_segment(s, q, kind, len, src, dst)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    } else {
+        a6700_pciedma_bad(s, "unknown slot command", 0, 0, cmd);
+        ok = false;
+    }
+    s->status[bank] |= ok ? BIT(q) : BIT(16 + q);
+    a6700_pciedma_update_irq(s);
+}
+
+static uint64_t a6700_pciedma_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700Pciedma *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = 0;
+
+    if (word == A6700_PCIEDMA_STATUS_A) {
+        v = s->status[0];
+    } else if (word == A6700_PCIEDMA_STATUS_B) {
+        v = s->status[1];
+    } else if (word == A6700_PCIEDMA_ENABLE_A || word == A6700_PCIEDMA_ENABLE_B ||
+               word == A6700_PCIEDMA_ISSUE_A || word == A6700_PCIEDMA_ISSUE_B ||
+               word == A6700_PCIEDMA_ARM_A || word == A6700_PCIEDMA_ARM_B ||
+               (word >= A6700_PCIEDMA_SLOT_A(0) && word < A6700_PCIEDMA_SIZE)) {
+        v = a6700_pciedma_word(s, word);
+    }
+    /* Everything else, including the 0x05C/0x0B4/0x0B8 error detail, reads 0. */
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_pciedma_write(void *opaque, hwaddr off, uint64_t val,
+                                unsigned size)
+{
+    A6700Pciedma *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v;
+
+    if (size != 4) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+
+        v = (a6700_pciedma_word(s, word) & ~mask) |
+            (((uint32_t)val << shift) & mask);
+    } else {
+        v = (uint32_t)val;
+    }
+
+    if (word == A6700_PCIEDMA_ENABLE_A || word == A6700_PCIEDMA_ENABLE_B) {
+        unsigned bank = word == A6700_PCIEDMA_ENABLE_B;
+
+        s->r[word >> 2] = v;
+        if (!s->enable_logged[bank]) {
+            s->enable_logged[bank] = true;
+            error_printf("a6700-pciedma: IRQ enable bank %c <- 0x%x "
+                         "(completions can now raise INTID 198)\n",
+                         bank ? 'B' : 'A', v);
+        }
+        a6700_pciedma_update_irq(s);
+    } else if (word == A6700_PCIEDMA_ISSUE_A ||
+               word == A6700_PCIEDMA_ISSUE_B) {
+        s->r[word >> 2] = v;
+        s->issue_count++;
+        if (s->issue_count <= 16 || s->issue_count % 1000 == 0) {
+            error_printf("a6700-pciedma: issue bank %c <- q=%u (count %u)\n",
+                         word == A6700_PCIEDMA_ISSUE_B ? 'B' : 'A',
+                         (unsigned)(v & 0xff), s->issue_count);
+        }
+        a6700_pciedma_issue(s, word == A6700_PCIEDMA_ISSUE_B, v);
+    } else if (word == A6700_PCIEDMA_ACK_A) {
+        s->status[0] &= ~v;
+        a6700_pciedma_update_irq(s);
+    } else if (word == A6700_PCIEDMA_ACK_B) {
+        s->status[1] &= ~v;
+        a6700_pciedma_update_irq(s);
+    } else if (word == A6700_PCIEDMA_STATUS_A || word == A6700_PCIEDMA_STATUS_B) {
+        /* status is read-only */
+    } else if (word == A6700_PCIEDMA_DROP_A || word == A6700_PCIEDMA_DROP_B) {
+        /*
+         * [O] pcidma_intr0 writes 0xFFFFFFFF here before waking the thread and
+         * pcidma_intr writes 0 at the end; the latch in 0x04C/0x0A0 must survive
+         * both, or the threaded handler returns without calling the callback.
+         */
+    } else if (word == A6700_PCIEDMA_ARM_A || word == A6700_PCIEDMA_ARM_B) {
+        s->r[word >> 2] = v;
+    } else if ((word >= A6700_PCIEDMA_KICK_A && word < A6700_PCIEDMA_KICK_A + 32) ||
+               (word >= A6700_PCIEDMA_KICK_B && word < A6700_PCIEDMA_KICK_B + 32)) {
+        /* per-queue kick: stored nowhere, the issue write is the only trigger */
+    } else if (word >= A6700_PCIEDMA_SLOT_A(0) && word < A6700_PCIEDMA_SIZE) {
+        s->r[word >> 2] = v;
+    } else {
+        /*
+         * [O] Fail closed and stay visible: the first undecoded write and every
+         * 1000th after it, so a register the engine keeps poking is not hidden
+         * by a single line.
+         */
+        s->undecoded++;
+        if (s->undecoded == 1 || s->undecoded % 1000 == 0) {
+            error_printf("a6700-pciedma: undecoded write +0x%x <- 0x%x ignored "
+                         "(count %u)\n", (unsigned)word, v, s->undecoded);
+        }
+    }
+}
+
+static const MemoryRegionOps a6700_pciedma_ops = {
+    .read = a6700_pciedma_read,
+    .write = a6700_pciedma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a6700_create_pciedma(MemoryRegion *sysmem, DeviceState *gic,
+                                 uint64_t ram_size)
+{
+    A6700Pciedma *s = g_new0(A6700Pciedma, 1);
+
+    s->r = g_new0(uint32_t, A6700_PCIEDMA_SIZE / 4);
+    s->ram_base = A6700_RAM_BASE;
+    s->ram_size = ram_size;
+    s->irq = qdev_get_gpio_in(gic, A6700_PCIEDMA_GIC_INPUT);
+    memory_region_init_io(&s->mr, NULL, &a6700_pciedma_ops, s,
+                          "a6700-pciedma", A6700_PCIEDMA_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A6700_PCIEDMA_BASE, &s->mr, 2);
+    error_printf("a6700-pciedma: channel 0 at 0xF7380000, INTID %u, "
+                 "DRAM 0x%" PRIx64 "+0x%" PRIx64 "\n",
+                 A6700_PCIEDMA_INTID, s->ram_base, s->ram_size);
 }
 
 static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
@@ -3002,6 +3716,34 @@ static void sony_a6700_set_crypt_window_wait(Object *obj, bool value,
     s->crypt_window_wait = value;
 }
 
+static bool sony_a6700_get_pcie_ep(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->pcie_ep;
+}
+
+static void sony_a6700_set_pcie_ep(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->pcie_ep = value;
+}
+
+static bool sony_a6700_get_pciedma(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->pciedma;
+}
+
+static void sony_a6700_set_pciedma(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->pciedma = value;
+}
+
 static void sony_a6700_instance_init(Object *obj)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -3111,6 +3853,17 @@ static void sony_a6700_init(MachineState *machine)
     create_unimplemented_device("a6700-pcie", 0xF6000000, 0x02000000);
     create_unimplemented_device("a6700-pcie-i-cfg", 0xDFFC0000, 0x00020000);
     create_unimplemented_device("a6700-pcie-i-range", 0xDFFE0000, 0x00010000);
+    if (ms->pciedma && !ms->pcie_ep) {
+        error_report("pciedma requires pcie-ep=on: the engine is armed only by "
+                     "pci_ep_cp's probe of the 1556:1100 endpoint on bus 1");
+        exit(1);
+    }
+    if (ms->pcie_ep) {
+        a6700_create_pcie_ep(sysmem);
+        if (ms->pciedma) {
+            a6700_create_pciedma(sysmem, gic, machine->ram_size);
+        }
+    }
     {
         /* eSRAM, 16 MiB at 0xFE000000 (CXD900XX_ESRAM_BASE/SIZE) */
         MemoryRegion *esram = g_new(MemoryRegion, 1);
@@ -3355,6 +4108,26 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "the 0xF8000000 crypt window until the DMA330/PIO "
                                           "producer has filled the requested range "
                                           "(default: RAM-backed window, no gating)");
+    object_class_property_add_bool(oc, "pcie-ep",
+                                   sony_a6700_get_pcie_ep,
+                                   sony_a6700_set_pcie_ep);
+    object_class_property_set_description(oc, "pcie-ep",
+                                          "Back the pcie_i DBI/ctrl window 0xF7000000 with "
+                                          "storage (byte-merge, iATU CTRL_2 read-back) and the "
+                                          "config window 0xDFFC0000 with one static 1556:1100 "
+                                          "type-0 endpoint at 0000:01:00.0, no BARs and no IRQ; "
+                                          "every other config offset reads zero "
+                                          "(default: off, both windows stay read-zero)");
+    object_class_property_add_bool(oc, "pciedma",
+                                   sony_a6700_get_pciedma,
+                                   sony_a6700_set_pciedma);
+    object_class_property_set_description(oc, "pciedma",
+                                          "Model pcidma channel 0 at 0xF7380000: the issue "
+                                          "writes 0x010/0x030 run the slot's 0x300 command list "
+                                          "as synchronous DRAM copies and latch 0x04C with "
+                                          "INTID 198; out-of-range segments and unknown "
+                                          "commands set the error bit and copy nothing "
+                                          "(requires pcie-ep=on; default: off)");
 }
 
 static const TypeInfo sony_a6700_machine_type = {
