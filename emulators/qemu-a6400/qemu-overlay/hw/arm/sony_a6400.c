@@ -805,15 +805,52 @@ static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem)
 #define CXD90045_DFE_DDYPHY_F20     0x020
 #define CXD90045_DFE_DDYPHY_BUSY    0x00000001u
 
+/*
+ * Opt-in DFE DDR low-power handshake (dfe-ddr-lp=on, requires dfe-ddr-ready).
+ *
+ * ILCE-7M3 4.04 av-cam 0x637A75B8 (reached through 0x63CE60D8, which first
+ * runs DFE DDR3 Init 0x637A7544, and through 0x63CE557A; both only by function
+ * pointer) writes Denali +0x044 = 0 and +0x05C = 0x20203, then either
+ * +0x070 = 0x30000, +0x060 = 0x16E and pollingWait_Denali_060 (0x637A68C4)
+ * id 0 for (+0x060 & 0x3F0000) == 0x330000, or +0x060 = 0x066 and id 1 for
+ * == 0x240000.  The poller reads +0x060 through the polled FE-DMAC helper
+ * 0x637A67B8 with the same 2000001-tick timeout as the +0x0E8 poll; without
+ * an answer the packaged boot logs "pollingWait_Denali_060 : polling
+ * timeout. ID=1" after the first-boot wizard.
+ *
+ * Model: a write to +0x060 stores the value and, for the two commands the
+ * firmware uses, reports the state it waits for in bits 21:16 at once.  Other
+ * values are stored unchanged.  [assumption] The low-power transition
+ * completes instantly; the meaning of the command and state codes (Cadence
+ * LP_CMD / LP_STATE) is inferred from the firmware's own pairs only.
+ */
+#define CXD90045_DFE_DENALI_LP      0x060
+#define CXD90045_DFE_LP_STATE_MASK  0x003F0000u
+
 typedef struct CxdDfeDdrReady {
     MemoryRegion mmio;
     uint32_t ready_off;
     uint32_t ready_set;
     uint32_t ready_clear;
+    bool lp_handshake;
     uint32_t regs[0x1000 / 4];
 } CxdDfeDdrReady;
 
 static bool sony_a6400_dfe_ddr_ready;
+static bool sony_a6400_dfe_ddr_lp;
+static bool sony_a6400_imager_thermistor;
+
+static uint32_t cxd90045_dfe_lp_state(uint32_t cmd)
+{
+    switch (cmd & 0x1FFu) {
+    case 0x066:
+        return 0x24u << 16;
+    case 0x16E:
+        return 0x33u << 16;
+    default:
+        return UINT32_MAX;
+    }
+}
 
 static uint64_t cxd90045_dfe_ddr_ready_read(void *opaque, hwaddr off,
                                             unsigned size)
@@ -834,6 +871,13 @@ static void cxd90045_dfe_ddr_ready_write(void *opaque, hwaddr off,
     unsigned idx = (off & ~3) >> 2;
 
     s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+    if (s->lp_handshake && (off & ~3) == CXD90045_DFE_DENALI_LP) {
+        uint32_t state = cxd90045_dfe_lp_state(s->regs[idx]);
+
+        if (state != UINT32_MAX) {
+            s->regs[idx] = (s->regs[idx] & ~CXD90045_DFE_LP_STATE_MASK) | state;
+        }
+    }
 }
 
 static const MemoryRegionOps cxd90045_dfe_ddr_ready_ops = {
@@ -853,10 +897,12 @@ static void cxd90045_dfe_ddr_ready_reset(void *opaque)
 static void cxd90045_create_dfe_ddr_ready_block(MemoryRegion *sysmem,
                                                 const char *name, hwaddr base,
                                                 uint64_t size, uint32_t off,
-                                                uint32_t set, uint32_t clear)
+                                                uint32_t set, uint32_t clear,
+                                                bool lp_handshake)
 {
     CxdDfeDdrReady *s = g_new0(CxdDfeDdrReady, 1);
 
+    s->lp_handshake = lp_handshake;
     s->ready_off = off;
     s->ready_set = set;
     s->ready_clear = clear;
@@ -878,6 +924,34 @@ static void sony_set_dfe_ddr_ready(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_dfe_ddr_ready = enabled;
+}
+
+static bool sony_get_dfe_ddr_lp(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_ddr_lp;
+}
+
+static void sony_set_dfe_ddr_lp(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-ddr-lp is a startup option");
+        return;
+    }
+    sony_a6400_dfe_ddr_lp = enabled;
+}
+
+static bool sony_get_imager_thermistor(Object *obj, Error **errp)
+{
+    return sony_a6400_imager_thermistor;
+}
+
+static void sony_set_imager_thermistor(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "imager-thermistor is a startup option");
+        return;
+    }
+    sony_a6400_imager_thermistor = enabled;
 }
 
 static bool sony_get_fe_dmac_poll(Object *obj, Error **errp)
@@ -2744,6 +2818,27 @@ static bool sony_a6400_sm_lens_power;
 static SDBus *sony_a6400_sd_bus;
 static bool sony_a6400_sd_uhs_u3;
 static bool sony_a6400_rear_controls;
+/*
+ * Opt-in imager thermistor (imager-thermistor=on, default off).
+ *
+ * ILCE-7M3 4.04 av-cam C_Imager vtable +0x9C (0x635C9F30, reached from
+ * GetImagerTemperature(ushort*) 0x63CECC1A through +0x98) reads ADC unit 0
+ * channel 1 through 0x63D7FCAA -> 0x63A82340 (0xF2406014 + 4 * ch, 10 bit)
+ * and converts it as an NTC divider: V = 3.1 * adc / 1023, R = 4700 * V /
+ * (3.1 - V), beta 3380 against 10 kOhm at 298.15 K.  With every unmodelled
+ * channel at 1023 (full scale) the divider has a zero denominator, the
+ * getter returns 5 and the application logs "Error : GetImagerTemperature".
+ *
+ * Model: ADC unit 0 channel 1 reads 696 after every reset (cxd90014-adc
+ * fixed-channel / fixed-level properties), which the
+ * firmware's own formula converts to 25.0 C.  [assumption] 25 C is a chosen
+ * operating point, not a measured camera value; the channel's other users
+ * (if any) are not traced.
+ */
+#define CXD90045_IMAGER_THERM_UNIT  0
+#define CXD90045_IMAGER_THERM_CH    1
+#define CXD90045_IMAGER_THERM_25C   696
+
 static DeviceState *sony_a6400_rear_adc;
 static QKeyCode sony_a6400_adc_owner[2];
 static uint16_t sony_a6400_front_pressed;
@@ -8163,9 +8258,16 @@ static void sony_a6400_init(MachineState *machine)
 
     /* ADC units 0/1: all channels start at 1023 (released). */
     for (i = 0; i < 2; i++) {
-        DeviceState *adc = sysbus_create_simple(
-            "cxd90014-adc", CXD90045_ADC_BASE + i * 0x1000,
-            pic[CXD90045_ADC_IRQ0 + i - 32]);
+        DeviceState *adc = qdev_new("cxd90014-adc");
+
+        if (i == CXD90045_IMAGER_THERM_UNIT && sony_a6400_imager_thermistor) {
+            qdev_prop_set_int32(adc, "fixed-channel", CXD90045_IMAGER_THERM_CH);
+            qdev_prop_set_uint32(adc, "fixed-level", CXD90045_IMAGER_THERM_25C);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(adc), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(adc), 0, CXD90045_ADC_BASE + i * 0x1000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(adc), 0,
+                           pic[CXD90045_ADC_IRQ0 + i - 32]);
         if (i == 1) {
             sony_a6400_rear_adc = adc;
         }
@@ -8405,11 +8507,15 @@ static void sony_a6400_init(MachineState *machine)
         cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-denali",
                                             CXD90045_DFE_DENALI_BASE, 0x1000,
                                             CXD90045_DFE_DENALI_INT,
-                                            CXD90045_DFE_DENALI_DONE, 0);
+                                            CXD90045_DFE_DENALI_DONE, 0,
+                                            sony_a6400_dfe_ddr_lp);
         cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-ddyphy",
                                             CXD90045_DFE_DDYPHY_BASE, 0x100,
                                             CXD90045_DFE_DDYPHY_F20,
-                                            0, CXD90045_DFE_DDYPHY_BUSY);
+                                            0, CXD90045_DFE_DDYPHY_BUSY, false);
+    } else if (sony_a6400_dfe_ddr_lp) {
+        error_report("dfe-ddr-lp=on requires dfe-ddr-ready=on");
+        exit(1);
     }
 
     if (sony_a6400_pl310) {
@@ -8845,6 +8951,18 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "Map DFE DDR3 status blocks: Denali 0xFC01C000 +0x0E8 reads bits 16 "
         "and 3 set, DdyPhy 0xFC02CF00 +0x020 busy bit 0 reads clear (ILCE-7M3 av-cam "
         "DFE DDR3 Init; qemu-a7c Denali contract); DRAM not modelled");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-ddr-lp",
+                                   sony_get_dfe_ddr_lp, sony_set_dfe_ddr_lp);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-ddr-lp",
+        "With dfe-ddr-ready: Denali 0xFC01C000 +0x060 reports low-power state "
+        "0x24 / 0x33 in bits 21:16 at once after command 0x066 / 0x16E "
+        "(ILCE-7M3 av-cam pollingWait_Denali_060 contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "imager-thermistor",
+                                   sony_get_imager_thermistor,
+                                   sony_set_imager_thermistor);
+    object_class_property_set_description(OBJECT_CLASS(mc), "imager-thermistor",
+        "ADC unit 0 channel 1 reads 696 (25.0 C on the ILCE-7M3 av-cam NTC "
+        "formula of C_Imager GetImagerTemperature) instead of full scale");
     object_class_property_add_bool(OBJECT_CLASS(mc), "fe-dmac-poll",
                                    sony_get_fe_dmac_poll, sony_set_fe_dmac_poll);
     object_class_property_set_description(OBJECT_CLASS(mc), "fe-dmac-poll",

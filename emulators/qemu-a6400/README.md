@@ -389,6 +389,14 @@ the `sony-a7m3` boot needs them powered, or it logs `OFF_BY_KEY` and suspends af
 With them it stops at the stock first-boot Language screen; `REAR_CONTROLS=1` drives it
 with the a6400 key model, whose arrow and Fn/C2 levels match the a7 III `/proc/udm/input`
 ([E0793](../../docs/evidence/0793-ilce-7m3-first-boot-language-menu-and-rear-keys.md)).
+HMP `sendkey` (150 ms holds; 1 s auto-repeats) completes the wizard to the P shooting screen,
+and MENU (`m`) and PLAY (`p`) work; settings do not persist, so every boot shows the wizard again
+([E0794](../../docs/evidence/0794-ilce-7m3-first-boot-wizard-to-shooting-screen.md)).
+For live-view work add `DFE_DDR_LP=1` (Denali `+0x060` low-power state), `IMAGER_THERMISTOR=1`
+(ADC unit 0 channel 1 = 25 °C for `GetImagerTemperature`) and `IDT_CAM=data/idt_cam.bin` (the
+package's file is identical to the a6400's); the YUV layer still does not start, and the next
+boundary is the DFE DRAM id check
+([E0795](../../docs/evidence/0795-ilce-7m3-live-view-prerequisites-dfe-lp-idt-thermistor.md)).
 
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.

@@ -58,6 +58,10 @@
 # without IRQ mode complete at once with +0x14 status 5; ILCE-7M3 av-cam 0x637AB50C contract).
 # DFE_DDR_READY=1 (opt-in DFE DDR3 status: Denali 0xFC01C0E8 reads bits 16|3, DdyPhy 0xFC02CF20
 # busy bit 0 reads clear; ILCE-7M3 av-cam DFE DDR3 Init, qemu-a7c Denali contract; DRAM not modelled).
+# DFE_DDR_LP=1 (with DFE_DDR_READY=1: Denali 0xFC01C060 low-power state 0x24/0x33 in bits 21:16
+#   right after command 0x066/0x16E; ILCE-7M3 av-cam pollingWait_Denali_060 contract).
+# IMAGER_THERMISTOR=1 (ADC unit 0 channel 1 reads 696 = 25.0 C on the ILCE-7M3 av-cam C_Imager NTC
+#   formula, instead of full scale 1023, which makes GetImagerTemperature return 5).
 # MISCREG=1 (opt-in CXD90045 EFUSE_CHIPID 0xF2915000, MODEREAD 0xF2915010, and ASV 0xF2927000, E0643).
 # LINUX_BOOT=1 (opt-in standard ARMv7 Linux ATAGS/DTB boot contract on 1..4 cores with initrd at
 # 0x10000000; optional DTB=/path/to/board.dtb passes -dtb "$DTB").
@@ -225,10 +229,17 @@ if [ -n "${IDT_CAM:-}" ]; then
             12eeec829407595e28265f7d0db3b88c56f63a9f0fdd725c9c53c66a49643707 "$D/nflasha3-Image" \
             | sha256_check; then
             AVCAM_OK=1
+        elif printf '%s  %s\n' \
+            e1b0f84e8323005a34b43de6dd0083fca712d2c654f0d9716512e0a54631bbe7 "$AVCAM" \
+            175df4fc47ddf51c1677cb71066e76552c62cfbe0df1ea5fe752589098a06f4d "$D/nflasha3-Image" \
+            | sha256_check; then
+            # ILCE-7M3 4.04 packaged av-cam + kernel; its sabin/idt_cam.bin is
+            # byte-identical to the ILCE-6400 one (same SHA-256 below).
+            AVCAM_OK=1
         fi
     fi
     if [ "$AVCAM_OK" != 1 ]; then
-        echo 'IDT_CAM requires the verified captured or packaged ILCE-6400 / ILCE-6400A kernel and av-cam.' >&2
+        echo 'IDT_CAM requires the verified captured or packaged ILCE-6400 / ILCE-6400A / ILCE-7M3 kernel and av-cam.' >&2
         exit 1
     fi
     if [ ! -f "$IDT_CAM" ] || [ "$(file_size "$IDT_CAM")" != 176528 ] ||
@@ -497,6 +508,12 @@ if [ "${FE_DMAC_POLL:-0}" = 1 ]; then
 fi
 if [ "${DFE_DDR_READY:-0}" = 1 ]; then
     MACHINE="$MACHINE,dfe-ddr-ready=on"
+fi
+if [ "${DFE_DDR_LP:-0}" = 1 ]; then
+    MACHINE="$MACHINE,dfe-ddr-lp=on"
+fi
+if [ "${IMAGER_THERMISTOR:-0}" = 1 ]; then
+    MACHINE="$MACHINE,imager-thermistor=on"
 fi
 if [ "${MISCREG:-0}" = 1 ]; then
     MACHINE="$MACHINE,miscreg=on"
