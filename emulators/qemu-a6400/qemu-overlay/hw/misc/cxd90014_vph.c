@@ -210,11 +210,11 @@ static void vph_tick(void *opaque)
                     vt, en);
         }
         /* ch51 is the panel YUV layer.  0x144 bit0 is its enable. */
-        if ((ybase != seen_y || en != seen_en) && yuv_logs < 6) {
+        if ((ybase != seen_y || en != seen_en) && yuv_logs < 1000) {
             fprintf(stderr,
-                    "[VPH] ch51 base=0x%08x lb=0x%x skip=0x%x lines=%u "
+                    "[VPH] vsync=%u ch51 base=0x%08x lb=0x%x skip=0x%x lines=%u "
                     "en144=0x%x\n",
-                    ybase, R(AIF(0) + 0x24), R(AIF(0) + 0x28),
+                    vt, ybase, R(AIF(0) + 0x24), R(AIF(0) + 0x28),
                     R(AIF(0) + 0x2C) + 1, en);
             seen_y = ybase;
             seen_en = en;
