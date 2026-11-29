@@ -114,6 +114,19 @@
  * P7.15 (CPU output), CS F900B1/6D = P5.14.  All idle low.
  */
 #define CXD90045_GPIO_RESET_HIGH "0.1,0.3,0.4,0.7,0.10,0.11,0.13,1.1,1.4,1.5"
+/*
+ * NFC RF-detect input (opt-in nfc-rfdet-idle=on).  Backup 0xF904DC/DD = 0/6
+ * in every ILCE-6400 2.00 regional Backup (CX62600_*): RFDET = P0.6.  nfc.ko
+ * nfc_rsrc_get_approach reads it with gpio_get_data_bit(); 0 = reader field
+ * present.  On the start event (state 0 -> 1) a 0 makes the driver pend its
+ * own RFDET IRQ (nfc_rsrc_set_irq_rfdet), and the RFDET handler then powers
+ * the chip (SW = P7.10, Backup F904D8/D9) and sends the 9-byte set-parameter
+ * frame through the SIO service.  No NFC chip is modelled, so that transfer
+ * never completes: schedule_timeout(3000) at HZ=100 returns -ETIMEDOUT after
+ * 30 s and nfc_rsrc_event_thread hits BUG() at nfc_event.c:319.  The idle
+ * level with no phone near the camera is 1 (a6000 a6k_nfc.c, same driver).
+ */
+#define CXD90045_NFC_RFDET_PIN   "0.6"
 #define CXD90045_SHUTTER_S1_LINE  1
 #define CXD90045_SHUTTER_S2_LINE  (32 + 5)
 #define CXD90045_SM_REQ_LINE     (2 * 32 + 5)
@@ -899,6 +912,8 @@ static uint32_t cxd90045_dfe_lp_state(uint32_t cmd)
         return UINT32_MAX;
     }
 }
+/* Opt-in NFC RF-detect idle level (nfc-rfdet-idle=on, default off). */
+static bool sony_a6400_nfc_rfdet_idle;
 
 static uint64_t cxd90045_dfe_ddr_ready_read(void *opaque, hwaddr off,
                                             unsigned size)
@@ -1047,6 +1062,20 @@ static void sony_set_dfe_dram_mr8(Object *obj, const char *value, Error **errp)
         return;
     }
     sony_a6400_dfe_dram_mr8 = v;
+}
+
+static bool sony_get_nfc_rfdet_idle(Object *obj, Error **errp)
+{
+    return sony_a6400_nfc_rfdet_idle;
+}
+
+static void sony_set_nfc_rfdet_idle(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "nfc-rfdet-idle is a startup option");
+        return;
+    }
+    sony_a6400_nfc_rfdet_idle = enabled;
 }
 
 static bool sony_get_fe_dmac_poll(Object *obj, Error **errp)
@@ -8393,6 +8422,9 @@ static void sony_a6400_init(MachineState *machine)
         if (touch_on) {
             g_string_append(rst, ",0.12,5.9");
         }
+        if (sony_a6400_nfc_rfdet_idle) {
+            g_string_append(rst, "," CXD90045_NFC_RFDET_PIN);
+        }
         qdev_prop_set_string(gpio, "reset-high", rst->str);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, CXD90045_GPIO_BASE);
@@ -9137,6 +9169,14 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "With dfe-ddr-ready: Denali 0xFC01C084 answers mode-register reads "
         "of MR8 on both ranks with this byte (0x1F = the ILCE-7M3 av-cam "
         "compiled default, an assumption) and 0 for other registers");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "nfc-rfdet-idle",
+                                   sony_get_nfc_rfdet_idle,
+                                   sony_set_nfc_rfdet_idle);
+    object_class_property_set_description(OBJECT_CLASS(mc), "nfc-rfdet-idle",
+        "Hold the NFC RF-detect input P0.6 (Backup 0xF904DC/DD) at its idle "
+        "level 1, no reader field, so nfc.ko does not start an NFC transfer "
+        "that no modelled chip answers (nfc_event.c:319 BUG after 30 s); "
+        "no NFC chip or SIO link is modelled");
     object_class_property_add_bool(OBJECT_CLASS(mc), "fe-dmac-poll",
                                    sony_get_fe_dmac_poll, sony_set_fe_dmac_poll);
     object_class_property_set_description(OBJECT_CLASS(mc), "fe-dmac-poll",
