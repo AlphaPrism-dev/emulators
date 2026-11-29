@@ -6,7 +6,8 @@
  *   - Machine ID: 0x00000DA9 (3497, ARM-CXD900X0)
  *   - RAM bank 0: 0x00000000 .. 0x40000000 (1 GiB)
  *   - RAM bank 1: 0x80000000 .. 0xBF800000 (1016 MiB)
- *   - SRAM:       0xFE000000 .. 0xFE100000 (1 MiB)
+ *   - SRAM:       0xFE000000 .. 0xFE220000 (2 MiB + 128 KiB; backs the two 0xA0480-byte
+ *                 Y8 live-view planes the guest programs at 0xFE060000 / 0xFE16A400, E0712)
  *   - A9MPCore:   0xF8000000 (GIC CPU @ 0xF8000100, GIC Dist @ 0xF8001000)
  *   - PL011 UART0:0xF2000000 (IRQ 150 -> SPI 118)
  *   - PL011 UART3:0xF2003000 (IRQ 120 -> SPI 88, null chardev)
@@ -66,7 +67,13 @@
 #define CXD90045_RAM1_BASE       0x80000000ULL
 #define CXD90045_RAM1_SIZE       (1016 * MiB)
 #define CXD90045_SRAM_BASE       0xFE000000ULL
-#define CXD90045_SRAM_SIZE       (1 * MiB)
+/*
+ * The stock guest programs two 1024-wide Y8 live-view planes at 0xFE060000 and 0xFE16A400
+ * (pitch 0x480 x 570 lines = 0xA0480 bytes each), so a 1 MiB window truncates the second plane:
+ * its DMA writes fall into unassigned memory and the VPH composes zeros (E0712, re-confirmed by
+ * the 2026-11-29 probe: fe060000 held bars, fe16a400 read back all zero).  0x220000 covers both.
+ */
+#define CXD90045_SRAM_SIZE       (0x220000ULL)
 
 #define CXD90045_PERIPH_BASE     0xF8000000ULL
 #define CXD90045_UART0_BASE      0xF2000000ULL
