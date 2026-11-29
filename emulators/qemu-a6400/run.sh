@@ -48,6 +48,10 @@
 # physical address holes, E0647).
 # PL310=1 (opt-in ARM PL310 L2 cache controller at 0xF8002000, E0416/E0655).
 # CRCDC_MODEL=1 (opt-in stateful CRCDC clock block at 0xF2A31000 with self-clearing +0x30 bit 0, E0423).
+# PCIE_LINKUP=1 (opt-in PCIe RC0/RC1 DBI shells at 0xF0140000/0xF0180000 reporting link up at
+# +0x20000 bit 30; empty bus, no root port or endpoint; ILCE-7M3 pcie_ctl_start contract).
+# PCIE_ROOTPORT=1 (with PCIE_LINKUP=1: RC1 type-1 root-port header, slot 2 hot-plug, and an
+# empty config window at 0xBFE00000; no endpoint; qemu-a7c contract).
 # MISCREG=1 (opt-in CXD90045 EFUSE_CHIPID 0xF2915000, MODEREAD 0xF2915010, and ASV 0xF2927000, E0643).
 # LINUX_BOOT=1 (opt-in standard ARMv7 Linux ATAGS/DTB boot contract on 1..4 cores with initrd at
 # 0x10000000; optional DTB=/path/to/board.dtb passes -dtb "$DTB").
@@ -472,6 +476,12 @@ if [ "${PL310:-0}" = 1 ]; then
 fi
 if [ "${CRCDC_MODEL:-0}" = 1 ]; then
     MACHINE="$MACHINE,crcdc-model=on"
+fi
+if [ "${PCIE_LINKUP:-0}" = 1 ]; then
+    MACHINE="$MACHINE,pcie-linkup=on"
+fi
+if [ "${PCIE_ROOTPORT:-0}" = 1 ]; then
+    MACHINE="$MACHINE,pcie-rootport=on"
 fi
 if [ "${MISCREG:-0}" = 1 ]; then
     MACHINE="$MACHINE,miscreg=on"

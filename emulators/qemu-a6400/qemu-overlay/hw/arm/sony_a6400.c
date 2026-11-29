@@ -245,6 +245,244 @@ static void sony_set_crcdc_model(Object *obj, bool enabled, Error **errp)
     sony_a6400_crcdc_model = enabled;
 }
 
+/*
+ * Opt-in PCIe root complex link-up shell (pcie-linkup=on, default off).
+ *
+ * ILCE-7M3 4.04 vmlinux (175df4fc...): pcie_ctl_init (0x60122e90) records
+ * channel 0 DBI at 0xF0140000, channel 1 at 0xF0180000, and each control block
+ * at DBI + 0x20000; pcie_ctl_start (0x60122b24) programs the control block and
+ * then polls ctrl+0x000 bit 30 (0x60122bb4) up to 1,000,000 times (0x000F4240)
+ * before BUG() at pcie_ctl.c (movw r2, #0x1ab).  The a7 III kemco.txt enables
+ * both channels (pcie.ch0_enable=Y, pcie.ch1_enable=Y), so without this shell
+ * mmc_drv's deferred PCI start oopses at about 0.89 s.  The same contract is
+ * modelled by qemu-a7c's sony_a7c.c (A7C_PCIE0_DBI / A7C_PCIE_LINK_UP).
+ *
+ * [assumption] Every register is plain storage and ctrl+0x000 always reports
+ * the link as trained.  Without pcie-rootport=on no root-port header, config
+ * window or endpoint is modelled (empty bus); this is not an observed camera
+ * register trace.
+ *
+ * Opt-in root port on channel 1 (pcie-rootport=on, requires pcie-linkup=on).
+ * ILCE-7M3 4.04 vmlinux: pcie_ctl_root_config (0x60122938) reads the root
+ * port's own config space straight from DBI; pcie_ctl_cfg_io_set (0x6012295c)
+ * writes (type << 16 | bus << 8 | slot << 3 | func) to DBI + 0x1110;
+ * pcie_ctl_cfg_read (0x60122994) writes ~0 to DBI + 0x1000, reads the config
+ * window, and returns 0x86 (unsupported request) when DBI + 0x1000 is then
+ * non-zero.  pcie_ctl_start loads the channel 1 config window 0xBFE00000.
+ * Without a root-port header, pcie_root_ctrl BUG()s at pcie.c:841 ("RC not
+ * found") at about 11.35 s, as qemu-a7c's sony_a7c.c documents for the ILCE-7C.
+ * The header values below are qemu-a7c's (vendor/device ids are placeholders
+ * [?]; slot 2 hot-plug capable with a power controller, presence detected
+ * [assumption: the card reader is soldered on], slot power off at reset).
+ * No endpoint is modelled: every config-window access answers unsupported
+ * request, so the bus below the root port is empty.
+ */
+#define CXD90045_PCIE0_DBI       0xF0140000ULL
+#define CXD90045_PCIE_STRIDE     0x40000ULL
+#define CXD90045_PCIE_CTRL_OFF   0x20000ULL
+#define CXD90045_PCIE_LINK_UP    0x40000000U
+#define CXD90045_PCIE_ERR_OFF    0x1000
+#define CXD90045_PCIE_RP_CAP     0x70
+#define CXD90045_PCIE1_CFGWIN    0xBFE00000ULL
+
+typedef struct CxdPcieShell {
+    MemoryRegion mmio;
+    MemoryRegion cfgwin;
+    bool root_port;
+    uint32_t regs[CXD90045_PCIE_STRIDE / 4];
+} CxdPcieShell;
+
+static bool sony_a6400_pcie_linkup;
+static bool sony_a6400_pcie_rootport;
+
+static uint32_t cxd90045_pcie_merge(uint32_t old, hwaddr offset,
+                                    uint64_t value, unsigned size)
+{
+    unsigned sh = (offset & 3) * 8;
+    uint32_t mask = size >= 4 ? 0xFFFFFFFFU : ((1U << (size * 8)) - 1) << sh;
+
+    return (old & ~mask) | (((uint32_t)value << sh) & mask);
+}
+
+static void cxd90045_pcie_rp_init(CxdPcieShell *s)
+{
+    uint32_t *c = s->regs;
+    const unsigned cap = CXD90045_PCIE_RP_CAP / 4;
+
+    c[0x00 / 4] = 0x200010CF;       /* vendor/device: placeholder ids [?] */
+    c[0x04 / 4] = 0x00100000;       /* status: capabilities list */
+    c[0x08 / 4] = 0x06040001;       /* PCI-PCI bridge */
+    c[0x0C / 4] = 0x00010000;       /* header type 1 */
+    c[0x34 / 4] = CXD90045_PCIE_RP_CAP;
+    c[0x3C / 4] = 0x00000100;       /* INTA */
+    c[cap + 0] = 0x01420010;        /* PCIe cap v2, root port, slot */
+    c[cap + 1] = 0x00008000;        /* device cap: role-based errors */
+    c[cap + 3] = 0x00100011;        /* link cap: 2.5 GT/s x1, DLL active */
+    c[cap + 4] = 0x20110000;        /* link status: x1 2.5 GT/s, DLL active */
+    /* slot cap: physical slot 2, NCCS, hot-plug capable, power controller */
+    c[cap + 5] = (2U << 19) | BIT(18) | BIT(6) | BIT(1);
+    /* slot status: presence detected; slot control: power off */
+    c[cap + 6] = (BIT(6) << 16) | BIT(10);
+}
+
+static bool cxd90045_pcie_rp_write(CxdPcieShell *s, hwaddr offset,
+                                   uint64_t value, unsigned size)
+{
+    unsigned reg = offset & ~3U, idx = reg / 4;
+    uint32_t v = cxd90045_pcie_merge(s->regs[idx], offset, value, size);
+
+    if (reg == CXD90045_PCIE_RP_CAP + 0x18) {
+        /* slot control RW; slot status RW1C, presence detect state kept */
+        uint32_t clr = ((uint32_t)value << ((offset & 3) * 8)) >> 16;
+        s->regs[idx] = (v & 0xFFFF) |
+                       ((((s->regs[idx] >> 16) & ~clr) | BIT(6)) << 16);
+        return true;
+    }
+    if (reg == CXD90045_PCIE_RP_CAP + 0x08 ||
+        reg == CXD90045_PCIE_RP_CAP + 0x10 ||
+        reg == CXD90045_PCIE_RP_CAP + 0x1C) {
+        /* device / link / root control: low half writable */
+        s->regs[idx] = (s->regs[idx] & 0xFFFF0000U) | (v & 0xFFFF);
+        return true;
+    }
+    if (reg >= CXD90045_PCIE_RP_CAP || reg == 0x00 || reg == 0x08 ||
+        reg == 0x10 || reg == 0x14 || reg == 0x34 || reg == 0x38) {
+        return true;                /* ids, class, header, BARs: read-only */
+    }
+    if (reg == 0x04) {
+        /* command RW; status keeps the capabilities list bit */
+        s->regs[1] = (v & 0xFFFF) | 0x00100000;
+        return true;
+    }
+    return false;
+}
+
+static uint64_t cxd90045_pcie_shell_read(void *opaque, hwaddr offset,
+                                         unsigned size)
+{
+    CxdPcieShell *s = opaque;
+    uint32_t v = s->regs[offset >> 2];
+
+    if ((offset & ~3ULL) == CXD90045_PCIE_CTRL_OFF) {
+        v |= CXD90045_PCIE_LINK_UP;
+    }
+    if (size < 4) {
+        v = (v >> ((offset & 3) * 8)) & ((1U << (size * 8)) - 1);
+    }
+    return v;
+}
+
+static void cxd90045_pcie_shell_write(void *opaque, hwaddr offset,
+                                      uint64_t value, unsigned size)
+{
+    CxdPcieShell *s = opaque;
+    size_t idx = offset >> 2;
+
+    if (s->root_port && offset < 0x100 &&
+        cxd90045_pcie_rp_write(s, offset, value, size)) {
+        return;
+    }
+    if (s->root_port && (offset & ~3ULL) == CXD90045_PCIE_ERR_OFF) {
+        s->regs[idx] &= ~(uint32_t)value;   /* write 1 to clear */
+        return;
+    }
+    s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], offset, value, size);
+}
+
+static const MemoryRegionOps cxd90045_pcie_shell_ops = {
+    .read = cxd90045_pcie_shell_read,
+    .write = cxd90045_pcie_shell_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* No endpoint: every config-window access is an unsupported request. */
+static uint64_t cxd90045_pcie_cfgwin_read(void *opaque, hwaddr offset,
+                                          unsigned size)
+{
+    CxdPcieShell *s = opaque;
+
+    s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;
+    return size >= 4 ? 0xFFFFFFFFU : (1U << (size * 8)) - 1;
+}
+
+static void cxd90045_pcie_cfgwin_write(void *opaque, hwaddr offset,
+                                       uint64_t value, unsigned size)
+{
+    CxdPcieShell *s = opaque;
+
+    s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;
+}
+
+static const MemoryRegionOps cxd90045_pcie_cfgwin_ops = {
+    .read = cxd90045_pcie_cfgwin_read,
+    .write = cxd90045_pcie_cfgwin_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_pcie_shell_reset(void *opaque)
+{
+    CxdPcieShell *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+    if (s->root_port) {
+        cxd90045_pcie_rp_init(s);
+    }
+}
+
+static void cxd90045_create_pcie_shells(MemoryRegion *sysmem)
+{
+    for (int ch = 0; ch < 2; ch++) {
+        CxdPcieShell *s = g_new0(CxdPcieShell, 1);
+
+        s->root_port = ch == 1 && sony_a6400_pcie_rootport;
+        cxd90045_pcie_shell_reset(s);
+        memory_region_init_io(&s->mmio, NULL, &cxd90045_pcie_shell_ops, s,
+                              ch ? "cxd90045.pcie1" : "cxd90045.pcie0",
+                              CXD90045_PCIE_STRIDE);
+        memory_region_add_subregion_overlap(sysmem,
+            CXD90045_PCIE0_DBI + ch * CXD90045_PCIE_STRIDE, &s->mmio, 0);
+        if (s->root_port) {
+            memory_region_init_io(&s->cfgwin, NULL, &cxd90045_pcie_cfgwin_ops,
+                                  s, "cxd90045.pcie1.cfg", 0x1000);
+            memory_region_add_subregion_overlap(sysmem, CXD90045_PCIE1_CFGWIN,
+                                                &s->cfgwin, 0);
+        }
+        qemu_register_reset(cxd90045_pcie_shell_reset, s);
+    }
+}
+
+static bool sony_get_pcie_rootport(Object *obj, Error **errp)
+{
+    return sony_a6400_pcie_rootport;
+}
+
+static void sony_set_pcie_rootport(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-rootport is a startup option");
+        return;
+    }
+    sony_a6400_pcie_rootport = enabled;
+}
+
+static bool sony_get_pcie_linkup(Object *obj, Error **errp)
+{
+    return sony_a6400_pcie_linkup;
+}
+
+static void sony_set_pcie_linkup(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-linkup is a startup option");
+        return;
+    }
+    sony_a6400_pcie_linkup = enabled;
+}
+
 static bool sony_a6400_pl310;
 
 static bool sony_get_pl310(Object *obj, Error **errp)
@@ -7676,6 +7914,14 @@ static void sony_a6400_init(MachineState *machine)
         memory_region_add_subregion(sysmem, CXD90045_CRCDC_BASE, crcdc_mmio);
     }
 
+    if (sony_a6400_pcie_rootport && !sony_a6400_pcie_linkup) {
+        error_report("pcie-rootport=on requires pcie-linkup=on");
+        exit(1);
+    }
+    if (sony_a6400_pcie_linkup) {
+        cxd90045_create_pcie_shells(sysmem);
+    }
+
     if (sony_a6400_pl310) {
         DeviceState *l2x0 = qdev_new("l2x0");
         sysbus_realize_and_unref(SYS_BUS_DEVICE(l2x0), &error_fatal);
@@ -8097,6 +8343,18 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "pl310",
         "Instantiate the ARM PL310 L2 cache controller (l2x0) at 0xF8002000 "
         "instead of the +0x77C read stub (E0416, E0655)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-linkup",
+                                   sony_get_pcie_linkup, sony_set_pcie_linkup);
+    object_class_property_set_description(OBJECT_CLASS(mc), "pcie-linkup",
+        "Map plain-storage PCIe RC0/RC1 DBI shells at 0xF0140000/0xF0180000 "
+        "whose control word +0x20000 reports link up (bit 30); empty bus, "
+        "no root port or endpoint (ILCE-7M3 pcie_ctl_start contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-rootport",
+                                   sony_get_pcie_rootport, sony_set_pcie_rootport);
+    object_class_property_set_description(OBJECT_CLASS(mc), "pcie-rootport",
+        "With pcie-linkup=on, give PCIe RC1 a type-1 root-port header (slot 2 "
+        "hot-plug, presence detected, power off) and an empty config window "
+        "at 0xBFE00000 (qemu-a7c contract)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "crcdc-model",
                                    sony_get_crcdc_model, sony_set_crcdc_model);
     object_class_property_set_description(OBJECT_CLASS(mc), "crcdc-model",
