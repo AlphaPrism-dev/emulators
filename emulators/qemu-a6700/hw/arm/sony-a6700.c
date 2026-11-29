@@ -2747,10 +2747,13 @@ typedef struct SonyA6700MachineState {
  * Stage gate (runtime property cp-peer-stage, default 2):
  *   1  redirect + absorb, nothing is acked
  *   2  + acks for the allow-listed async upm requests (upm-cp-messages-contract)
- *   3  + the cmd-4 updater reply {4, 0} (udtr-ufp-exit-contract); compiled,
- *      not exercised.  With the separate cp-dmm-reply=on property it also
- *      answers the two CP DMM pool-1 allocations (E9215 3.8), and with
- *      cp-opt-reply=on the 0x90280964 OPT A/B OptionInstall replies.
+ *       and the decoded fire-and-forget classes (E9216 allow-list rows)
+ *   3  + the cmd-4 updater reply {4, 0} (udtr-ufp-exit-contract; first
+ *      exercised in run-cp-full1, gate cp-reply at guest 14.95 s).  With
+ *      cp-dmm-reply=on it also answers the two CP DMM pool-1 allocations
+ *      (E9215 3.8), with cp-opt-reply=on the 0x90280964 OPT A/B replies,
+ *      with cp-capid-reply/cp-capidtbl-reply the libmpr capidtbl services
+ *      and with cp-seq-reply the cold-boot HDMI RPCs (E9216).
  */
 #define A6700_CP_PEER_STAGE_DEFAULT 2
 
@@ -3667,7 +3670,11 @@ static A6700CpAct a6700_cp_capid_shape(A6700CpStub *s, A6700CpReq *r)
     case A6700_CP_CAPID_0102:
         /*
          * Both wait for {1, cmd, ...} and discard the token (0x10fd14
-         * forces *out = 0), so one act builds both replies.
+         * forces *out = 0), so one act builds both replies.  Unbounded
+         * by design: each caller allocates a fresh one-shot reply qid
+         * and retires the message on its receive-ack, so the 4-buffer
+         * message pool plus the pool slice bounds the run (the attach
+         * above is bounded because its token is boot-critical state).
          */
         r->capid_cmd = cmd;
         return A6700_CP_ACT_CAPID_0102;
@@ -4043,9 +4050,13 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
             break;
         case A6700_CP_UFP_QID:
             /*
-             * Stage 3 reply: compiled, not exercised: cmd-4 never reached
-             * slot(head) in run-cp-peer-3; next boundary is the refused
-             * second 0x928708F7 {0x0092015A,1,1,0} at idx 19.
+             * Stage 3 reply {4, 0} to the updater cmd-4.  Compiled since
+             * E9215 and first exercised in run-cp-full1 (two requests,
+             * both pulled and receive-acked, gate cp-reply at guest
+             * 14.95 s) once the allow-list covered the senders ahead of
+             * it in the ring.  Unbounded by design: the two udtr_ufp_exit
+             * waiters own one-shot reply qids and retire each message on
+             * the receive-ack, so the 4-buffer pool bounds the run.
              */
             if (s->stage < 3) {
                 r->why = "0x912503D0 recognised; reply not enabled at this "
@@ -4832,11 +4843,19 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
         if (need_msg) {
             /*
              * The CP->AP message to the request's reply qid (§4.1, bank-B
-             * pull): the cmd-4 reply {4, 0} (compiled, not exercised: cmd-4
-             * never reached slot(head) in run-cp-peer-3), the decoded
-             * 0x28-byte DMM alloc reply with cp-dmm-reply=on (E9215 3.8), or
-             * the 12-byte 0x90280964 OPT A/B reply with cp-opt-reply=on.
-             * One publisher for all three.
+             * pull): the cmd-4 reply {4, 0}, the 0x28-byte DMM alloc reply
+             * (cp-dmm-reply, E9215 3.8), the 12-byte OPT A/B reply
+             * (cp-opt-reply), the 16-byte CAPID reply, the 24-byte CAPIDTBL
+             * reply and the 12-zero-byte SEQ replies.  One shared publisher
+             * for all reply kinds: one descriptor writer, one tail writer,
+             * one doorbell.
+             *
+             * Ordering note: the LOW send-ack is published above, before
+             * this HIGH reply.  If the HIGH peer_put fails, the loop breaks
+             * without advancing cp_head_hi and the next tick re-acks the
+             * request; reachable only through the room-failure path, and
+             * bounded by the 4-buffer message pool plus receive-ack
+             * retirement (the ack itself is idempotent for the AP).
              */
             uint8_t md[32] = { 0 };
             uint64_t ppa = A6700_CP_POOL_BASE + pgi * A6700_CP_POOL_SLICE +
@@ -6833,7 +6852,8 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "the stub acks only allow-listed async requests "
                                           "as a producer into the AP page; every other "
                                           "shape is refused visibly. Blocks snapshots "
-                                          "(requires cp-stub=on and pciedma=on; default: "
+                                          "(requires cp-stub=on, pcie-ep=on and "
+                                          "pciedma=on; default: "
                                           "off)");
     object_class_property_add_bool(oc, "cp-dmm-reply",
                                    sony_a6700_get_cp_dmm_reply,
