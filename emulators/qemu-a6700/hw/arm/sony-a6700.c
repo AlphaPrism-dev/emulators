@@ -2571,8 +2571,8 @@ static unsigned a6700_gpio_gic_input(unsigned n)
     return 218 - 32;                /* IRQ_GPIO25 */
 }
 
-static void a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
-                              const char *reset_high)
+static DeviceState *a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
+                                      const char *reset_high)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_GPIO);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -2587,6 +2587,7 @@ static void a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
         sysbus_connect_irq(sbd, i,
                            qdev_get_gpio_in(gic, a6700_gpio_gic_input(i)));
     }
+    return dev;
 }
 
 /*
@@ -2654,7 +2655,157 @@ typedef struct SonyA6700MachineState {
     bool gpio_model;
     char *gpio_reset_high;
     bool crypt_window_wait;
+    bool cp_stub;
 } SonyA6700MachineState;
+
+/*
+ * Opt-in, fail-closed stub of the co-processor side of the pcie-if message
+ * transport (E9213 follow-up).  The four rings live in AP DRAM at
+ * 0x403F80000 + ch*0x20000 + mode*0x10000 (pcie-if.ko FUN_001007d8); each page
+ * carries two 7392-byte windows.  This stub does only what has been decoded:
+ *
+ *  - pulses GPIO P17.4 once shortly after start so pcie-if's INTID 92 handler
+ *    runs pcieif_snd_init_done ("PCIeIF Trigger from other chip");
+ *  - polls the channel-0 send window (head +0x2000, tail +0x2004, slots at
+ *    +0x2020+off(i), completion flag +0x3CE8);
+ *  - answers exactly one request: dst 0x912503D0, 8 bytes, word0 4
+ *    (libupdaterufp udtr_ufp_exit) with the decoded 8-byte reply {4, 0} and at
+ *    the same time delivers it as a CP->AP message (descriptor in the next slot,
+ *    +0x3CE8 = 1, P17.4 pulse).
+ *
+ * Any other destination, length, payload, or a ring state it does not
+ * understand stops without writing anything and logs once.  The default
+ * machine has no stub and is unchanged.
+ */
+typedef struct A6700CpStub {
+    QEMUTimer *timer;
+    qemu_irq p17_4;
+    AddressSpace *as;
+    uint64_t start_ns;
+    bool handshake_pulsed;
+    bool log_bad;
+    unsigned replies;
+} A6700CpStub;
+
+#define A6700_CP_RING0_PA   0x403F80000ULL
+#define A6700_CP_HEAD       0x2000
+#define A6700_CP_TAIL       0x2004
+#define A6700_CP_SLOTS      0x2020
+#define A6700_CP_DONE       0x3CE8
+#define A6700_CP_SCRATCH    0x10000     /* unused second half of the 128 KiB page */
+#define A6700_CP_UFP_QID    0x912503D0U
+#define A6700_CP_UFP_CMD    4U
+
+static uint32_t a6700_cp_off(unsigned i)
+{
+    return 0x20 + 32 * ((((i + 1) & 7) - 1) + (((i + 1) >> 3) * 32));
+}
+
+static void a6700_cp_read(AddressSpace *as, uint64_t pa, void *buf, size_t len)
+{
+    address_space_rw(as, pa, MEMTXATTRS_UNSPECIFIED, buf, len, false);
+}
+
+static void a6700_cp_write(AddressSpace *as, uint64_t pa, const void *buf, size_t len)
+{
+    address_space_rw(as, pa, MEMTXATTRS_UNSPECIFIED, (void *)buf, len, true);
+}
+
+static void a6700_cp_stub_tick(void *opaque)
+{
+    A6700CpStub *s = opaque;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t rel = now - s->start_ns;
+    uint32_t flag, head, tail;
+    uint8_t desc[32];
+    uint8_t payload[8];
+    uint64_t pa, scratch, page = 0;
+    uint32_t len, dst, src;
+    unsigned ch;
+
+    /*
+     * The module init samples P17.4 once (about 4.59 s in every recorded boot)
+     * and its INTID 92 handler also runs pcieif_snd_init_done.  Hold the line
+     * high over two short windows rather than for one instant: a zero-length
+     * level pulse is not observable by either path.
+     */
+    if (!s->handshake_pulsed) {
+        if (rel >= 4300000000ULL && rel < 4420000000ULL) {
+            qemu_set_irq(s->p17_4, 1);
+        } else if (rel >= 4420000000ULL && rel < 4800000000ULL) {
+            qemu_set_irq(s->p17_4, 0);
+        } else if (rel >= 5150000000ULL && rel < 5270000000ULL) {
+            qemu_set_irq(s->p17_4, 1);
+        } else if (rel >= 5270000000ULL) {
+            qemu_set_irq(s->p17_4, 0);
+            s->handshake_pulsed = true;
+            error_printf("a6700-cp: handshake windows done (P17.4 low)\n");
+        }
+    }
+
+    for (ch = 0; ch < 2; ch++) {
+        page = A6700_CP_RING0_PA + (uint64_t)ch * 0x20000;
+        a6700_cp_read(s->as, page + A6700_CP_DONE, &flag, 4);
+        if (flag) {
+            break;
+        }
+    }
+    if (ch == 2) {
+        timer_mod(s->timer, now + (s->handshake_pulsed ? 5 : 1) * 1000000ULL);
+        return;
+    }
+    a6700_cp_read(s->as, page + A6700_CP_HEAD, &head, 4);
+    a6700_cp_read(s->as, page + A6700_CP_TAIL, &tail, 4);
+    a6700_cp_read(s->as, page + A6700_CP_SLOTS + a6700_cp_off(tail),
+                  desc, sizeof(desc));
+    memcpy(&pa, desc + 0x00, 8);
+    memcpy(&len, desc + 0x08, 4);
+    memcpy(&dst, desc + 0x0c, 4);
+    memcpy(&src, desc + 0x10, 4);
+
+    if (dst != A6700_CP_UFP_QID || len != 8) {
+        if (!s->log_bad) {
+            s->log_bad = true;
+            error_printf("a6700-cp: unmodelled request dst=0x%08x len=%u "
+                         "(head=%u tail=%u); no reply\n", dst, len, head, tail);
+        }
+        timer_mod(s->timer, now + 5 * 1000000ULL);
+        return;
+    }
+    a6700_cp_read(s->as, pa, payload, sizeof(payload));
+    if (memcmp(payload, &(uint32_t){A6700_CP_UFP_CMD}, 4) != 0) {
+        if (!s->log_bad) {
+            s->log_bad = true;
+            error_printf("a6700-cp: unmodelled cmd-4 payload %02x%02x%02x%02x; "
+                         "no reply\n", payload[3], payload[2], payload[1], payload[0]);
+        }
+        timer_mod(s->timer, now + 5 * 1000000ULL);
+        return;
+    }
+
+    /* Reply payload {cmd 4, status 0} in the stub-owned scratch area. */
+    scratch = page + A6700_CP_SCRATCH;
+    memset(payload, 0, sizeof(payload));
+    memcpy(payload, &(uint32_t){A6700_CP_UFP_CMD}, 4);
+    a6700_cp_write(s->as, scratch, payload, sizeof(payload));
+
+    memset(desc, 0, sizeof(desc));
+    memcpy(desc + 0x00, &scratch, 8);
+    memcpy(desc + 0x08, &(uint32_t){8}, 4);
+    memcpy(desc + 0x0c, &src, 4);              /* delivered to the caller's reply qid */
+    memcpy(desc + 0x10, &(uint32_t){A6700_CP_UFP_QID}, 4);
+    a6700_cp_write(s->as, page + A6700_CP_SLOTS + a6700_cp_off(head + 1),
+                   desc, sizeof(desc));
+    a6700_cp_write(s->as, page + A6700_CP_TAIL, &(uint32_t){head + 1}, 4);
+    a6700_cp_write(s->as, page + A6700_CP_DONE, &(uint32_t){1}, 4);
+    qemu_set_irq(s->p17_4, 1);
+    qemu_set_irq(s->p17_4, 0);
+
+    s->replies++;
+    error_printf("a6700-cp: replied cmd 4 to 0x%08x (reply %u, head=%u tail=%u)\n",
+                 src, s->replies, head, tail);
+    timer_mod(s->timer, now + 5 * 1000000ULL);
+}
 
 static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
 {
@@ -2822,6 +2973,20 @@ static void sony_a6700_set_gpio_reset_high(Object *obj, const char *value,
     s->gpio_reset_high = g_strdup(value);
 }
 
+static bool sony_a6700_get_cp_stub(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_stub;
+}
+
+static void sony_a6700_set_cp_stub(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_stub = value;
+}
+
 static bool sony_a6700_get_crypt_window_wait(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -2916,7 +3081,22 @@ static void sony_a6700_init(MachineState *machine)
         a6700_create_adc(sysmem, gic, ms->adc_released);
     }
     if (ms->gpio_model) {
-        a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
+        DeviceState *gpio = a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
+
+        if (ms->cp_stub) {
+            A6700CpStub *cp = g_new0(A6700CpStub, 1);
+
+            cp->as = &address_space_memory;
+            cp->p17_4 = qdev_get_gpio_in(gpio, A6700_GPIO_INT_PORT * 32 + 4);
+            cp->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            cp->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_cp_stub_tick, cp);
+            timer_mod(cp->timer, cp->start_ns + 1000000000ULL);
+            error_printf("a6700-cp: stub enabled (cmd 4 only, fail-closed)\n");
+        }
+    } else if (ms->cp_stub) {
+        error_report("cp-stub requires gpio-model=on: the handshake line is "
+                     "P17.4 and INTID 92 is its GPIO interrupt");
+        exit(1);
     }
     a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute,
                      ms->sfifo_complete, ms->gpe_draw, machine->ram_size);
@@ -3158,6 +3338,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "gpio-reset-high",
                                           "port.pin list driven high at GPIO reset; operator input "
                                           "from a decoded key table, not a decoded table");
+    object_class_property_add_bool(oc, "cp-stub",
+                                   sony_a6700_get_cp_stub,
+                                   sony_a6700_set_cp_stub);
+    object_class_property_set_description(oc, "cp-stub",
+                                          "Opt-in, fail-closed co-processor message stub: "
+                                          "completes the pcie-if handshake (P17.4/INTID 92) and "
+                                          "answers only the decoded updater request "
+                                          "{dst 0x912503D0, len 8, cmd 4} with {4, 0}; any other "
+                                          "request stops without a reply (default: off)");
     object_class_property_add_bool(oc, "crypt-window-wait",
                                    sony_a6700_get_crypt_window_wait,
                                    sony_a6700_set_crypt_window_wait);
