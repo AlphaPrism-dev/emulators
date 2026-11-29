@@ -382,6 +382,14 @@ SUBMICRO_FRAMES_SHA=$(sha256sum data/submicro-frames-powered.bin | cut -d' ' -f1
 EVSEL_LATE_US=500 CAMPIG_ENABLE_READBACK=1 SGC1_EVENT_A=1 AVCAM=data/av-cam.bin bash run.sh
 ```
 
+For the ILCE-7M3 4.04 package pass `--body ilce_7m3`: its sub-micro frames sit at PA
+`0x034323A4`, 0x11000 below the a6400's
+([E0792](../../docs/evidence/0792-ilce-7m3-submicro-frames-and-off-by-key-power-off.md)), and
+the `sony-a7m3` boot needs them powered, or it logs `OFF_BY_KEY` and suspends after DMP.
+With them it stops at the stock first-boot Language screen; `REAR_CONTROLS=1` drives it
+with the a6400 key model, whose arrow and Fn/C2 levels match the a7 III `/proc/udm/input`
+([E0793](../../docs/evidence/0793-ilce-7m3-first-boot-language-menu-and-rear-keys.md)).
+
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.
 Without `ulogio.bin`, `osal_ulogio` fails and the rear LCD stays black. To get a serial-only
