@@ -27,6 +27,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/cxd90045_peripherals.h"
 #include "chardev/char.h"
+#include "migration/vmstate.h"
 #include "net/net.h"
 #include "system/address-spaces.h"
 #include "qemu/fifo8.h"
@@ -149,6 +150,7 @@ struct Bcm4339SdioState {
 
     /* Silicon Backplane cores + 768 KiB TCM RAM */
     uint8_t *tcm;
+    uint32_t tcm_size;      /* always BCM4339_TCM_SIZE; size for VMState */
     uint32_t sdio_intstatus;
     uint32_t sdio_hostintmask;
     uint32_t sdio_tohostmbox;
@@ -1274,6 +1276,7 @@ static void bcm4339_sdio_realize(DeviceState *dev, Error **errp)
     static const uint8_t default_mac[6] = { 0x02, 0x43, 0x39, 0x64, 0x00, 0x01 };
     Bcm4339SdioState *s = CXD90045_BCM4339_SDIO(dev);
 
+    s->tcm_size = BCM4339_TCM_SIZE;
     s->tcm = g_malloc0(BCM4339_TCM_SIZE);
     memory_region_init_io(&s->iomem, OBJECT(dev), &bcm4339_sdio_ops, s,
                           "cxd90045.bcm4339-sdio", BCM4339_MMIO_SIZE);
@@ -1330,10 +1333,115 @@ static const Property bcm4339_sdio_properties[] = {
     DEFINE_NIC_PROPERTIES(Bcm4339SdioState, conf),
 };
 
+static int bcm4339_sdio_post_load(void *opaque, int version_id)
+{
+    Bcm4339SdioState *s = opaque;
+
+    if (s->pio_len > sizeof(s->pio_buf) ||
+        s->pio_pos > s->pio_len ||
+        s->f2_rx_len > sizeof(s->f2_rx) ||
+        s->f2_rx_pos > s->f2_rx_len) {
+        return -EINVAL;
+    }
+
+    /*
+     * Recompute the guest-visible card interrupt level from the restored
+     * status/mask/queue state; the GIC line itself is board wiring.
+     */
+    bcm4339_sdio_update_irq(s);
+    return 0;
+}
+
+/*
+ * VMState (E0791): SDHCI register file, PIO staging buffer, SDIO function
+ * registers/CIS, the Silicon Backplane window and the SDPCM queue are
+ * migrated; the 768 KiB TCM is guest-visible RAM written by the firmware
+ * upload and is migrated too.
+ * Deliberately excluded:
+ *   - nic / conf: the QEMU netdev backend and its NICConf are host-side
+ *     wiring created in bcm4339_sdio_realize(), not device registers.  The
+ *     MAC address is a machine property.
+ *   - gpio / irq / iomem: board wiring and the MemoryRegion.
+ *   - tcm_size: derived constant set in realize (the migration size field for
+ *     the tcm buffer), not guest state.
+ */
+static const VMStateDescription vmstate_cxd90045_bcm4339_sdio = {
+    .name = TYPE_CXD90045_BCM4339_SDIO,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = bcm4339_sdio_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(sdma_addr, Bcm4339SdioState),
+        VMSTATE_UINT16(blk_size, Bcm4339SdioState),
+        VMSTATE_UINT16(blk_count, Bcm4339SdioState),
+        VMSTATE_UINT32(arg, Bcm4339SdioState),
+        VMSTATE_UINT16(xfer_mode, Bcm4339SdioState),
+        VMSTATE_UINT16(cmd_reg, Bcm4339SdioState),
+        VMSTATE_UINT32_ARRAY(rsp, Bcm4339SdioState, 4),
+        VMSTATE_UINT8(hostctl, Bcm4339SdioState),
+        VMSTATE_UINT8(pwrctl, Bcm4339SdioState),
+        VMSTATE_UINT16(clkctl, Bcm4339SdioState),
+        VMSTATE_UINT8(timeout_ctl, Bcm4339SdioState),
+        VMSTATE_UINT16(norintsts, Bcm4339SdioState),
+        VMSTATE_UINT16(errintsts, Bcm4339SdioState),
+        VMSTATE_UINT16(norintstsen, Bcm4339SdioState),
+        VMSTATE_UINT16(errintstsen, Bcm4339SdioState),
+        VMSTATE_UINT16(norintsigen, Bcm4339SdioState),
+        VMSTATE_UINT16(errintsigen, Bcm4339SdioState),
+        VMSTATE_UINT16(hostctl2, Bcm4339SdioState),
+        VMSTATE_UINT32(adma_addr, Bcm4339SdioState),
+        VMSTATE_UINT8_ARRAY(pio_buf, Bcm4339SdioState, 65536),
+        VMSTATE_UINT32(pio_len, Bcm4339SdioState),
+        VMSTATE_UINT32(pio_pos, Bcm4339SdioState),
+        VMSTATE_BOOL(pio_is_write, Bcm4339SdioState),
+        VMSTATE_UINT8(pending_fn, Bcm4339SdioState),
+        VMSTATE_UINT32(pending_addr, Bcm4339SdioState),
+        VMSTATE_BOOL(pending_inc, Bcm4339SdioState),
+        VMSTATE_UINT16(rca, Bcm4339SdioState),
+        VMSTATE_BOOL(selected, Bcm4339SdioState),
+        VMSTATE_UINT8_ARRAY(f0_regs, Bcm4339SdioState, 0x300),
+        VMSTATE_UINT8_ARRAY(cis_rom, Bcm4339SdioState, 0x100),
+        VMSTATE_UINT16_ARRAY(fn_blksize, Bcm4339SdioState, 3),
+        VMSTATE_UINT8(sbaddr_low, Bcm4339SdioState),
+        VMSTATE_UINT8(sbaddr_mid, Bcm4339SdioState),
+        VMSTATE_UINT8(sbaddr_high, Bcm4339SdioState),
+        VMSTATE_UINT8(chipclkcsr, Bcm4339SdioState),
+        VMSTATE_UINT8(sdiopullup, Bcm4339SdioState),
+        VMSTATE_UINT8(devctl, Bcm4339SdioState),
+        VMSTATE_VBUFFER_UINT32(tcm, Bcm4339SdioState, 0, NULL, tcm_size),
+        VMSTATE_UINT32(sdio_intstatus, Bcm4339SdioState),
+        VMSTATE_UINT32(sdio_hostintmask, Bcm4339SdioState),
+        VMSTATE_UINT32(sdio_tohostmbox, Bcm4339SdioState),
+        VMSTATE_UINT32(sdio_tosbmbox, Bcm4339SdioState),
+        VMSTATE_UINT32(sdio_tosbmboxdata, Bcm4339SdioState),
+        VMSTATE_UINT32(sdio_tohostmboxdata, Bcm4339SdioState),
+        VMSTATE_UINT32_ARRAY(ai_ioctrl, Bcm4339SdioState, 4),
+        VMSTATE_UINT32_ARRAY(ai_resetctrl, Bcm4339SdioState, 4),
+        VMSTATE_UINT32(pmu_ctl, Bcm4339SdioState),
+        VMSTATE_UINT8_ARRAY(f2_rx, Bcm4339SdioState, BCM4339_F2_QUEUE_MAX),
+        VMSTATE_UINT32(f2_rx_len, Bcm4339SdioState),
+        VMSTATE_UINT32(f2_rx_pos, Bcm4339SdioState),
+        VMSTATE_UINT8(sdpcm_tx_max_seq, Bcm4339SdioState),
+        VMSTATE_UINT8(sdpcm_rx_seq, Bcm4339SdioState),
+        VMSTATE_UINT8(sdpcm_tx_credit, Bcm4339SdioState),
+        VMSTATE_UINT32(chanspec, Bcm4339SdioState),
+        VMSTATE_BOOL(chanspec_valid, Bcm4339SdioState),
+        VMSTATE_UINT64(cmd5_count, Bcm4339SdioState),
+        VMSTATE_UINT64(cmd52_count, Bcm4339SdioState),
+        VMSTATE_UINT64(cmd53_count, Bcm4339SdioState),
+        VMSTATE_UINT64(fw_bytes_written, Bcm4339SdioState),
+        VMSTATE_UINT64(bcdc_ioctls, Bcm4339SdioState),
+        VMSTATE_UINT64(tx_packets, Bcm4339SdioState),
+        VMSTATE_UINT64(rx_packets, Bcm4339SdioState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void bcm4339_sdio_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->vmsd = &vmstate_cxd90045_bcm4339_sdio;
     dc->realize = bcm4339_sdio_realize;
     dc->unrealize = bcm4339_sdio_unrealize;
     device_class_set_legacy_reset(dc, bcm4339_sdio_reset);

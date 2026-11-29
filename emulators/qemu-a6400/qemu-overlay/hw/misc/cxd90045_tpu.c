@@ -54,6 +54,7 @@
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qom/object.h"
@@ -263,10 +264,28 @@ static const Property tpu_props[] = {
     DEFINE_PROP_BOOL("trace", Cxd90045TpuState, trace, false),
 };
 
+/*
+ * VMState (E0791): the whole stored register page and the write mask are
+ * migrated; the run bit, counter and compare registers are plain stored bytes
+ * in reg[]/wmask[].  The 'trace' property is startup configuration and is
+ * deliberately excluded.
+ */
+static const VMStateDescription vmstate_cxd90045_tpu = {
+    .name = TYPE_CXD90045_TPU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(reg, Cxd90045TpuState, TPU_PAGE_SIZE),
+        VMSTATE_UINT8_ARRAY(wmask, Cxd90045TpuState, TPU_PAGE_SIZE),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void tpu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->vmsd = &vmstate_cxd90045_tpu;
     dc->realize = tpu_realize;
     device_class_set_legacy_reset(dc, tpu_reset);
     device_class_set_props(dc, tpu_props);

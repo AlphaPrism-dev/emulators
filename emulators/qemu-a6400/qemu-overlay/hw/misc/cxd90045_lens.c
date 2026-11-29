@@ -43,6 +43,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/misc/cxd90045_peripherals.h"
+#include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "qemu/fifo8.h"
 #include "qemu/log.h"
@@ -983,10 +984,95 @@ static void lens_get_u64(Object *obj, Visitor *v, const char *name,
     visit_type_uint64(v, name, &val, errp);
 }
 
+static int lens_post_load(void *opaque, int version_id)
+{
+    Cxd90045LensState *s = opaque;
+
+    if (s->tx_len > sizeof(s->tx_buf)) {
+        return -EINVAL;
+    }
+
+    /*
+     * Re-drive the GPIO/IRQ lines from the restored state with the device's own
+     * helpers.  VMSTATE_TIMER_PTR already restores any saved motor_timer
+     * deadline, so only fallback-arm if a motor is moving and not yet pending,
+     * or stop the timer if all motors are idle.
+     */
+    lens_sync_mount_gpio(s);
+    lens_update_uart_irq(s);
+    lens_update_dmac_irq(s);
+    if (s->focus_moving || s->iris_moving || s->zoom_moving) {
+        if (!timer_pending(s->motor_timer)) {
+            lens_schedule_motors(s);
+        }
+    } else {
+        timer_del(s->motor_timer);
+    }
+    return 0;
+}
+
+/*
+ * VMState (E0791): UART1 config/status, the BL TX parser, the PL080 register
+ * file/status words, the motor positions and the telemetry are migrated.
+ * Deliberately excluded:
+ *   - spec: pointer into the static emount_lens_catalog[] selected by the
+ *     machine's emount-lens property at creation time; a snapshot must be
+ *     loaded with the same lens model (the machine recreates it identically).
+ *   - attached: migrated (it is QOM-writable at runtime and gates replies).
+ *   - gpio / uart_irq / dmac_irq / uart_mr / dmac_mr: board wiring, not state.
+ *   - work_dma_enabled: migrated; it changes channel-6 behaviour, so restore
+ *     the value the snapshot was taken with.
+ */
+static const VMStateDescription vmstate_cxd90045_emount_lens = {
+    .name = TYPE_CXD90045_EMOUNT_LENS,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = lens_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(attached, Cxd90045LensState),
+        VMSTATE_BOOL(work_dma_enabled, Cxd90045LensState),
+        VMSTATE_UINT32(uart_ibrd, Cxd90045LensState),
+        VMSTATE_UINT32(uart_fbrd, Cxd90045LensState),
+        VMSTATE_UINT32(uart_lcr_h, Cxd90045LensState),
+        VMSTATE_UINT32(uart_cr, Cxd90045LensState),
+        VMSTATE_UINT32(uart_ifls, Cxd90045LensState),
+        VMSTATE_UINT32(uart_imsc, Cxd90045LensState),
+        VMSTATE_UINT32(uart_ris, Cxd90045LensState),
+        VMSTATE_UINT32(uart_dmacr, Cxd90045LensState),
+        VMSTATE_FIFO8(rx_fifo, Cxd90045LensState),
+        VMSTATE_UINT8_ARRAY(tx_buf, Cxd90045LensState, LENS_TX_BUF_CAP),
+        VMSTATE_UINT32(tx_len, Cxd90045LensState),
+        VMSTATE_UINT32_ARRAY(dmac_regs, Cxd90045LensState,
+                             LENS_PL080_SIZE >> 2),
+        VMSTATE_UINT32(dmac_tc_status, Cxd90045LensState),
+        VMSTATE_UINT32(dmac_err_status, Cxd90045LensState),
+        VMSTATE_INT32(focus_pos, Cxd90045LensState),
+        VMSTATE_INT32(focus_target, Cxd90045LensState),
+        VMSTATE_INT32(focus_vel_steps_ms, Cxd90045LensState),
+        VMSTATE_BOOL(focus_moving, Cxd90045LensState),
+        VMSTATE_UINT16(iris_fnum100, Cxd90045LensState),
+        VMSTATE_UINT16(iris_target_fnum100, Cxd90045LensState),
+        VMSTATE_BOOL(iris_moving, Cxd90045LensState),
+        VMSTATE_UINT16(zoom_focal_mm10, Cxd90045LensState),
+        VMSTATE_UINT16(zoom_target_mm10, Cxd90045LensState),
+        VMSTATE_INT16(zoom_speed, Cxd90045LensState),
+        VMSTATE_BOOL(zoom_moving, Cxd90045LensState),
+        VMSTATE_BOOL(oss_active, Cxd90045LensState),
+        VMSTATE_INT16(oss_shift_x, Cxd90045LensState),
+        VMSTATE_INT16(oss_shift_y, Cxd90045LensState),
+        VMSTATE_UINT64(packets_tx, Cxd90045LensState),
+        VMSTATE_UINT64(packets_rx, Cxd90045LensState),
+        VMSTATE_UINT8(last_opcode, Cxd90045LensState),
+        VMSTATE_TIMER_PTR(motor_timer, Cxd90045LensState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void lens_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->vmsd = &vmstate_cxd90045_emount_lens;
     dc->realize = lens_realize;
     device_class_set_legacy_reset(dc, lens_reset);
     object_class_property_add_str(klass, "lens-model", lens_get_model, NULL);
