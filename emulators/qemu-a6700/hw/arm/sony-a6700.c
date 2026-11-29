@@ -2701,35 +2701,57 @@ typedef struct SonyA6700MachineState {
 } SonyA6700MachineState;
 
 /*
- * Opt-in, fail-closed stub of the co-processor side of the pcie-if message
- * transport (E9213 follow-up).  The four rings live in AP DRAM at
- * 0x403F80000 + ch*0x20000 + mode*0x10000 (pcie-if.ko FUN_001007d8); each page
+ * Opt-in, fail-closed, read-only stub of the co-processor side of the pcie-if
+ * message transport (E9213 follow-up).  The four rings live in AP DRAM at
+ * 0x403F80000 + ch*0x40000 + mode*0x20000 (pcie-if.ko 0x7c8 and
+ * 0x1fd0-0x1fd8: page = (0x201FC + 2*ch + mode) << 17); each 128 KiB page
  * carries two 7392-byte windows.  This stub does only what has been decoded:
  *
- *  - pulses GPIO P17.4 once shortly after start so pcie-if's INTID 92 handler
+ *  - pulses GPIO P17.4 shortly after start so pcie-if's INTID 92 handler
  *    runs pcieif_snd_init_done ("PCIeIF Trigger from other chip");
- *  - polls the channel-0 send window (head +0x2000, tail +0x2004, slots at
- *    +0x2020+off(i), completion flag +0x3CE8);
- *  - answers exactly one request: dst 0x912503D0, 8 bytes, word0 4
- *    (libupdaterufp udtr_ufp_exit) with the decoded 8-byte reply {4, 0} and at
- *    the same time delivers it as a CP->AP message (descriptor in the next slot,
- *    +0x3CE8 = 1, send ack +0x1CE8 = 1, P17.4 pulse).
+ *  - polls the four ring pages (ch 0/1 x mode 0/1; async page 0x403F80000 is
+ *    the one pcieif_send_thread publishes to) and, when the observed
+ *    (flag +0x3CE8, head +0x2000, tail +0x2004) triple of a page changes,
+ *    decodes the request at slot(head) (queue core 0x428/0x5b0: head is the
+ *    consumer index, tail the producer index; analysis/cp-stub-desc-decode.md)
+ *    and logs it, with a read-only summary of the pending entries.
  *
- * Any other destination, length, payload, or a ring state it does not
- * understand stops without writing anything and logs once.  The default
- * machine has no stub and is unchanged.
+ * It never answers.  The reply path (head advance, send ack in the low
+ * window, reply entry at slot(tail), +0x1CE4/+0x3CE8 words, doorbell) was
+ * removed: it rested on the pciedma model copying the AP's own descriptors
+ * back into its own ring page, which is a loopback artifact, and it wrote
+ * AP-owned words.  The reply path awaits the peer-copy transport model
+ * (analysis/cp-peer-copy-design.md).  After the handshake the stub writes
+ * nothing to guest memory.  The default machine has no stub and is unchanged.
  */
+#define A6700_CP_NPAGES     4
+
+typedef struct A6700CpPage {
+    bool seen;              /* a triple was observed at least once */
+    uint32_t flag;          /* last observed +0x3CE8 */
+    uint32_t head;          /* last observed +0x2000 */
+    uint32_t tail;          /* last observed +0x2004 */
+    uint32_t dec_head;      /* (head, tail) of the last decoded request */
+    uint32_t dec_tail;
+    bool decoded;
+    unsigned changes;       /* triple changes, for bounded logging */
+} A6700CpPage;
+
 typedef struct A6700CpStub {
     QEMUTimer *timer;
     qemu_irq p17_4;
     AddressSpace *as;
     uint64_t start_ns;
     bool handshake_pulsed;
-    unsigned unmodelled;    /* requests refused, for first/Nth logging */
-    unsigned replies;
+    bool dumped;            /* one-time raw dump of the first request desc */
+    A6700CpPage pg[A6700_CP_NPAGES];
+    unsigned undecoded_state;   /* attention without a decodable ring state */
+    unsigned refused;           /* decoded requests the stub does not answer */
 } A6700CpStub;
 
 #define A6700_CP_RING0_PA   0x403F80000ULL
+#define A6700_CP_MODE_STEP  0x20000ULL    /* [O] pcie-if.ko 0x7c8, 0x1fd0 */
+#define A6700_CP_CH_STEP    0x40000ULL    /* [O] pcie-if.ko 0x7c8, 0x1fd8 */
 /*
  * Slot 0 of the high window sits at page+0x2020 = window(0x2000) + off(0)
  * where off(i) already contains the +0x20 base (queue_get_direct: slot =
@@ -2741,8 +2763,6 @@ typedef struct A6700CpStub {
 #define A6700_CP_TAIL       0x2004
 #define A6700_CP_SLOTS      0x2000
 #define A6700_CP_DONE       0x3CE8
-#define A6700_CP_SEND_ACK   0x1CE8    /* [O] pcieif-ring-protocol.md §2/§6 */
-#define A6700_CP_SCRATCH    0x10000     /* unused second half of the 128 KiB page */
 #define A6700_CP_UFP_QID    0x912503D0U
 #define A6700_CP_UFP_CMD    4U
 
@@ -2756,9 +2776,139 @@ static void a6700_cp_read(AddressSpace *as, uint64_t pa, void *buf, size_t len)
     address_space_rw(as, pa, MEMTXATTRS_UNSPECIFIED, buf, len, false);
 }
 
-static void a6700_cp_write(AddressSpace *as, uint64_t pa, const void *buf, size_t len)
+/*
+ * [I] Read-only diagnostic for a refused queue: the decoded {dst,len,src} of
+ * the pending entries (head..tail-1, bounded to 16), so the log shows which
+ * sends are waiting behind the entry the stub refused.  Reads only.
+ */
+static void a6700_cp_log_pending(A6700CpStub *s, uint64_t page,
+                                 uint32_t head, uint32_t tail)
 {
-    address_space_rw(as, pa, MEMTXATTRS_UNSPECIFIED, (void *)buf, len, true);
+    uint32_t n = (tail + 62 - head) % 62;
+    uint32_t i;
+
+    if (n > 16) {
+        n = 16;
+    }
+    for (i = 0; i < n; i++) {
+        uint8_t d[32];
+        uint32_t idx = (head + i) % 62;
+        uint32_t dlen, ddst, dsrc;
+
+        a6700_cp_read(s->as, page + A6700_CP_SLOTS + a6700_cp_off(idx),
+                      d, sizeof(d));
+        memcpy(&dlen, d + 0x08, 4);
+        memcpy(&ddst, d + 0x0c, 4);
+        memcpy(&dsrc, d + 0x10, 4);
+        error_printf("a6700-cp: pending slot %u (idx %u) PA 0x%" PRIx64
+                     ": dst=0x%08x len=%u src=0x%08x\n",
+                     i, idx,
+                     page + A6700_CP_SLOTS + a6700_cp_off(idx),
+                     ddst, dlen, dsrc);
+    }
+}
+
+/* Observe one page; reads only.  Logs when its (flag, head, tail) changed. */
+static void a6700_cp_observe(A6700CpStub *s, unsigned ch, unsigned mode)
+{
+    A6700CpPage *p = &s->pg[ch * 2 + mode];
+    uint64_t page = A6700_CP_RING0_PA + ch * A6700_CP_CH_STEP +
+                    mode * A6700_CP_MODE_STEP;
+    uint32_t flag, head, tail, len, dst, src;
+    uint8_t desc[32];
+    uint64_t pa;
+
+    a6700_cp_read(s->as, page + A6700_CP_DONE, &flag, 4);
+    a6700_cp_read(s->as, page + A6700_CP_HEAD, &head, 4);
+    a6700_cp_read(s->as, page + A6700_CP_TAIL, &tail, 4);
+    if (!p->seen && !flag && !head && !tail) {
+        return;     /* untouched page: nothing to report */
+    }
+    if (p->seen && flag == p->flag && head == p->head && tail == p->tail) {
+        return;     /* edge-detect: no change since the last look */
+    }
+    p->seen = true;
+    p->flag = flag;
+    p->head = head;
+    p->tail = tail;
+    p->changes++;
+    if (p->changes <= 64 || p->changes % 100 == 0) {
+        error_printf("a6700-cp: ch %u mode %u PA 0x%" PRIx64
+                     " flag=%u head=%u tail=%u (change %u)\n",
+                     ch, mode, page, flag, head, tail, p->changes);
+    }
+
+    if (head >= 62 || tail >= 62 || (flag && head == tail)) {
+        /*
+         * [O] Fail closed: attention without a consumable entry, or an index
+         * outside 0..61, is not a decoded ring state.
+         */
+        s->undecoded_state++;
+        if (s->undecoded_state == 1 || s->undecoded_state % 100 == 0) {
+            error_printf("a6700-cp: undecoded ring state ch %u mode %u"
+                         " flag=%u head=%u tail=%u (count %u); no reply\n",
+                         ch, mode, flag, head, tail, s->undecoded_state);
+        }
+        return;
+    }
+    if (head == tail) {
+        return;     /* empty ring, no attention */
+    }
+    if (p->decoded && p->dec_head == head && p->dec_tail == tail) {
+        return;     /* flag-only change for an entry already decoded */
+    }
+    p->decoded = true;
+    p->dec_head = head;
+    p->dec_tail = tail;
+
+    /*
+     * [O] The queue core (pcie-if.ko 0x428/0x5b0) peeks at slot(head).  The
+     * old read of slot(tail) took the next free slot (dst=0 len=0, E9214 §7).
+     */
+    pa = page + A6700_CP_SLOTS + a6700_cp_off(head);
+    a6700_cp_read(s->as, pa, desc, sizeof(desc));
+    if (!s->dumped) {
+        unsigned b;
+
+        s->dumped = true;
+        error_printf("a6700-cp: first request slot PA 0x%" PRIx64
+                     " (head=%u tail=%u) raw:", pa, head, tail);
+        for (b = 0; b < sizeof(desc); b++) {
+            error_printf(" %02x", desc[b]);
+        }
+        error_printf("\n");
+    }
+    memcpy(&pa, desc + 0x00, 8);
+    memcpy(&len, desc + 0x08, 4);
+    memcpy(&dst, desc + 0x0c, 4);
+    memcpy(&src, desc + 0x10, 4);
+
+    s->refused++;
+    if (dst == A6700_CP_UFP_QID && len == 8 && pa >= 0x400000000ULL &&
+        pa < 0x500000000ULL) {
+        uint32_t cmd;
+
+        a6700_cp_read(s->as, pa, &cmd, 4);
+        if (cmd == A6700_CP_UFP_CMD) {
+            error_printf("a6700-cp: cmd-4 request ch %u mode %u (head=%u"
+                         " tail=%u src=0x%08x) recognised; reply path awaits"
+                         " the peer-copy model, no reply (refused %u)\n",
+                         ch, mode, head, tail, src, s->refused);
+            return;
+        }
+    }
+    /*
+     * [O] Fail closed and stay visible, bounded: the first refusal, each
+     * doubling of the count and every 100th one after it.  The pending
+     * summary shows what waits behind the refused entry.
+     */
+    if (s->refused == 1 || s->refused % 100 == 0 ||
+        (s->refused & (s->refused - 1)) == 0) {
+        error_printf("a6700-cp: unmodelled request dst=0x%08x len=%u "
+                     "(ch %u mode %u head=%u tail=%u, refused %u); no reply\n",
+                     dst, len, ch, mode, head, tail, s->refused);
+        a6700_cp_log_pending(s, page, head, tail);
+    }
 }
 
 static void a6700_cp_stub_tick(void *opaque)
@@ -2766,12 +2916,7 @@ static void a6700_cp_stub_tick(void *opaque)
     A6700CpStub *s = opaque;
     uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint64_t rel = now - s->start_ns;
-    uint32_t flag, head, tail;
-    uint8_t desc[32];
-    uint8_t payload[8];
-    uint64_t pa, scratch, page = 0;
-    uint32_t len, dst, src;
-    unsigned ch;
+    unsigned ch, mode;
 
     /*
      * The module init samples P17.4 once (4.59 s; the first window starts after pcie-if has registered INTID 92)
@@ -2794,93 +2939,11 @@ static void a6700_cp_stub_tick(void *opaque)
     }
 
     for (ch = 0; ch < 2; ch++) {
-        page = A6700_CP_RING0_PA + (uint64_t)ch * 0x20000;
-        a6700_cp_read(s->as, page + A6700_CP_DONE, &flag, 4);
-        if (flag) {
-            break;
+        for (mode = 0; mode < 2; mode++) {
+            a6700_cp_observe(s, ch, mode);
         }
     }
-    if (ch == 2) {
-        timer_mod(s->timer, now + (s->handshake_pulsed ? 5 : 1) * 1000000ULL);
-        return;
-    }
-    a6700_cp_read(s->as, page + A6700_CP_HEAD, &head, 4);
-    a6700_cp_read(s->as, page + A6700_CP_TAIL, &tail, 4);
-    a6700_cp_read(s->as, page + A6700_CP_SLOTS + a6700_cp_off(tail),
-                  desc, sizeof(desc));
-    /*
-     * [I] Consume the request-available flag after reading it: the real CP
-     * clears page+0x3CE8 when it takes a request, and the reply path below
-     * re-sets it as the reply-available flag.  Leaving it set re-read the
-     * same stale slot every 5 ms poll (50k identical log lines, run-cp-ep-11).
-     */
-    a6700_cp_write(s->as, page + A6700_CP_DONE, &(uint32_t){0}, 4);
-    memcpy(&pa, desc + 0x00, 8);
-    memcpy(&len, desc + 0x08, 4);
-    memcpy(&dst, desc + 0x0c, 4);
-    memcpy(&src, desc + 0x10, 4);
-
-    if (dst != A6700_CP_UFP_QID || len != 8) {
-        /*
-         * [O] Fail closed and stay visible: the first refusal and every 100th
-         * one after it, so a stuck ring keeps reporting instead of going quiet
-         * after a single line.
-         */
-        s->unmodelled++;
-        if (s->unmodelled == 1 || s->unmodelled % 100 == 0) {
-            error_printf("a6700-cp: unmodelled request dst=0x%08x len=%u "
-                         "(head=%u tail=%u, count %u); no reply\n",
-                         dst, len, head, tail, s->unmodelled);
-        }
-        timer_mod(s->timer, now + 5 * 1000000ULL);
-        return;
-    }
-    a6700_cp_read(s->as, pa, payload, sizeof(payload));
-    if (memcmp(payload, &(uint32_t){A6700_CP_UFP_CMD}, 4) != 0) {
-        s->unmodelled++;
-        if (s->unmodelled == 1 || s->unmodelled % 100 == 0) {
-            error_printf("a6700-cp: unmodelled cmd-4 payload %02x%02x%02x%02x "
-                         "(count %u); no reply\n",
-                         payload[3], payload[2], payload[1], payload[0],
-                         s->unmodelled);
-        }
-        timer_mod(s->timer, now + 5 * 1000000ULL);
-        return;
-    }
-
-    /* Reply payload {cmd 4, status 0} in the stub-owned scratch area. */
-    scratch = page + A6700_CP_SCRATCH;
-    memset(payload, 0, sizeof(payload));
-    memcpy(payload, &(uint32_t){A6700_CP_UFP_CMD}, 4);
-    a6700_cp_write(s->as, scratch, payload, sizeof(payload));
-
-    memset(desc, 0, sizeof(desc));
-    memcpy(desc + 0x00, &scratch, 8);
-    memcpy(desc + 0x08, &(uint32_t){8}, 4);
-    memcpy(desc + 0x0c, &src, 4);              /* delivered to the caller's reply qid */
-    memcpy(desc + 0x10, &(uint32_t){A6700_CP_UFP_QID}, 4);
-    a6700_cp_write(s->as, page + A6700_CP_SLOTS + a6700_cp_off(head + 1),
-                   desc, sizeof(desc));
-    a6700_cp_write(s->as, page + A6700_CP_TAIL, &(uint32_t){head + 1}, 4);
-    a6700_cp_write(s->as, page + A6700_CP_DONE, &(uint32_t){1}, 4);
-    /*
-     * [O] pcieif-ring-protocol.md §2/§6: the CP completes the AP's send by
-     * writing 1 to the low window's flag page+0x1CE8. The INTID 92 handler runs
-     * pcieif_snd_int, which reads and clears it and wakes the end-send thread
-     * (FUN_00102238, copies the status into desc+0x14 and frees the request).
-     * The same pulse delivers the reply through page+0x3CE8 (pcieif_rcv_int).
-     * [O] §3 shows the AP itself writing page+0x1CE8 when it acks a CP->AP
-     * message (const 1 page+0x3CE0 -> page+0x1CE8), so the stub adds no write
-     * for that direction and must not consume it.
-     */
-    a6700_cp_write(s->as, page + A6700_CP_SEND_ACK, &(uint32_t){1}, 4);
-    qemu_set_irq(s->p17_4, 1);
-    qemu_set_irq(s->p17_4, 0);
-
-    s->replies++;
-    error_printf("a6700-cp: replied cmd 4 to 0x%08x (reply %u, head=%u tail=%u)\n",
-                 src, s->replies, head, tail);
-    timer_mod(s->timer, now + 5 * 1000000ULL);
+    timer_mod(s->timer, now + (s->handshake_pulsed ? 5 : 1) * 1000000ULL);
 }
 
 /*
@@ -3909,7 +3972,7 @@ static void sony_a6700_init(MachineState *machine)
             cp->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             cp->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_cp_stub_tick, cp);
             timer_mod(cp->timer, cp->start_ns + 1000000000ULL);
-            error_printf("a6700-cp: stub enabled (cmd 4 only, fail-closed)\n");
+            error_printf("a6700-cp: stub enabled (read-only observer, handshake pulses only)\n");
         }
     } else if (ms->cp_stub) {
         error_report("cp-stub requires gpio-model=on: the handshake line is "
