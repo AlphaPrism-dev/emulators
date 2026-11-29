@@ -2730,9 +2730,16 @@ typedef struct A6700CpStub {
 } A6700CpStub;
 
 #define A6700_CP_RING0_PA   0x403F80000ULL
+/*
+ * Slot 0 of the high window sits at page+0x2020 = window(0x2000) + off(0)
+ * where off(i) already contains the +0x20 base (queue_get_direct: slot =
+ * window + 0x20*(((i+1 & 7) - 1) + ((i+1) >> 3)*32 + 1); measured: the first
+ * send's descriptor DMA landed at 0x403f82020 with idx=1).  The old value
+ * 0x2020 double-added the base and read one slot-entry too high.
+ */
 #define A6700_CP_HEAD       0x2000
 #define A6700_CP_TAIL       0x2004
-#define A6700_CP_SLOTS      0x2020
+#define A6700_CP_SLOTS      0x2000
 #define A6700_CP_DONE       0x3CE8
 #define A6700_CP_SEND_ACK   0x1CE8    /* [O] pcieif-ring-protocol.md §2/§6 */
 #define A6700_CP_SCRATCH    0x10000     /* unused second half of the 128 KiB page */
@@ -2801,6 +2808,13 @@ static void a6700_cp_stub_tick(void *opaque)
     a6700_cp_read(s->as, page + A6700_CP_TAIL, &tail, 4);
     a6700_cp_read(s->as, page + A6700_CP_SLOTS + a6700_cp_off(tail),
                   desc, sizeof(desc));
+    /*
+     * [I] Consume the request-available flag after reading it: the real CP
+     * clears page+0x3CE8 when it takes a request, and the reply path below
+     * re-sets it as the reply-available flag.  Leaving it set re-read the
+     * same stale slot every 5 ms poll (50k identical log lines, run-cp-ep-11).
+     */
+    a6700_cp_write(s->as, page + A6700_CP_DONE, &(uint32_t){0}, 4);
     memcpy(&pa, desc + 0x00, 8);
     memcpy(&len, desc + 0x08, 4);
     memcpy(&dst, desc + 0x0c, 4);
@@ -3220,6 +3234,14 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem)
 #define A6700_PCIEDMA_CMD_COPY   0x008   /* slot +0x00: plain copy [O] */
 #define A6700_PCIEDMA_CMD_LIST   0x300   /* slot +0x00: run command list [O] */
 #define A6700_PCIEDMA_KIND_COPY  1       /* list entry +0x00 [O] */
+#define A6700_PCIEDMA_KIND_CONST 9       /* const/flag publish, driver writes it
+                                          * after the segment loop (analyzed
+                                          * 0x104128 mov w1,#9; str w1,[x5]);
+                                          * the live list dump shows entry 2
+                                          * {kind 9, len 4, ring+0x1CE0 ->
+                                          * ring+0x3CE8}, the request-publish
+                                          * copy of pcieif-ring-protocol.md
+                                          * section 2 [O] */
 #define A6700_PCIEDMA_KIND_END   6       /* list terminator [O] */
 #define A6700_PCIEDMA_LIST_MAX   4       /* 0x60 bytes / 0x18 [O contract §8] */
 #define A6700_PCIEDMA_LIST_ENTRY 0x18    /* kind, len, src lo/hi, dst lo/hi [O] */
@@ -3247,6 +3269,7 @@ typedef struct A6700Pciedma {
      */
     uint32_t bad_count;
     uint32_t issue_count;
+    uint32_t write_count;
     bool enable_logged[2];
 } A6700Pciedma;
 
@@ -3274,6 +3297,19 @@ static uint64_t a6700_pciedma_ld64(uint64_t pa)
 static uint32_t a6700_pciedma_word(A6700Pciedma *s, hwaddr off)
 {
     return off + 4 <= A6700_PCIEDMA_SIZE ? s->r[off >> 2] : 0;
+}
+
+/*
+ * 64-bit read from the model's own register/slot file.  ld32/ld64 above read
+ * GUEST DRAM by physical address (the command list); the slot fields live in
+ * the register file and must be read here instead - reading them with ld64
+ * produced list/src/dst = 0 from guest PA 0x21C and silently failed every
+ * transfer (measured run-cp-ep-8 + run-arg-12).
+ */
+static uint64_t a6700_pciedma_reg64(A6700Pciedma *s, hwaddr off)
+{
+    return ((uint64_t)a6700_pciedma_word(s, off + 4) << 32) |
+           a6700_pciedma_word(s, off);
 }
 
 static void a6700_pciedma_copy(uint64_t src, uint64_t dst, uint32_t len)
@@ -3315,7 +3351,7 @@ static void a6700_pciedma_bad(A6700Pciedma *s, const char *what, uint64_t a,
 static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
                                   uint32_t len, uint64_t src, uint64_t dst)
 {
-    if (kind != A6700_PCIEDMA_KIND_COPY) {
+    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
         a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
         return false;
     }
@@ -3365,20 +3401,49 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
     cmd = a6700_pciedma_word(s, base) & ~BIT(3);
     if (cmd == A6700_PCIEDMA_CMD_COPY) {
         uint32_t len = a6700_pciedma_word(s, base + 0x08);
-        uint64_t src = a6700_pciedma_ld64(base + 0x0C);
-        uint64_t dst = a6700_pciedma_ld64(base + 0x14);
+        uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);
+        uint64_t dst = a6700_pciedma_reg64(s, base + 0x14);
 
         ok = a6700_pciedma_segment(s, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
     } else if (cmd == A6700_PCIEDMA_CMD_LIST) {
-        uint64_t list = a6700_pciedma_ld64(base + 0x1C);
+        uint64_t list = a6700_pciedma_reg64(s, base + 0x1C);
         unsigned i;
 
         if (!a6700_pciedma_in_ram(s, list, A6700_PCIEDMA_LIST_ENTRY *
                                   A6700_PCIEDMA_LIST_MAX)) {
+            /*
+             * [I] Diagnostic (bounded): the full slot as the model sees it at
+             * the trigger, plus the last writes that reached the device, so a
+             * trigger-order mismatch is visible in one model.log line.
+             */
+            if (s->bad_count <= 16 || s->bad_count % 1000 == 0) {
+                error_printf("a6700-pciedma: slot q=%u cmd=0x%x list=0x%"
+                             PRIx64 " len=0x%x src=0x%" PRIx64
+                             " dst=0x%" PRIx64 "\n", q, cmd, list,
+                             a6700_pciedma_word(s, base + 0x08),
+                             a6700_pciedma_reg64(s, base + 0x0C),
+                             a6700_pciedma_reg64(s, base + 0x14));
+            }
             a6700_pciedma_bad(s, "command list outside guest DRAM",
                               list, 0, 0);
             ok = false;
         } else {
+            /*
+             * [I] Diagnostic (once): the raw command-list bytes, so the
+             * entry layout the guest actually wrote is decodable from
+             * model.log without another probe run.
+             */
+            if (!s->copy_logged && s->issue_count <= 16) {
+                unsigned b;
+                char hexdump[96 / 2 * 5 + 1];
+
+                for (b = 0; b < 96 / 4; b++) {
+                    snprintf(hexdump + b * 5, 6, "%04x ",
+                             a6700_pciedma_ld32(list + b * 4));
+                }
+                error_printf("a6700-pciedma: list at 0x%" PRIx64 ": %s\n",
+                             list, hexdump);
+            }
             for (i = 0; i < A6700_PCIEDMA_LIST_MAX; i++) {
                 uint64_t e = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
                 uint32_t kind = a6700_pciedma_ld32(e);
@@ -3429,6 +3494,17 @@ static void a6700_pciedma_write(void *opaque, hwaddr off, uint64_t val,
     A6700Pciedma *s = opaque;
     hwaddr word = off & ~3ULL;
     uint32_t v;
+
+    /*
+     * [I] Diagnostic (bounded): the first 48 writes with offset and value,
+     * so the guest's program choreography around the issue write is visible
+     * in model.log and a trigger-order mismatch is provable.
+     */
+    s->write_count++;
+    if (s->write_count <= 48) {
+        error_printf("a6700-pciedma: write +0x%03x <- 0x%08x (n=%u)\n",
+                     (unsigned)word, (uint32_t)val, s->write_count);
+    }
 
     if (size != 4) {
         unsigned shift = (off & 3) * 8;
