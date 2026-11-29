@@ -2724,19 +2724,19 @@ static void a6700_cp_stub_tick(void *opaque)
     unsigned ch;
 
     /*
-     * The module init samples P17.4 once (about 4.59 s in every recorded boot)
+     * The module init samples P17.4 once (4.59 s; the first window starts after pcie-if has registered INTID 92)
      * and its INTID 92 handler also runs pcieif_snd_init_done.  Hold the line
      * high over two short windows rather than for one instant: a zero-length
      * level pulse is not observable by either path.
      */
     if (!s->handshake_pulsed) {
-        if (rel >= 4300000000ULL && rel < 4420000000ULL) {
+        if (rel >= 5050000000ULL && rel < 5250000000ULL) {
             qemu_set_irq(s->p17_4, 1);
-        } else if (rel >= 4420000000ULL && rel < 4800000000ULL) {
+        } else if (rel >= 5250000000ULL && rel < 5450000000ULL) {
             qemu_set_irq(s->p17_4, 0);
-        } else if (rel >= 5150000000ULL && rel < 5270000000ULL) {
+        } else if (rel >= 6000000000ULL && rel < 6200000000ULL) {
             qemu_set_irq(s->p17_4, 1);
-        } else if (rel >= 5270000000ULL) {
+        } else if (rel >= 6200000000ULL) {
             qemu_set_irq(s->p17_4, 0);
             s->handshake_pulsed = true;
             error_printf("a6700-cp: handshake windows done (P17.4 low)\n");
