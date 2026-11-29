@@ -7,6 +7,7 @@ local and are never committed.
 | :--- | :--- |
 | [`qemu-a6400/`](qemu-a6400/README.md) | QEMU `sony-a6400` machine family (`CXD90045`, 8 bodies): boot, browser rear panel, mod hot-reload ([status](qemu-a6400/STATUS.md)) |
 | [`qemu-a6700/`](qemu-a6700/README.md) | First QEMU machine for the BIONZ XR `ILCE-6700` (research) |
+| [`qemu-a7c/`](qemu-a7c/README.md) | `ILCE-7C` QEMU machine (`sony-a7c`), `hostwin` shared-RAM mod loader, and `FocusBracket.mod` verification |
 | [`a6000/`](a6000/README.md) | `ILCE-6000` emulator run/provisioning scripts and web UI |
 
 The fast Unicorn engine (kernel `L2` and user-space `L3` slices) is a Python package in
