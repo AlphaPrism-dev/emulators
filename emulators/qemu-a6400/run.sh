@@ -64,6 +64,8 @@
 #   formula, instead of full scale 1023, which makes GetImagerTemperature return 5).
 # DFE_DRAM_MR8=0x1F (with DFE_DDR_READY=1: Denali 0xFC01C084 answers MR8 mode-register reads on both ranks
 #   with this byte, others with 0; 0x1F is the ILCE-7M3 av-cam compiled default, an assumption).
+# IDT_REG_READBACK=1 (RCRAW/IDT page 0xF3030000: words ruled write-only read back their last written
+#   value instead of 0; ILCE-7M3 av-cam reads +0x17C4 at 0x63B3EB4E; an assumption, never-written words read 0).
 # MISCREG=1 (opt-in CXD90045 EFUSE_CHIPID 0xF2915000, MODEREAD 0xF2915010, and ASV 0xF2927000, E0643).
 # LINUX_BOOT=1 (opt-in standard ARMv7 Linux ATAGS/DTB boot contract on 1..4 cores with initrd at
 # 0x10000000; optional DTB=/path/to/board.dtb passes -dtb "$DTB").
@@ -519,6 +521,9 @@ if [ "${IMAGER_THERMISTOR:-0}" = 1 ]; then
 fi
 if [ -n "${DFE_DRAM_MR8:-}" ]; then
     MACHINE="$MACHINE,dfe-dram-mr8=$DFE_DRAM_MR8"
+fi
+if [ "${IDT_REG_READBACK:-0}" = 1 ]; then
+    MACHINE="$MACHINE,idt-reg-readback=on"
 fi
 if [ "${MISCREG:-0}" = 1 ]; then
     MACHINE="$MACHINE,miscreg=on"

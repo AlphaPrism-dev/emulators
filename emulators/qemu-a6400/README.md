@@ -397,6 +397,12 @@ For live-view work add `DFE_DDR_LP=1` (Denali `+0x060` low-power state), `IMAGER
 package's file is identical to the a6400's). `DFE_DRAM_MR8=0x1F` passes the DFE DRAM id check with an
 assumed id (the firmware's compiled default, not a camera reading); the YUV layer still does not start
 ([E0795](../../docs/evidence/0795-ilce-7m3-live-view-prerequisites-dfe-lp-idt-thermistor.md)).
+With the a6400 F01 options, the av-cam task `liro-kliro_80` faults at `0x637C6B6E` when the
+shooting screen opens: it reads back the RCRAW/IDT word `0xF30317C4`, which the a6400-derived page
+rule answers with 0. `IDT_REG_READBACK=1` (assumed read/write register file) fixes this, and the
+firmware then programs VPH channel 51 and shows the `LIVEVIEW_SOURCE=bars` chart under the stock
+shooting OSD; `DFE_DRAM_MR8` is not needed for this
+([E0796](../../docs/evidence/0796-ilce-7m3-live-view-idt-register-readback.md)).
 
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.

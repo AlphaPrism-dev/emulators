@@ -865,6 +865,19 @@ typedef struct CxdDfeDdrReady {
 
 static bool sony_a6400_dfe_ddr_ready;
 static bool sony_a6400_dfe_ddr_lp;
+/*
+ * Opt-in RCRAW/IDT register read-back (idt-reg-readback=on).  The 0xF3030000
+ * page rules come from the ILCE-6400 L0105 boot, where 520 offsets are only
+ * written (bulk loader 0x63788006) and so read 0.  The ILCE-7M3 4.04 av-cam
+ * reads some of them back: 0x63B3EB4E loads +0x17C4 (an a6400 buffer address
+ * 0x16796000), converts it through the liro service table (+0x304, kind 3)
+ * and the liro-kliro_80 task dereferences the NULL result at 0x637C6B6E
+ * (Unhandled fault 0x01b at 0x000000b0) when the shooting screen opens.
+ * DECLARED ASSUMPTION: the page is a read/write register file, so a ZERO
+ * word that the guest wrote reads back its last value; words never written
+ * still read 0 and RF/CONST rules are unchanged.  Default off.
+ */
+static bool sony_a6400_idt_reg_readback;
 static bool sony_a6400_imager_thermistor;
 static uint32_t sony_a6400_dfe_dram_mr8;      /* 0 = off */
 
@@ -974,6 +987,20 @@ static void sony_set_dfe_ddr_lp(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_dfe_ddr_lp = enabled;
+}
+
+static bool sony_get_idt_reg_readback(Object *obj, Error **errp)
+{
+    return sony_a6400_idt_reg_readback;
+}
+
+static void sony_set_idt_reg_readback(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "idt-reg-readback is a startup option");
+        return;
+    }
+    sony_a6400_idt_reg_readback = enabled;
 }
 
 static bool sony_get_imager_thermistor(Object *obj, Error **errp)
@@ -4756,6 +4783,7 @@ typedef struct Cxd90045F292 {
     hwaddr base;
     uint64_t size;
     const char *name;
+    uint8_t *written;    /* idt-reg-readback: one flag per word, else NULL */
 } Cxd90045F292;
 
 static const Cxd90045F292Rule *cxd90045_f292_rule(const Cxd90045F292 *s,
@@ -4800,6 +4828,10 @@ static uint64_t cxd90045_f292_read(void *opaque, hwaddr off, unsigned size)
         v = s->regs[w >> 2];
     } else if (r->kind == CXD90045_F292_CONST) {
         v = r->value;
+    } else if (r->kind == CXD90045_F292_ZERO && s->written &&
+               s->written[w >> 2]) {
+        /* idt-reg-readback: a ZERO word the guest wrote reads back. */
+        v = s->regs[w >> 2];
     }
     /* ZERO and unlisted offsets read 0, as the certified catch-all did. */
     v >>= (off & 3) * 8;
@@ -4822,6 +4854,9 @@ static void cxd90045_f292_write(void *opaque, hwaddr off, uint64_t v,
         cxd90045_f292_log_unlisted(s, true, off, size, v);
     }
     s->regs[w >> 2] = (old & ~mask) | (((uint32_t)v << sh) & mask);
+    if (s->written) {
+        s->written[w >> 2] = 1;
+    }
     /*
      * L0179 DECLARED ASSUMPTION (no hardware capture): the av-cam stop-and-
      * wait sequence writes 0 to +0x100 and then polls +0x110 for 0
@@ -4842,10 +4877,10 @@ static const MemoryRegionOps cxd90045_f292_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static void cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
-                                 uint64_t size, const char *name,
-                                 const Cxd90045F292Rule *rules,
-                                 size_t nrules)
+static Cxd90045F292 *cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
+                                           uint64_t size, const char *name,
+                                           const Cxd90045F292Rule *rules,
+                                           size_t nrules)
 {
     Cxd90045F292 *s = g_new0(Cxd90045F292, 1);
 
@@ -4857,6 +4892,7 @@ static void cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
     s->regs = g_new0(uint32_t, size / sizeof(uint32_t));
     memory_region_init_io(&s->mmio, NULL, &cxd90045_f292_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mmio, -600);
+    return s;
 }
 
 /*
@@ -8022,9 +8058,14 @@ static void sony_a6400_init(MachineState *machine)
      * page.  Unruled offsets inside the window still log (see
      * cxd90045_f292_* above), so the window is not a blanket zero.
      */
-    cxd90045_f292_create(sysmem, 0xF3030000ULL, 0x10000ULL,
-                         "cxd90045.f303", cxd90045_f303_rules,
-                         ARRAY_SIZE(cxd90045_f303_rules));
+    {
+        Cxd90045F292 *f303 = cxd90045_f292_create(
+            sysmem, 0xF3030000ULL, 0x10000ULL, "cxd90045.f303",
+            cxd90045_f303_rules, ARRAY_SIZE(cxd90045_f303_rules));
+        if (sony_a6400_idt_reg_readback) {
+            f303->written = g_new0(uint8_t, 0x10000 / sizeof(uint32_t));
+        }
+    }
 
     /*
      * L0108: 0xF3040000 page.  The certified 120 s boot logs 17 distinct
@@ -9022,6 +9063,13 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "With dfe-ddr-ready: Denali 0xFC01C000 +0x060 reports low-power state "
         "0x24 / 0x33 in bits 21:16 at once after command 0x066 / 0x16E "
         "(ILCE-7M3 av-cam pollingWait_Denali_060 contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "idt-reg-readback",
+                                   sony_get_idt_reg_readback,
+                                   sony_set_idt_reg_readback);
+    object_class_property_set_description(OBJECT_CLASS(mc), "idt-reg-readback",
+        "RCRAW/IDT page 0xF3030000: words ruled write-only (read 0) return "
+        "the value the guest last wrote (ILCE-7M3 av-cam reads +0x17C4 back "
+        "at 0x63B3EB4E); never-written words still read 0");
     object_class_property_add_bool(OBJECT_CLASS(mc), "imager-thermistor",
                                    sony_get_imager_thermistor,
                                    sony_set_imager_thermistor);
