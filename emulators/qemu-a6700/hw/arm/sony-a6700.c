@@ -2706,6 +2706,7 @@ typedef struct SonyA6700MachineState {
     bool cp_capid_reply;
     bool cp_capidtbl_reply;
     bool cp_seq_reply;
+    bool cp_osd_reply;
 } SonyA6700MachineState;
 
 /*
@@ -2874,6 +2875,14 @@ typedef struct A6700CpStub {
     unsigned seq_trips;         /* cp-seq TRIPWIRE refusals */
     const char *seq_why_seen[8];    /* first trip of each why-class logged */
     unsigned seq_why_n;
+    /* cp-osd-reply=on: the 0x9281074E osdTrans requests (rows O1, O2) */
+    bool osd_reply;
+    bool seen_osd;
+    unsigned osd_replies;       /* O1 replies published (0..8) */
+    unsigned osd_acks;          /* O2 ack-only retirements (0..8) */
+    unsigned osd_trips;         /* cp-osd TRIPWIRE refusals */
+    const char *osd_why_seen[8];    /* first trip of each why-class logged */
+    unsigned osd_why_n;
 } A6700CpStub;
 
 #define A6700_CP_RING0_PA   0x403F80000ULL
@@ -3357,6 +3366,8 @@ typedef enum {
     A6700_CP_ACT_CAPID_0102,    /* consume + ack + CP->AP 16-byte {1,cmd,0} */
     A6700_CP_ACT_CAPIDTBL,      /* consume + ack + CP->AP 24-byte capidtbl */
     A6700_CP_ACT_SEQ,           /* consume + ack + CP->AP 12-byte zero reply */
+    A6700_CP_ACT_OSD,           /* consume + ack + CP->AP 0x20-byte OSD reply */
+    A6700_CP_ACT_OSD_ACK,       /* consume + ack, counted (fire-and-forget) */
 } A6700CpAct;
 
 typedef struct A6700CpReq {
@@ -3376,6 +3387,7 @@ typedef struct A6700CpReq {
     uint32_t capidtbl_acked;    /* the request's +0x14, echoed in the reply */
     bool seq_tripwire;          /* cp-seq-reply=on: refusal, log as such */
     unsigned seq_row;           /* the matched a6700_cp_seq_rows[] index */
+    bool osd_tripwire;          /* cp-osd-reply=on: refusal, log as such */
 } A6700CpReq;
 
 static uint64_t a6700_cp_page_pa(unsigned ch, unsigned mode)
@@ -3866,6 +3878,74 @@ static A6700CpAct a6700_cp_seq_shape(A6700CpStub *s, A6700CpReq *r)
     return A6700_CP_ACT_REFUSE;
 }
 
+/*
+ * cp-osd-reply=on: the two osdTrans requests on 0x9281074E that stall the
+ * OSD transfer thread after the seq replies.  Governing document:
+ * analysis/cp-9281074e-decode.md (sections 4 and 6).
+ *
+ * Row O1 [O] (decode 4.1): dst 0x9281074E, len 8, bytes {u16 0x2001, 0, 0, 0}
+ * (w0 == 0x00002001, w1 == 0), src = osal_dynamic_id(0x2a, 0x280), i.e.
+ * (src >> 16) == 0x8280, one-shot.  The sender waits without timeout; a
+ * missing reply parks the osdTrans thread forever.  The reply goes to the
+ * request's src: length 0x20 (minimum read is 0x1c), reply src 0x9281074E,
+ * every byte zero except u32[+0x08].  Header words +0x00..+0x07 are never
+ * validated by the receiver.
+ *
+ * u32[+0x08] [I, with [O] consumer] is the CP-side destination handle of the
+ * OSD buffer.  It is published as A6700_CP_DMM_HANDLE (0x8001, bit 15 set =
+ * CP pool handle for icdt).  [A] assumption: the value the real CP returns
+ * (a fixed OSD-slot handle versus a rotating one) is unobservable from the
+ * AP side.  Zero would be accepted by av-cam but would make icdt resolve
+ * handle 0 against the AP DMM instead.
+ *
+ * Row O2 [O]: dst 0x9281074E, len 8, w0 == 0x00002002, w1 == 0, src ==
+ * 0x8280074D (an AP-local osdTrans queue).  Fire-and-forget: the ring slot
+ * is retired by the ack and nothing is published.  The loopback
+ * 0x8280074D / 0x8280076C handlers are AP-local and are never answered.
+ *
+ * Everything else on 0x9281074E is a tripwire: refused, no ack, no reply.
+ * Bound [A]: each row is served at most A6700_CP_OSD_BOUND (8) times; the
+ * 9th matching request trips.
+ *
+ * Expected effect: O1 ALONE DOES NOT PRODUCE VISIBLE OUTPUT.  It only moves
+ * the osdTrans stall to the next boundary, interchip_transfer_async: the
+ * icdt path (icdt-handle-resolve 0x9061003C type 0x2a, then pciedma) still
+ * has to be modelled before any pixel can appear.
+ *
+ * Stage 3 only, needs cp-peer=on.  Without the property 0x9281074E keeps
+ * today's generic "destination not in the allow-list" refusal byte for byte.
+ */
+#define A6700_CP_OSD_QID          0x9281074EU   /* [O] osdTrans service */
+#define A6700_CP_OSD_REPLY_LEN    0x20U         /* [O] min read 0x1c, padded */
+#define A6700_CP_OSD_BOUND        8U            /* [A] 9th request per row trips */
+
+static A6700CpAct a6700_cp_osd_shape(A6700CpStub *s, A6700CpReq *r)
+{
+    if (r->len == 8 && r->w[1] == 0) {
+        if (r->w[0] == 0x00002001U && (r->src >> 16) == 0x8280) {
+            if (s->osd_replies >= A6700_CP_OSD_BOUND) {
+                r->osd_tripwire = true;
+                r->why = "OSD 0x2001: bounded at 8 replies, no more";
+                return A6700_CP_ACT_REFUSE;
+            }
+            return A6700_CP_ACT_OSD;
+        }
+        if (r->w[0] == 0x00002002U && r->src == 0x8280074DU) {
+            if (s->osd_acks >= A6700_CP_OSD_BOUND) {
+                r->osd_tripwire = true;
+                r->why = "OSD 0x2002: bounded at 8 acks, no more";
+                return A6700_CP_ACT_REFUSE;
+            }
+            return A6700_CP_ACT_OSD_ACK;
+        }
+    }
+    r->osd_tripwire = true;
+    r->why = "OSD 0x9281074E: not the 0x2001 (src 0x8280xxxx) or 0x2002 "
+             "(src 0x8280074D) 8-byte row (every other request is not "
+             "modelled)";
+    return A6700_CP_ACT_REFUSE;
+}
+
 static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                                     unsigned mode, A6700CpReq *r)
 {
@@ -3891,6 +3971,7 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
     r->capidtbl_acked = 0;
     r->seq_tripwire = false;
     r->seq_row = 0;
+    r->osd_tripwire = false;
 
     if (r->len >= 4 && a6700_cp_ap_ram(s, r->pa, r->len)) {
         r->rawlen = MIN(r->len, sizeof(r->raw));
@@ -4150,6 +4231,17 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                 break;
             }
             return a6700_cp_capidtbl_shape(s, r);
+        case A6700_CP_OSD_QID:
+            /*
+             * cp-osd-reply=on: the osdTrans 0x2001 / 0x2002 rows (contract
+             * comment above).  Stage 3 only.  Without the property this
+             * destination keeps today's generic refusal, byte for byte.
+             */
+            if (s->osd_reply && s->stage >= 3) {
+                return a6700_cp_osd_shape(s, r);
+            }
+            r->why = "destination not in the allow-list";
+            break;
         case A6700_CP_SEQ_HDMI_QID:
         case A6700_CP_ADF_QID:
             /*
@@ -4331,6 +4423,14 @@ static void a6700_cp_peer_scan(A6700CpStub *s, A6700CpPage *p, unsigned ch,
             error_printf("a6700-cp: SEQ request (dst 0x92840747) queued: ch "
                          "%u mode %u pending slot %u (idx %u, head=%u "
                          "tail=%u) len=%u src=0x%08x; cp-seq-reply=on\n", ch,
+                         mode, i, idx, head, tail, ldl_le_p(d + 0x08),
+                         ldl_le_p(d + 0x10));
+        }
+        if (dst == A6700_CP_OSD_QID && !s->seen_osd && s->osd_reply) {
+            s->seen_osd = true;
+            error_printf("a6700-cp: OSD request (dst 0x9281074E) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; cp-osd-reply=on\n", ch,
                          mode, i, idx, head, tail, ldl_le_p(d + 0x08),
                          ldl_le_p(d + 0x10));
         }
@@ -4686,6 +4786,20 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                     s->capidtbl_why_n++;
                     first_trip = true;
                 }
+            } else if (r.osd_tripwire) {
+                unsigned w;
+
+                s->osd_trips++;
+                for (w = 0; w < s->osd_why_n; w++) {
+                    if (s->osd_why_seen[w] == r.why) {
+                        break;
+                    }
+                }
+                if (w == s->osd_why_n && w < ARRAY_SIZE(s->osd_why_seen)) {
+                    s->osd_why_seen[w] = r.why;
+                    s->osd_why_n++;
+                    first_trip = true;
+                }
             } else if (r.seq_tripwire) {
                 unsigned w;
 
@@ -4741,6 +4855,15 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                                  " first %u bytes:", ch, mode, head, tail,
                                  r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
                                  s->capidtbl_trips, r.pa, r.rawlen);
+                } else if (r.osd_tripwire) {
+                    error_printf("a6700-cp: cp-osd TRIPWIRE ch %u mode %u "
+                                 "head=%u tail=%u dst=0x%08x len=%u "
+                                 "src=0x%08x w0=0x%08x w1=0x%08x: %s "
+                                 "(trips %u); no ack, no reply, request stays "
+                                 "queued; payload PA 0x%" PRIx64
+                                 " first %u bytes:", ch, mode, head, tail,
+                                 r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
+                                 s->osd_trips, r.pa, r.rawlen);
                 } else if (r.seq_tripwire) {
                     error_printf("a6700-cp: cp-seq TRIPWIRE ch %u mode %u "
                                  "head=%u tail=%u dst=0x%08x len=%u "
@@ -4785,6 +4908,7 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                    act == A6700_CP_ACT_CAPID_1000 ||
                    act == A6700_CP_ACT_CAPIDTBL ||
                    act == A6700_CP_ACT_SEQ ||
+                   act == A6700_CP_ACT_OSD ||
                    act == A6700_CP_ACT_CAPID_0102;
         if (!a6700_cp_peer_room(s, page, false, p->cp_tail_lo)) {
             break;
@@ -4805,6 +4929,7 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                              act == A6700_CP_ACT_CAPID_1000 ? "CAPID 0x1000" :
                              act == A6700_CP_ACT_CAPIDTBL ? "CAPIDTBL" :
                              act == A6700_CP_ACT_SEQ ? "SEQ" :
+                             act == A6700_CP_ACT_OSD ? "OSD" :
                              "CAPID 0x1001/0x1002");
                 break;
             }
@@ -4833,12 +4958,19 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                      r.w[0], r.w[1], p->acks, head,
                      (head + 1) % A6700_CP_RING_N,
                      need_msg ? "" :
+                     act == A6700_CP_ACT_OSD_ACK ?
+                     " (osd 0x2002: fire-and-forget, nothing is dropped)" :
                      (r.dst == A6700_CP_CAPID_QID ||
                       r.dst == A6700_CP_OPT_QID ?
                       " (send-only cmd: the sender never waits, nothing is "
                       "dropped)" :
                       " [A] CP-side effect not modelled; message dropped "
                       "after ack"));
+
+        if (act == A6700_CP_ACT_OSD_ACK) {
+            s->osd_acks++;
+            s->seen_osd = true;
+        }
 
         if (need_msg) {
             /*
@@ -4885,6 +5017,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                 m->src = A6700_CP_CAPIDTBL_QID;
                 /* m->dst stays r.src: the fixed AP-local qid 0x8285074F. */
                 a6700_cp_capidtbl_build_reply(m->data, r.capidtbl_acked);
+            } else if (act == A6700_CP_ACT_OSD) {
+                m->len = A6700_CP_OSD_REPLY_LEN;
+                m->src = A6700_CP_OSD_QID;
+                /*
+                 * m->dst stays r.src: the one-shot 0x8280xxxx queue.  Every
+                 * body byte is zero (memset above) except the CP handle.
+                 */
+                stl_le_p(m->data + 0x08, A6700_CP_DMM_HANDLE);  /* [A] */
             } else if (act == A6700_CP_ACT_SEQ) {
                 m->len = a6700_cp_seq_rows[r.seq_row].reply_len;
                 m->src = a6700_cp_seq_rows[r.seq_row].dst;
@@ -4970,6 +5110,16 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                              A6700_CP_CAPIDTBL_REPLY_LEN, r.capidtbl_acked,
                              m->dst, ppa, new_tail, p->msgs,
                              s->capidtbl_replies);
+            } else if (act == A6700_CP_ACT_OSD) {
+                s->osd_replies++;
+                s->seen_osd = true;
+                error_printf("a6700-cp: replied OSD 0x2001 (reply qid "
+                             "0x%08x): message %u bytes {zero, u32 +0x08 = "
+                             "0x%08x [A] CP handle} to qid 0x%08x published "
+                             "(payload pool PA 0x%" PRIx64 ", ring tail %u, "
+                             "msgs %u, osd replies %u)\n", r.src,
+                             A6700_CP_OSD_REPLY_LEN, A6700_CP_DMM_HANDLE,
+                             m->dst, ppa, new_tail, p->msgs, s->osd_replies);
             } else if (act == A6700_CP_ACT_SEQ) {
                 s->seq_replies[r.seq_row]++;
                 if (r.dst == A6700_CP_ADF_QID) {
@@ -5033,7 +5183,7 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
 
     if (now - s->hb_t >= 5000000000ULL) {
         A6700CpPage *p0 = &s->pg[0];
-        char dmm[64], opt[64], capid[64], capidtbl[64], seq[64];
+        char dmm[64], opt[64], capid[64], capidtbl[64], seq[64], osd[64];
 
         /* Virtual-time marker: the guest UART can be silent for minutes. */
         s->hb_t = now;
@@ -5062,12 +5212,17 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
             snprintf(seq, sizeof(seq), " seq replies %u/%u trips %u",
                      s->seq_replies[0], s->seq_replies[1], s->seq_trips);
         }
+        osd[0] = '\0';
+        if (s->osd_reply) {
+            snprintf(osd, sizeof(osd), " osd replies %u acks %u trips %u",
+                     s->osd_replies, s->osd_acks, s->osd_trips);
+        }
         error_printf("a6700-cp: peer heartbeat virtual t=%.1f s: acks %u "
                      "msgs %u absorbed %u refused %u shadow head=%u tail=%u "
-                     "bells %u pulls %u%s%s%s%s%s\n", now / 1e9, p0->acks,
+                     "bells %u pulls %u%s%s%s%s%s%s\n", now / 1e9, p0->acks,
                      p0->msgs, p0->absorbed, s->refused, p0->cp_head_hi,
                      ldl_le_p(p0->shadow + A6700_CP_TAIL), s->bells,
-                     s->pulls, dmm, opt, capid, capidtbl, seq);
+                     s->pulls, dmm, opt, capid, capidtbl, seq, osd);
     }
     a6700_cp_peer_bell_drop(s, now);
     for (ch = 0; ch < 2; ch++) {
@@ -6340,6 +6495,20 @@ static void sony_a6700_set_cp_seq_reply(Object *obj, bool value, Error **errp)
     s->cp_seq_reply = value;
 }
 
+static bool sony_a6700_get_cp_osd_reply(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_osd_reply;
+}
+
+static void sony_a6700_set_cp_osd_reply(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_osd_reply = value;
+}
+
 static void sony_a6700_instance_init(Object *obj)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -6404,6 +6573,13 @@ static void sony_a6700_init(MachineState *machine)
                      "0x909A015A replies are published through the peer "
                      "transport's CP->AP producer path (descriptor, tail, "
                      "flag, doorbell)");
+        exit(1);
+    }
+    if (ms->cp_osd_reply && !ms->cp_peer) {
+        error_report("cp-osd-reply requires cp-peer=on: the 0x9281074E "
+                     "replies are published through the peer transport's "
+                     "CP->AP producer path (descriptor, tail, flag, "
+                     "doorbell)");
         exit(1);
     }
     memory_region_add_subregion(sysmem, A6700_RAM_BASE, machine->ram);
@@ -6491,6 +6667,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->capid_reply = ms->cp_capid_reply;
                 cp->capidtbl_reply = ms->cp_capidtbl_reply;
                 cp->seq_reply = ms->cp_seq_reply;
+                cp->osd_reply = ms->cp_osd_reply;
                 cp->ram_size = machine->ram_size;
                 for (pg = 0; pg < A6700_CP_NPAGES; pg++) {
                     cp->pg[pg].shadow = g_malloc0(A6700_CP_PAGE_SIZE);
@@ -6518,6 +6695,11 @@ static void sony_a6700_init(MachineState *machine)
                 if (cp->seq_reply && cp->stage < 3) {
                     error_printf("a6700-cp: cp-seq-reply=on but stage %u < "
                                  "3: SEQ replies stay disabled (the cmd-4 "
+                                 "reply gate comes first)\n", cp->stage);
+                }
+                if (cp->osd_reply && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-osd-reply=on but stage %u < "
+                                 "3: OSD replies stay disabled (the cmd-4 "
                                  "reply gate comes first)\n", cp->stage);
                 }
                 /*
@@ -6929,6 +7111,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "destinations is a visible tripwire with no ack "
                                           "and no reply (requires cp-peer=on; stage 3 "
                                           "only; default: off)");
+    object_class_property_add_bool(oc, "cp-osd-reply",
+                                   sony_a6700_get_cp_osd_reply,
+                                   sony_a6700_set_cp_osd_reply);
+    object_class_property_set_description(oc, "cp-osd-reply",
+                                          "Answer the osdTrans requests on 0x9281074E: "
+                                          "the 8-byte 0x2001 request (src 0x8280xxxx) "
+                                          "gets a 0x20-byte reply carrying an [A] CP "
+                                          "pool handle at +0x08, the 0x2002 request "
+                                          "(src 0x8280074D) is acked only, both bounded "
+                                          "at 8; every other shape is a visible tripwire "
+                                          "with no ack and no reply (requires "
+                                          "cp-peer=on; stage 3 only; default: off)");
 }
 
 static const TypeInfo sony_a6700_machine_type = {

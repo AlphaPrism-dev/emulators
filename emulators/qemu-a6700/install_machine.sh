@@ -5,6 +5,7 @@ set -e
 SRC="$1"; HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$SRC/hw/arm/virt.c" ] || { echo "not a QEMU tree: $SRC" >&2; exit 2; }
 cp "$HERE/hw/arm/sony-a6700.c" "$SRC/hw/arm/sony-a6700.c"
+cp "$HERE/hw/arm/sony-a6700-cp.c" "$SRC/hw/arm/sony-a6700-cp.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys
 path = sys.argv[1]
@@ -28,8 +29,10 @@ python3 - "$SRC/hw/arm/meson.build" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-line = "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))"
-if line not in text:
+new = ["arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))",
+       "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-cp.c'))"]
+for line in new:
+  if line not in text:
     lines = text.splitlines()
     anchor = "arm_ss.add(when: 'CONFIG_ARM_VIRT'"
     for i, existing in enumerate(lines):
@@ -38,7 +41,8 @@ if line not in text:
             break
     else:
         raise SystemExit("meson anchor not found")
-    open(path, "w").write("\n".join(lines) + "\n")
+    text = "\n".join(lines) + "\n"
+open(path, "w").write(text)
 PY
 # Settable EXT_CSD revision in QEMU's eMMC model (see patch_sd_emmc.py).
 python3 "$HERE/patch_sd_emmc.py" "$SRC"
