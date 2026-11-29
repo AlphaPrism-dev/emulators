@@ -6,7 +6,8 @@
  *   - Machine ID: 0x00000DA9 (3497, ARM-CXD900X0)
  *   - RAM bank 0: 0x00000000 .. 0x40000000 (1 GiB)
  *   - RAM bank 1: 0x80000000 .. 0xBF800000 (1016 MiB)
- *   - SRAM:       0xFE000000 .. 0xFE100000 (1 MiB)
+ *   - SRAM:       0xFE000000 .. 0xFE220000 (2 MiB + 128 KiB; backs the two 0xA0480-byte
+ *                 Y8 live-view planes the guest programs at 0xFE060000 / 0xFE16A400, E0712)
  *   - A9MPCore:   0xF8000000 (GIC CPU @ 0xF8000100, GIC Dist @ 0xF8001000)
  *   - PL011 UART0:0xF2000000 (IRQ 150 -> SPI 118)
  *   - PL011 UART3:0xF2003000 (IRQ 120 -> SPI 88, null chardev)
@@ -39,6 +40,7 @@
 #include "hw/sd/sdhci.h"
 #include "hw/misc/cxd90014_sio.h"
 #include "hw/misc/cxd90014_adc.h"
+#include "qemu/cutils.h"
 #include "hw/misc/cxd90045_cam.h"
 #include "hw/misc/cxd90045_dfe.h"
 #include "hw/misc/cxd90045_fe.h"
@@ -65,7 +67,13 @@
 #define CXD90045_RAM1_BASE       0x80000000ULL
 #define CXD90045_RAM1_SIZE       (1016 * MiB)
 #define CXD90045_SRAM_BASE       0xFE000000ULL
-#define CXD90045_SRAM_SIZE       (1 * MiB)
+/*
+ * The stock guest programs two 1024-wide Y8 live-view planes at 0xFE060000 and 0xFE16A400
+ * (pitch 0x480 x 570 lines = 0xA0480 bytes each), so a 1 MiB window truncates the second plane:
+ * its DMA writes fall into unassigned memory and the VPH composes zeros (E0712, re-confirmed by
+ * the 2026-11-29 probe: fe060000 held bars, fe16a400 read back all zero).  0x220000 covers both.
+ */
+#define CXD90045_SRAM_SIZE       (0x220000ULL)
 
 #define CXD90045_PERIPH_BASE     0xF8000000ULL
 #define CXD90045_UART0_BASE      0xF2000000ULL
@@ -805,15 +813,92 @@ static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem)
 #define CXD90045_DFE_DDYPHY_F20     0x020
 #define CXD90045_DFE_DDYPHY_BUSY    0x00000001u
 
+/*
+ * Opt-in DFE DDR low-power handshake (dfe-ddr-lp=on, requires dfe-ddr-ready).
+ *
+ * ILCE-7M3 4.04 av-cam 0x637A75B8 (reached through 0x63CE60D8, which first
+ * runs DFE DDR3 Init 0x637A7544, and through 0x63CE557A; both only by function
+ * pointer) writes Denali +0x044 = 0 and +0x05C = 0x20203, then either
+ * +0x070 = 0x30000, +0x060 = 0x16E and pollingWait_Denali_060 (0x637A68C4)
+ * id 0 for (+0x060 & 0x3F0000) == 0x330000, or +0x060 = 0x066 and id 1 for
+ * == 0x240000.  The poller reads +0x060 through the polled FE-DMAC helper
+ * 0x637A67B8 with the same 2000001-tick timeout as the +0x0E8 poll; without
+ * an answer the packaged boot logs "pollingWait_Denali_060 : polling
+ * timeout. ID=1" after the first-boot wizard.
+ *
+ * Model: a write to +0x060 stores the value and, for the two commands the
+ * firmware uses, reports the state it waits for in bits 21:16 at once.  Other
+ * values are stored unchanged.  [assumption] The low-power transition
+ * completes instantly; the meaning of the command and state codes (Cadence
+ * LP_CMD / LP_STATE) is inferred from the firmware's own pairs only.
+ */
+#define CXD90045_DFE_DENALI_LP      0x060
+#define CXD90045_DFE_LP_STATE_MASK  0x003F0000u
+
+/*
+ * Opt-in DFE DRAM mode-register reads (dfe-dram-mr8=<byte>, requires
+ * dfe-ddr-ready; default off).
+ *
+ * ILCE-7M3 4.04 av-cam DFE DDR3 Init: 0x637A73B4 writes Denali +0x080 =
+ * 0x1000800 (CS0) and, when training kept two ranks, 0x1010800 (CS1), waits
+ * INT_STATUS, reads +0x084 through the polled FE-DMAC and stores the byte at
+ * VA 0x646EE9DD / 0x646EE9DE; 0x637A7234 sends 0x1000500 and stores +0x084 at
+ * 0x646EE9DF.  Read as an LPDDR mode-register read: 0x01 << 24 | CS << 16 |
+ * MR << 8 (MR8 = type/density/width, MR5 = manufacturer).  The ids are then
+ * matched against the 14-entry table at 0x63E14E04; with +0x084 at 0 nothing
+ * matches and the firmware logs "DFE DDR Initialize : CS0/1 combination not
+ * found".  Before detection the firmware's own compiled defaults at
+ * 0x646EE9C5..C9 (type 3, 8 Gb, 8 Gb, 0, 0) equal the parameters of table
+ * entry 7 (CS0 = CS1 = 0x1F).
+ *
+ * Model: after a write of 0x01xx08xx to +0x080, +0x084 holds the configured
+ * MR8 byte (both ranks); after any other mode-register read it holds 0
+ * (manufacturer unknown, which keeps the firmware's default low-power branch).
+ * [assumption] The MR8 value is chosen by the user (0x1F: the firmware's
+ * default, entry 7); it is not read from a camera.
+ */
+#define CXD90045_DFE_DENALI_MRR     0x080
+#define CXD90045_DFE_DENALI_MRDATA  0x084
+
 typedef struct CxdDfeDdrReady {
     MemoryRegion mmio;
     uint32_t ready_off;
     uint32_t ready_set;
     uint32_t ready_clear;
+    bool lp_handshake;
+    uint32_t mr8;
     uint32_t regs[0x1000 / 4];
 } CxdDfeDdrReady;
 
 static bool sony_a6400_dfe_ddr_ready;
+static bool sony_a6400_dfe_ddr_lp;
+/*
+ * Opt-in RCRAW/IDT register read-back (idt-reg-readback=on).  The 0xF3030000
+ * page rules come from the ILCE-6400 L0105 boot, where 520 offsets are only
+ * written (bulk loader 0x63788006) and so read 0.  The ILCE-7M3 4.04 av-cam
+ * reads some of them back: 0x63B3EB4E loads +0x17C4 (an a6400 buffer address
+ * 0x16796000), converts it through the liro service table (+0x304, kind 3)
+ * and the liro-kliro_80 task dereferences the NULL result at 0x637C6B6E
+ * (Unhandled fault 0x01b at 0x000000b0) when the shooting screen opens.
+ * DECLARED ASSUMPTION: the page is a read/write register file, so a ZERO
+ * word that the guest wrote reads back its last value; words never written
+ * still read 0 and RF/CONST rules are unchanged.  Default off.
+ */
+static bool sony_a6400_idt_reg_readback;
+static bool sony_a6400_imager_thermistor;
+static uint32_t sony_a6400_dfe_dram_mr8;      /* 0 = off */
+
+static uint32_t cxd90045_dfe_lp_state(uint32_t cmd)
+{
+    switch (cmd & 0x1FFu) {
+    case 0x066:
+        return 0x24u << 16;
+    case 0x16E:
+        return 0x33u << 16;
+    default:
+        return UINT32_MAX;
+    }
+}
 
 static uint64_t cxd90045_dfe_ddr_ready_read(void *opaque, hwaddr off,
                                             unsigned size)
@@ -834,6 +919,19 @@ static void cxd90045_dfe_ddr_ready_write(void *opaque, hwaddr off,
     unsigned idx = (off & ~3) >> 2;
 
     s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+    if (s->mr8 && (off & ~3) == CXD90045_DFE_DENALI_MRR &&
+        (s->regs[idx] >> 24) == 0x01) {
+        unsigned mr = (s->regs[idx] >> 8) & 0xFF;
+
+        s->regs[CXD90045_DFE_DENALI_MRDATA / 4] = mr == 8 ? s->mr8 : 0;
+    }
+    if (s->lp_handshake && (off & ~3) == CXD90045_DFE_DENALI_LP) {
+        uint32_t state = cxd90045_dfe_lp_state(s->regs[idx]);
+
+        if (state != UINT32_MAX) {
+            s->regs[idx] = (s->regs[idx] & ~CXD90045_DFE_LP_STATE_MASK) | state;
+        }
+    }
 }
 
 static const MemoryRegionOps cxd90045_dfe_ddr_ready_ops = {
@@ -853,10 +951,14 @@ static void cxd90045_dfe_ddr_ready_reset(void *opaque)
 static void cxd90045_create_dfe_ddr_ready_block(MemoryRegion *sysmem,
                                                 const char *name, hwaddr base,
                                                 uint64_t size, uint32_t off,
-                                                uint32_t set, uint32_t clear)
+                                                uint32_t set, uint32_t clear,
+                                                bool lp_handshake,
+                                                uint32_t mr8)
 {
     CxdDfeDdrReady *s = g_new0(CxdDfeDdrReady, 1);
 
+    s->lp_handshake = lp_handshake;
+    s->mr8 = mr8;
     s->ready_off = off;
     s->ready_set = set;
     s->ready_clear = clear;
@@ -878,6 +980,73 @@ static void sony_set_dfe_ddr_ready(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_dfe_ddr_ready = enabled;
+}
+
+static bool sony_get_dfe_ddr_lp(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_ddr_lp;
+}
+
+static void sony_set_dfe_ddr_lp(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-ddr-lp is a startup option");
+        return;
+    }
+    sony_a6400_dfe_ddr_lp = enabled;
+}
+
+static bool sony_get_idt_reg_readback(Object *obj, Error **errp)
+{
+    return sony_a6400_idt_reg_readback;
+}
+
+static void sony_set_idt_reg_readback(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "idt-reg-readback is a startup option");
+        return;
+    }
+    sony_a6400_idt_reg_readback = enabled;
+}
+
+static bool sony_get_imager_thermistor(Object *obj, Error **errp)
+{
+    return sony_a6400_imager_thermistor;
+}
+
+static void sony_set_imager_thermistor(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "imager-thermistor is a startup option");
+        return;
+    }
+    sony_a6400_imager_thermistor = enabled;
+}
+
+static char *sony_get_dfe_dram_mr8(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_dram_mr8 ?
+        g_strdup_printf("0x%02x", sony_a6400_dfe_dram_mr8) : g_strdup("off");
+}
+
+static void sony_set_dfe_dram_mr8(Object *obj, const char *value, Error **errp)
+{
+    unsigned int v;
+
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-dram-mr8 is a startup option");
+        return;
+    }
+    if (!strcmp(value, "off")) {
+        sony_a6400_dfe_dram_mr8 = 0;
+        return;
+    }
+    if (qemu_strtoui(value, NULL, 0, &v) < 0 || v == 0 || v > 0xFF) {
+        error_setg(errp, "dfe-dram-mr8 must be off or a byte 0x01..0xff");
+        return;
+    }
+    sony_a6400_dfe_dram_mr8 = v;
 }
 
 static bool sony_get_fe_dmac_poll(Object *obj, Error **errp)
@@ -2744,6 +2913,27 @@ static bool sony_a6400_sm_lens_power;
 static SDBus *sony_a6400_sd_bus;
 static bool sony_a6400_sd_uhs_u3;
 static bool sony_a6400_rear_controls;
+/*
+ * Opt-in imager thermistor (imager-thermistor=on, default off).
+ *
+ * ILCE-7M3 4.04 av-cam C_Imager vtable +0x9C (0x635C9F30, reached from
+ * GetImagerTemperature(ushort*) 0x63CECC1A through +0x98) reads ADC unit 0
+ * channel 1 through 0x63D7FCAA -> 0x63A82340 (0xF2406014 + 4 * ch, 10 bit)
+ * and converts it as an NTC divider: V = 3.1 * adc / 1023, R = 4700 * V /
+ * (3.1 - V), beta 3380 against 10 kOhm at 298.15 K.  With every unmodelled
+ * channel at 1023 (full scale) the divider has a zero denominator, the
+ * getter returns 5 and the application logs "Error : GetImagerTemperature".
+ *
+ * Model: ADC unit 0 channel 1 reads 696 after every reset (cxd90014-adc
+ * fixed-channel / fixed-level properties), which the
+ * firmware's own formula converts to 25.0 C.  [assumption] 25 C is a chosen
+ * operating point, not a measured camera value; the channel's other users
+ * (if any) are not traced.
+ */
+#define CXD90045_IMAGER_THERM_UNIT  0
+#define CXD90045_IMAGER_THERM_CH    1
+#define CXD90045_IMAGER_THERM_25C   696
+
 static DeviceState *sony_a6400_rear_adc;
 static QKeyCode sony_a6400_adc_owner[2];
 static uint16_t sony_a6400_front_pressed;
@@ -4600,6 +4790,9 @@ typedef struct Cxd90045F292 {
     hwaddr base;
     uint64_t size;
     const char *name;
+    uint8_t *written;    /* idt-reg-readback: one flag per word, else NULL */
+    uint32_t mig_nregs;  /* migration: number of words in regs */
+    uint32_t mig_nwritten; /* migration: bytes in written (0 when NULL) */
 } Cxd90045F292;
 
 static const Cxd90045F292Rule *cxd90045_f292_rule(const Cxd90045F292 *s,
@@ -4644,6 +4837,10 @@ static uint64_t cxd90045_f292_read(void *opaque, hwaddr off, unsigned size)
         v = s->regs[w >> 2];
     } else if (r->kind == CXD90045_F292_CONST) {
         v = r->value;
+    } else if (r->kind == CXD90045_F292_ZERO && s->written &&
+               s->written[w >> 2]) {
+        /* idt-reg-readback: a ZERO word the guest wrote reads back. */
+        v = s->regs[w >> 2];
     }
     /* ZERO and unlisted offsets read 0, as the certified catch-all did. */
     v >>= (off & 3) * 8;
@@ -4666,6 +4863,9 @@ static void cxd90045_f292_write(void *opaque, hwaddr off, uint64_t v,
         cxd90045_f292_log_unlisted(s, true, off, size, v);
     }
     s->regs[w >> 2] = (old & ~mask) | (((uint32_t)v << sh) & mask);
+    if (s->written) {
+        s->written[w >> 2] = 1;
+    }
     /*
      * L0179 DECLARED ASSUMPTION (no hardware capture): the av-cam stop-and-
      * wait sequence writes 0 to +0x100 and then polls +0x110 for 0
@@ -4686,10 +4886,61 @@ static const MemoryRegionOps cxd90045_f292_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static void cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
-                                 uint64_t size, const char *name,
-                                 const Cxd90045F292Rule *rules,
-                                 size_t nrules)
+/*
+ * Snapshot state: the stored words of every rule window (RF reads them back) and, when
+ * idt-reg-readback allocated it, the per-word "written" flags. Without this a loadvm
+ * restored the guest RAM but left these words 0 (E0797: av-cam's 0xF30317C4 read-back
+ * faulted again after resuming a snapshot taken on the shooting screen).
+ */
+static bool cxd90045_f292_written_needed(void *opaque)
+{
+    Cxd90045F292 *s = opaque;
+
+    return s->written != NULL;
+}
+
+static int cxd90045_f292_pre_save(void *opaque)
+{
+    Cxd90045F292 *s = opaque;
+
+    s->mig_nwritten = s->written ? s->mig_nregs : 0;
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxd90045_f292_written = {
+    .name = "cxd90045-f292/written",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxd90045_f292_written_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(mig_nwritten, Cxd90045F292),
+        VMSTATE_VBUFFER_ALLOC_UINT32(written, Cxd90045F292, 0, NULL,
+                                     mig_nwritten),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_cxd90045_f292 = {
+    .name = "cxd90045-f292",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = cxd90045_f292_pre_save,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(mig_nregs, Cxd90045F292),
+        VMSTATE_VARRAY_UINT32(regs, Cxd90045F292, mig_nregs, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd90045_f292_written,
+        NULL
+    }
+};
+
+static Cxd90045F292 *cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
+                                           uint64_t size, const char *name,
+                                           const Cxd90045F292Rule *rules,
+                                           size_t nrules)
 {
     Cxd90045F292 *s = g_new0(Cxd90045F292, 1);
 
@@ -4699,8 +4950,12 @@ static void cxd90045_f292_create(MemoryRegion *sysmem, hwaddr base,
     s->rules = rules;
     s->nrules = nrules;
     s->regs = g_new0(uint32_t, size / sizeof(uint32_t));
+    s->mig_nregs = (uint32_t)(size / sizeof(uint32_t));
     memory_region_init_io(&s->mmio, NULL, &cxd90045_f292_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mmio, -600);
+    /* Instance ids follow creation order: two windows share 0xF2931000. */
+    vmstate_register(NULL, VMSTATE_INSTANCE_ID_ANY, &vmstate_cxd90045_f292, s);
+    return s;
 }
 
 /*
@@ -7858,9 +8113,14 @@ static void sony_a6400_init(MachineState *machine)
      * page.  Unruled offsets inside the window still log (see
      * cxd90045_f292_* above), so the window is not a blanket zero.
      */
-    cxd90045_f292_create(sysmem, 0xF3030000ULL, 0x10000ULL,
-                         "cxd90045.f303", cxd90045_f303_rules,
-                         ARRAY_SIZE(cxd90045_f303_rules));
+    {
+        Cxd90045F292 *f303 = cxd90045_f292_create(
+            sysmem, 0xF3030000ULL, 0x10000ULL, "cxd90045.f303",
+            cxd90045_f303_rules, ARRAY_SIZE(cxd90045_f303_rules));
+        if (sony_a6400_idt_reg_readback) {
+            f303->written = g_new0(uint8_t, 0x10000 / sizeof(uint32_t));
+        }
+    }
 
     /*
      * L0108: 0xF3040000 page.  The certified 120 s boot logs 17 distinct
@@ -8155,9 +8415,16 @@ static void sony_a6400_init(MachineState *machine)
 
     /* ADC units 0/1: all channels start at 1023 (released). */
     for (i = 0; i < 2; i++) {
-        DeviceState *adc = sysbus_create_simple(
-            "cxd90014-adc", CXD90045_ADC_BASE + i * 0x1000,
-            pic[CXD90045_ADC_IRQ0 + i - 32]);
+        DeviceState *adc = qdev_new("cxd90014-adc");
+
+        if (i == CXD90045_IMAGER_THERM_UNIT && sony_a6400_imager_thermistor) {
+            qdev_prop_set_int32(adc, "fixed-channel", CXD90045_IMAGER_THERM_CH);
+            qdev_prop_set_uint32(adc, "fixed-level", CXD90045_IMAGER_THERM_25C);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(adc), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(adc), 0, CXD90045_ADC_BASE + i * 0x1000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(adc), 0,
+                           pic[CXD90045_ADC_IRQ0 + i - 32]);
         if (i == 1) {
             sony_a6400_rear_adc = adc;
         }
@@ -8397,11 +8664,19 @@ static void sony_a6400_init(MachineState *machine)
         cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-denali",
                                             CXD90045_DFE_DENALI_BASE, 0x1000,
                                             CXD90045_DFE_DENALI_INT,
-                                            CXD90045_DFE_DENALI_DONE, 0);
+                                            CXD90045_DFE_DENALI_DONE, 0,
+                                            sony_a6400_dfe_ddr_lp,
+                                            sony_a6400_dfe_dram_mr8);
         cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-ddyphy",
                                             CXD90045_DFE_DDYPHY_BASE, 0x100,
                                             CXD90045_DFE_DDYPHY_F20,
-                                            0, CXD90045_DFE_DDYPHY_BUSY);
+                                            0, CXD90045_DFE_DDYPHY_BUSY, false, 0);
+    } else if (sony_a6400_dfe_ddr_lp) {
+        error_report("dfe-ddr-lp=on requires dfe-ddr-ready=on");
+        exit(1);
+    } else if (sony_a6400_dfe_dram_mr8) {
+        error_report("dfe-dram-mr8 requires dfe-ddr-ready=on");
+        exit(1);
     }
 
     if (sony_a6400_pl310) {
@@ -8837,6 +9112,31 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "Map DFE DDR3 status blocks: Denali 0xFC01C000 +0x0E8 reads bits 16 "
         "and 3 set, DdyPhy 0xFC02CF00 +0x020 busy bit 0 reads clear (ILCE-7M3 av-cam "
         "DFE DDR3 Init; qemu-a7c Denali contract); DRAM not modelled");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-ddr-lp",
+                                   sony_get_dfe_ddr_lp, sony_set_dfe_ddr_lp);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-ddr-lp",
+        "With dfe-ddr-ready: Denali 0xFC01C000 +0x060 reports low-power state "
+        "0x24 / 0x33 in bits 21:16 at once after command 0x066 / 0x16E "
+        "(ILCE-7M3 av-cam pollingWait_Denali_060 contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "idt-reg-readback",
+                                   sony_get_idt_reg_readback,
+                                   sony_set_idt_reg_readback);
+    object_class_property_set_description(OBJECT_CLASS(mc), "idt-reg-readback",
+        "RCRAW/IDT page 0xF3030000: words ruled write-only (read 0) return "
+        "the value the guest last wrote (ILCE-7M3 av-cam reads +0x17C4 back "
+        "at 0x63B3EB4E); never-written words still read 0");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "imager-thermistor",
+                                   sony_get_imager_thermistor,
+                                   sony_set_imager_thermistor);
+    object_class_property_set_description(OBJECT_CLASS(mc), "imager-thermistor",
+        "ADC unit 0 channel 1 reads 696 (25.0 C on the ILCE-7M3 av-cam NTC "
+        "formula of C_Imager GetImagerTemperature) instead of full scale");
+    object_class_property_add_str(OBJECT_CLASS(mc), "dfe-dram-mr8",
+                                  sony_get_dfe_dram_mr8, sony_set_dfe_dram_mr8);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-dram-mr8",
+        "With dfe-ddr-ready: Denali 0xFC01C084 answers mode-register reads "
+        "of MR8 on both ranks with this byte (0x1F = the ILCE-7M3 av-cam "
+        "compiled default, an assumption) and 0 for other registers");
     object_class_property_add_bool(OBJECT_CLASS(mc), "fe-dmac-poll",
                                    sony_get_fe_dmac_poll, sony_set_fe_dmac_poll);
     object_class_property_set_description(OBJECT_CLASS(mc), "fe-dmac-poll",

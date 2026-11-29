@@ -27,6 +27,7 @@
 #include "qemu/module.h"
 #include "qom/object.h"
 #include "hw/misc/cxd90014_adc.h"
+#include "hw/core/qdev-properties.h"
 
 #define TYPE_CXD_ADC "cxd90014-adc"
 OBJECT_DECLARE_SIMPLE_TYPE(AdcState, CXD_ADC)
@@ -38,6 +39,9 @@ struct AdcState {
     uint16_t result[12];
     QEMUTimer *t;
     qemu_irq irq;
+    /* Board option: one channel that reads a fixed level after reset. */
+    int32_t fixed_channel;
+    uint32_t fixed_level;
 };
 
 static void adc_update(AdcState *s)
@@ -106,6 +110,9 @@ static void adc_reset(DeviceState *dev)
     for (int i = 0; i < 12; i++) {
         s->result[i] = 1023;
     }
+    if (s->fixed_channel >= 0 && s->fixed_channel < 12) {
+        s->result[s->fixed_channel] = s->fixed_level & 0x3ff;
+    }
     timer_del(s->t);
 }
 
@@ -130,10 +137,16 @@ static const VMStateDescription vmstate_cxd_adc = {
     }
 };
 
+static const Property adc_properties[] = {
+    DEFINE_PROP_INT32("fixed-channel", AdcState, fixed_channel, -1),
+    DEFINE_PROP_UINT32("fixed-level", AdcState, fixed_level, 1023),
+};
+
 static void adc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     dc->vmsd = &vmstate_cxd_adc;
+    device_class_set_props(dc, adc_properties);
     device_class_set_legacy_reset(dc, adc_reset);
 }
 

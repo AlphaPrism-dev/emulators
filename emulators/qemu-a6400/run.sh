@@ -58,6 +58,14 @@
 # without IRQ mode complete at once with +0x14 status 5; ILCE-7M3 av-cam 0x637AB50C contract).
 # DFE_DDR_READY=1 (opt-in DFE DDR3 status: Denali 0xFC01C0E8 reads bits 16|3, DdyPhy 0xFC02CF20
 # busy bit 0 reads clear; ILCE-7M3 av-cam DFE DDR3 Init, qemu-a7c Denali contract; DRAM not modelled).
+# DFE_DDR_LP=1 (with DFE_DDR_READY=1: Denali 0xFC01C060 low-power state 0x24/0x33 in bits 21:16
+#   right after command 0x066/0x16E; ILCE-7M3 av-cam pollingWait_Denali_060 contract).
+# IMAGER_THERMISTOR=1 (ADC unit 0 channel 1 reads 696 = 25.0 C on the ILCE-7M3 av-cam C_Imager NTC
+#   formula, instead of full scale 1023, which makes GetImagerTemperature return 5).
+# DFE_DRAM_MR8=0x1F (with DFE_DDR_READY=1: Denali 0xFC01C084 answers MR8 mode-register reads on both ranks
+#   with this byte, others with 0; 0x1F is the ILCE-7M3 av-cam compiled default, an assumption).
+# IDT_REG_READBACK=1 (RCRAW/IDT page 0xF3030000: words ruled write-only read back their last written
+#   value instead of 0; ILCE-7M3 av-cam reads +0x17C4 at 0x63B3EB4E; an assumption, never-written words read 0).
 # MISCREG=1 (opt-in CXD90045 EFUSE_CHIPID 0xF2915000, MODEREAD 0xF2915010, and ASV 0xF2927000, E0643).
 # LINUX_BOOT=1 (opt-in standard ARMv7 Linux ATAGS/DTB boot contract on 1..4 cores with initrd at
 # 0x10000000; optional DTB=/path/to/board.dtb passes -dtb "$DTB").
@@ -82,6 +90,8 @@
 # verified, so the override is one declared file each, not a replacement data dir. With INITRD set
 # the cmdline's initrd=0x...,size token is rewritten to the file's real size.
 # SERIAL (QEMU -serial backend for ttyAM0; default mon:stdio). The mod tools use a unix socket.
+# BACKUP_PICK_NEWER=1 (with a reused PERSIST_EMMC_OVERLAY: preload /setting/Backup.bin or
+#   /setting/Backup.bak, whichever backup.ko's own Data_check load rule picks; E0797).
 # SETTING_FILES ("HOST_PATH:NAME ..." added to /setting on the run's disposable overlay only;
 # host paths must not contain spaces). Mod development stages the guard and request this way.
 # The machine models 4 Cortex-A5 cores by default (E0522); -smp 1 still works.
@@ -225,10 +235,17 @@ if [ -n "${IDT_CAM:-}" ]; then
             12eeec829407595e28265f7d0db3b88c56f63a9f0fdd725c9c53c66a49643707 "$D/nflasha3-Image" \
             | sha256_check; then
             AVCAM_OK=1
+        elif printf '%s  %s\n' \
+            e1b0f84e8323005a34b43de6dd0083fca712d2c654f0d9716512e0a54631bbe7 "$AVCAM" \
+            175df4fc47ddf51c1677cb71066e76552c62cfbe0df1ea5fe752589098a06f4d "$D/nflasha3-Image" \
+            | sha256_check; then
+            # ILCE-7M3 4.04 packaged av-cam + kernel; its sabin/idt_cam.bin is
+            # byte-identical to the ILCE-6400 one (same SHA-256 below).
+            AVCAM_OK=1
         fi
     fi
     if [ "$AVCAM_OK" != 1 ]; then
-        echo 'IDT_CAM requires the verified captured or packaged ILCE-6400 / ILCE-6400A kernel and av-cam.' >&2
+        echo 'IDT_CAM requires the verified captured or packaged ILCE-6400 / ILCE-6400A / ILCE-7M3 kernel and av-cam.' >&2
         exit 1
     fi
     if [ ! -f "$IDT_CAM" ] || [ "$(file_size "$IDT_CAM")" != 176528 ] ||
@@ -261,10 +278,14 @@ fi
 # so stage the preload inputs under $R.
 SET_OFF=$((0x1000000)); SET_LEN=$((0x1400000))
 if [ "$OVERLAY_REUSED" = 1 ]; then
-    "$Q/build/qemu-img" dd -f qcow2 -O raw bs=1M skip=$((SET_OFF >> 20)) count=$((SET_LEN >> 20)) \
-        if="$EMMC_OVERLAY" of="$R/setting-part.img"
+    # qemu-img dd counts input blocks from the start of the image, skipped blocks included.
+    "$Q/build/qemu-img" dd -f qcow2 -O raw bs=1M skip=$((SET_OFF >> 20)) \
+        count=$(((SET_OFF + SET_LEN) >> 20)) if="$EMMC_OVERLAY" of="$R/setting-part.img"
+    BACKUP_PICK=bin
+    if [ "${BACKUP_PICK_NEWER:-0}" = 1 ]; then BACKUP_PICK=newer; fi
     (cd "$E/../.." && python3 -m tools.research.qemu_media extract-setting-backup \
-        --part-image "$R/setting-part.img" --out "$R/Backup.bin" >/dev/null)
+        --part-image "$R/setting-part.img" --out "$R/Backup.bin" --pick "$BACKUP_PICK") \
+        | grep -E '"(source|save_count|sha256)"' >&2
 else
     tar xOf "$D/setting.tar" ./Backup.bin > "$R/Backup.bin"
 fi
@@ -310,7 +331,9 @@ if [ -n "${SNAPSHOT_OVERLAY:-}" ]; then
         echo "SNAPSHOT_OVERLAY is missing or unreadable: $SNAPSHOT_OVERLAY" >&2
         exit 1
     fi
-    cp --reflink=auto -- "$SNAPSHOT_OVERLAY" "$EMMC_OVERLAY"
+    # GNU cp can clone; BSD/macOS cp has no --reflink.
+    cp --reflink=auto -- "$SNAPSHOT_OVERLAY" "$EMMC_OVERLAY" 2>/dev/null ||
+        cp -- "$SNAPSHOT_OVERLAY" "$EMMC_OVERLAY"
     chmod u+w "$EMMC_OVERLAY"
 else
 # /setting/ulogio.bin (E0525): without it osal_ulogio.ko fails, nobody serves
@@ -497,6 +520,18 @@ if [ "${FE_DMAC_POLL:-0}" = 1 ]; then
 fi
 if [ "${DFE_DDR_READY:-0}" = 1 ]; then
     MACHINE="$MACHINE,dfe-ddr-ready=on"
+fi
+if [ "${DFE_DDR_LP:-0}" = 1 ]; then
+    MACHINE="$MACHINE,dfe-ddr-lp=on"
+fi
+if [ "${IMAGER_THERMISTOR:-0}" = 1 ]; then
+    MACHINE="$MACHINE,imager-thermistor=on"
+fi
+if [ -n "${DFE_DRAM_MR8:-}" ]; then
+    MACHINE="$MACHINE,dfe-dram-mr8=$DFE_DRAM_MR8"
+fi
+if [ "${IDT_REG_READBACK:-0}" = 1 ]; then
+    MACHINE="$MACHINE,idt-reg-readback=on"
 fi
 if [ "${MISCREG:-0}" = 1 ]; then
     MACHINE="$MACHINE,miscreg=on"

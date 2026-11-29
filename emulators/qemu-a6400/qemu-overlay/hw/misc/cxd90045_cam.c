@@ -1013,9 +1013,10 @@ static bool aif_write_liveview_plane(Cxd90045AifState *s, unsigned ch)
     }
     if (s->writes_logged < 8) {
         s->writes_logged++;
-        fprintf(stderr, "[AIF-LV] ch+%#x -> PA 0x%08x lb=0x%x skip=0x%x "
+        fprintf(stderr, "[AIF-LV] t=%" PRId64 " ch+%#x -> PA 0x%08x lb=0x%x skip=0x%x "
                 "lines=%u sample0=0x%02x\n",
-                (unsigned)cb, base, lb, skip, lines, row[0]);
+                qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), (unsigned)cb, base, lb, skip, lines,
+                row[0]);
     }
     return true;
 }
