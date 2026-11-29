@@ -24,7 +24,7 @@
  *                             and DrvSGC0 NLR LUT (+0xB80..+0xBE0)
  *   - 0xFC0A8000..0xFC0A9FFF: DFE RDC & DFE AIF RdcW0 channel (0xFC0A9200)
  *   - 0xFC0E0000..0xFC0E1FFF: RdcW0 standalone Bayer RAW DMA writer (0xFC0E1100)
- *   - 0xFC0F0000..0xFC0F0FFF: Dual-port 8-lane SLVS-EC RX (+0x0B0 link lock)
+ *   - 0xFC0F0000..0xFC0F0FFF: Dual-port 8-lane SLVS-EC RX (+0x080 OCMA lock)
  */
 
 #include "qemu/osdep.h"
@@ -1013,7 +1013,8 @@ static uint64_t dfe_slvsec_read(void *opaque, hwaddr off, unsigned size)
 {
     Cxd90045DfeState *s = opaque;
 
-    if (off == 0x0B0 || off == 0x1B0) {
+    /* The a6400 firmware logs +0x080/+0x180 as OCMA_LOCK. */
+    if (off == 0x080 || off == 0x180) {
         return dfe_slvsec_locked(s) ? 1u : 0u;
     }
     return s->slvsec_regs[off >> 2];
