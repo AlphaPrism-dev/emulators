@@ -34,6 +34,7 @@
 #include "hw/core/irq.h"
 #include "hw/misc/cxd90045_i2c.h"
 #include "hw/misc/cxd90045_peripherals.h"
+#include "migration/vmstate.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "qemu/log.h"
@@ -370,10 +371,66 @@ static const Property touch_props[] = {
     DEFINE_PROP_UINT32("int-repeat-ms", Cxd90045TouchState, int_repeat_ms, 10),
 };
 
+static int touch_post_load(void *opaque, int version_id)
+{
+    Cxd90045TouchState *s = opaque;
+
+    /*
+     * The GPIO lines and the repeat timer are wiring/timer objects rebuilt by
+     * touch_init()/cxd90045_touch_create() in the loading process.  Drive the
+     * GPIO lines from the restored latches.  VMSTATE_TIMER_PTR already restores
+     * any saved int_timer deadline (or leaves it stopped if inactive), so only
+     * fallback-arm when asserted and not already pending, or stop if idle.
+     */
+    touch_update_int_line(s, false);
+    if (touch_line_asserted(s) && s->int_repeat_ms && s->int_timer) {
+        if (!timer_pending(s->int_timer)) {
+            touch_int_repeat_arm(s);
+        }
+    } else {
+        touch_int_repeat_stop(s);
+    }
+    return 0;
+}
+
+/*
+ * VMState (E0791): registers, the 13-byte-burst touch FSM and the telemetry
+ * counters are migrated.  int_repeat_ms is included because it sets the
+ * observable INT pulse period after load.  Deliberately excluded:
+ *   - gpio: DeviceState pointer installed by the board (not serializable);
+ *     the P0.12/P5.9 levels are re-driven in touch_post_load().
+ *   - input_state: QemuInputHandlerState registered against the host pointer;
+ *     host input is not guest state.
+ */
+static const VMStateDescription vmstate_cxd90045_touch = {
+    .name = TYPE_CXD90045_TOUCH,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = touch_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(regs, Cxd90045TouchState, 256),
+        VMSTATE_UINT8(reg_ptr, Cxd90045TouchState),
+        VMSTATE_UINT8(heartbeat, Cxd90045TouchState),
+        VMSTATE_UINT8(cur_x, Cxd90045TouchState),
+        VMSTATE_UINT8(cur_y, Cxd90045TouchState),
+        VMSTATE_BOOL(host_down, Cxd90045TouchState),
+        VMSTATE_BOOL(pending_down, Cxd90045TouchState),
+        VMSTATE_BOOL(active_contact, Cxd90045TouchState),
+        VMSTATE_BOOL(deferred_release, Cxd90045TouchState),
+        VMSTATE_BOOL(pending_up, Cxd90045TouchState),
+        VMSTATE_UINT32(int_repeat_ms, Cxd90045TouchState),
+        VMSTATE_TIMER_PTR(int_timer, Cxd90045TouchState),
+        VMSTATE_UINT64(i2c_bursts, Cxd90045TouchState),
+        VMSTATE_UINT64(pointer_events, Cxd90045TouchState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void touch_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->vmsd = &vmstate_cxd90045_touch;
     device_class_set_legacy_reset(dc, touch_reset);
     device_class_set_props(dc, touch_props);
     object_class_property_add(klass, "touch-x", "uint64",
