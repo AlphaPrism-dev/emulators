@@ -557,6 +557,21 @@ typedef struct A6700Gpe {
     uint32_t pe[A6700_GPE_PE_REGS];
     A6700GpeFifo cfifo[2];
     A6700GpeFifo sfifo;
+
+    /* Opt-in CMF draw engine (E9213). The library builds 0xE000 register-set
+     * sprites in a DRAM command buffer, writes an 8-byte entry into the CMF
+     * ring and rings MMIO +0x78. Only the FillRect/BitBlit register set is
+     * executed; every other sprite/opcode is logged and produces no status. */
+    bool draw;
+    uint64_t ram_size;
+    uint32_t cmf_base;               /* +0x70: ring physical address (low DRAM alias) */
+    uint32_t cmf_entries;            /* +0x74 + 1: ring entries, each 8 bytes */
+    uint32_t cmf_tail;               /* next ring entry to consume */
+    uint32_t cmf_pending;            /* +0x78 readback: entries not yet consumed */
+    bool cmf_enabled;                /* +0x80 <- 1 after CMF::InitReg */
+    uint64_t draw_count;
+    uint64_t fill_count;
+    uint64_t blit_count;
 } A6700Gpe;
 
 /*
@@ -619,6 +634,12 @@ static void a6700_gpe_complete_packet(A6700Gpe *s, A6700GpeFifo *f, unsigned cor
 static void a6700_gpe_execute_word(A6700Gpe *s, A6700GpeFifo *f, unsigned core, uint32_t v)
 {
     if (!f->in_packet) {
+        if (v == A6700_GPE_SFIFO_TERM) {
+            /* Optional separator: the count-driven parser already completed
+             * the packet after its last data word (CglCFifoTermon can be
+             * turned off by Gperm::Init's +0x18 <- 6). */
+            return;
+        }
         if ((v & 0xFF000000u) != 0x48000000u) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "a6700-gpe%u: core %u unexpected C-FIFO word 0x%08x, not a header\n",
@@ -653,6 +674,14 @@ static void a6700_gpe_execute_word(A6700Gpe *s, A6700GpeFifo *f, unsigned core, 
             f->pending_sync = true;
         }
         f->remaining--;
+        if (f->remaining == 0) {
+            /*
+             * The terminator is optional: Gperm::Init writes +0x18 <- 6 and
+             * the library then sends header+data without 0xdecaface. Complete
+             * from the header count; a following terminator is ignored.
+             */
+            a6700_gpe_complete_packet(s, f, core);
+        }
         return;
     }
     if (v == 0xdecafaceu) {
@@ -773,6 +802,340 @@ static void a6700_gpe_push(A6700Gpe *s, A6700GpeFifo *f, uint32_t *fill,
     }
 }
 
+/*
+ * Opt-in CMF draw engine (E9213, gpe-draw=on).
+ *
+ * mpgpe::FillRect/BitBlit serialise 0xE000 register-set sprites into a DRAM
+ * command buffer, write {n_words-1|0x40000000, cmd_phys>>2} into the CMF ring
+ * and ring MMIO +0x78. The ring base (+0x70) and size (+0x74+1) are the values
+ * the guest's own CMF::InitReg wrote; command, ring and surface addresses are
+ * low DRAM aliases (guest physical + A6700_RAM_BASE). Only the FillRect and
+ * BitBlit register set is executed. Every unknown sprite type, opcode, ring
+ * state or out-of-range address is logged and produces NO completion bit.
+ *
+ * Completion uses status bit 0x01000000 (the PE-unit-sync bit) as the
+ * least-surprising member of the armed 0x01111000 mask; this is an explicit
+ * assumption, not a hardware measurement.
+ */
+static bool a6700_gpe_mem_rw(A6700Gpe *s, uint32_t pa, void *buf, size_t len, bool write)
+{
+    if (!len) {
+        return true;
+    }
+    if ((uint64_t)pa + len > s->ram_size) {
+        return false;
+    }
+    return address_space_rw(&address_space_memory, A6700_RAM_BASE + pa,
+                            MEMTXATTRS_UNSPECIFIED, buf, len, write) == MEMTX_OK;
+}
+
+static bool a6700_gpe_span_ok(A6700Gpe *s, uint32_t pa, uint32_t w, uint32_t h,
+                              uint32_t stride, unsigned bpp)
+{
+    uint64_t end;
+
+    if (!w || !h || stride < w || bpp == 0) {
+        return false;
+    }
+    end = (uint64_t)pa + (uint64_t)(h - 1) * stride * bpp + (uint64_t)w * bpp;
+    return end <= s->ram_size;
+}
+
+static bool a6700_gpe_fill(A6700Gpe *s, unsigned bpp, uint32_t color,
+                           uint32_t w, uint32_t h, uint32_t stride, uint32_t dst)
+{
+    size_t row_bytes = (size_t)w * bpp;
+    uint8_t *row = g_malloc(row_bytes);
+    uint32_t x, y;
+    bool ok = true;
+
+    for (x = 0; x < w; x++) {
+        switch (bpp) {
+        case 1:
+            row[x] = color;
+            break;
+        case 2:
+            ((uint16_t *)row)[x] = color;
+            break;
+        case 4:
+            ((uint32_t *)row)[x] = color;
+            break;
+        default:
+            ok = false;
+            break;
+        }
+    }
+    for (y = 0; ok && y < h; y++) {
+        ok = a6700_gpe_mem_rw(s, dst + y * stride * bpp, row, row_bytes, true);
+    }
+    g_free(row);
+    return ok;
+}
+
+static bool a6700_gpe_blit(A6700Gpe *s, unsigned sbpp, unsigned dbpp,
+                           uint32_t w, uint32_t h, uint32_t src, uint32_t sstride,
+                           uint32_t dst, uint32_t dstride)
+{
+    size_t srow_bytes = (size_t)w * sbpp;
+    size_t drow_bytes = (size_t)w * dbpp;
+    uint8_t *srow = g_malloc(srow_bytes);
+    uint8_t *drow = g_malloc(drow_bytes);
+    uint32_t x, y;
+    bool ok = true;
+
+    for (y = 0; ok && y < h; y++) {
+        ok = a6700_gpe_mem_rw(s, src + y * sstride * sbpp, srow, srow_bytes, false);
+        if (!ok) {
+            break;
+        }
+        for (x = 0; x < w; x++) {
+            if (sbpp == 4 && dbpp == 4) {
+                memcpy(drow + 4 * x, srow + 4 * x, 4);
+            } else if (sbpp == 2 && dbpp == 2) {
+                memcpy(drow + 2 * x, srow + 2 * x, 2);
+            } else if (sbpp == 4 && dbpp == 2) {
+                uint32_t v;
+                uint16_t d;
+
+                memcpy(&v, srow + 4 * x, 4);
+                d = ((v >> 24) & 0xF) << 12 | ((v >> 16) & 0xF) << 8 |
+                    ((v >> 8) & 0xF) << 4 | (v & 0xF);
+                memcpy(drow + 2 * x, &d, 2);
+            } else if (sbpp == 2 && dbpp == 4) {
+                uint16_t v;
+                uint32_t d;
+
+                memcpy(&v, srow + 2 * x, 2);
+                d = (((v >> 12) & 0xF) * 0x11) << 24 |
+                    (((v >> 8) & 0xF) * 0x11) << 16 |
+                    (((v >> 4) & 0xF) * 0x11) << 8 |
+                    ((v & 0xF) * 0x11);
+                memcpy(drow + 4 * x, &d, 4);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ok = a6700_gpe_mem_rw(s, dst + y * dstride * dbpp, drow, drow_bytes, true);
+        }
+    }
+    g_free(srow);
+    g_free(drow);
+    return ok;
+}
+
+static void a6700_gpe_draw_execute(A6700Gpe *s)
+{
+    uint32_t op = s->pe[0xB10] & 0xFF;
+    uint32_t wh = s->pe[0xB13];
+    uint32_t pads = s->pe[0xB14];
+    uint32_t w = (wh & 0xFFFF) + 1;
+    uint32_t h = (wh >> 16) + 1;
+    uint32_t dst = s->pe[0xB12];
+    uint32_t src = s->pe[0xB11];
+    uint32_t color = s->pe[0xB07];
+    uint32_t dstride = (pads >> 16) + w;
+    uint32_t sstride = (pads & 0xFFFF) + w;
+    bool ok = false;
+    const char *kind = "?";
+
+    /*
+     * mpgpe::FillRect writes PE[0xB01] = 0 only for mode 0 with alpha 0xFF.
+     * Every other value (0xE1 with a translucent constant, 0xE3, modes 1/2)
+     * selects a blend/ROP path whose semantics are not decoded.  Executing
+     * those as an opaque fill would report success with wrong pixels.
+     */
+    if ((op == 0xE0 || op == 0xE1 || op == 0xE2 || op == 0xE3) &&
+        s->pe[0xB01] != 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: fill op 0x%02x with blend/alpha "
+                      "0xB01=0x%x not modelled, no completion\n",
+                      s->id, op, s->pe[0xB01]);
+        return;
+    }
+
+    switch (op) {
+    case 0xE1:
+        kind = "fill16";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 2) &&
+             a6700_gpe_fill(s, 2, color, w, h, dstride, dst);
+        break;
+    case 0xE0:
+        kind = "fill32";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 4) &&
+             a6700_gpe_fill(s, 4, color, w, h, dstride, dst);
+        break;
+    case 0xE2:
+        kind = "fill8";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 1) &&
+             a6700_gpe_fill(s, 1, color & 0xFF, w, h, dstride, dst);
+        break;
+    case 0x01:
+    case 0x00:
+        kind = "blit32";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 4) &&
+             a6700_gpe_span_ok(s, src, w, h, sstride, 4) &&
+             a6700_gpe_blit(s, 4, 4, w, h, src, sstride, dst, dstride);
+        break;
+    case 0x03:
+        kind = "blit16";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 2) &&
+             a6700_gpe_span_ok(s, src, w, h, sstride, 2) &&
+             a6700_gpe_blit(s, 2, 2, w, h, src, sstride, dst, dstride);
+        break;
+    case 0x08:
+        kind = "blit32to16";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 2) &&
+             a6700_gpe_span_ok(s, src, w, h, sstride, 4) &&
+             a6700_gpe_blit(s, 4, 2, w, h, src, sstride, dst, dstride);
+        break;
+    case 0x18:
+        kind = "blit16to32";
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 4) &&
+             a6700_gpe_span_ok(s, src, w, h, sstride, 2) &&
+             a6700_gpe_blit(s, 2, 4, w, h, src, sstride, dst, dstride);
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: draw op 0x%02x not modelled, no completion\n",
+                      s->id, op);
+        return;
+    }
+    if (!ok) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: draw op 0x%02x %ux%u src=0x%08x dst=0x%08x "
+                      "sstride=%u dstride=%u out of DRAM, no completion\n",
+                      s->id, op, w, h, src, dst, sstride, dstride);
+        return;
+    }
+    s->draw_count++;
+    if (op == 0xE0 || op == 0xE1 || op == 0xE2 || op == 0xE3) {
+        s->fill_count++;
+    } else {
+        s->blit_count++;
+    }
+    if (s->draw_count <= 16 || (s->draw_count % 256) == 0) {
+        qemu_log("a6700-gpe%u: draw #%llu %s op=0x%02x %ux%u src=0x%08x "
+                 "dst=0x%08x sstride=%u dstride=%u\n",
+                 s->id, (unsigned long long)s->draw_count, kind, op, w, h,
+                 src, dst, sstride, dstride);
+    }
+    s->status[0] |= A6700_GPE_SYNC_BIT;
+    a6700_gpe_update(s);
+}
+
+static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
+{
+    uint32_t d0, d1, n, pa, i, entry;
+    uint32_t *words;
+
+    if (!s->draw) {
+        return;
+    }
+    if (!s->cmf_enabled || !s->cmf_base || !s->cmf_entries) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: CMF doorbell with ring base=0x%08x entries=%u "
+                      "enabled=%u, no completion\n",
+                      s->id, s->cmf_base, s->cmf_entries, s->cmf_enabled);
+        return;
+    }
+    entry = s->cmf_tail;
+    if (!a6700_gpe_mem_rw(s, s->cmf_base + entry * 8, &d0, 4, false) ||
+        !a6700_gpe_mem_rw(s, s->cmf_base + entry * 8 + 4, &d1, 4, false)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: CMF ring entry %u out of DRAM, no completion\n",
+                      s->id, entry);
+        return;
+    }
+    /*
+     * One doorbell consumes one ring entry whether or not the command is
+     * modelled.  Advance before validating: returning early with the tail
+     * unchanged would make every later doorbell decode this slot again, so
+     * the model would never catch up with the producer (and after the ring
+     * wraps a completion could be attributed to a different draw).
+     */
+    s->cmf_tail = (s->cmf_tail + 1) % s->cmf_entries;
+    s->cmf_pending = 0;
+    if (!(d0 & 0x40000000)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: CMF ring entry %u not valid (0x%08x), no completion\n",
+                      s->id, entry, d0);
+        return;
+    }
+    n = (d0 & 0x3FFFFFFF) + 1;
+    pa = (d1 & 0x3FFFFFFF) << 2;
+    if (n > 4096) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: CMF command %u words too large, no completion\n",
+                      s->id, n);
+        return;
+    }
+    words = g_new(uint32_t, n);
+    if (!a6700_gpe_mem_rw(s, pa, words, (size_t)n * 4, false)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: CMF command 0x%08x + %u words out of DRAM, "
+                      "no completion\n", s->id, pa, n);
+        g_free(words);
+        return;
+    }
+
+    i = 0;
+    while (i < n) {
+        uint32_t w0 = words[i];
+        unsigned type = (w0 >> 12) & 0xF;
+        unsigned count = (w0 & 7) + 1;
+        unsigned k;
+
+        if (type != 0xE) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "a6700-gpe%u: sprite type 0x%x at word %u not modelled, "
+                          "no completion\n", s->id, type, i);
+            s->pe[0] = 0;
+            g_free(words);
+            return;
+        }
+        if (i + 2 * count > n) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "a6700-gpe%u: sprite at word %u overruns command, "
+                          "no completion\n", s->id, i);
+            s->pe[0] = 0;
+            g_free(words);
+            return;
+        }
+        for (k = 0; k < count; k++) {
+            uint32_t reg = (words[i + 2 * k] >> 16) & 0xFFFF;
+            uint32_t val = words[i + 2 * k + 1];
+
+            if (reg >= A6700_GPE_PE_REGS) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "a6700-gpe%u: PE register 0x%x out of range, "
+                              "no completion\n", s->id, reg);
+                s->pe[0] = 0;
+                g_free(words);
+                return;
+            }
+            s->pe[reg] = val;
+        }
+        i += 2 * count;
+        if (i < n && words[i] == A6700_GPE_SFIFO_TERM) {
+            i++;
+        }
+    }
+    g_free(words);
+
+    /* PE[0] <- 1 is a one-shot start strobe: consume it so a later
+     * register-only command cannot re-run this draw set. */
+    if (s->pe[0] & 1) {
+        s->pe[0] = 0;
+        a6700_gpe_draw_execute(s);
+    } else {
+        qemu_log_mask(LOG_UNIMP,
+                      "a6700-gpe%u: CMF command has PE[0]=0 (async), not executed\n",
+                      s->id);
+    }
+}
+
 static uint64_t a6700_gpe_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700Gpe *s = opaque;
@@ -782,6 +1145,9 @@ static uint64_t a6700_gpe_read(void *opaque, hwaddr off, unsigned size)
         return A6700_GPE_DEPTH - s->cfill;
     case 0x60:
         return A6700_GPE_DEPTH - s->sfill;
+    case 0x78:
+        /* CMF::GetCMCount: entries the engine has not consumed yet. */
+        return s->cmf_pending;
     case 0x14:
     case 0x108:
         qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: read  +0x%x -> 0x%x (status)\n", s->id,
@@ -806,6 +1172,39 @@ static void a6700_gpe_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
         return;
     case 0x60:
         a6700_gpe_push(s, &s->sfifo, &s->sfill, "sfifo", val);
+        return;
+    case 0x70:
+        s->r[off >> 2] = val;
+        s->cmf_base = val;
+        qemu_log("a6700-gpe%u: CMF ring base <- 0x%08x\n", s->id, s->cmf_base);
+        return;
+    case 0x74:
+        s->r[off >> 2] = val;
+        s->cmf_entries = ((uint32_t)val & 0xFFFF) + 1;
+        if (s->cmf_entries > 4096) {
+            s->cmf_entries = 4096;
+        }
+        qemu_log("a6700-gpe%u: CMF ring entries <- %u\n", s->id, s->cmf_entries);
+        return;
+    case 0x78:
+        if (!s->draw) {
+            qemu_log_mask(LOG_UNIMP,
+                          "a6700-gpe%u: CMF doorbell 0x%x ignored (gpe-draw=off)\n",
+                          s->id, (uint32_t)val);
+            return;
+        }
+        qemu_log("a6700-gpe%u: CMF doorbell <- 0x%x\n", s->id, (uint32_t)val);
+        s->cmf_pending++;
+        a6700_gpe_cmf_doorbell(s);
+        return;
+    case 0x80:
+        s->r[off >> 2] = val;
+        s->cmf_enabled = !!(val & 1);
+        if (s->cmf_enabled) {
+            s->cmf_tail = 0;
+            s->cmf_pending = 0;
+        }
+        qemu_log("a6700-gpe%u: CMF enable <- 0x%x\n", s->id, (uint32_t)val);
         return;
     }
     qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: write +0x%x <- 0x%x\n", s->id, (unsigned)off,
@@ -850,7 +1249,7 @@ static const VMStateDescription vmstate_a6700_gpe_fifo = {
 
 static const VMStateDescription vmstate_a6700_gpe = {
     .name = "a6700-gpe",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (VMStateField[]) {
         VMSTATE_BOOL(execute, A6700Gpe),
@@ -864,18 +1263,31 @@ static const VMStateDescription vmstate_a6700_gpe = {
         VMSTATE_STRUCT_ARRAY(cfifo, A6700Gpe, 2, 1, vmstate_a6700_gpe_fifo, A6700GpeFifo),
         VMSTATE_STRUCT(sfifo, A6700Gpe, 1, vmstate_a6700_gpe_fifo, A6700GpeFifo),
         VMSTATE_TIMER_PTR(drain, A6700Gpe),
+        VMSTATE_BOOL_V(draw, A6700Gpe, 3),
+        VMSTATE_UINT64_V(ram_size, A6700Gpe, 3),
+        VMSTATE_UINT32_V(cmf_base, A6700Gpe, 3),
+        VMSTATE_UINT32_V(cmf_entries, A6700Gpe, 3),
+        VMSTATE_UINT32_V(cmf_tail, A6700Gpe, 3),
+        VMSTATE_UINT32_V(cmf_pending, A6700Gpe, 3),
+        VMSTATE_BOOL_V(cmf_enabled, A6700Gpe, 3),
+        VMSTATE_UINT64_V(draw_count, A6700Gpe, 3),
+        VMSTATE_UINT64_V(fill_count, A6700Gpe, 3),
+        VMSTATE_UINT64_V(blit_count, A6700Gpe, 3),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id,
-                             hwaddr base, bool execute, bool sfifo_complete)
+                             hwaddr base, bool execute, bool sfifo_complete,
+                             bool draw, uint64_t ram_size)
 {
     A6700Gpe *s = g_new0(A6700Gpe, 1);
 
     s->id = id;
     s->execute = execute;
     s->sfifo_complete = sfifo_complete;
+    s->draw = draw;
+    s->ram_size = ram_size;
     s->irq[0] = qdev_get_gpio_in(gic, 22 + 2 * id);
     s->irq[1] = qdev_get_gpio_in(gic, 23 + 2 * id);
     s->drain = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_gpe_drain, s);
@@ -2233,6 +2645,7 @@ typedef struct SonyA6700MachineState {
     MachineState parent_obj;
     bool gpe_execute;
     bool sfifo_complete;
+    bool gpe_draw;
     bool hwtimer_irq;
     bool adc_complete;
     bool sysv_clock;
@@ -2269,6 +2682,20 @@ static void sony_a6700_set_sfifo_complete(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->sfifo_complete = value;
+}
+
+static bool sony_a6700_get_gpe_draw(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->gpe_draw;
+}
+
+static void sony_a6700_set_gpe_draw(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->gpe_draw = value;
 }
 
 static bool sony_a6700_get_hwtimer_irq(Object *obj, Error **errp)
@@ -2492,9 +2919,9 @@ static void sony_a6700_init(MachineState *machine)
         a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
     }
     a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute,
-                     ms->sfifo_complete);
+                     ms->sfifo_complete, ms->gpe_draw, machine->ram_size);
     a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute,
-                     ms->sfifo_complete);
+                     ms->sfifo_complete, ms->gpe_draw, machine->ram_size);
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
@@ -2676,6 +3103,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "Acknowledge the GPE S-FIFO SP sync (0xd000) with "
                                           "status bit 0x10000000; payloads stay unexecuted "
                                           "(default: off)");
+    object_class_property_add_bool(oc, "gpe-draw",
+                                   sony_a6700_get_gpe_draw,
+                                   sony_a6700_set_gpe_draw);
+    object_class_property_set_description(oc, "gpe-draw",
+                                          "Execute the GPE CMF FillRect/BitBlit command ring "
+                                          "(MMIO +0x70/+0x74/+0x78/+0x80, 0xE000 sprites, "
+                                          "0xB00..0xB14) and complete with status 0x01000000; "
+                                          "unknown commands produce no completion (default: off)");
     object_class_property_add_bool(oc, "hwtimer-irq",
                                    sony_a6700_get_hwtimer_irq,
                                    sony_a6700_set_hwtimer_irq);

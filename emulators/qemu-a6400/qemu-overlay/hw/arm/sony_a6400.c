@@ -245,6 +245,669 @@ static void sony_set_crcdc_model(Object *obj, bool enabled, Error **errp)
     sony_a6400_crcdc_model = enabled;
 }
 
+/*
+ * Opt-in PCIe root complex link-up shell (pcie-linkup=on, default off).
+ *
+ * ILCE-7M3 4.04 vmlinux (175df4fc...): pcie_ctl_init (0x60122e90) records
+ * channel 0 DBI at 0xF0140000, channel 1 at 0xF0180000, and each control block
+ * at DBI + 0x20000; pcie_ctl_start (0x60122b24) programs the control block and
+ * then polls ctrl+0x000 bit 30 (0x60122bb4) up to 1,000,000 times (0x000F4240)
+ * before BUG() at pcie_ctl.c (movw r2, #0x1ab).  The a7 III kemco.txt enables
+ * both channels (pcie.ch0_enable=Y, pcie.ch1_enable=Y), so without this shell
+ * mmc_drv's deferred PCI start oopses at about 0.89 s.  The same contract is
+ * modelled by qemu-a7c's sony_a7c.c (A7C_PCIE0_DBI / A7C_PCIE_LINK_UP).
+ *
+ * [assumption] Every register is plain storage and ctrl+0x000 always reports
+ * the link as trained.  Without pcie-rootport=on no root-port header, config
+ * window or endpoint is modelled (empty bus); this is not an observed camera
+ * register trace.
+ *
+ * Opt-in root port on channel 1 (pcie-rootport=on, requires pcie-linkup=on).
+ * ILCE-7M3 4.04 vmlinux: pcie_ctl_root_config (0x60122938) reads the root
+ * port's own config space straight from DBI; pcie_ctl_cfg_io_set (0x6012295c)
+ * writes (type << 16 | bus << 8 | slot << 3 | func) to DBI + 0x1110;
+ * pcie_ctl_cfg_read (0x60122994) writes ~0 to DBI + 0x1000, reads the config
+ * window, and returns 0x86 (unsupported request) when DBI + 0x1000 is then
+ * non-zero.  pcie_ctl_start loads the channel 1 config window 0xBFE00000.
+ * Without a root-port header, pcie_root_ctrl BUG()s at pcie.c:841 ("RC not
+ * found") at about 11.35 s, as qemu-a7c's sony_a7c.c documents for the ILCE-7C.
+ * The header values below are qemu-a7c's (vendor/device ids are placeholders
+ * [?]; slot 2 hot-plug capable with a power controller, presence detected
+ * [assumption: the card reader is soldered on], slot power off at reset).
+ * No endpoint is modelled: every config-window access answers unsupported
+ * request, so the bus below the root port is empty.
+ *
+ * Opt-in card reader endpoint (pcie-card-reader=on, requires pcie-rootport=on).
+ * ILCE-7M3 4.04 /usr/kmod/mmc_drv.ko carries a PCI id table with 1217:8520
+ * (O2 Micro), and with the root port present mmc_drv reports "Slot 1 is PCI
+ * Bus" and waits for that reader.  f_pcie2_dme_map_irq (0x60121470) maps
+ * channel 1 INTA to ((1 + 0x1D) << 3) = GIC 240 (SPI 208).  The endpoint is
+ * qemu-a7c's a7c_create_card_reader: 1217:8520, class SD host / SDHCI with
+ * DMA, config byte 0xDF = 0x11 (mmc_drv's "FUJIN2" check on the ILCE-7C
+ * [?: not re-derived for this body]), BAR0 4 KiB = a standard QEMU SDHCI,
+ * BAR1 2 KiB plain storage [?].  The slot is empty: no SD card is attached
+ * and the ILCE-7C card-detect GPIO at 0xF2915010 is not ported, because this
+ * machine already models MODEREAD there.  Endpoint answers type-0 accesses
+ * to slot 0 function 0 only.
+ */
+#define CXD90045_PCIE0_DBI       0xF0140000ULL
+#define CXD90045_PCIE_STRIDE     0x40000ULL
+#define CXD90045_PCIE_CTRL_OFF   0x20000ULL
+#define CXD90045_PCIE_LINK_UP    0x40000000U
+#define CXD90045_PCIE_ERR_OFF    0x1000
+#define CXD90045_PCIE_RP_CAP     0x70
+#define CXD90045_PCIE1_CFGWIN    0xBFE00000ULL
+#define CXD90045_PCIE_TARGET_OFF 0x1110
+#define CXD90045_PCIE1_INTA_SPI  (240 - 32)
+
+typedef struct CxdPcieEp {
+    MemoryRegion *sysmem;
+    MemoryRegion bar[2];
+    uint32_t bar_mask[2];
+    uint32_t cfg[64];
+    uint32_t bar1_store[0x800 / 4];
+} CxdPcieEp;
+
+typedef struct CxdPcieShell {
+    MemoryRegion mmio;
+    MemoryRegion cfgwin;
+    bool root_port;
+    CxdPcieEp *ep;
+    uint32_t regs[CXD90045_PCIE_STRIDE / 4];
+} CxdPcieShell;
+
+static bool sony_a6400_pcie_linkup;
+static bool sony_a6400_pcie_rootport;
+static bool sony_a6400_pcie_card_reader;
+
+static uint32_t cxd90045_pcie_merge(uint32_t old, hwaddr offset,
+                                    uint64_t value, unsigned size)
+{
+    unsigned sh = (offset & 3) * 8;
+    uint32_t mask = size >= 4 ? 0xFFFFFFFFU : ((1U << (size * 8)) - 1) << sh;
+
+    return (old & ~mask) | (((uint32_t)value << sh) & mask);
+}
+
+static void cxd90045_pcie_rp_init(CxdPcieShell *s)
+{
+    uint32_t *c = s->regs;
+    const unsigned cap = CXD90045_PCIE_RP_CAP / 4;
+
+    c[0x00 / 4] = 0x200010CF;       /* vendor/device: placeholder ids [?] */
+    c[0x04 / 4] = 0x00100000;       /* status: capabilities list */
+    c[0x08 / 4] = 0x06040001;       /* PCI-PCI bridge */
+    c[0x0C / 4] = 0x00010000;       /* header type 1 */
+    c[0x34 / 4] = CXD90045_PCIE_RP_CAP;
+    c[0x3C / 4] = 0x00000100;       /* INTA */
+    c[cap + 0] = 0x01420010;        /* PCIe cap v2, root port, slot */
+    c[cap + 1] = 0x00008000;        /* device cap: role-based errors */
+    c[cap + 3] = 0x00100011;        /* link cap: 2.5 GT/s x1, DLL active */
+    c[cap + 4] = 0x20110000;        /* link status: x1 2.5 GT/s, DLL active */
+    /* slot cap: physical slot 2, NCCS, hot-plug capable, power controller */
+    c[cap + 5] = (2U << 19) | BIT(18) | BIT(6) | BIT(1);
+    /* slot status: presence detected; slot control: power off */
+    c[cap + 6] = (BIT(6) << 16) | BIT(10);
+}
+
+static bool cxd90045_pcie_rp_write(CxdPcieShell *s, hwaddr offset,
+                                   uint64_t value, unsigned size)
+{
+    unsigned reg = offset & ~3U, idx = reg / 4;
+    uint32_t v = cxd90045_pcie_merge(s->regs[idx], offset, value, size);
+
+    if (reg == CXD90045_PCIE_RP_CAP + 0x18) {
+        /* slot control RW; slot status RW1C, presence detect state kept */
+        uint32_t clr = ((uint32_t)value << ((offset & 3) * 8)) >> 16;
+        s->regs[idx] = (v & 0xFFFF) |
+                       ((((s->regs[idx] >> 16) & ~clr) | BIT(6)) << 16);
+        return true;
+    }
+    if (reg == CXD90045_PCIE_RP_CAP + 0x08 ||
+        reg == CXD90045_PCIE_RP_CAP + 0x10 ||
+        reg == CXD90045_PCIE_RP_CAP + 0x1C) {
+        /* device / link / root control: low half writable */
+        s->regs[idx] = (s->regs[idx] & 0xFFFF0000U) | (v & 0xFFFF);
+        return true;
+    }
+    if (reg >= CXD90045_PCIE_RP_CAP || reg == 0x00 || reg == 0x08 ||
+        reg == 0x10 || reg == 0x14 || reg == 0x34 || reg == 0x38) {
+        return true;                /* ids, class, header, BARs: read-only */
+    }
+    if (reg == 0x04) {
+        /* command RW; status keeps the capabilities list bit */
+        s->regs[1] = (v & 0xFFFF) | 0x00100000;
+        return true;
+    }
+    return false;
+}
+
+static uint64_t cxd90045_pcie_shell_read(void *opaque, hwaddr offset,
+                                         unsigned size)
+{
+    CxdPcieShell *s = opaque;
+    uint32_t v = s->regs[offset >> 2];
+
+    if ((offset & ~3ULL) == CXD90045_PCIE_CTRL_OFF) {
+        v |= CXD90045_PCIE_LINK_UP;
+    }
+    if (size < 4) {
+        v = (v >> ((offset & 3) * 8)) & ((1U << (size * 8)) - 1);
+    }
+    return v;
+}
+
+static void cxd90045_pcie_shell_write(void *opaque, hwaddr offset,
+                                      uint64_t value, unsigned size)
+{
+    CxdPcieShell *s = opaque;
+    size_t idx = offset >> 2;
+
+    if (s->root_port && offset < 0x100 &&
+        cxd90045_pcie_rp_write(s, offset, value, size)) {
+        return;
+    }
+    if (s->root_port && (offset & ~3ULL) == CXD90045_PCIE_ERR_OFF) {
+        s->regs[idx] &= ~(uint32_t)value;   /* write 1 to clear */
+        return;
+    }
+    s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], offset, value, size);
+}
+
+static const MemoryRegionOps cxd90045_pcie_shell_ops = {
+    .read = cxd90045_pcie_shell_read,
+    .write = cxd90045_pcie_shell_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_pcie_ep_update_bars(CxdPcieEp *e)
+{
+    bool mem = e->cfg[1] & 2;
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t addr = e->cfg[4 + i] & ~0xFU;
+
+        if (memory_region_is_mapped(&e->bar[i])) {
+            memory_region_del_subregion(e->sysmem, &e->bar[i]);
+        }
+        if (mem && addr && addr != (e->bar_mask[i] & ~0xFU)) {
+            memory_region_add_subregion_overlap(e->sysmem, addr, &e->bar[i], 2);
+        }
+    }
+}
+
+static void cxd90045_pcie_ep_write(CxdPcieEp *e, hwaddr offset,
+                                   uint64_t value, unsigned size)
+{
+    unsigned reg = offset & ~3U;
+    uint32_t v;
+
+    if (reg >= 0x100) {
+        return;
+    }
+    v = cxd90045_pcie_merge(e->cfg[reg / 4], offset, value, size);
+    switch (reg) {
+    case 0x04:                      /* command; status bits read-only */
+        e->cfg[1] = (e->cfg[1] & 0xFFFF0000U) | (v & 0x0547);
+        cxd90045_pcie_ep_update_bars(e);
+        return;
+    case 0x10:
+    case 0x14:
+        e->cfg[reg / 4] = v & e->bar_mask[(reg - 0x10) / 4];
+        cxd90045_pcie_ep_update_bars(e);
+        return;
+    case 0x0C:
+        e->cfg[3] = (e->cfg[3] & ~0xFFU) | (v & 0xFF);   /* cache line */
+        return;
+    case 0x3C:
+        e->cfg[15] = (e->cfg[15] & ~0xFFU) | (v & 0xFF); /* interrupt line */
+        return;
+    default:
+        return;                     /* everything else read-only */
+    }
+}
+
+/* The endpoint answers type-0 accesses to slot 0 function 0. */
+static CxdPcieEp *cxd90045_pcie_target(CxdPcieShell *s)
+{
+    uint32_t t = s->regs[CXD90045_PCIE_TARGET_OFF / 4];
+
+    if (!s->ep || ((t >> 16) & 1) || (t & 0xFF) != 0) {
+        return NULL;
+    }
+    return s->ep;
+}
+
+static uint64_t cxd90045_pcie_cfgwin_read(void *opaque, hwaddr offset,
+                                          unsigned size)
+{
+    CxdPcieShell *s = opaque;
+    CxdPcieEp *e = cxd90045_pcie_target(s);
+    uint32_t v;
+
+    if (!e) {
+        s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;   /* unsupported request */
+        return size >= 4 ? 0xFFFFFFFFU : (1U << (size * 8)) - 1;
+    }
+    v = (offset & 0xFFC) < 0x100 ? e->cfg[(offset & 0xFFC) / 4] : 0;
+    if (size < 4) {
+        v = (v >> ((offset & 3) * 8)) & ((1U << (size * 8)) - 1);
+    }
+    return v;
+}
+
+static void cxd90045_pcie_cfgwin_write(void *opaque, hwaddr offset,
+                                       uint64_t value, unsigned size)
+{
+    CxdPcieShell *s = opaque;
+    CxdPcieEp *e = cxd90045_pcie_target(s);
+
+    if (!e) {
+        s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;
+        return;
+    }
+    cxd90045_pcie_ep_write(e, offset & 0xFFF, value, size);
+}
+
+static uint64_t cxd90045_pcie_bar1_read(void *opaque, hwaddr offset,
+                                        unsigned size)
+{
+    CxdPcieEp *e = opaque;
+    uint32_t v = e->bar1_store[(offset & 0x7FF) >> 2];
+
+    if (size < 4) {
+        v = (v >> ((offset & 3) * 8)) & ((1U << (size * 8)) - 1);
+    }
+    return v;
+}
+
+static void cxd90045_pcie_bar1_write(void *opaque, hwaddr offset,
+                                     uint64_t value, unsigned size)
+{
+    CxdPcieEp *e = opaque;
+    unsigned i = (offset & 0x7FF) >> 2;
+
+    e->bar1_store[i] = cxd90045_pcie_merge(e->bar1_store[i], offset, value, size);
+}
+
+static const MemoryRegionOps cxd90045_pcie_bar1_ops = {
+    .read = cxd90045_pcie_bar1_read,
+    .write = cxd90045_pcie_bar1_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq)
+{
+    CxdPcieEp *e = g_new0(CxdPcieEp, 1);
+    DeviceState *sdhci = qdev_new(TYPE_SYSBUS_SDHCI);
+
+    e->sysmem = sysmem;
+    e->cfg[0x00 / 4] = 0x85201217;  /* O2 Micro 8520 (mmc_drv.ko id table) */
+    e->cfg[0x08 / 4] = 0x08050101;  /* SD host controller, SDHCI w/ DMA */
+    e->cfg[0x2C / 4] = 0x85201217;  /* subsystem ids [?] */
+    e->cfg[0x3C / 4] = 0x00000100;  /* INTA */
+    e->cfg[0xDC / 4] = 0x11000000;  /* byte 0xDF = 0x11 [?] */
+    e->bar_mask[0] = ~(0x1000U - 1);
+    e->bar_mask[1] = ~(0x800U - 1);
+
+    /* BAR0: a standard SDHCI, empty slot */
+    qdev_prop_set_uint8(sdhci, "sd-spec-version", 3);
+    qdev_prop_set_uint64(sdhci, "capareg", 0x05e830b0);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, irq);
+    memory_region_init(&e->bar[0], NULL, "cxd90045.pcie1.card.bar0", 0x1000);
+    memory_region_add_subregion(&e->bar[0], 0,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(sdhci), 0));
+    /* BAR1: O2-specific registers, plain storage [?] */
+    memory_region_init_io(&e->bar[1], NULL, &cxd90045_pcie_bar1_ops, e,
+                          "cxd90045.pcie1.card.bar1", 0x800);
+    return e;
+}
+
+static const MemoryRegionOps cxd90045_pcie_cfgwin_ops = {
+    .read = cxd90045_pcie_cfgwin_read,
+    .write = cxd90045_pcie_cfgwin_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_pcie_shell_reset(void *opaque)
+{
+    CxdPcieShell *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+    if (s->root_port) {
+        cxd90045_pcie_rp_init(s);
+    }
+}
+
+static void cxd90045_create_pcie_shells(MemoryRegion *sysmem, qemu_irq *pic)
+{
+    for (int ch = 0; ch < 2; ch++) {
+        CxdPcieShell *s = g_new0(CxdPcieShell, 1);
+
+        s->root_port = ch == 1 && sony_a6400_pcie_rootport;
+        cxd90045_pcie_shell_reset(s);
+        memory_region_init_io(&s->mmio, NULL, &cxd90045_pcie_shell_ops, s,
+                              ch ? "cxd90045.pcie1" : "cxd90045.pcie0",
+                              CXD90045_PCIE_STRIDE);
+        memory_region_add_subregion_overlap(sysmem,
+            CXD90045_PCIE0_DBI + ch * CXD90045_PCIE_STRIDE, &s->mmio, 0);
+        if (s->root_port && sony_a6400_pcie_card_reader) {
+            s->ep = cxd90045_create_card_reader(sysmem,
+                                                pic[CXD90045_PCIE1_INTA_SPI]);
+        }
+        if (s->root_port) {
+            memory_region_init_io(&s->cfgwin, NULL, &cxd90045_pcie_cfgwin_ops,
+                                  s, "cxd90045.pcie1.cfg", 0x1000);
+            memory_region_add_subregion_overlap(sysmem, CXD90045_PCIE1_CFGWIN,
+                                                &s->cfgwin, 0);
+        }
+        qemu_register_reset(cxd90045_pcie_shell_reset, s);
+    }
+}
+
+static bool sony_get_pcie_card_reader(Object *obj, Error **errp)
+{
+    return sony_a6400_pcie_card_reader;
+}
+
+static void sony_set_pcie_card_reader(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-card-reader is a startup option");
+        return;
+    }
+    sony_a6400_pcie_card_reader = enabled;
+}
+
+static bool sony_get_pcie_rootport(Object *obj, Error **errp)
+{
+    return sony_a6400_pcie_rootport;
+}
+
+static void sony_set_pcie_rootport(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-rootport is a startup option");
+        return;
+    }
+    sony_a6400_pcie_rootport = enabled;
+}
+
+/*
+ * Opt-in polled Front-End DMAC (fe-dmac-poll=on, default off).
+ *
+ * ILCE-7M3 4.04 av-cam.bin (ORIL at 0x635C6000): the channel dispatcher
+ * 0x637AB50C (ch, desc, cb, cb_arg, flags) programs channel ch at
+ * 0xFC01D000 + ch * 0x10: it refuses a start while +0x10 bit 31 is set,
+ * clears +0x10/+0x14, writes 0x80000000 to 0xFC01D000, src = desc[0] to +0x18,
+ * dst = desc[4] to +0x1C, +0x14 = flags | 0x08000000 (| 0x00180000 when a
+ * callback is given), then +0x10 = 0xA0800000 | (desc[8] / 4 - 1).  Channels
+ * above 4 are accepted only without a callback (error 0x11 otherwise).  With
+ * no callback it tail-calls the poll loop 0x63CE8CCA, which has no timeout: it
+ * reads +0x14 until a bit of 0x00070000 is set (it returns 8 at once when
+ * 0x00180000 is set), clears +0x10/+0x14, and the classifier 0x63CE8C6A maps
+ * status (+0x14 >> 16) & 7 == 5 to success (0); 1, 2, 3, 4, 7 are returned as
+ * error codes, 6 as 0xFF.
+ *
+ * Observed (TCG probe, packaged 4.04 boot): the only call before the boot
+ * stalls is 0x637A67B8, an indirect register read: channel 5, src 0x0101C0E8,
+ * dst 0x0103BFF0, 4 bytes, flags 0 (FE-local window 0x01000000..0x011FFFFF =
+ * 0xFC000000..0xFC1FFFFF), after which it reads 0xFC03BFF0.  Without a model
+ * the address falls into the generic 0xFC000000 register file, the loop spins
+ * forever, and when it lands on CPU 0 it starves the eMMC IRQ thread (GIC 227).
+ *
+ * Model: channels 0..5.  A polled start (+0x14 & 0x00180000 == 0) whose src
+ * and dst both lie in the FE-local window copies the words synchronously,
+ * clears +0x10 bit 31 and sets +0x14 status to 5.  [assumption] The copy is
+ * synchronous and status 5 is the hardware's success code (inferred from the
+ * classifier, not from a camera register trace).  Every other start (callback
+ * mode, addresses outside the FE-local window, channel > 5) is logged as
+ * LOG_UNIMP and left busy, as before.  This overlaps the still-capture /
+ * movie-codec-hle Front-End model and is refused together with it.
+ */
+#define CXD90045_FE_DMAC_BASE       0xFC01D000ULL
+#define CXD90045_FE_DMAC_CHANS      6u
+#define CXD90045_FE_LOCAL_LO        0x01000000u
+#define CXD90045_FE_LOCAL_SIZE      0x00200000u
+#define CXD90045_FE_LOCAL_BUS       0xFC000000u
+#define CXD90045_FE_DMAC_IRQ_MODE   0x00180000u
+#define CXD90045_FE_DMAC_STATUS     0x00070000u
+#define CXD90045_FE_DMAC_STATUS_OK  0x00050000u
+
+typedef struct CxdFeDmacPoll {
+    MemoryRegion mmio;
+    uint32_t regs[0x100 / 4];
+} CxdFeDmacPoll;
+
+static bool sony_a6400_fe_dmac_poll;
+
+static bool cxd90045_fe_local(uint32_t pa, uint32_t len)
+{
+    return pa >= CXD90045_FE_LOCAL_LO && len <= CXD90045_FE_LOCAL_SIZE &&
+           pa - CXD90045_FE_LOCAL_LO <= CXD90045_FE_LOCAL_SIZE - len;
+}
+
+static uint64_t cxd90045_fe_dmac_poll_read(void *opaque, hwaddr off,
+                                           unsigned size)
+{
+    CxdFeDmacPoll *s = opaque;
+
+    return s->regs[(off & 0xFC) >> 2] >> ((off & 3) * 8);
+}
+
+static void cxd90045_fe_dmac_poll_start(CxdFeDmacPoll *s, unsigned ch,
+                                        uint32_t ctrl)
+{
+    uint32_t *r = &s->regs[(0x10 + ch * 0x10) >> 2];
+    uint32_t cfg = r[1], src = r[2], dst = r[3];
+    uint32_t bytes = ((ctrl & 0xFFFFFu) + 1u) * 4u;
+    uint8_t buf[256];
+
+    if ((cfg & CXD90045_FE_DMAC_IRQ_MODE) || !cxd90045_fe_local(src, bytes) ||
+        !cxd90045_fe_local(dst, bytes)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.fe-dmac-poll: unmodelled start ch=%u "
+                      "ctrl=0x%08x cfg=0x%08x src=0x%08x dst=0x%08x\n",
+                      ch, ctrl, cfg, src, dst);
+        return;
+    }
+    for (uint32_t pos = 0; pos < bytes; pos += sizeof(buf)) {
+        uint32_t n = MIN(bytes - pos, (uint32_t)sizeof(buf));
+        hwaddr from = src - CXD90045_FE_LOCAL_LO + CXD90045_FE_LOCAL_BUS + pos;
+        hwaddr to = dst - CXD90045_FE_LOCAL_LO + CXD90045_FE_LOCAL_BUS + pos;
+
+        if (address_space_read(&address_space_memory, from,
+                               MEMTXATTRS_UNSPECIFIED, buf, n) != MEMTX_OK ||
+            address_space_write(&address_space_memory, to,
+                                MEMTXATTRS_UNSPECIFIED, buf, n) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "cxd90045.fe-dmac-poll: bus error ch=%u pos=0x%x\n",
+                          ch, pos);
+            return;
+        }
+    }
+    r[0] = ctrl & ~0x80000000u;
+    r[1] = (cfg & ~CXD90045_FE_DMAC_STATUS) | CXD90045_FE_DMAC_STATUS_OK;
+}
+
+static void cxd90045_fe_dmac_poll_write(void *opaque, hwaddr off,
+                                        uint64_t val, unsigned size)
+{
+    CxdFeDmacPoll *s = opaque;
+    unsigned idx = (off & 0xFC) >> 2;
+    uint32_t v = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+
+    s->regs[idx] = v;
+    if ((off & ~3) >= 0x10 && (off & ~3) < 0x10 + CXD90045_FE_DMAC_CHANS * 0x10 &&
+        (off & 0xC) == 0 && (v & 0x80000000u)) {
+        cxd90045_fe_dmac_poll_start(s, ((off & ~3) - 0x10) >> 4, v);
+    }
+}
+
+static const MemoryRegionOps cxd90045_fe_dmac_poll_ops = {
+    .read = cxd90045_fe_dmac_poll_read,
+    .write = cxd90045_fe_dmac_poll_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_fe_dmac_poll_reset(void *opaque)
+{
+    CxdFeDmacPoll *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem)
+{
+    CxdFeDmacPoll *s = g_new0(CxdFeDmacPoll, 1);
+
+    memory_region_init_io(&s->mmio, NULL, &cxd90045_fe_dmac_poll_ops, s,
+                          "cxd90045.fe-dmac-poll", 0x100);
+    memory_region_add_subregion_overlap(sysmem, CXD90045_FE_DMAC_BASE,
+                                        &s->mmio, -400);
+    qemu_register_reset(cxd90045_fe_dmac_poll_reset, s);
+}
+
+/*
+ * Opt-in DFE DDR3 ready flags (dfe-ddr-ready=on, default off).
+ *
+ * ILCE-7M3 4.04 av-cam.bin "DFE DDR3 Init" (0x637A7100..0x637A7420) polls,
+ * each with a 2000001-tick timeout on the 0xF3C30000 +0xE0 counter:
+ *   - pollingWait_Denali_0E8 (0x637A6840, id, mask): reads the Cadence Denali
+ *     DDR controller's INT_STATUS 0xFC01C0E8 through the polled Front-End DMAC
+ *     (0x637A67B8, channel 5) until (value & mask) != 0; id 0 waits for
+ *     mask 0x8, ids 1/2/3 for 0x10000.
+ *   - pollingWait_DdyPhy_F20 (0x637A6884, id): reads 0xFC02CF20 directly
+ *     while bit 0 is set (tst #1 / beq exit) after the init sequence writes
+ *     1 there, i.e. a self-clearing start/busy bit (8 call sites).
+ * The ILCE-7C bring-up (qemu-a7c sony_a7c.c, a7c_denali_read) models the same
+ * Denali block as +0x0E8 bit 16 set.  Without ready flags each poll spins on
+ * one CPU for 2 s of guest time; on CPU 0 that starves the eMMC IRQ thread.
+ *
+ * Model: plain storage at 0xFC01C000 (4 KiB) and 0xFC02CF00 (256 B); +0x0E8
+ * reads with bits 16 and 3 set, +0xF20 reads with bit 0 clear (the busy bit
+ * completes at once).
+ * [assumption] The DDR3 behind the controller is not modelled and the flags
+ * never clear; anything that relies on DFE DRAM contents is the next stop.
+ */
+#define CXD90045_DFE_DENALI_BASE    0xFC01C000ULL
+#define CXD90045_DFE_DENALI_INT     0x0E8
+#define CXD90045_DFE_DENALI_DONE    0x00010008u
+#define CXD90045_DFE_DDYPHY_BASE    0xFC02CF00ULL
+#define CXD90045_DFE_DDYPHY_F20     0x020
+#define CXD90045_DFE_DDYPHY_BUSY    0x00000001u
+
+typedef struct CxdDfeDdrReady {
+    MemoryRegion mmio;
+    uint32_t ready_off;
+    uint32_t ready_set;
+    uint32_t ready_clear;
+    uint32_t regs[0x1000 / 4];
+} CxdDfeDdrReady;
+
+static bool sony_a6400_dfe_ddr_ready;
+
+static uint64_t cxd90045_dfe_ddr_ready_read(void *opaque, hwaddr off,
+                                            unsigned size)
+{
+    CxdDfeDdrReady *s = opaque;
+    uint32_t v = s->regs[(off & ~3) >> 2];
+
+    if ((off & ~3) == s->ready_off) {
+        v = (v | s->ready_set) & ~s->ready_clear;
+    }
+    return v >> ((off & 3) * 8);
+}
+
+static void cxd90045_dfe_ddr_ready_write(void *opaque, hwaddr off,
+                                         uint64_t val, unsigned size)
+{
+    CxdDfeDdrReady *s = opaque;
+    unsigned idx = (off & ~3) >> 2;
+
+    s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+}
+
+static const MemoryRegionOps cxd90045_dfe_ddr_ready_ops = {
+    .read = cxd90045_dfe_ddr_ready_read,
+    .write = cxd90045_dfe_ddr_ready_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cxd90045_dfe_ddr_ready_reset(void *opaque)
+{
+    CxdDfeDdrReady *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static void cxd90045_create_dfe_ddr_ready_block(MemoryRegion *sysmem,
+                                                const char *name, hwaddr base,
+                                                uint64_t size, uint32_t off,
+                                                uint32_t set, uint32_t clear)
+{
+    CxdDfeDdrReady *s = g_new0(CxdDfeDdrReady, 1);
+
+    s->ready_off = off;
+    s->ready_set = set;
+    s->ready_clear = clear;
+    memory_region_init_io(&s->mmio, NULL, &cxd90045_dfe_ddr_ready_ops, s,
+                          name, size);
+    memory_region_add_subregion_overlap(sysmem, base, &s->mmio, -400);
+    qemu_register_reset(cxd90045_dfe_ddr_ready_reset, s);
+}
+
+static bool sony_get_dfe_ddr_ready(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_ddr_ready;
+}
+
+static void sony_set_dfe_ddr_ready(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-ddr-ready is a startup option");
+        return;
+    }
+    sony_a6400_dfe_ddr_ready = enabled;
+}
+
+static bool sony_get_fe_dmac_poll(Object *obj, Error **errp)
+{
+    return sony_a6400_fe_dmac_poll;
+}
+
+static void sony_set_fe_dmac_poll(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "fe-dmac-poll is a startup option");
+        return;
+    }
+    sony_a6400_fe_dmac_poll = enabled;
+}
+
+static bool sony_get_pcie_linkup(Object *obj, Error **errp)
+{
+    return sony_a6400_pcie_linkup;
+}
+
+static void sony_set_pcie_linkup(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-linkup is a startup option");
+        return;
+    }
+    sony_a6400_pcie_linkup = enabled;
+}
+
 static bool sony_a6400_pl310;
 
 static bool sony_get_pl310(Object *obj, Error **errp)
@@ -7710,6 +8373,37 @@ static void sony_a6400_init(MachineState *machine)
         memory_region_add_subregion(sysmem, CXD90045_CRCDC_BASE, crcdc_mmio);
     }
 
+    if (sony_a6400_pcie_rootport && !sony_a6400_pcie_linkup) {
+        error_report("pcie-rootport=on requires pcie-linkup=on");
+        exit(1);
+    }
+    if (sony_a6400_pcie_card_reader && !sony_a6400_pcie_rootport) {
+        error_report("pcie-card-reader=on requires pcie-rootport=on");
+        exit(1);
+    }
+    if (sony_a6400_pcie_linkup) {
+        cxd90045_create_pcie_shells(sysmem, pic);
+    }
+    if (sony_a6400_fe_dmac_poll &&
+        (sony_a6400_still_capture || sony_a6400_movie_codec_hle)) {
+        error_report("fe-dmac-poll=on overlaps the still-capture / "
+                     "movie-codec-hle Front-End DMAC model");
+        exit(1);
+    }
+    if (sony_a6400_fe_dmac_poll) {
+        cxd90045_create_fe_dmac_poll(sysmem);
+    }
+    if (sony_a6400_dfe_ddr_ready) {
+        cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-denali",
+                                            CXD90045_DFE_DENALI_BASE, 0x1000,
+                                            CXD90045_DFE_DENALI_INT,
+                                            CXD90045_DFE_DENALI_DONE, 0);
+        cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-ddyphy",
+                                            CXD90045_DFE_DDYPHY_BASE, 0x100,
+                                            CXD90045_DFE_DDYPHY_F20,
+                                            0, CXD90045_DFE_DDYPHY_BUSY);
+    }
+
     if (sony_a6400_pl310) {
         DeviceState *l2x0 = qdev_new("l2x0");
         sysbus_realize_and_unref(SYS_BUS_DEVICE(l2x0), &error_fatal);
@@ -8131,6 +8825,36 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "pl310",
         "Instantiate the ARM PL310 L2 cache controller (l2x0) at 0xF8002000 "
         "instead of the +0x77C read stub (E0416, E0655)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-linkup",
+                                   sony_get_pcie_linkup, sony_set_pcie_linkup);
+    object_class_property_set_description(OBJECT_CLASS(mc), "pcie-linkup",
+        "Map plain-storage PCIe RC0/RC1 DBI shells at 0xF0140000/0xF0180000 "
+        "whose control word +0x20000 reports link up (bit 30); empty bus, "
+        "no root port or endpoint (ILCE-7M3 pcie_ctl_start contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-ddr-ready",
+                                   sony_get_dfe_ddr_ready, sony_set_dfe_ddr_ready);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-ddr-ready",
+        "Map DFE DDR3 status blocks: Denali 0xFC01C000 +0x0E8 reads bits 16 "
+        "and 3 set, DdyPhy 0xFC02CF00 +0x020 busy bit 0 reads clear (ILCE-7M3 av-cam "
+        "DFE DDR3 Init; qemu-a7c Denali contract); DRAM not modelled");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "fe-dmac-poll",
+                                   sony_get_fe_dmac_poll, sony_set_fe_dmac_poll);
+    object_class_property_set_description(OBJECT_CLASS(mc), "fe-dmac-poll",
+        "Map a polled Front-End DMAC at 0xFC01D000 (channels 0..5): starts "
+        "without IRQ mode between FE-local addresses copy at once and report "
+        "status 5 in +0x14 (ILCE-7M3 av-cam 0x637AB50C contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-card-reader",
+                                   sony_get_pcie_card_reader,
+                                   sony_set_pcie_card_reader);
+    object_class_property_set_description(OBJECT_CLASS(mc), "pcie-card-reader",
+        "With pcie-rootport=on, put an O2 Micro 1217:8520 SDHCI card reader "
+        "(empty slot) behind PCIe RC1 on GIC 240 (qemu-a7c contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-rootport",
+                                   sony_get_pcie_rootport, sony_set_pcie_rootport);
+    object_class_property_set_description(OBJECT_CLASS(mc), "pcie-rootport",
+        "With pcie-linkup=on, give PCIe RC1 a type-1 root-port header (slot 2 "
+        "hot-plug, presence detected, power off) and an empty config window "
+        "at 0xBFE00000 (qemu-a7c contract)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "crcdc-model",
                                    sony_get_crcdc_model, sony_set_crcdc_model);
     object_class_property_set_description(OBJECT_CLASS(mc), "crcdc-model",
