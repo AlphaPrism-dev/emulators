@@ -78,7 +78,7 @@ runs it while the panel is already open reuses that instance. The LCD starts dis
 
 ## Instant-Resume Snapshots & Targeted TCG Tracing
 
-All `sony-a6400` peripheral devices implement QEMU `VMState` serialization (`savevm`/`loadvm`). Instead of cold-booting per probe, capture a snapshot once and attach parameterized QEMU v7 TCG observers (`tools/tcg_trace.c`):
+Core board/media devices implement QEMU `VMState` serialization (`savevm`/`loadvm`). The optional `cxd90045_i2c.c`, `cxd90045_touch.c`, `cxd90045_lens.c` (`cxd90045-emount-lens`), `cxd90045_bcm4339.c`, and `cxd90045_tpu.c` models do **not** yet serialize their state; take snapshots with those peripherals disabled if you need a complete restore. Instead of cold-booting per probe, capture a snapshot once and attach parameterized QEMU v7 TCG observers (`tools/tcg_trace.c`):
 - `tools.research.qemu_snapshot` (`create`, `resume`, `save-live`, `load-live`), `tools/warm.py` (`save`, `load`, `--from-snapshot`), `rear_panel.html` (`Save` / `Restore`), and `run.sh` (`SNAPSHOT_OVERLAY`, `LOADVM`).
 - `tools.research.qemu_tcg_trace` (`build`, `run --from-snapshot ...`, `symbolize`) auto-resolving PCs and `lr` via `tools.research.symbol_index`. See [../docs/TCG_TRACE_WORKFLOW.md](../../docs/TCG_TRACE_WORKFLOW.md).
 
@@ -145,8 +145,10 @@ For the captured boot only, set `IDT_CAM` to the unmodified
 `sabin/idt_cam.bin` from the matching `nflasha3` boot set. The launcher
 checks the original kernel, ORIL and image hashes, then preloads the
 auxiliary image at physical `0x20152000`. In the rail-enabled bars
-profile this releases the native final step-42 predicate; it does not
-provide autofocus, stock JPEG playback, or still recording. See the
+profile this releases the native final step-42 predicate; IDT_CAM alone does not
+provide autofocus, stock JPEG playback, or still recording. The opt-in media
+flows (`still-capture=on`, `zma1-jpeg-decode=on`, `movie-codec-hle=on`) cover
+those paths (see E0786/E0789). See the
 [native comparison and replay limits](../../docs/evidence/0650-qemu-virtual-media-gates.md#the-original-idt-sidecar-releases-the-captured-step-42-predicate).
 With that profile, `DDRB_CONTROL=1` opts in to the narrow DDR-B
 idle-to-active transition used by the stock power manager. It restores
