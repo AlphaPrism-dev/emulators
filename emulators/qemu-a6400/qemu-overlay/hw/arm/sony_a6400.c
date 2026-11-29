@@ -899,6 +899,21 @@ static bool sony_a6400_dfe_ddr_lp;
  */
 static bool sony_a6400_idt_reg_readback;
 static bool sony_a6400_imager_thermistor;
+/*
+ * Opt-in HDMI TX wait status (hdmi-lwaitstat=on, needs hdmi-cec or
+ * peripherals).  hdmi.ko's executor reads 0xF292C160 (read_sync_burst of the
+ * register object addr_0xF292_C160_0, mask 1, ioread32) and
+ * hdmi_core_check_oLWAITSTAT (hdmi.ko 4.04 +0xA534) accepts the read only when
+ * bit 0 is set; otherwise it returns "retry".  The word is answered by the
+ * hdmi-cec device's cxd90045.hdmi-phy-wait region (prio -400, above the
+ * F-0101 f292-c rule), which reports 1 only with hdmi-plugged=on.  Unplugged,
+ * the executor ends with -5 after 21 retries and hpd_exec_on_completed calls
+ * the HPD stop on the HDMI TX worker itself, which then waits for its own
+ * work item, so a later warm suspend blocks in hdmi_detect_exec_suspend
+ * (E0798).  DECLARED ASSUMPTION: the wait status reports done (bit 0 = 1)
+ * with no sink attached too; writes do not change it.  Default off.
+ */
+static bool sony_a6400_hdmi_lwaitstat;
 static uint32_t sony_a6400_dfe_dram_mr8;      /* 0 = off */
 
 static uint32_t cxd90045_dfe_lp_state(uint32_t cmd)
@@ -1037,6 +1052,20 @@ static void sony_set_imager_thermistor(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_imager_thermistor = enabled;
+}
+
+static bool sony_get_hdmi_lwaitstat(Object *obj, Error **errp)
+{
+    return sony_a6400_hdmi_lwaitstat;
+}
+
+static void sony_set_hdmi_lwaitstat(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "hdmi-lwaitstat is a startup option");
+        return;
+    }
+    sony_a6400_hdmi_lwaitstat = enabled;
 }
 
 static char *sony_get_dfe_dram_mr8(Object *obj, Error **errp)
@@ -8633,6 +8662,13 @@ static void sony_a6400_init(MachineState *machine)
         sony_a6400_hdmi_dev = sony_a6400_hdmi_cec_dev;
         object_property_set_bool(OBJECT(sony_a6400_hdmi_cec_dev), "hdmi-plugged",
                                  sony_a6400_hdmi_plugged, &error_fatal);
+        object_property_set_bool(OBJECT(sony_a6400_hdmi_cec_dev),
+                                 "lwaitstat-done", sony_a6400_hdmi_lwaitstat,
+                                 &error_fatal);
+    } else if (sony_a6400_hdmi_lwaitstat) {
+        error_report("hdmi-lwaitstat=on needs hdmi-cec=on or peripherals=on "
+                     "(0xF292C160 is the hdmi-cec hdmi-phy-wait region)");
+        exit(1);
     }
     if (bcm4339_on) {
         cxd90045_bcm4339_sdio_create(sysmem, CXD90045_MMC1_BASE,
@@ -9163,6 +9199,14 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "imager-thermistor",
         "ADC unit 0 channel 1 reads 696 (25.0 C on the ILCE-7M3 av-cam NTC "
         "formula of C_Imager GetImagerTemperature) instead of full scale");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "hdmi-lwaitstat",
+                                   sony_get_hdmi_lwaitstat,
+                                   sony_set_hdmi_lwaitstat);
+    object_class_property_set_description(OBJECT_CLASS(mc), "hdmi-lwaitstat",
+        "With hdmi-cec: 0xF292C160 bit 0 (hdmi-phy-wait, oLWAITSTAT) reads 1 "
+        "also with no HDMI sink, the value hdmi.ko's hdmi_core_check_oLWAITSTAT "
+        "waits for (an assumption; avoids the 21-retry executor end that "
+        "deadlocks the HDMI TX worker and a later warm suspend)");
     object_class_property_add_str(OBJECT_CLASS(mc), "dfe-dram-mr8",
                                   sony_get_dfe_dram_mr8, sony_set_dfe_dram_mr8);
     object_class_property_set_description(OBJECT_CLASS(mc), "dfe-dram-mr8",

@@ -69,6 +69,7 @@ struct Cxd90045HdmiCecState {
     uint8_t edid[256];
     bool hpd_plugged;
     bool tmds_active;
+    bool lwaitstat_done;   /* machine hdmi-lwaitstat=on (E0798), default off */
 
     uint32_t cec_regs[CEC_WORDS];
     uint8_t cec_logical_addr;
@@ -454,7 +455,12 @@ static uint64_t hdmi_phy_wait_read(void *opaque, hwaddr off, unsigned size)
 {
     Cxd90045HdmiCecState *s = opaque;
     if (off == 0) {
-        return s->hpd_plugged ? 0x01u : 0x00u;
+        /*
+         * 0xF292C160 bit 0 is hdmi.ko's oLWAITSTAT (hdmi_core_check_oLWAITSTAT
+         * waits for it).  It follows the sink by default; with
+         * lwaitstat-done (an assumption, E0798) it also reads 1 unplugged.
+         */
+        return (s->hpd_plugged || s->lwaitstat_done) ? 0x01u : 0x00u;
     }
     return 0;
 }
@@ -521,6 +527,16 @@ static void hdmi_set_plugged(Object *obj, bool val, Error **errp)
     }
 }
 
+static bool hdmi_get_lwaitstat_done(Object *obj, Error **errp)
+{
+    return CXD90045_HDMI_CEC(obj)->lwaitstat_done;
+}
+
+static void hdmi_set_lwaitstat_done(Object *obj, bool val, Error **errp)
+{
+    CXD90045_HDMI_CEC(obj)->lwaitstat_done = val;
+}
+
 static bool hdmi_get_tmds(Object *obj, Error **errp)
 {
     return CXD90045_HDMI_CEC(obj)->tmds_active;
@@ -569,6 +585,9 @@ static void hdmi_cec_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, hdmi_cec_reset);
     object_class_property_add_bool(klass, "hdmi-plugged",
                                    hdmi_get_plugged, hdmi_set_plugged);
+    object_class_property_add_bool(klass, "lwaitstat-done",
+                                   hdmi_get_lwaitstat_done,
+                                   hdmi_set_lwaitstat_done);
     object_class_property_add_bool(klass, "tmds-active",
                                    hdmi_get_tmds, NULL);
     object_class_property_add(klass, "edid-reads", "uint64",

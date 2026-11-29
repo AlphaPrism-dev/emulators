@@ -404,7 +404,12 @@ firmware then programs VPH channel 51 and shows the `LIVEVIEW_SOURCE=bars` chart
 shooting OSD; `DFE_DRAM_MR8` is not needed for this
 ([E0796](../../docs/evidence/0796-ilce-7m3-live-view-idt-register-readback.md)).
 The wizard's settings do not survive a reboot yet: backup.ko writes them only from its kernel
-suspend/shutdown hooks, and the guest's suspend stalls in the HDMI UDIF driver first. To skip the
+suspend/shutdown hooks, and the guest's suspend does not reach them. Unplugged (`HDMI_PLUGGED=0`),
+hdmi.ko's HPD executor gives up after 21 retries of `0xF292C160` (`oLWAITSTAT`) and its TX worker
+deadlocks, so a `warm` suspend stalls in the HDMI UDIF driver. `HDMI_LWAITSTAT=1` (with
+`PERIPHERALS=1` or `HDMI_CEC=1`; assumed: the bit reads 1 with no sink) lets it pass HDMI; it then
+stops in av-cam's suspend entry (`[LIRO]: entry_suspend:635c6068`)
+([E0798](../../docs/evidence/0798-ilce-7m3-warm-suspend-hdmi-tx-worker-self-deadlock-and-lwaitstat.md)). To skip the
 wizard, take an HMP `savevm` on the shooting screen and resume with `SNAPSHOT_OVERLAY` and
 `LOADVM`. With a reused `PERSIST_EMMC_OVERLAY`, `BACKUP_PICK_NEWER=1` preloads `Backup.bin` or
 `Backup.bak` using backup.ko's own load rule
