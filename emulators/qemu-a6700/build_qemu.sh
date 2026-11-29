@@ -6,5 +6,10 @@ set -e
 SRC="$1"; HERE="$(cd "$(dirname "$0")" && pwd)"
 sh "$HERE/install_machine.sh" "$SRC"
 mkdir -p "$SRC/build" && cd "$SRC/build"
-[ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror
-ninja -j"$(nproc)" qemu-system-aarch64
+[ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg
+if command -v nproc >/dev/null 2>&1; then
+  JOBS=$(nproc)
+else
+  JOBS=$(sysctl -n hw.ncpu)
+fi
+ninja -j"$JOBS" qemu-system-aarch64

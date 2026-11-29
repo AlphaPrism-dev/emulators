@@ -24,10 +24,26 @@ config SONY_A6700
 """
 open(path, "w").write(text)
 PY
-grep -q "sony-a6700.c" "$SRC/hw/arm/meson.build" || \
-  sed -i "/arm_ss.add(when: 'CONFIG_ARM_VIRT'/a arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))" "$SRC/hw/arm/meson.build"
+python3 - "$SRC/hw/arm/meson.build" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+line = "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))"
+if line not in text:
+    lines = text.splitlines()
+    anchor = "arm_ss.add(when: 'CONFIG_ARM_VIRT'"
+    for i, existing in enumerate(lines):
+        if anchor in existing:
+            lines.insert(i + 1, line)
+            break
+    else:
+        raise SystemExit("meson anchor not found")
+    open(path, "w").write("\n".join(lines) + "\n")
+PY
 # Settable EXT_CSD revision in QEMU's eMMC model (see patch_sd_emmc.py).
 python3 "$HERE/patch_sd_emmc.py" "$SRC"
 python3 "$HERE/patch_pl330_log.py" "$SRC"
 python3 "$HERE/patch_sdhci_adma_log.py" "$SRC"
+# Opt-in producer-readiness gate for the crypt window (see patch_sdhci_crypt_wait.py).
+python3 "$HERE/patch_sdhci_crypt_wait.py" "$SRC"
 echo installed

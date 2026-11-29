@@ -15,6 +15,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
@@ -32,6 +33,7 @@
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
 #include "system/runstate.h"
 #include "exec/address-spaces.h"
 #include "system/system.h"
@@ -185,13 +187,200 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
  * Everything else in the SoC windows stays an unimplemented device.
  */
 #define A6700_CRYPT_EMMC_BASE 0xF10E0000 /* observed: crypt-emmc.ko register accesses */
+#define A6700_CRYPT_WINDOW_BASE 0xF8000000ULL
+#define A6700_CRYPT_WINDOW_SIZE (64 * MiB)
+
+typedef struct A6700CryptWindow {
+    MemoryRegion mr;
+    uint8_t *buf;
+    uint32_t size;
+    bool armed_write;         /* CTRL +0x0 bit 0 set and bit 5 (write direction) set */
+    uint64_t filled;          /* highest byte end written by any master since arming */
+    uint32_t need;            /* LENGTH +0x24 of the current operation (diagnostic) */
+} A6700CryptWindow;
 
 typedef struct A6700Regs {
     MemoryRegion mr;
     hwaddr base;
     bool setclr;
     uint32_t *r;
+    A6700CryptWindow *crypt_window; /* non-NULL only for A6700_CRYPT_EMMC_BASE */
 } A6700Regs;
+
+/*
+ * Opt-in model of the crypt-eMMC staging window (`crypt-window-wait`).
+ *
+ * On the camera the window at 0xF8000000 is a flow-controlled FIFO: emmc.ko
+ * writes the SDHCI command register before it starts the DMA330 move that fills
+ * the window, and the card-bound ADMA read stalls until the data arrives. Here
+ * the same bytes are stored in a plain buffer, but writes are counted so the
+ * SDHCI can defer a card-bound descriptor until the producer has filled the
+ * requested range. The default machine keeps the previous RAM-backed window and
+ * does not wire the callback, so its behaviour is unchanged.
+ */
+static void a6700_crypt_window_arm(A6700CryptWindow *s, uint32_t ctrl)
+{
+    s->armed_write = (ctrl & BIT(0)) && (ctrl & BIT(5));
+    s->filled = 0;
+}
+
+static bool a6700_crypt_window_contains(void *opaque, uint64_t addr,
+                                        uint32_t len)
+{
+    A6700CryptWindow *s = opaque;
+    uint64_t off;
+
+    if (addr < A6700_CRYPT_WINDOW_BASE) {
+        return false;
+    }
+    off = addr - A6700_CRYPT_WINDOW_BASE;
+    return off < s->size && len <= s->size - off;
+}
+
+static bool a6700_crypt_window_ready(void *opaque, uint64_t addr, uint32_t len)
+{
+    A6700CryptWindow *s = opaque;
+    uint64_t off;
+
+    if (!s->armed_write) {
+        return true;
+    }
+    if (addr < A6700_CRYPT_WINDOW_BASE ||
+        addr - A6700_CRYPT_WINDOW_BASE >= s->size) {
+        return true;
+    }
+    off = addr - A6700_CRYPT_WINDOW_BASE;
+    if (len > s->size - off) {
+        return false;
+    }
+    return s->filled >= off + len;
+}
+
+static uint64_t a6700_crypt_window_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700CryptWindow *s = opaque;
+    uint64_t v = 0;
+
+    if (off + size > s->size) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: read beyond window +0x%" HWADDR_PRIx
+                      " size %u\n", off, size);
+        return 0;
+    }
+    switch (size) {
+    case 1:
+        v = ldub_p(s->buf + off);
+        break;
+    case 2:
+        v = lduw_le_p(s->buf + off);
+        break;
+    case 4:
+        v = ldl_le_p(s->buf + off);
+        break;
+    case 8:
+        v = ldq_le_p(s->buf + off);
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: unsupported read size %u\n", size);
+        break;
+    }
+    return v;
+}
+
+static void a6700_crypt_window_write(void *opaque, hwaddr off, uint64_t val,
+                                     unsigned size)
+{
+    A6700CryptWindow *s = opaque;
+
+    if (off + size > s->size) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: write beyond window +0x%" HWADDR_PRIx
+                      " size %u\n", off, size);
+        return;
+    }
+    switch (size) {
+    case 1:
+        stb_p(s->buf + off, val);
+        break;
+    case 2:
+        stw_le_p(s->buf + off, val);
+        break;
+    case 4:
+        stl_le_p(s->buf + off, val);
+        break;
+    case 8:
+        stq_le_p(s->buf + off, val);
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: unsupported write size %u\n", size);
+        return;
+    }
+    if (s->armed_write && off + size > s->filled) {
+        s->filled = off + size;
+    }
+}
+
+static const MemoryRegionOps a6700_crypt_window_ops = {
+    .read = a6700_crypt_window_read,
+    .write = a6700_crypt_window_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+static int a6700_crypt_window_pre_load(void *opaque)
+{
+    A6700CryptWindow *s = opaque;
+
+    g_free(s->buf);
+    s->buf = NULL;
+    return 0;
+}
+
+static int a6700_crypt_window_post_load(void *opaque, int version_id)
+{
+    A6700CryptWindow *s = opaque;
+
+    if (s->size != A6700_CRYPT_WINDOW_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-crypt-window: unexpected migrated size %u\n",
+                      s->size);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_a6700_crypt_window = {
+    .name = "a6700-crypt-window",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_load = a6700_crypt_window_pre_load,
+    .post_load = a6700_crypt_window_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(size, A6700CryptWindow),
+        VMSTATE_VBUFFER_ALLOC_UINT32(buf, A6700CryptWindow, 0, NULL, size),
+        VMSTATE_BOOL(armed_write, A6700CryptWindow),
+        VMSTATE_UINT64(filled, A6700CryptWindow),
+        VMSTATE_UINT32(need, A6700CryptWindow),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static A6700CryptWindow *a6700_create_crypt_window(MemoryRegion *sysmem)
+{
+    A6700CryptWindow *s = g_new0(A6700CryptWindow, 1);
+
+    s->size = A6700_CRYPT_WINDOW_SIZE;
+    s->buf = g_malloc0(s->size);
+    memory_region_init_io(&s->mr, NULL, &a6700_crypt_window_ops, s,
+                          "a6700.crypt-window", s->size);
+    memory_region_add_subregion(sysmem, A6700_CRYPT_WINDOW_BASE, &s->mr);
+    vmstate_register(NULL, (int)(A6700_CRYPT_WINDOW_BASE >> 12),
+                     &vmstate_a6700_crypt_window, s);
+    return s;
+}
 
 static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
 {
@@ -256,18 +445,26 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         switch (word & 0xC) {
         case 0x4:
             s->r[(word & ~0xFULL) >> 2] |= v;
-            return;
+            break;
         case 0x8:
             s->r[(word & ~0xFULL) >> 2] &= ~v;
-            return;
+            break;
         case 0x0:
             s->r[word >> 2] = v;
-            return;
+            break;
         default:
             return;
         }
+    } else {
+        s->r[word >> 2] = v;
     }
-    s->r[word >> 2] = v;
+    if (s->crypt_window) {
+        if (word == 0x00) {
+            a6700_crypt_window_arm(s->crypt_window, s->r[0]);
+        } else if (word == 0x24) {
+            s->crypt_window->need = s->r[word >> 2];
+        }
+    }
 }
 
 static const MemoryRegionOps a6700_regs_ops = {
@@ -278,8 +475,8 @@ static const MemoryRegionOps a6700_regs_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr base,
-                              hwaddr size, bool setclr)
+static A6700Regs *a6700_create_regs(MemoryRegion *sysmem, const char *name,
+                                    hwaddr base, hwaddr size, bool setclr)
 {
     A6700Regs *s = g_new0(A6700Regs, 1);
 
@@ -288,6 +485,7 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
     s->r = g_new0(uint32_t, size / 4);
     memory_region_init_io(&s->mr, NULL, &a6700_regs_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+    return s;
 }
 
 /*
@@ -309,7 +507,17 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
  * sync when that exact packet finishes and sets 0x01000000 for the FIFO's core. It is the only
  * register write that produces a status bit; no other command is claimed executed. The LIRO
  * handler (below) forwards (enable & status) to OSAL queue 0x820888, which is the completion
- * path the library consumes. The S-FIFO is still queued and logged but not executed.
+ * path the library consumes.
+ *
+ * The S-FIFO payload is still queued and logged but not executed. Its completion is a separate
+ * opt-in (`-machine sony-a6700,sfifo-complete=on`): libgpe's cglWriteSPCReg1MC (0xec34),
+ * cglWriteSPCRegsMC (0xed2c), cglInitSPCRegsMC (0x12a3c) and cglReadbackSPCDataMC (0x100d8)
+ * enable status bit 0x10000000 through cglWaitIntrOnMC, write the S-FIFO sync word 0xd000
+ * (cslSendSPSyncMC 0x153cc, optional 0xdecaface terminator), then block in IntrWaitBitCore
+ * (0x15558) on OSAL queue 0x820888 until the GPE interrupt handler forwards that bit. With the
+ * option enabled the model parses the S-FIFO word stream (0xb000 | reg << 16 | count - 1, count
+ * data words, optional terminator; 0xd000 sync) and sets 0x10000000 for core 0 when the sync
+ * word is drained. It does not apply the SP register writes.
  *
  * The window is one 4 KiB page: every observed register is below +0x124 (E9206 section 1).
  * The previous 0x20000 covered 0xF30A0000, which is the separate work-DMA fill engine that
@@ -320,6 +528,10 @@ static void a6700_create_regs(MemoryRegion *sysmem, const char *name, hwaddr bas
 #define A6700_GPE_DRAIN_NS   1000     /* assumption: fixed drain latency, not a timing model */
 #define A6700_GPE_PE_REGS    0x1000   /* 12-bit PE register field in the C-FIFO header */
 #define A6700_GPE_SYNC_BIT   0x01000000u
+#define A6700_GPE_SPC_SYNC_BIT 0x10000000u /* libgpe waits on it after the S-FIFO 0xd000 */
+#define A6700_GPE_SFIFO_WRITE  0xB000u     /* SP register write, low nibble count - 1 */
+#define A6700_GPE_SFIFO_SYNC   0xD000u     /* SP sync, completed with SPC_SYNC_BIT */
+#define A6700_GPE_SFIFO_TERM   0xdecafaceu
 
 typedef struct A6700GpeFifo {
     uint32_t word[A6700_GPE_DEPTH];
@@ -336,8 +548,10 @@ typedef struct A6700Gpe {
     QEMUTimer *drain;
     unsigned id;
     bool execute;
+    bool sfifo_complete;             /* opt-in: acknowledge the S-FIFO SP sync */
+    uint32_t sfifo_remaining;        /* SP data words left in the current 0xb command */
     uint32_t cfill, sfill;           /* words accepted and not yet drained */
-    uint32_t status[2];              /* per core; only an executed PE-unit sync sets a bit */
+    uint32_t status[2];              /* per core; PE sync or (opt-in) S-FIFO SP sync sets a bit */
     qemu_irq irq[2];
     uint32_t r[A6700_GPE_SIZE / 4];
     uint32_t pe[A6700_GPE_PE_REGS];
@@ -455,9 +669,54 @@ static void a6700_gpe_execute_word(A6700Gpe *s, A6700GpeFifo *f, unsigned core, 
     }
 }
 
+/*
+ * S-FIFO word stream, from the libgpe writers above: 0xb000 | (reg << 16) | (count - 1)
+ * followed by count 32-bit data words, then the optional 0xdecaface terminator; 0xd000 is the
+ * SP sync, also followed by the optional terminator. Other words are logged and dropped.
+ * Returns true when the sync word was seen. Payload words are never applied to SPC state.
+ */
+static bool a6700_gpe_sfifo_word(A6700Gpe *s, uint32_t v)
+{
+    if (s->sfifo_remaining) {
+        if (v == A6700_GPE_SFIFO_TERM) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "a6700-gpe%u: sfifo terminator before %u SP data words\n",
+                          s->id, s->sfifo_remaining);
+            s->sfifo_remaining = 0;
+            return false;
+        }
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo SP data 0x%08x (not executed)\n",
+                      s->id, v);
+        s->sfifo_remaining--;
+        return false;
+    }
+    if (v == A6700_GPE_SFIFO_TERM) {
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo terminator\n", s->id);
+        return false;
+    }
+    if ((v & 0xFFF0u) == A6700_GPE_SFIFO_WRITE) {
+        unsigned reg = (v >> 16) & 0xF;
+        unsigned count = (v & 0xF) + 1;
+
+        qemu_log_mask(LOG_UNIMP,
+                      "a6700-gpe%u: sfifo SP reg 0x%x count %u (not executed)\n",
+                      s->id, reg, count);
+        s->sfifo_remaining = count;
+        return false;
+    }
+    if (v == A6700_GPE_SFIFO_SYNC) {
+        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo SP sync\n", s->id);
+        return true;
+    }
+    qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
+                  s->id, v);
+    return false;
+}
+
 static void a6700_gpe_drain(void *opaque)
 {
     A6700Gpe *s = opaque;
+    bool spc_sync = false;
     unsigned core;
 
     for (core = 0; core < 2; core++) {
@@ -477,12 +736,23 @@ static void a6700_gpe_drain(void *opaque)
     while (s->sfifo.count) {
         uint32_t v = a6700_gpe_fifo_pop(&s->sfifo);
 
-        qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
-                      s->id, v);
+        if (s->sfifo_complete) {
+            spc_sync |= a6700_gpe_sfifo_word(s, v);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: sfifo word 0x%08x (not executed)\n",
+                          s->id, v);
+        }
+    }
+    if (spc_sync) {
+        s->status[0] |= A6700_GPE_SPC_SYNC_BIT;
+        qemu_log_mask(LOG_UNIMP,
+                      "a6700-gpe%u: core 0 SP-sync complete, status |= 0x%08x\n",
+                      s->id, A6700_GPE_SPC_SYNC_BIT);
+        a6700_gpe_update(s);
     }
     s->cfill = s->cfifo[0].count + s->cfifo[1].count;
     s->sfill = s->sfifo.count;
-    if (!s->execute) {
+    if (!s->execute && !s->sfifo_complete) {
         qemu_log_mask(LOG_UNIMP, "a6700-gpe%u: drained, NOT executed, no completion\n",
                       s->id);
     }
@@ -580,10 +850,12 @@ static const VMStateDescription vmstate_a6700_gpe_fifo = {
 
 static const VMStateDescription vmstate_a6700_gpe = {
     .name = "a6700-gpe",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (VMStateField[]) {
         VMSTATE_BOOL(execute, A6700Gpe),
+        VMSTATE_BOOL_V(sfifo_complete, A6700Gpe, 2),
+        VMSTATE_UINT32_V(sfifo_remaining, A6700Gpe, 2),
         VMSTATE_UINT32(cfill, A6700Gpe),
         VMSTATE_UINT32(sfill, A6700Gpe),
         VMSTATE_UINT32_ARRAY(status, A6700Gpe, 2),
@@ -597,12 +869,13 @@ static const VMStateDescription vmstate_a6700_gpe = {
 };
 
 static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id,
-                             hwaddr base, bool execute)
+                             hwaddr base, bool execute, bool sfifo_complete)
 {
     A6700Gpe *s = g_new0(A6700Gpe, 1);
 
     s->id = id;
     s->execute = execute;
+    s->sfifo_complete = sfifo_complete;
     s->irq[0] = qdev_get_gpio_in(gic, 22 + 2 * id);
     s->irq[1] = qdev_get_gpio_in(gic, 23 + 2 * id);
     s->drain = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_gpe_drain, s);
@@ -999,13 +1272,34 @@ static void a6700_create_timer(DeviceState *gic, bool compare_irq)
  * and after A6700_ADC_LATENCY_NS of virtual time the channel sets done
  * (+0x0C bit 0), clears busy and raises the level IRQ.  A write of +0x0C bit 4
  * clears done and lowers the IRQ.  Channels 0/1 drive GIC INTIDs 264/265 (inputs
- * 232/233).  The conversion result and the completion latency are not modelled;
- * the 1 us delay is an assumption, not an observation.
+ * 232/233).  The completion latency is not modelled; the 1 us delay is an
+ * assumption, not an observation.
+ *
+ * Results: av-cam's scan callback copies the twelve 16-bit results at
+ * +0x14 + 4*port into its cache after each completion, so a device that leaves
+ * them at zero presents every ladder as pressed.  This model latches
+ * "adc-released" into the result of every port enabled by +0x00 on START, and
+ * the result registers read that latch (writes are ignored).  The default
+ * 0x3FF is the derived 10-bit full-scale released value, not a value copied
+ * from the a6400.  The a6700 BK4 key table (Backup.bin backup id 0x01120000,
+ * property 0 at file offset 0x74284: 0x2C-byte header, 64-byte records from
+ * 0x742B0) has its first five records at 0/0x5B -> 0x1AC, 0x5C/0x111 -> 0x003,
+ * 0x112/0x1B7 -> 0x015, 0x1B8/0x257 -> 0x030 and 0x258/0x304 -> 0x1AF (refs
+ * 0x11/0x12).  That matches the a7c /proc/udm/input port-F ladder and proves a
+ * 10-bit scale whose top band is 0x304; released is above it, so 0x3FF is the
+ * full-scale value.  Only those five records are decoded, and the record has no
+ * port field; this is not the whole table.  av-cam's 0xFFFF cache init is a
+ * software sentinel before the first scan, not the device's released result.
+ * Override with -machine adc-released=<value> if the remaining table changes
+ * this.
  */
 #define A6700_ADC_BASE        0xF1040000ULL
 #define A6700_ADC_SIZE        0x2000   /* channels 0/1; the PBL timer starts at 0xF1042000 */
 #define A6700_ADC_NCH         2
 #define A6700_ADC_REGS        0x1000
+#define A6700_ADC_NPORT       12
+#define A6700_ADC_RESULT0     0x14      /* +0x14 + 4*port, 16-bit result */
+#define A6700_ADC_RELEASED    0x3FF     /* derived 10-bit full scale; BK4 top band 0x304 */
 #define A6700_ADC_NCH_IRQ     2
 #define A6700_ADC_INTID0      264
 #define A6700_ADC_GIC_INPUT0  (A6700_ADC_INTID0 - 32)
@@ -1031,7 +1325,23 @@ struct A6700AdcState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     A6700AdcChan ch[A6700_ADC_NCH];
+    uint16_t result[A6700_ADC_NCH][A6700_ADC_NPORT];
+    uint16_t released;
 };
+
+/* Result slot and the bit within it; +0x14, +0x18, ... +0x40. */
+static bool a6700_adc_is_result(hwaddr reg, unsigned *port, bool *upper)
+{
+    hwaddr off = reg - A6700_ADC_RESULT0;
+
+    if (reg < A6700_ADC_RESULT0 ||
+        reg >= A6700_ADC_RESULT0 + 4 * A6700_ADC_NPORT) {
+        return false;
+    }
+    *port = off / 4;
+    *upper = (off & 3) == 2;
+    return true;
+}
 
 static void a6700_adc_update_irq(A6700AdcChan *ch)
 {
@@ -1055,12 +1365,22 @@ static uint64_t a6700_adc_read(void *opaque, hwaddr off, unsigned size)
     unsigned n = off >> 12;
     hwaddr reg = off & 0xFFF;
     A6700AdcChan *ch;
+    unsigned port;
+    bool upper;
     uint16_t v;
 
-    if (n >= A6700_ADC_NCH || (reg & 1) || reg >= A6700_ADC_REGS) {
+    if (n >= A6700_ADC_NCH || size != 2 || (reg & 1) ||
+        reg >= A6700_ADC_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: read +0x%" HWADDR_PRIx
                       " size %u out of range\n", off, size);
         return 0;
+    }
+    if (a6700_adc_is_result(reg, &port, &upper)) {
+        uint16_t result = upper ? 0 : s->result[n][port];
+
+        qemu_log_mask(LOG_UNIMP, "a6700-pbl-adc%u: result %u -> 0x%04x\n",
+                      n, port, result);
+        return result;
     }
     ch = &s->ch[n];
     v = ch->r[reg >> 1];
@@ -1081,11 +1401,19 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
     unsigned n = off >> 12;
     hwaddr reg = off & 0xFFF;
     A6700AdcChan *ch;
+    unsigned port;
+    bool upper;
     uint16_t v = (uint16_t)val;
 
-    if (n >= A6700_ADC_NCH || (reg & 1) || reg >= A6700_ADC_REGS) {
+    if (n >= A6700_ADC_NCH || size != 2 || (reg & 1) ||
+        reg >= A6700_ADC_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: write +0x%" HWADDR_PRIx
                       " size %u out of range\n", off, size);
+        return;
+    }
+    if (a6700_adc_is_result(reg, &port, &upper)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc%u: result +0x%x is "
+                      "read-only (0x%x ignored)\n", n, (unsigned)reg, v);
         return;
     }
     ch = &s->ch[n];
@@ -1095,6 +1423,14 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
     case 0x04:
         ch->r[reg >> 1] = v;
         if (v & A6700_ADC_START) {
+            unsigned p;
+            uint16_t mask = ch->r[0];   /* +0x00: ports converted by this scan */
+
+            for (p = 0; p < A6700_ADC_NPORT; p++) {
+                if (mask & (1u << p)) {
+                    s->result[n][p] = s->released;
+                }
+            }
             ch->busy = true;
             qemu_log_mask(LOG_UNIMP, "a6700-pbl-adc%u: start, busy=1\n", n);
             timer_mod(ch->complete,
@@ -1117,6 +1453,14 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
     }
 }
 
+/*
+ * av-cam accesses every result with a 16-bit load at +0x14 + 4*port
+ * (input-path-static.md section 2.1: ldrh [base + unit<<12 + port*4 + 0x14]).
+ * Each result is the low half of its own 32-bit slot, so one 32-bit word never
+ * carries two ports.  The region therefore accepts 16-bit accesses only: a
+ * 4-byte access is rejected instead of combining two ports.  A 32-bit read of
+ * one result slot would be result[port] | 0 << 16.
+ */
 static const MemoryRegionOps a6700_adc_ops = {
     .read = a6700_adc_read,
     .write = a6700_adc_write,
@@ -1128,7 +1472,7 @@ static const MemoryRegionOps a6700_adc_ops = {
 static void a6700_adc_reset(DeviceState *dev)
 {
     A6700AdcState *s = A6700_ADC(dev);
-    unsigned i;
+    unsigned i, p;
 
     for (i = 0; i < A6700_ADC_NCH; i++) {
         A6700AdcChan *ch = &s->ch[i];
@@ -1137,6 +1481,9 @@ static void a6700_adc_reset(DeviceState *dev)
         memset(ch->r, 0, sizeof(ch->r));
         ch->busy = false;
         ch->done = false;
+        for (p = 0; p < A6700_ADC_NPORT; p++) {
+            s->result[i][p] = s->released;
+        }
         a6700_adc_update_irq(ch);
     }
 }
@@ -1173,13 +1520,21 @@ static const VMStateDescription vmstate_a6700_adc_chan = {
 
 static const VMStateDescription vmstate_a6700_adc = {
     .name = "a6700-pbl-adc",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(ch, A6700AdcState, A6700_ADC_NCH, 1,
                              vmstate_a6700_adc_chan, A6700AdcChan),
+        VMSTATE_UINT16_2DARRAY_V(result, A6700AdcState, A6700_ADC_NCH,
+                                 A6700_ADC_NPORT, 2),
+        VMSTATE_UINT16_V(released, A6700AdcState, 2),
         VMSTATE_END_OF_LIST()
     }
+};
+
+static const Property a6700_adc_props[] = {
+    DEFINE_PROP_UINT16("adc-released", A6700AdcState, released,
+                       A6700_ADC_RELEASED),
 };
 
 static void a6700_adc_class_init(ObjectClass *klass, void *data)
@@ -1188,6 +1543,7 @@ static void a6700_adc_class_init(ObjectClass *klass, void *data)
 
     dc->desc = "Sony a6700 PBL ADC register block (channel completion, opt-in)";
     dc->vmsd = &vmstate_a6700_adc;
+    device_class_set_props(dc, a6700_adc_props);
     device_class_set_legacy_reset(dc, a6700_adc_reset);
 }
 
@@ -1206,16 +1562,618 @@ static void a6700_adc_register(void)
 
 type_init(a6700_adc_register);
 
-static void a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic)
+static void a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic,
+                             uint16_t released)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_ADC);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     unsigned i;
 
+    qdev_prop_set_uint16(dev, "adc-released", released);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map_overlap(sbd, 0, A6700_ADC_BASE, 2);
     for (i = 0; i < A6700_ADC_NCH_IRQ; i++) {
         sysbus_connect_irq(sbd, i, qdev_get_gpio_in(gic, A6700_ADC_GIC_INPUT0 + i));
+    }
+}
+
+/*
+ * 0xF3402000 SYSV timing sub-block, opt-in (`-machine sony-a6700,sysv-clock=on`).
+ *
+ * [O] The av-cam register table at 0xffffffc0013868e8 lists 0xF3402000/0x26c. Its
+ *     INTID 69 handler (0xffffffc0011b6280) writes +0x00 bit 8 (W1C status), sets
+ *     +0x08 bit 8 (source IRQ enable), reads +0x108/+0x094/+0x028/+0x010 through
+ *     FUN_12a28ac, and calls dis_int(0x45) (GICD_ICENABLER2 bit 5). Task 2
+ *     (0xffffffc0011b5b60) calls clr_pic(0x45) and ena_int(0x45)
+ *     (GICD_ISENABLER2 bit 5), so INTID 69 = SPI 37 is the only source.
+ * [O] +0x108/+0x10c (64-bit counter) are read at all 11 literal access sites in
+ *     av-cam and written at none; +0x03c is written by FUN_12a2540 as
+ *     sign/magnitude plus flag bits. The period unit and the real frame rate are
+ *     unknown.
+ * [I] The counter free-runs once the generator is started; the exact start
+ *     condition (+0x84 strobe, +0x70 bit 31, +0x110) is not proven.
+ * [A] This model free-runs while sysv-clock=on (it is not gated by +0x70 bit 31,
+ *     +0x84, or +0x110), advances the counter by 1 and the phase by 1 per tick,
+ *     wraps the phase at 0xA9 (the handler logs INT_SYSV_DELAY above 0xA8), and
+ *     toggles +0x028 bit 0 on every tick. The 16,666,667 ns default tick is a
+ *     placeholder, not a verified a6700 rate and not a claim that the camera runs
+ *     at 60 Hz; override it with sysv-tick-ns=<u64>.
+ * Not modelled: the 0xF3400000 clock/reset block, 0xF3410000 (no occurrence in
+ * av-cam, vmlinux or the DTB), GPIO port 17, FUSB gpioint, USB, display scanout,
+ * and INTID 70 (+0x34 is plain storage).
+ */
+#define A6700_SYSV_BASE        0xF3402000ULL
+#define A6700_SYSV_SIZE        0x1000
+#define A6700_SYSV_REGS        (A6700_SYSV_SIZE / 4)
+#define A6700_SYSV_INTID       69
+#define A6700_SYSV_GIC_INPUT   (A6700_SYSV_INTID - 32)
+#define A6700_SYSV_TICK_NS_DEFAULT 16666667ULL   /* [A] placeholder, not a6700 rate */
+#define A6700_SYSV_STATUS_BIT  (1u << 8)         /* +0x00, W1C */
+#define A6700_SYSV_ENABLE_BIT  (1u << 8)         /* +0x08 */
+#define A6700_SYSV_FIELD_BIT   (1u << 0)         /* +0x28 */
+#define A6700_SYSV_PHASE_LAST  0xA8
+
+#define TYPE_A6700_SYSV "a6700-sysv"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700SysvState, A6700_SYSV)
+
+struct A6700SysvState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    QEMUTimer *tick;
+    qemu_irq irq;
+    uint64_t tick_ns;
+    uint64_t counter;
+    uint16_t phase;
+    uint32_t status;
+    uint32_t enable;
+    uint32_t regs[A6700_SYSV_REGS];
+};
+
+static void a6700_sysv_update_irq(A6700SysvState *s)
+{
+    qemu_set_irq(s->irq,
+                 (s->status & A6700_SYSV_STATUS_BIT) &&
+                 (s->enable & A6700_SYSV_ENABLE_BIT));
+}
+
+static void a6700_sysv_arm(A6700SysvState *s)
+{
+    if (s->tick_ns) {
+        timer_mod(s->tick,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->tick_ns);
+    }
+}
+
+static void a6700_sysv_tick(void *opaque)
+{
+    A6700SysvState *s = opaque;
+
+    s->counter++;
+    s->phase++;
+    if (s->phase > A6700_SYSV_PHASE_LAST) {
+        s->phase = 0;
+    }
+    s->regs[0x028 / 4] ^= A6700_SYSV_FIELD_BIT;
+    s->status |= A6700_SYSV_STATUS_BIT;
+    a6700_sysv_update_irq(s);
+    a6700_sysv_arm(s);
+}
+
+static uint64_t a6700_sysv_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700SysvState *s = opaque;
+
+    if ((off & 3) || off >= A6700_SYSV_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-sysv: read +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return 0;
+    }
+    switch (off) {
+    case 0x000:
+        return s->status;
+    case 0x008:
+        return s->enable;
+    case 0x094:
+        return s->phase;
+    case 0x108:
+        return (uint32_t)s->counter;
+    case 0x10c:
+        return (uint32_t)(s->counter >> 32);
+    default:
+        return s->regs[off >> 2];
+    }
+}
+
+static void a6700_sysv_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700SysvState *s = opaque;
+    uint32_t v = (uint32_t)val;
+
+    if ((off & 3) || off >= A6700_SYSV_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-sysv: write +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return;
+    }
+    switch (off) {
+    case 0x000:
+        /* Bit 8 is W1C; every other bit is plain storage. */
+        if (v & A6700_SYSV_STATUS_BIT) {
+            s->status &= ~A6700_SYSV_STATUS_BIT;
+        }
+        s->status = (s->status & A6700_SYSV_STATUS_BIT) |
+                    (v & ~A6700_SYSV_STATUS_BIT);
+        a6700_sysv_update_irq(s);
+        break;
+    case 0x008:
+        s->enable = v;
+        a6700_sysv_update_irq(s);
+        break;
+    case 0x03c:
+        s->regs[off >> 2] = v;
+        qemu_log_mask(LOG_UNIMP, "a6700-sysv: period +0x3c <- 0x%08x "
+                      "(unit unknown, storage only)\n", v);
+        break;
+    case 0x084:
+        s->regs[off >> 2] = v;
+        qemu_log_mask(LOG_UNIMP, "a6700-sysv: start strobe +0x84 <- 0x%08x "
+                      "(logged, no completion)\n", v);
+        break;
+    case 0x094:
+    case 0x108:
+    case 0x10c:
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-sysv: write to read-only "
+                      "+0x%" HWADDR_PRIx " <- 0x%" PRIx64 " ignored\n",
+                      off, val);
+        break;
+    default:
+        s->regs[off >> 2] = v;
+        break;
+    }
+}
+
+static const MemoryRegionOps a6700_sysv_ops = {
+    .read = a6700_sysv_read,
+    .write = a6700_sysv_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a6700_sysv_reset(DeviceState *dev)
+{
+    A6700SysvState *s = A6700_SYSV(dev);
+
+    timer_del(s->tick);
+    s->counter = 0;
+    s->phase = 0;
+    s->status = 0;
+    /*
+     * Contract derived from the observer-free diagnostic, not a hardware
+     * measurement: the guest makes zero +0x008 writes before the first
+     * interrupt; resetting enable to 0x100 delivers exactly one liro-69, after
+     * which the guest writes +0x000=0x100 and +0x008=0x100 and disables the
+     * line (handler 69 ends dis_int(0x45)); the count stays 1 with no storm.
+     */
+    s->enable = A6700_SYSV_ENABLE_BIT;
+    memset(s->regs, 0, sizeof(s->regs));
+    a6700_sysv_update_irq(s);
+    a6700_sysv_arm(s);
+}
+
+static void a6700_sysv_realize(DeviceState *dev, Error **errp)
+{
+    a6700_sysv_arm(A6700_SYSV(dev));
+}
+
+static void a6700_sysv_init(Object *obj)
+{
+    A6700SysvState *s = A6700_SYSV(obj);
+
+    memory_region_init_io(&s->iomem, obj, &a6700_sysv_ops, s,
+                          TYPE_A6700_SYSV, A6700_SYSV_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_sysv_tick, s);
+}
+
+static int a6700_sysv_post_load(void *opaque, int version_id)
+{
+    a6700_sysv_update_irq(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_a6700_sysv = {
+    .name = TYPE_A6700_SYSV,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = a6700_sysv_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(counter, A6700SysvState),
+        VMSTATE_UINT16(phase, A6700SysvState),
+        VMSTATE_UINT32(status, A6700SysvState),
+        VMSTATE_UINT32(enable, A6700SysvState),
+        VMSTATE_UINT32_ARRAY(regs, A6700SysvState, A6700_SYSV_REGS),
+        VMSTATE_TIMER_PTR(tick, A6700SysvState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property a6700_sysv_properties[] = {
+    DEFINE_PROP_UINT64("tick-ns", A6700SysvState, tick_ns,
+                       A6700_SYSV_TICK_NS_DEFAULT),
+};
+
+static void a6700_sysv_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "Sony a6700 0xF3402000 SYSV frame-clock block (opt-in)";
+    dc->vmsd = &vmstate_a6700_sysv;
+    dc->realize = a6700_sysv_realize;
+    device_class_set_props(dc, a6700_sysv_properties);
+    device_class_set_legacy_reset(dc, a6700_sysv_reset);
+}
+
+static const TypeInfo a6700_sysv_type = {
+    .name = TYPE_A6700_SYSV,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700SysvState),
+    .instance_init = a6700_sysv_init,
+    .class_init = a6700_sysv_class_init,
+};
+
+static void a6700_sysv_register(void)
+{
+    type_register_static(&a6700_sysv_type);
+}
+
+type_init(a6700_sysv_register);
+
+static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_SYSV);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    qdev_prop_set_uint64(dev, "tick-ns", tick_ns);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map_overlap(sbd, 0, A6700_SYSV_BASE, 1);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, A6700_SYSV_GIC_INPUT));
+}
+
+/*
+ * GPIO block at 0xF101D000 + 0x1000*port, 19 ports (0..18), 32 bits per port.
+ *
+ * Evidence: the Sony GPL kernel for this body publishes the map in
+ * mach-cxd900xx/include/mach/platform.h (CXD900XX_GPIO(x) = 0xF101D000 +
+ * 0x1000*x, GPIO_INT = 17, GPIO_SYS = 18), include/mach/udif/platform.h
+ * (UDIF_NR_GPIO = 19) and the register offsets in regs-gpio.h (DIR +0x00,
+ * SET +0x04, CLR +0x08, RDATA +0x10, INEN +0x20, FUNC +0x30, WDATA +0x40).
+ * The same tree's gpio.c defines the GPIO_INT interrupt map: bits 0..23 ->
+ * IRQ_GPIO_BASE 88 + bit, bit 24 -> 219, bit 25 -> 218.  The E9210 runtime
+ * receipt (run-hwt-adc/unimp.log, a6700-soc offsets) configures ports 0, 13, 17
+ * and 18 only through these offsets, and reads port 17 +0x10 493 times; that
+ * matches this map.
+ *
+ * The same 0xF102E000 page is registered twice by the GPL platform: as
+ * gpio_p17 (platform.c:104-127) and as the FUSB CH0 channel named "usbgpio"
+ * (platform.c:341-352).  The kernel's embedded UDIF channel table has both
+ * descriptors for PA 0xF102E000, size 0x1000, VA 0xfffffffff102e000.  The
+ * observed FUSB VBUS path uses gpio_get_data_bit(17, 11/12), i.e. the GPIO
+ * RDATA at +0x10, not a separate FUSB register bank.  The FUSB "gpioint" base
+ * logged at boot is 0xF1030000, one page past this model, so the model ends
+ * exactly where that block begins.  Only the documented GPIO offsets are
+ * decoded here; every other offset reads zero and ignores writes, matching the
+ * a6700-soc catch-all instead of fabricating a value for an unknown alias.
+ *
+ * Model: a 32-bit latch per port for DIR, INEN, FUNC and WDATA.  RDATA is the
+ * WDATA latch on pins whose DIR bit is set (output) and the external qdev line
+ * on pins whose DIR bit is clear (input).  SET/CLR are write-only aliases that
+ * OR/AND the corresponding latch.  INEN and FUNC are captured but do not gate
+ * RDATA or the interrupt path: the headers name the fields, not their exact
+ * enable conditions, and no a6700 observation distinguishes the variants.
+ *
+ * Port 17 (GPIO_INT) drives 26 level IRQ lines from pin_in: bits 0..23 to GIC
+ * inputs 56..79 (INTIDs 88..111), bit 24 to input 187 (INTID 219), bit 25 to
+ * input 186 (INTID 218).  The key table is not decoded, so no line has a key
+ * polarity or a reset level: all external inputs reset low.  With
+ * gpio-model=on and no reset-high list, every active-low input therefore reads
+ * as pressed.  That is an explicit default, not a decoded "no key" state.
+ * reset-high is an operator-supplied list of line levels (port.pin entries
+ * separated by a comma, colon or semicolon), derived from the decoded key table;
+ * it is not a key table and the model invents none.  A hardware interrupt
+ * latch/ack is not modelled.
+ */
+#define A6700_GPIO_BASE       0xF101D000ULL
+#define A6700_GPIO_NPORT      19
+#define A6700_GPIO_STRIDE     0x1000
+#define A6700_GPIO_NPIN       32
+#define A6700_GPIO_INT_PORT   17
+#define A6700_GPIO_NIRQ       26
+
+#define TYPE_A6700_GPIO "a6700-gpio"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700GpioState, A6700_GPIO)
+
+struct A6700GpioState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    uint32_t dir[A6700_GPIO_NPORT];
+    uint32_t ien[A6700_GPIO_NPORT];
+    uint32_t func[A6700_GPIO_NPORT];
+    uint32_t out[A6700_GPIO_NPORT];
+    uint32_t ext[A6700_GPIO_NPORT];
+    qemu_irq irq[A6700_GPIO_NIRQ];
+    qemu_irq out_line[A6700_GPIO_NPORT * A6700_GPIO_NPIN];
+    char *reset_high;
+    uint32_t ext_reset[A6700_GPIO_NPORT];
+    bool rdata_logged[A6700_GPIO_NPORT];
+};
+
+static uint32_t a6700_gpio_pin_in(A6700GpioState *s, unsigned p)
+{
+    return (s->out[p] & s->dir[p]) | (s->ext[p] & ~s->dir[p]);
+}
+
+static uint32_t *a6700_gpio_bank(A6700GpioState *s, unsigned p, hwaddr o)
+{
+    switch (o) {
+    case 0x00: case 0x04: case 0x08: return &s->dir[p];
+    case 0x20: case 0x24: case 0x28: return &s->ien[p];
+    case 0x30: case 0x34: case 0x38: return &s->func[p];
+    case 0x40: case 0x44: case 0x48: return &s->out[p];
+    default:   return NULL;
+    }
+}
+
+static void a6700_gpio_update_irq(A6700GpioState *s)
+{
+    uint32_t v = a6700_gpio_pin_in(s, A6700_GPIO_INT_PORT);
+    unsigned i;
+
+    for (i = 0; i < 24; i++) {
+        qemu_set_irq(s->irq[i], (v >> i) & 1);
+    }
+    qemu_set_irq(s->irq[24], (v >> 24) & 1);
+    qemu_set_irq(s->irq[25], (v >> 25) & 1);
+}
+
+/* Report output latch changes on the named "out" lines, then refresh port 17. */
+static void a6700_gpio_update(A6700GpioState *s, unsigned p, uint32_t out_before)
+{
+    uint32_t now = s->out[p];
+    uint32_t changed = out_before ^ now;
+    unsigned b;
+
+    for (b = 0; changed; b++, changed >>= 1) {
+        if (changed & 1) {
+            qemu_set_irq(s->out_line[p * A6700_GPIO_NPIN + b],
+                         (now >> b) & 1);
+        }
+    }
+    a6700_gpio_update_irq(s);
+}
+
+static uint64_t a6700_gpio_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700GpioState *s = opaque;
+    unsigned p = off / A6700_GPIO_STRIDE;
+    hwaddr o = off % A6700_GPIO_STRIDE;
+    uint32_t *bank;
+
+    if (p >= A6700_GPIO_NPORT) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-gpio: read +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return 0;
+    }
+    if (o == 0x10) {           /* RDATA */
+        uint32_t v = a6700_gpio_pin_in(s, p);
+
+        /*
+         * Port 17 alone is polled tens of thousands of times per boot.  Log
+         * only the first sample per port per reset; the poll traffic is normal
+         * modelled access, not an unimplemented access.
+         */
+        if (!s->rdata_logged[p]) {
+            s->rdata_logged[p] = true;
+            qemu_log_mask(LOG_UNIMP, "a6700-gpio%u: first RDATA -> 0x%08x\n",
+                          p, v);
+        }
+        return v;
+    }
+    bank = a6700_gpio_bank(s, p, o);
+    if (bank && (o & 0xf) == 0) {
+        return *bank;
+    }
+    /*
+     * Only the documented GPIO offsets are decoded.  Any other offset in the
+     * page may belong to the FUSB "usbgpio" alias or an unknown GPIO register:
+     * read zero like the a6700-soc catch-all instead of fabricating state.
+     */
+    return 0;
+}
+
+static void a6700_gpio_write(void *opaque, hwaddr off, uint64_t val,
+                             unsigned size)
+{
+    A6700GpioState *s = opaque;
+    unsigned p = off / A6700_GPIO_STRIDE;
+    hwaddr o = off % A6700_GPIO_STRIDE;
+    uint32_t v = (uint32_t)val;
+    uint32_t out_before = p < A6700_GPIO_NPORT ? s->out[p] : 0;
+    uint32_t *bank;
+
+    if (p >= A6700_GPIO_NPORT) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-gpio: write +0x%" HWADDR_PRIx
+                      " size %u out of range\n", off, size);
+        return;
+    }
+    if (o == 0x10) {           /* RDATA is read-only */
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-gpio%u: RDATA write 0x%x "
+                      "ignored\n", p, v);
+        return;
+    }
+    bank = a6700_gpio_bank(s, p, o);
+    if (bank) {
+        switch (o & 0xf) {
+        case 0x0: *bank = v; break;
+        case 0x4: *bank |= v; break;
+        case 0x8: *bank &= ~v; break;
+        }
+        a6700_gpio_update(s, p, out_before);
+        return;
+    }
+    /*
+     * Ignore non-GPIO offsets: the same page is the FUSB "usbgpio" alias, and
+     * an unknown register must not be latched or read back as if it were GPIO.
+     */
+}
+
+static const MemoryRegionOps a6700_gpio_ops = {
+    .read = a6700_gpio_read,
+    .write = a6700_gpio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a6700_gpio_set_ext(void *opaque, int line, int level)
+{
+    A6700GpioState *s = opaque;
+    unsigned p = line / A6700_GPIO_NPIN;
+    unsigned b = line % A6700_GPIO_NPIN;
+
+    s->ext[p] = (s->ext[p] & ~(1u << b)) | ((uint32_t)!!level << b);
+    a6700_gpio_update(s, p, s->out[p]);
+}
+
+static void a6700_gpio_reset(DeviceState *dev)
+{
+    A6700GpioState *s = A6700_GPIO(dev);
+    unsigned i;
+
+    memset(s->dir, 0, sizeof(s->dir));
+    memset(s->ien, 0, sizeof(s->ien));
+    memset(s->func, 0, sizeof(s->func));
+    memset(s->out, 0, sizeof(s->out));
+    memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
+    memcpy(s->ext, s->ext_reset, sizeof(s->ext));
+    for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
+        qemu_set_irq(s->out_line[i], 0);
+    }
+    a6700_gpio_update_irq(s);
+}
+
+static void a6700_gpio_realize(DeviceState *dev, Error **errp)
+{
+    A6700GpioState *s = A6700_GPIO(dev);
+    const char *p = s->reset_high;
+
+    memset(s->ext_reset, 0, sizeof(s->ext_reset));
+    while (p && *p) {
+        char *end;
+        long port = strtol(p, &end, 10);
+        long pin;
+
+        if (*end != '.') {
+            error_setg(errp, "reset-high: expected port.pin at '%s'", p);
+            return;
+        }
+        pin = strtol(end + 1, &end, 10);
+        if (port < 0 || port >= A6700_GPIO_NPORT || pin < 0 || pin > 31) {
+            error_setg(errp, "reset-high: %ld.%ld out of range", port, pin);
+            return;
+        }
+        s->ext_reset[port] |= 1u << pin;
+        p = *end == ',' || *end == ':' || *end == ';' ? end + 1 : end;
+    }
+}
+
+static void a6700_gpio_init(Object *obj)
+{
+    A6700GpioState *s = A6700_GPIO(obj);
+    unsigned i;
+
+    memory_region_init_io(&s->iomem, obj, &a6700_gpio_ops, s, TYPE_A6700_GPIO,
+                          A6700_GPIO_NPORT * A6700_GPIO_STRIDE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    for (i = 0; i < A6700_GPIO_NIRQ; i++) {
+        sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+    }
+    qdev_init_gpio_in(DEVICE(obj), a6700_gpio_set_ext,
+                      A6700_GPIO_NPORT * A6700_GPIO_NPIN);
+    qdev_init_gpio_out_named(DEVICE(obj), s->out_line, "out",
+                             A6700_GPIO_NPORT * A6700_GPIO_NPIN);
+}
+
+static const VMStateDescription vmstate_a6700_gpio = {
+    .name = "a6700-gpio",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(dir, A6700GpioState, A6700_GPIO_NPORT),
+        VMSTATE_UINT32_ARRAY(ien, A6700GpioState, A6700_GPIO_NPORT),
+        VMSTATE_UINT32_ARRAY(func, A6700GpioState, A6700_GPIO_NPORT),
+        VMSTATE_UINT32_ARRAY(out, A6700GpioState, A6700_GPIO_NPORT),
+        VMSTATE_UINT32_ARRAY(ext, A6700GpioState, A6700_GPIO_NPORT),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property a6700_gpio_props[] = {
+    DEFINE_PROP_STRING("reset-high", A6700GpioState, reset_high),
+};
+
+static void a6700_gpio_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "Sony a6700 GPIO block (19 ports, opt-in)";
+    dc->realize = a6700_gpio_realize;
+    dc->vmsd = &vmstate_a6700_gpio;
+    device_class_set_props(dc, a6700_gpio_props);
+    device_class_set_legacy_reset(dc, a6700_gpio_reset);
+}
+
+static const TypeInfo a6700_gpio_type = {
+    .name = TYPE_A6700_GPIO,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700GpioState),
+    .instance_init = a6700_gpio_init,
+    .class_init = a6700_gpio_class_init,
+};
+
+static void a6700_gpio_register(void)
+{
+    type_register_static(&a6700_gpio_type);
+}
+
+type_init(a6700_gpio_register);
+
+static unsigned a6700_gpio_gic_input(unsigned n)
+{
+    if (n < 24) {
+        return (88 + n) - 32;       /* IRQ_GPIO(n) */
+    }
+    if (n == 24) {
+        return 219 - 32;            /* IRQ_GPIO24 */
+    }
+    return 218 - 32;                /* IRQ_GPIO25 */
+}
+
+static void a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
+                              const char *reset_high)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_GPIO);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    unsigned i;
+
+    if (reset_high) {
+        qdev_prop_set_string(dev, "reset-high", reset_high);
+    }
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map_overlap(sbd, 0, A6700_GPIO_BASE, 1);
+    for (i = 0; i < A6700_GPIO_NIRQ; i++) {
+        sysbus_connect_irq(sbd, i,
+                           qdev_get_gpio_in(gic, a6700_gpio_gic_input(i)));
     }
 }
 
@@ -1274,8 +2232,15 @@ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
 typedef struct SonyA6700MachineState {
     MachineState parent_obj;
     bool gpe_execute;
+    bool sfifo_complete;
     bool hwtimer_irq;
     bool adc_complete;
+    bool sysv_clock;
+    uint64_t sysv_tick_ns;
+    uint16_t adc_released;
+    bool gpio_model;
+    char *gpio_reset_high;
+    bool crypt_window_wait;
 } SonyA6700MachineState;
 
 static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
@@ -1290,6 +2255,20 @@ static void sony_a6700_set_gpe_execute(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->gpe_execute = value;
+}
+
+static bool sony_a6700_get_sfifo_complete(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->sfifo_complete;
+}
+
+static void sony_a6700_set_sfifo_complete(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->sfifo_complete = value;
 }
 
 static bool sony_a6700_get_hwtimer_irq(Object *obj, Error **errp)
@@ -1320,6 +2299,124 @@ static void sony_a6700_set_adc_complete(Object *obj, bool value, Error **errp)
     s->adc_complete = value;
 }
 
+static bool sony_a6700_get_sysv_clock(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->sysv_clock;
+}
+
+static void sony_a6700_set_sysv_clock(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->sysv_clock = value;
+}
+
+static void sony_a6700_get_sysv_tick_ns(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint64_t value = s->sysv_tick_ns;
+
+    if (!value) {
+        value = A6700_SYSV_TICK_NS_DEFAULT;
+    }
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void sony_a6700_set_sysv_tick_ns(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (value == 0) {
+        error_setg(errp, "sysv-tick-ns must be non-zero");
+        return;
+    }
+    s->sysv_tick_ns = value;
+}
+
+static void sony_a6700_get_adc_released(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint16_t value = s->adc_released;
+
+    visit_type_uint16(v, name, &value, errp);
+}
+
+static void sony_a6700_set_adc_released(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint16_t value;
+
+    if (visit_type_uint16(v, name, &value, errp)) {
+        s->adc_released = value;
+    }
+}
+
+static bool sony_a6700_get_gpio_model(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->gpio_model;
+}
+
+static void sony_a6700_set_gpio_model(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->gpio_model = value;
+}
+
+static char *sony_a6700_get_gpio_reset_high(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return g_strdup(s->gpio_reset_high);
+}
+
+static void sony_a6700_set_gpio_reset_high(Object *obj, const char *value,
+                                           Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    g_free(s->gpio_reset_high);
+    s->gpio_reset_high = g_strdup(value);
+}
+
+static bool sony_a6700_get_crypt_window_wait(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->crypt_window_wait;
+}
+
+static void sony_a6700_set_crypt_window_wait(Object *obj, bool value,
+                                             Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->crypt_window_wait = value;
+}
+
+static void sony_a6700_instance_init(Object *obj)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->adc_released = A6700_ADC_RELEASED;
+}
+
 static void sony_a6700_init(MachineState *machine)
 {
     SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
@@ -1327,6 +2424,7 @@ static void sony_a6700_init(MachineState *machine)
     unsigned ncpus = machine->smp.cpus;
     DeviceState *gic;
     SysBusDevice *gicbus;
+    A6700CryptWindow *crypt_window = NULL;
     unsigned i;
 
     memory_region_add_subregion(sysmem, A6700_RAM_BASE, machine->ram);
@@ -1378,12 +2476,25 @@ static void sony_a6700_init(MachineState *machine)
      * 0xF3400000 block). Same policy as a6700-soc: read as zero, every access logged.
      */
     create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
+    if (ms->sysv_clock) {
+        uint64_t tick_ns = ms->sysv_tick_ns;
+
+        if (!tick_ns) {
+            tick_ns = A6700_SYSV_TICK_NS_DEFAULT;
+        }
+        a6700_create_sysv(gic, tick_ns);
+    }
     a6700_create_timer(gic, ms->hwtimer_irq);
     if (ms->adc_complete) {
-        a6700_create_adc(sysmem, gic);
+        a6700_create_adc(sysmem, gic, ms->adc_released);
     }
-    a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute);
-    a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute);
+    if (ms->gpio_model) {
+        a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
+    }
+    a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute,
+                     ms->sfifo_complete);
+    a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute,
+                     ms->sfifo_complete);
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
@@ -1416,17 +2527,30 @@ static void sony_a6700_init(MachineState *machine)
     a6700_create_regs(sysmem, "a6700-scu", 0xF1388000, 0x1000, true);
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
     a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
-    a6700_create_regs(sysmem, "a6700-crypt-emmc", A6700_CRYPT_EMMC_BASE, 0x1000, false);
     {
+        A6700Regs *crypt_regs;
+
         /*
          * crypt-emmc.ko PIO data window: it writes and reads 16-byte blocks at
-         * 0xF8000000 + offset (offset checked against 64 MiB). RAM-backed stub:
-         * data passes through unmodified, no AES-XTS is performed.
+         * 0xF8000000 + offset (offset checked against 64 MiB). Data passes
+         * through unmodified, no AES-XTS is performed.
+         *
+         * The default is the previous RAM-backed stub. With crypt-window-wait
+         * the window is a tracking MMIO region and the SDHCI defers card-bound
+         * ADMA descriptors until the DMA330/PIO producer has filled the range.
          */
-        MemoryRegion *cw = g_new(MemoryRegion, 1);
+        if (ms->crypt_window_wait) {
+            crypt_window = a6700_create_crypt_window(sysmem);
+        } else {
+            MemoryRegion *cw = g_new(MemoryRegion, 1);
 
-        memory_region_init_ram(cw, NULL, "a6700.crypt-window", 64 * MiB, &error_fatal);
-        memory_region_add_subregion(sysmem, 0xF8000000, cw);
+            memory_region_init_ram(cw, NULL, "a6700.crypt-window", 64 * MiB,
+                                   &error_fatal);
+            memory_region_add_subregion(sysmem, A6700_CRYPT_WINDOW_BASE, cw);
+        }
+        crypt_regs = a6700_create_regs(sysmem, "a6700-crypt-emmc",
+                                       A6700_CRYPT_EMMC_BASE, 0x1000, false);
+        crypt_regs->crypt_window = crypt_window;
     }
 
     for (i = 0; i < A6700_NUM_UARTS; i++) {
@@ -1487,6 +2611,18 @@ static void sony_a6700_init(MachineState *machine)
         /* The driver's ADMA2-64 table uses 16-byte entries (E9202 4e). */
         qdev_prop_set_bit(sd, "adma64-16byte", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
+        /*
+         * Opt-in write-order model: card-bound ADMA descriptors sourced from
+         * the crypt window wait until the producer has filled them. The
+         * callback is left NULL on the default machine.
+         */
+        if (crypt_window) {
+            SDHCIState *sdhci = SYSBUS_SDHCI(sd);
+
+            sdhci->dma_ready = a6700_crypt_window_ready;
+            sdhci->dma_window = a6700_crypt_window_contains;
+            sdhci->dma_ready_opaque = crypt_window;
+        }
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd), 0, 0xF10D6000, 1);
         /* IRQ_EMMC0 = 208 in Sony's irqs.h; global number minus 32 = SPI 176 */
         sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gic, 176));
@@ -1533,6 +2669,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "gpe-execute",
                                           "Execute GPE C-FIFO register packets and complete the "
                                           "PE-unit sync (default: FIFO-only)");
+    object_class_property_add_bool(oc, "sfifo-complete",
+                                   sony_a6700_get_sfifo_complete,
+                                   sony_a6700_set_sfifo_complete);
+    object_class_property_set_description(oc, "sfifo-complete",
+                                          "Acknowledge the GPE S-FIFO SP sync (0xd000) with "
+                                          "status bit 0x10000000; payloads stay unexecuted "
+                                          "(default: off)");
     object_class_property_add_bool(oc, "hwtimer-irq",
                                    sony_a6700_get_hwtimer_irq,
                                    sony_a6700_set_hwtimer_irq);
@@ -1545,12 +2688,56 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "adc-complete",
                                           "Model the 0xF1040000 PBL ADC register block and its "
                                           "channel-completion IRQs 264/265 (default: absent)");
+    object_class_property_add_bool(oc, "sysv-clock",
+                                   sony_a6700_get_sysv_clock,
+                                   sony_a6700_set_sysv_clock);
+    object_class_property_set_description(oc, "sysv-clock",
+                                          "Model the 0xF3402000 SYSV frame-clock block and its "
+                                          "INTID 69 (SPI 37) level IRQ (default: off, so the "
+                                          "a6700-f2 catch-all keeps reading zero)");
+    object_class_property_add(oc, "sysv-tick-ns", "uint64",
+                              sony_a6700_get_sysv_tick_ns,
+                              sony_a6700_set_sysv_tick_ns, NULL, NULL);
+    object_class_property_set_description(oc, "sysv-tick-ns",
+                                          "SYSV virtual tick period in ns; the 16666667 ns "
+                                          "default is [A] a placeholder, not a verified a6700 "
+                                          "rate and not a 60 Hz camera claim");
+    object_class_property_add(oc, "adc-released", "uint16",
+                              sony_a6700_get_adc_released,
+                              sony_a6700_set_adc_released, NULL, NULL);
+    object_class_property_set_description(oc, "adc-released",
+                                          "16-bit value latched into the result of every ADC "
+                                          "port enabled by +0x00 on START when adc-complete=on "
+                                          "(default: 1023 = 0x3FF, the derived 10-bit full "
+                                          "scale from the BK4 0x01120000 top band 0x304; not "
+                                          "an a6400 copy)");
+    object_class_property_add_bool(oc, "gpio-model",
+                                   sony_a6700_get_gpio_model,
+                                   sony_a6700_set_gpio_model);
+    object_class_property_set_description(oc, "gpio-model",
+                                          "Model the 0xF101D000 19-port GPIO block and its "
+                                          "port-17 level IRQs (default: off, catch-all read-zero)");
+    object_class_property_add_str(oc, "gpio-reset-high",
+                                  sony_a6700_get_gpio_reset_high,
+                                  sony_a6700_set_gpio_reset_high);
+    object_class_property_set_description(oc, "gpio-reset-high",
+                                          "port.pin list driven high at GPIO reset; operator input "
+                                          "from a decoded key table, not a decoded table");
+    object_class_property_add_bool(oc, "crypt-window-wait",
+                                   sony_a6700_get_crypt_window_wait,
+                                   sony_a6700_set_crypt_window_wait);
+    object_class_property_set_description(oc, "crypt-window-wait",
+                                          "Defer card-bound SDHCI ADMA descriptors sourced from "
+                                          "the 0xF8000000 crypt window until the DMA330/PIO "
+                                          "producer has filled the requested range "
+                                          "(default: RAM-backed window, no gating)");
 }
 
 static const TypeInfo sony_a6700_machine_type = {
     .name       = MACHINE_TYPE_NAME("sony-a6700"),
     .parent     = TYPE_MACHINE,
     .instance_size = sizeof(SonyA6700MachineState),
+    .instance_init = sony_a6700_instance_init,
     .class_init = sony_a6700_machine_class_init,
 };
 
