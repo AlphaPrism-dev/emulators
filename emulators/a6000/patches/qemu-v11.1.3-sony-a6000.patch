@@ -1095,6 +1095,7 @@ index 8616085..e65d2bf 100644
   * From av-cam.bin (docs/RE_AVCAM_IRQ_BOOT.md, 0x4391722c result reader):
   *   +0x00 channel mask   +0x04 bit0 start   +0x08 mode (2 = continuous [?])
 @@ -36,6 +41,9 @@ struct AdcState {
+     SysBusDevice parent_obj;
      MemoryRegion mr;
      uint32_t reg[0x100 / 4];
      uint16_t result[12];
@@ -1103,8 +1104,7 @@ index 8616085..e65d2bf 100644
 +    bool idle_set;
      QEMUTimer *t;
      qemu_irq irq;
- };
-@@ -99,12 +107,39 @@ void cxd90014_adc_set(DeviceState *dev, int ch, uint16_t level)
+@@ -101,15 +109,42 @@ void cxd90014_adc_set(DeviceState *dev, int ch, uint16_t level)
      }
  }
  
@@ -1142,6 +1142,9 @@ index 8616085..e65d2bf 100644
      for (int i = 0; i < 12; i++) {
 -        s->result[i] = 1023;
 +        s->result[i] = s->idle_set ? s->idle[i] : 1023;
+     }
+     if (s->fixed_channel >= 0 && s->fixed_channel < 12) {
+         s->result[s->fixed_channel] = s->fixed_level & 0x3ff;
      }
      timer_del(s->t);
  }
