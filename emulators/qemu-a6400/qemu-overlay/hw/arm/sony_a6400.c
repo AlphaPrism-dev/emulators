@@ -5180,28 +5180,21 @@ static void cxd90045_rcraw_idt_update_irq(Cxd90045RcrawIdtState *s)
     }
 }
 
-static bool rcraw_translate_pa(uint32_t pa, size_t len, hwaddr *out_pa)
+static bool rcraw_pa_valid(uint32_t pa, size_t len)
 {
-    if (pa >= 0xA0000000u && pa < 0xC0000000u) {
-        pa -= 0x20000000u;
+    if (pa >= 0x04000000u && (uint64_t)pa + len <= 0x40000000ULL) {
+        return true;
     }
-    bool in_ram0 = (pa >= 0x04000000u &&
-                    (uint64_t)pa + len <= 0x40000000ULL);
-    bool in_ram1 = (pa >= 0x80000000u &&
-                    (uint64_t)pa + len <= 0xBF800000ULL);
-    if (!in_ram0 && !in_ram1) {
-        return false;
+    if (pa >= CXD90045_RAM1_BASE &&
+        (uint64_t)pa + len <= CXD90045_RAM1_BASE + CXD90045_RAM1_SIZE) {
+        return true;
     }
-    if (out_pa) {
-        *out_pa = (hwaddr)pa;
-    }
-    return true;
+    return false;
 }
 
 static bool cxd90045_rcraw_idt_fill_opd_result(uint32_t out_pa)
 {
-    hwaddr phys_pa = 0;
-    if (!rcraw_translate_pa(out_pa, 0x1000, &phys_pa)) {
+    if (!rcraw_pa_valid(out_pa, 0x1000)) {
         return false;
     }
 
@@ -5226,7 +5219,7 @@ static bool cxd90045_rcraw_idt_fill_opd_result(uint32_t out_pa)
         stw_le_p(p2 + 0, 0x0800u);
         stw_le_p(p2 + 2, 0x0800u);
     }
-    return address_space_write(&address_space_memory, phys_pa,
+    return address_space_write(&address_space_memory, out_pa,
                                MEMTXATTRS_UNSPECIFIED, buf,
                                sizeof(buf)) == MEMTX_OK;
 }
@@ -5284,16 +5277,15 @@ static void cxd90045_rcraw_idt_exec(Cxd90045RcrawIdtState *s)
         s->factor[0] |= 0x02u;
     } else if ((cmd & 0xFFFFFFFEu) == 0x00060000u) {
         uint32_t dst_pa = s->regs[0x1180 >> 2];
-        if (!rcraw_translate_pa(dst_pa, 1, NULL)) {
+        if (!rcraw_pa_valid(dst_pa, 1)) {
             dst_pa = s->regs[0x1164 >> 2];
         }
         uint32_t w_px = 6000, h_ln = 4000;
         size_t total_bytes = (size_t)w_px * h_ln; /* 1 byte/px in ARW 2.3 cRAW2 */
-        hwaddr phys_dst = 0;
         qemu_log_mask(LOG_UNIMP,
                       "cxd90045.rcraw-idt: exec cmd=0x%08x dst=0x%08x bytes=%zu\n",
                       cmd, dst_pa, total_bytes);
-        if (!rcraw_translate_pa(dst_pa, total_bytes, &phys_dst)) {
+        if (!rcraw_pa_valid(dst_pa, total_bytes)) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "cxd90045.rcraw-idt: invalid cRAW2 dst=0x%08x bytes=%zu\n",
                           dst_pa, total_bytes);
@@ -5321,7 +5313,7 @@ static void cxd90045_rcraw_idt_exec(Cxd90045RcrawIdtState *s)
                 }
                 cxd90045_craw2_pack_block16(grp, crow + x);
             }
-            hwaddr row_pa = phys_dst + (uint64_t)y * w_px;
+            hwaddr row_pa = (hwaddr)dst_pa + (uint64_t)y * w_px;
             MemTxResult res = address_space_write(&address_space_memory,
                                                   row_pa,
                                                   MEMTXATTRS_UNSPECIFIED,

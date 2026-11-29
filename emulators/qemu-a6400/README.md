@@ -78,7 +78,7 @@ runs it while the panel is already open reuses that instance. The LCD starts dis
 
 ## Instant-Resume Snapshots & Targeted TCG Tracing
 
-All `sony-a6400` peripheral devices implement QEMU `VMState` serialization (`savevm`/`loadvm`). Instead of cold-booting per probe, capture a snapshot once and attach parameterized QEMU v7 TCG observers (`tools/tcg_trace.c`):
+Core board/media devices implement QEMU `VMState` serialization (`savevm`/`loadvm`), including `cxd90045_i2c.c` (ch0 on default `-M sony-a6400`, ch1 under `PERIPHERALS=1`), `cxd90045_tpu.c` (default `-M sony-a6400`), and the `PERIPHERALS=1` models `cxd90045_touch.c`, `cxd90045_lens.c` (`cxd90045-emount-lens`), and `cxd90045_bcm4339.c` (SDIO Wi-Fi), so a full-peripheral snapshot can be saved and restored (E0791; adding `dc->vmsd` to `i2c0` and `tpu` updates the default snapshot stream format, so pre-E0791 snapshots must be recreated). The BCM4339 Bluetooth side is a `chardev`, not a qdev device, and is not part of VM state. Instead of cold-booting per probe, capture a snapshot once and attach parameterized QEMU v7 TCG observers (`tools/tcg_trace.c`):
 - `tools.research.qemu_snapshot` (`create`, `resume`, `save-live`, `load-live`), `tools/warm.py` (`save`, `load`, `--from-snapshot`), `rear_panel.html` (`Save` / `Restore`), and `run.sh` (`SNAPSHOT_OVERLAY`, `LOADVM`).
 - `tools.research.qemu_tcg_trace` (`build`, `run --from-snapshot ...`, `symbolize`) auto-resolving PCs and `lr` via `tools.research.symbol_index`. See [../docs/TCG_TRACE_WORKFLOW.md](../../docs/TCG_TRACE_WORKFLOW.md).
 

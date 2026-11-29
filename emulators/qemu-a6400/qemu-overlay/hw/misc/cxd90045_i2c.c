@@ -58,6 +58,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/cxd90045_i2c.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qom/object.h"
@@ -108,10 +109,10 @@ struct Cxd90045I2cState {
     bool msg_active;               /* between +0x1024 and the address write */
     bool msg_phase;                /* +0x1038 no longer reads 3 once set */
     uint8_t tx[16];
-    unsigned tx_count;
+    uint32_t tx_count;
     uint8_t rx[16];
-    unsigned rx_pos;
-    unsigned rx_len;
+    uint32_t rx_pos;
+    uint32_t rx_len;
     uint16_t len_field;
     uint16_t addr;
     bool trace;
@@ -485,10 +486,72 @@ static const Property i2c_props[] = {
     DEFINE_PROP_UINT64("size", Cxd90045I2cState, reg_size, I2C_REG_SIZE),
 };
 
+static int i2c_post_load(void *opaque, int version_id)
+{
+    Cxd90045I2cState *s = opaque;
+
+    if (s->tx_count > ARRAY_SIZE(s->tx) ||
+        s->rx_len > ARRAY_SIZE(s->rx) ||
+        s->rx_pos > s->rx_len) {
+        return -EINVAL;
+    }
+
+    /*
+     * Re-drive the completion IRQ from the restored state when
+     * complete_transfers is enabled, matching i2c_reset() and i2c_write().
+     */
+    if (s->complete_transfers) {
+        qemu_set_irq(s->irq, s->irq_pending ? 1 : 0);
+    }
+    return 0;
+}
+
+/*
+ * VMState (E0791): every mutable register, handshake latch and message-phase
+ * field is migrated.  Deliberately excluded:
+ *   - slaves[]: the pointed-to functions and opaque are board wiring installed
+ *     by cxd90045_i2c_register_slave() during machine creation, so a fresh
+ *     process rebuilds them identically before the snapshot is loaded;
+ *     function pointers are not serializable.
+ *   - trace / complete_transfers / page_base / reg_size: startup properties of
+ *     the machine configuration, not guest-writable state.
+ *   - mr / irq: MemoryRegion and qemu_irq wiring.
+ */
+static const VMStateDescription vmstate_cxd90045_i2c = {
+    .name = TYPE_CXD90045_I2C,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = i2c_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(reg, Cxd90045I2cState, I2C_REG_SIZE),
+        VMSTATE_UINT8_ARRAY(wmask, Cxd90045I2cState, I2C_REG_SIZE),
+        VMSTATE_BOOL(started, Cxd90045I2cState),
+        VMSTATE_BOOL(cfg_aux, Cxd90045I2cState),
+        VMSTATE_BOOL(cfg_t10, Cxd90045I2cState),
+        VMSTATE_BOOL(cfg_t14, Cxd90045I2cState),
+        VMSTATE_BOOL(msg_active, Cxd90045I2cState),
+        VMSTATE_BOOL(msg_phase, Cxd90045I2cState),
+        VMSTATE_UINT8_ARRAY(tx, Cxd90045I2cState, 16),
+        VMSTATE_UINT32(tx_count, Cxd90045I2cState),
+        VMSTATE_UINT8_ARRAY(rx, Cxd90045I2cState, 16),
+        VMSTATE_UINT32(rx_pos, Cxd90045I2cState),
+        VMSTATE_UINT32(rx_len, Cxd90045I2cState),
+        VMSTATE_UINT16(len_field, Cxd90045I2cState),
+        VMSTATE_UINT16(addr, Cxd90045I2cState),
+        VMSTATE_BOOL(irq_pending, Cxd90045I2cState),
+        VMSTATE_BOOL(nack_err, Cxd90045I2cState),
+        VMSTATE_UINT8(xfer_done_nibble, Cxd90045I2cState),
+        VMSTATE_BOOL(have_xfer_done, Cxd90045I2cState),
+        VMSTATE_UINT8(cur_addr7, Cxd90045I2cState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void i2c_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    dc->vmsd = &vmstate_cxd90045_i2c;
     dc->realize = i2c_realize;
     device_class_set_legacy_reset(dc, i2c_reset);
     device_class_set_props(dc, i2c_props);
