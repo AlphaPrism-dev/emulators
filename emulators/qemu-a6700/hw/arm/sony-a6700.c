@@ -940,9 +940,23 @@ static void a6700_gpe_draw_execute(A6700Gpe *s)
     bool ok = false;
     const char *kind = "?";
 
+    /*
+     * mpgpe::FillRect writes PE[0xB01] = 0 only for mode 0 with alpha 0xFF.
+     * Every other value (0xE1 with a translucent constant, 0xE3, modes 1/2)
+     * selects a blend/ROP path whose semantics are not decoded.  Executing
+     * those as an opaque fill would report success with wrong pixels.
+     */
+    if ((op == 0xE0 || op == 0xE1 || op == 0xE2 || op == 0xE3) &&
+        s->pe[0xB01] != 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "a6700-gpe%u: fill op 0x%02x with blend/alpha "
+                      "0xB01=0x%x not modelled, no completion\n",
+                      s->id, op, s->pe[0xB01]);
+        return;
+    }
+
     switch (op) {
     case 0xE1:
-    case 0xE3:
         kind = "fill16";
         ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 2) &&
              a6700_gpe_fill(s, 2, color, w, h, dstride, dst);
@@ -1013,7 +1027,7 @@ static void a6700_gpe_draw_execute(A6700Gpe *s)
 
 static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
 {
-    uint32_t d0, d1, n, pa, i;
+    uint32_t d0, d1, n, pa, i, entry;
     uint32_t *words;
 
     if (!s->draw) {
@@ -1026,17 +1040,27 @@ static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
                       s->id, s->cmf_base, s->cmf_entries, s->cmf_enabled);
         return;
     }
-    if (!a6700_gpe_mem_rw(s, s->cmf_base + s->cmf_tail * 8, &d0, 4, false) ||
-        !a6700_gpe_mem_rw(s, s->cmf_base + s->cmf_tail * 8 + 4, &d1, 4, false)) {
+    entry = s->cmf_tail;
+    if (!a6700_gpe_mem_rw(s, s->cmf_base + entry * 8, &d0, 4, false) ||
+        !a6700_gpe_mem_rw(s, s->cmf_base + entry * 8 + 4, &d1, 4, false)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "a6700-gpe%u: CMF ring entry %u out of DRAM, no completion\n",
-                      s->id, s->cmf_tail);
+                      s->id, entry);
         return;
     }
+    /*
+     * One doorbell consumes one ring entry whether or not the command is
+     * modelled.  Advance before validating: returning early with the tail
+     * unchanged would make every later doorbell decode this slot again, so
+     * the model would never catch up with the producer (and after the ring
+     * wraps a completion could be attributed to a different draw).
+     */
+    s->cmf_tail = (s->cmf_tail + 1) % s->cmf_entries;
+    s->cmf_pending = 0;
     if (!(d0 & 0x40000000)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "a6700-gpe%u: CMF ring entry %u not valid (0x%08x), no completion\n",
-                      s->id, s->cmf_tail, d0);
+                      s->id, entry, d0);
         return;
     }
     n = (d0 & 0x3FFFFFFF) + 1;
@@ -1055,8 +1079,6 @@ static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
         g_free(words);
         return;
     }
-    s->cmf_tail = (s->cmf_tail + 1) % s->cmf_entries;
-    s->cmf_pending = 0;
 
     i = 0;
     while (i < n) {
@@ -1069,6 +1091,7 @@ static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
             qemu_log_mask(LOG_GUEST_ERROR,
                           "a6700-gpe%u: sprite type 0x%x at word %u not modelled, "
                           "no completion\n", s->id, type, i);
+            s->pe[0] = 0;
             g_free(words);
             return;
         }
@@ -1076,6 +1099,7 @@ static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
             qemu_log_mask(LOG_GUEST_ERROR,
                           "a6700-gpe%u: sprite at word %u overruns command, "
                           "no completion\n", s->id, i);
+            s->pe[0] = 0;
             g_free(words);
             return;
         }
@@ -1087,6 +1111,7 @@ static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "a6700-gpe%u: PE register 0x%x out of range, "
                               "no completion\n", s->id, reg);
+                s->pe[0] = 0;
                 g_free(words);
                 return;
             }
@@ -1099,7 +1124,10 @@ static void a6700_gpe_cmf_doorbell(A6700Gpe *s)
     }
     g_free(words);
 
+    /* PE[0] <- 1 is a one-shot start strobe: consume it so a later
+     * register-only command cannot re-run this draw set. */
     if (s->pe[0] & 1) {
+        s->pe[0] = 0;
         a6700_gpe_draw_execute(s);
     } else {
         qemu_log_mask(LOG_UNIMP,
