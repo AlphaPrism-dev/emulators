@@ -39,6 +39,7 @@
 #include "hw/sd/sdhci.h"
 #include "hw/misc/cxd90014_sio.h"
 #include "hw/misc/cxd90014_adc.h"
+#include "qemu/cutils.h"
 #include "hw/misc/cxd90045_cam.h"
 #include "hw/misc/cxd90045_dfe.h"
 #include "hw/misc/cxd90045_fe.h"
@@ -827,18 +828,45 @@ static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem)
 #define CXD90045_DFE_DENALI_LP      0x060
 #define CXD90045_DFE_LP_STATE_MASK  0x003F0000u
 
+/*
+ * Opt-in DFE DRAM mode-register reads (dfe-dram-mr8=<byte>, requires
+ * dfe-ddr-ready; default off).
+ *
+ * ILCE-7M3 4.04 av-cam DFE DDR3 Init: 0x637A73B4 writes Denali +0x080 =
+ * 0x1000800 (CS0) and, when training kept two ranks, 0x1010800 (CS1), waits
+ * INT_STATUS, reads +0x084 through the polled FE-DMAC and stores the byte at
+ * VA 0x646EE9DD / 0x646EE9DE; 0x637A7234 sends 0x1000500 and stores +0x084 at
+ * 0x646EE9DF.  Read as an LPDDR mode-register read: 0x01 << 24 | CS << 16 |
+ * MR << 8 (MR8 = type/density/width, MR5 = manufacturer).  The ids are then
+ * matched against the 14-entry table at 0x63E14E04; with +0x084 at 0 nothing
+ * matches and the firmware logs "DFE DDR Initialize : CS0/1 combination not
+ * found".  Before detection the firmware's own compiled defaults at
+ * 0x646EE9C5..C9 (type 3, 8 Gb, 8 Gb, 0, 0) equal the parameters of table
+ * entry 7 (CS0 = CS1 = 0x1F).
+ *
+ * Model: after a write of 0x01xx08xx to +0x080, +0x084 holds the configured
+ * MR8 byte (both ranks); after any other mode-register read it holds 0
+ * (manufacturer unknown, which keeps the firmware's default low-power branch).
+ * [assumption] The MR8 value is chosen by the user (0x1F: the firmware's
+ * default, entry 7); it is not read from a camera.
+ */
+#define CXD90045_DFE_DENALI_MRR     0x080
+#define CXD90045_DFE_DENALI_MRDATA  0x084
+
 typedef struct CxdDfeDdrReady {
     MemoryRegion mmio;
     uint32_t ready_off;
     uint32_t ready_set;
     uint32_t ready_clear;
     bool lp_handshake;
+    uint32_t mr8;
     uint32_t regs[0x1000 / 4];
 } CxdDfeDdrReady;
 
 static bool sony_a6400_dfe_ddr_ready;
 static bool sony_a6400_dfe_ddr_lp;
 static bool sony_a6400_imager_thermistor;
+static uint32_t sony_a6400_dfe_dram_mr8;      /* 0 = off */
 
 static uint32_t cxd90045_dfe_lp_state(uint32_t cmd)
 {
@@ -871,6 +899,12 @@ static void cxd90045_dfe_ddr_ready_write(void *opaque, hwaddr off,
     unsigned idx = (off & ~3) >> 2;
 
     s->regs[idx] = cxd90045_pcie_merge(s->regs[idx], off, val, size);
+    if (s->mr8 && (off & ~3) == CXD90045_DFE_DENALI_MRR &&
+        (s->regs[idx] >> 24) == 0x01) {
+        unsigned mr = (s->regs[idx] >> 8) & 0xFF;
+
+        s->regs[CXD90045_DFE_DENALI_MRDATA / 4] = mr == 8 ? s->mr8 : 0;
+    }
     if (s->lp_handshake && (off & ~3) == CXD90045_DFE_DENALI_LP) {
         uint32_t state = cxd90045_dfe_lp_state(s->regs[idx]);
 
@@ -898,11 +932,13 @@ static void cxd90045_create_dfe_ddr_ready_block(MemoryRegion *sysmem,
                                                 const char *name, hwaddr base,
                                                 uint64_t size, uint32_t off,
                                                 uint32_t set, uint32_t clear,
-                                                bool lp_handshake)
+                                                bool lp_handshake,
+                                                uint32_t mr8)
 {
     CxdDfeDdrReady *s = g_new0(CxdDfeDdrReady, 1);
 
     s->lp_handshake = lp_handshake;
+    s->mr8 = mr8;
     s->ready_off = off;
     s->ready_set = set;
     s->ready_clear = clear;
@@ -952,6 +988,31 @@ static void sony_set_imager_thermistor(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_imager_thermistor = enabled;
+}
+
+static char *sony_get_dfe_dram_mr8(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_dram_mr8 ?
+        g_strdup_printf("0x%02x", sony_a6400_dfe_dram_mr8) : g_strdup("off");
+}
+
+static void sony_set_dfe_dram_mr8(Object *obj, const char *value, Error **errp)
+{
+    unsigned int v;
+
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-dram-mr8 is a startup option");
+        return;
+    }
+    if (!strcmp(value, "off")) {
+        sony_a6400_dfe_dram_mr8 = 0;
+        return;
+    }
+    if (qemu_strtoui(value, NULL, 0, &v) < 0 || v == 0 || v > 0xFF) {
+        error_setg(errp, "dfe-dram-mr8 must be off or a byte 0x01..0xff");
+        return;
+    }
+    sony_a6400_dfe_dram_mr8 = v;
 }
 
 static bool sony_get_fe_dmac_poll(Object *obj, Error **errp)
@@ -8508,13 +8569,17 @@ static void sony_a6400_init(MachineState *machine)
                                             CXD90045_DFE_DENALI_BASE, 0x1000,
                                             CXD90045_DFE_DENALI_INT,
                                             CXD90045_DFE_DENALI_DONE, 0,
-                                            sony_a6400_dfe_ddr_lp);
+                                            sony_a6400_dfe_ddr_lp,
+                                            sony_a6400_dfe_dram_mr8);
         cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-ddyphy",
                                             CXD90045_DFE_DDYPHY_BASE, 0x100,
                                             CXD90045_DFE_DDYPHY_F20,
-                                            0, CXD90045_DFE_DDYPHY_BUSY, false);
+                                            0, CXD90045_DFE_DDYPHY_BUSY, false, 0);
     } else if (sony_a6400_dfe_ddr_lp) {
         error_report("dfe-ddr-lp=on requires dfe-ddr-ready=on");
+        exit(1);
+    } else if (sony_a6400_dfe_dram_mr8) {
+        error_report("dfe-dram-mr8 requires dfe-ddr-ready=on");
         exit(1);
     }
 
@@ -8963,6 +9028,12 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "imager-thermistor",
         "ADC unit 0 channel 1 reads 696 (25.0 C on the ILCE-7M3 av-cam NTC "
         "formula of C_Imager GetImagerTemperature) instead of full scale");
+    object_class_property_add_str(OBJECT_CLASS(mc), "dfe-dram-mr8",
+                                  sony_get_dfe_dram_mr8, sony_set_dfe_dram_mr8);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-dram-mr8",
+        "With dfe-ddr-ready: Denali 0xFC01C084 answers mode-register reads "
+        "of MR8 on both ranks with this byte (0x1F = the ILCE-7M3 av-cam "
+        "compiled default, an assumption) and 0 for other registers");
     object_class_property_add_bool(OBJECT_CLASS(mc), "fe-dmac-poll",
                                    sony_get_fe_dmac_poll, sony_set_fe_dmac_poll);
     object_class_property_set_description(OBJECT_CLASS(mc), "fe-dmac-poll",

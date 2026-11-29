@@ -394,8 +394,8 @@ and MENU (`m`) and PLAY (`p`) work; settings do not persist, so every boot shows
 ([E0794](../../docs/evidence/0794-ilce-7m3-first-boot-wizard-to-shooting-screen.md)).
 For live-view work add `DFE_DDR_LP=1` (Denali `+0x060` low-power state), `IMAGER_THERMISTOR=1`
 (ADC unit 0 channel 1 = 25 °C for `GetImagerTemperature`) and `IDT_CAM=data/idt_cam.bin` (the
-package's file is identical to the a6400's); the YUV layer still does not start, and the next
-boundary is the DFE DRAM id check
+package's file is identical to the a6400's). `DFE_DRAM_MR8=0x1F` passes the DFE DRAM id check with an
+assumed id (the firmware's compiled default, not a camera reading); the YUV layer still does not start
 ([E0795](../../docs/evidence/0795-ilce-7m3-live-view-prerequisites-dfe-lp-idt-thermistor.md)).
 
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
