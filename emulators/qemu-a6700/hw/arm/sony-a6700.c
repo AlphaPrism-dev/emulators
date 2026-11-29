@@ -32,6 +32,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
+#include "migration/blocker.h"
 #include "hw/sd/sd.h"
 #include "hw/sd/sdhci.h"
 #include "system/runstate.h"
@@ -433,6 +434,27 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
 
     if (s->base == A6700_CRYPT_EMMC_BASE) {
         qemu_log_mask(LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- 0x%x\n", (unsigned)off, v);
+    }
+
+    /*
+     * [O] The pcie_i at the end of the DBI block is a write-1-to-clear error
+     * status. dw_plat_pcie_err_clr (vmlinux 0xffffff80082ca6d0) writes
+     * 0xFFFFFFFF to 0x104 before every config access below the root bus, and
+     * dw_plat_pcie_err_stat (0xffffff80082ca6f8) reads it back, logs and
+     * returns -1 while it is non-zero; dw_pcie_rd_conf (0xffffff80082c76a8,
+     * 0x7838-0x7850) then reports 0xffffffff for the read. Storing the clear
+     * value verbatim would make every bus-1 config read look like a failed
+     * transfer. No error source is modelled, so the latch always reads 0.
+     */
+    if (s->base == 0xF7000000ULL && (off & ~3ULL) == 0x104) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t bits = (uint32_t)val << shift;
+
+        if (size < 4) {
+            bits &= MAKE_64BIT_MASK(0, size * 8) << shift;
+        }
+        s->r[off >> 2] &= ~bits;
+        return;
     }
 
     if (size != 4) {
@@ -2318,6 +2340,7 @@ struct A6700GpioState {
     char *reset_high;
     uint32_t ext_reset[A6700_GPIO_NPORT];
     bool rdata_logged[A6700_GPIO_NPORT];
+    bool doorbell_logged;
 };
 
 static uint32_t a6700_gpio_pin_in(A6700GpioState *s, unsigned p)
@@ -2430,6 +2453,23 @@ static void a6700_gpio_write(void *opaque, hwaddr off, uint64_t val,
         case 0x4: *bank |= v; break;
         case 0x8: *bank &= ~v; break;
         }
+        /*
+         * [O] pcie-if's doorbell is the P18.9 / P18.8 toggle through the out
+         * latch: SET 0xF1030044 or CLR 0xF1030048 with mask 1<<9 (channel 0) or
+         * 1<<8 (channel 1) - pcieif-ring-protocol.md §2, table .rodata+0x138
+         * (port 0x12, pins 9 and 8). Log only the first toggle so a send
+         * attempt is visible without following every message. No GPIO
+         * semantics change: the latch is updated above as before.
+         */
+        if (p == 18 && (o == 0x44 || o == 0x48) && !s->doorbell_logged) {
+            unsigned bit = (v & BIT(9)) ? 9 : (v & BIT(8)) ? 8 : 32;
+
+            if (bit != 32) {
+                s->doorbell_logged = true;
+                qemu_log_mask(LOG_UNIMP, "a6700-gpio18: first P18.%u doorbell "
+                              "toggle (pcie-if send attempt)\n", bit);
+            }
+        }
         a6700_gpio_update(s, p, out_before);
         return;
     }
@@ -2467,6 +2507,7 @@ static void a6700_gpio_reset(DeviceState *dev)
     memset(s->func, 0, sizeof(s->func));
     memset(s->out, 0, sizeof(s->out));
     memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
+    s->doorbell_logged = false;
     memcpy(s->ext, s->ext_reset, sizeof(s->ext));
     for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
         qemu_set_irq(s->out_line[i], 0);
@@ -2571,8 +2612,8 @@ static unsigned a6700_gpio_gic_input(unsigned n)
     return 218 - 32;                /* IRQ_GPIO25 */
 }
 
-static void a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
-                              const char *reset_high)
+static DeviceState *a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
+                                      const char *reset_high)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_GPIO);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -2587,6 +2628,7 @@ static void a6700_create_gpio(MemoryRegion *sysmem, DeviceState *gic,
         sysbus_connect_irq(sbd, i,
                            qdev_get_gpio_in(gic, a6700_gpio_gic_input(i)));
     }
+    return dev;
 }
 
 /*
@@ -2654,7 +2696,3313 @@ typedef struct SonyA6700MachineState {
     bool gpio_model;
     char *gpio_reset_high;
     bool crypt_window_wait;
+    bool cp_stub;
+    bool pcie_ep;
+    bool pciedma;
+    bool cp_peer;
+    uint32_t cp_peer_stage;     /* 0 = not given (default applies) */
+    bool cp_dmm_reply;
+    bool cp_opt_reply;
+    bool cp_capid_reply;
+    bool cp_capidtbl_reply;
+    bool cp_seq_reply;
 } SonyA6700MachineState;
+
+/*
+ * Opt-in, fail-closed, read-only stub of the co-processor side of the pcie-if
+ * message transport (E9213 follow-up).  The four rings live in AP DRAM at
+ * 0x403F80000 + ch*0x40000 + mode*0x20000 (pcie-if.ko 0x7c8 and
+ * 0x1fd0-0x1fd8: page = (0x201FC + 2*ch + mode) << 17); each 128 KiB page
+ * carries two 7392-byte windows.  This stub does only what has been decoded:
+ *
+ *  - pulses GPIO P17.4 shortly after start so pcie-if's INTID 92 handler
+ *    runs pcieif_snd_init_done ("PCIeIF Trigger from other chip");
+ *  - polls the four ring pages (ch 0/1 x mode 0/1; async page 0x403F80000 is
+ *    the one pcieif_send_thread publishes to) and, when the observed
+ *    (flag +0x3CE8, head +0x2000, tail +0x2004) triple of a page changes,
+ *    decodes the request at slot(head) (queue core 0x428/0x5b0: head is the
+ *    consumer index, tail the producer index; analysis/cp-stub-desc-decode.md)
+ *    and logs it, with a read-only summary of the pending entries.
+ *
+ * It never answers.  The reply path (head advance, send ack in the low
+ * window, reply entry at slot(tail), +0x1CE4/+0x3CE8 words, doorbell) was
+ * removed: it rested on the pciedma model copying the AP's own descriptors
+ * back into its own ring page, which is a loopback artifact, and it wrote
+ * AP-owned words.  The reply path awaits the peer-copy transport model
+ * (analysis/cp-peer-copy-design.md).  After the handshake the stub writes
+ * nothing to guest memory.  The default machine has no stub and is unchanged.
+ */
+#define A6700_CP_NPAGES     4
+
+/*
+ * cp-peer=on (analysis/cp-peer-copy-design.md, pciedma-direction-decode.md §5):
+ * a peer-copy transport.  The CP's copy of each ring page is a stub-private
+ * host buffer (`shadow`, never mapped into guest memory); pciedma routes the
+ * AP's bank-A ring writes there instead of into the AP's own page, so the AP
+ * no longer consumes its own sends.  The stub consumes requests from the
+ * shadow with its own indices and, as a producer only, writes acks and
+ * messages into the AP's real page (slots, tail words, flags; never the AP's
+ * head words or its +0x1CE0/+0x1CE4/+0x3CE0/+0x3CE4 words).
+ *
+ * Stage gate (runtime property cp-peer-stage, default 2):
+ *   1  redirect + absorb, nothing is acked
+ *   2  + acks for the allow-listed async upm requests (upm-cp-messages-contract)
+ *       and the decoded fire-and-forget classes (E9216 allow-list rows)
+ *   3  + the cmd-4 updater reply {4, 0} (udtr-ufp-exit-contract; first
+ *      exercised in run-cp-full1, gate cp-reply at guest 14.95 s).  With
+ *      cp-dmm-reply=on it also answers the two CP DMM pool-1 allocations
+ *      (E9215 3.8), with cp-opt-reply=on the 0x90280964 OPT A/B replies,
+ *      with cp-capid-reply/cp-capidtbl-reply the libmpr capidtbl services
+ *      and with cp-seq-reply the cold-boot HDMI RPCs (E9216).
+ */
+#define A6700_CP_PEER_STAGE_DEFAULT 2
+
+#define A6700_CP_RING_N         62
+#define A6700_CP_PAGE_SIZE      0x20000U
+#define A6700_CP_LOW_TAIL       0x0004U
+#define A6700_CP_LOW_DONE       0x1CE8U
+#define A6700_CP_LOW_IDX        0x1CE4U   /* AP-local, never written by the CP */
+#define A6700_CP_HIGH_IDX       0x3CE4U   /* AP-local, never written by the CP */
+#define A6700_CP_POOL_BASE      0x600000000ULL
+#define A6700_CP_POOL_SLICE     0x400000ULL
+#define A6700_CP_MSG_BUF        0x1000U   /* payload buffer per in-flight msg */
+#define A6700_CP_MSG_N          4
+
+typedef struct A6700CpMsg {
+    bool used;
+    bool pulled;            /* the AP's bank-B payload pull happened */
+    uint32_t len, dst, src;
+    uint8_t data[A6700_CP_MSG_BUF];
+} A6700CpMsg;
+
+typedef struct A6700CpPage {
+    bool seen;              /* a triple was observed at least once */
+    uint32_t flag;          /* last observed +0x3CE8 */
+    uint32_t head;          /* last observed +0x2000 */
+    uint32_t tail;          /* last observed +0x2004 */
+    uint32_t dec_head;      /* (head, tail) of the last decoded request */
+    uint32_t dec_tail;
+    bool decoded;
+    unsigned changes;       /* triple changes, for bounded logging */
+    /* cp-peer state (unused otherwise) */
+    uint8_t *shadow;        /* CP-side copy of the 128 KiB ring page */
+    uint32_t cp_head_hi;    /* consumer of the AP's sends (stub private) */
+    uint32_t cp_head_lo;    /* consumer of the AP's receive-acks (private) */
+    uint32_t cp_tail_hi;    /* producer of CP->AP messages (private) */
+    uint32_t cp_tail_lo;    /* producer of CP->AP acks (private) */
+    uint32_t refused_head, refused_tail;   /* last refused (head, tail) */
+    bool refused_valid;
+    uint32_t sh_flag, sh_tail, sh_lo_flag, sh_lo_tail;  /* shadow triple log */
+    bool sh_seen;
+    unsigned sh_changes;
+    uint32_t ap_key[6];     /* last logged AP-page words (read only) */
+    bool ap_seen;
+    unsigned ap_changes;
+    unsigned acks, msgs, absorbed, anomalies;
+    A6700CpMsg msg[A6700_CP_MSG_N];
+    /*
+     * Arrival snapshots: the payload bytes read from AP DRAM at the moment
+     * the send DMA landed the descriptor in the shadow (cp-refused-heads-
+     * decode.md 7.5: two readings of the refused idx-19 request differ in
+     * whether the payload was already {0x0092015A,1,1,0} at send time or
+     * was modified after the descriptor DMA; only a send-time snapshot can
+     * separate them).  One entry per ring slot, refreshed on re-arrival.
+     */
+    uint8_t arr_pay[A6700_CP_RING_N][16];
+    bool arr_valid[A6700_CP_RING_N];
+    bool arr_diff_logged[A6700_CP_RING_N];
+} A6700CpPage;
+
+typedef struct A6700CpStub {
+    QEMUTimer *timer;
+    qemu_irq p17_4;
+    AddressSpace *as;
+    uint64_t start_ns;
+    bool handshake_pulsed;
+    bool dumped;            /* one-time raw dump of the first request desc */
+    A6700CpPage pg[A6700_CP_NPAGES];
+    unsigned undecoded_state;   /* attention without a decodable ring state */
+    unsigned refused;           /* decoded requests the stub does not answer */
+    /* cp-peer=on */
+    bool peer;
+    unsigned stage;             /* cp-peer-stage 1..3 */
+    uint64_t ram_size;
+    bool bell_high;             /* P17.4 doorbell level */
+    uint64_t bell_t, bell_drop_t;
+    unsigned bells;
+    unsigned pulls;             /* bank-B payload pulls served */
+    unsigned bad_writes;        /* writes the AP-page allow-list rejected */
+    bool seen_cmd4, seen_dmm;
+    unsigned room_fail;
+    uint64_t hb_t;              /* last heartbeat, virtual ns */
+    bool dmm_reply;             /* cp-dmm-reply=on: answer the pool-1 allocs */
+    unsigned dmm_allocs;        /* pool-1 allocations answered (0..2) */
+    unsigned dmm_trips;         /* cp-dmm TRIPWIRE refusals */
+    /*
+     * First trip of each TRIPWIRE why-class is logged unconditionally:
+     * the refusal throttle below could otherwise silence a new class
+     * (e.g. a free_core 0x23 arriving when refused is already throttled).
+     */
+    const char *dmm_why_seen[8];
+    unsigned dmm_why_n;
+    /* cp-opt-reply=on: the 0x90280964 OptionInstall/TimeManagement replies */
+    bool opt_reply;
+    bool seen_opt;
+    unsigned opt_a_replies;     /* OPT A replies published (0..1) */
+    unsigned opt_b_replies;     /* OPT B replies published (0..1) */
+    unsigned opt_trips;         /* cp-opt TRIPWIRE refusals */
+    const char *opt_why_seen[8];    /* first trip of each why-class logged */
+    unsigned opt_why_n;
+    /* cp-capid-reply=on: the 0x9004015E mpr::capidtbl replies */
+    bool capid_reply;
+    bool seen_capid;
+    unsigned capid_replies;     /* 0x1000 attach replies published (0..4) */
+    unsigned capid_trips;       /* cp-capid TRIPWIRE refusals */
+    const char *capid_why_seen[8];  /* first trip of each why-class logged */
+    unsigned capid_why_n;
+    /* cp-capidtbl-reply=on: the 0x92850750 mpr::capidtbl transfer replies */
+    bool capidtbl_reply;
+    bool seen_capidtbl;
+    unsigned capidtbl_replies;  /* CAPIDTBL replies published (0..8) */
+    unsigned capidtbl_trips;    /* cp-capidtbl TRIPWIRE refusals */
+    const char *capidtbl_why_seen[8]; /* first trip of each why-class logged */
+    unsigned capidtbl_why_n;
+    /* cp-seq-reply=on: the two cold-boot HDMI sequence RPC replies */
+    bool seq_reply;
+    bool seen_seq_adf, seen_seq_hdmi;
+    unsigned seq_replies[2];    /* per-row replies published (R1, R2) */
+    unsigned seq_trips;         /* cp-seq TRIPWIRE refusals */
+    const char *seq_why_seen[8];    /* first trip of each why-class logged */
+    unsigned seq_why_n;
+} A6700CpStub;
+
+#define A6700_CP_RING0_PA   0x403F80000ULL
+#define A6700_CP_MODE_STEP  0x20000ULL    /* [O] pcie-if.ko 0x7c8, 0x1fd0 */
+#define A6700_CP_CH_STEP    0x40000ULL    /* [O] pcie-if.ko 0x7c8, 0x1fd8 */
+/*
+ * Slot 0 of the high window sits at page+0x2020 = window(0x2000) + off(0)
+ * where off(i) already contains the +0x20 base (queue_get_direct: slot =
+ * window + 0x20*(((i+1 & 7) - 1) + ((i+1) >> 3)*32 + 1); measured: the first
+ * send's descriptor DMA landed at 0x403f82020 with idx=1).  The old value
+ * 0x2020 double-added the base and read one slot-entry too high.
+ */
+#define A6700_CP_HEAD       0x2000
+#define A6700_CP_TAIL       0x2004
+#define A6700_CP_SLOTS      0x2000
+#define A6700_CP_DONE       0x3CE8
+#define A6700_CP_UFP_QID    0x912503D0U
+#define A6700_CP_UFP_CMD    4U
+
+static uint32_t a6700_cp_off(unsigned i)
+{
+    return 0x20 + 32 * ((((i + 1) & 7) - 1) + (((i + 1) >> 3) * 32));
+}
+
+static void a6700_cp_read(AddressSpace *as, uint64_t pa, void *buf, size_t len)
+{
+    address_space_rw(as, pa, MEMTXATTRS_UNSPECIFIED, buf, len, false);
+}
+
+/*
+ * [I] Read-only diagnostic for a refused queue: the decoded {dst,len,src} of
+ * the pending entries (head..tail-1, bounded to 16), so the log shows which
+ * sends are waiting behind the entry the stub refused.  Reads only.
+ */
+static void a6700_cp_log_pending(A6700CpStub *s, uint64_t page,
+                                 uint32_t head, uint32_t tail)
+{
+    uint32_t n = (tail + 62 - head) % 62;
+    uint32_t i;
+
+    if (n > 16) {
+        n = 16;
+    }
+    for (i = 0; i < n; i++) {
+        uint8_t d[32];
+        uint32_t idx = (head + i) % 62;
+        uint32_t dlen, ddst, dsrc;
+
+        a6700_cp_read(s->as, page + A6700_CP_SLOTS + a6700_cp_off(idx),
+                      d, sizeof(d));
+        memcpy(&dlen, d + 0x08, 4);
+        memcpy(&ddst, d + 0x0c, 4);
+        memcpy(&dsrc, d + 0x10, 4);
+        error_printf("a6700-cp: pending slot %u (idx %u) PA 0x%" PRIx64
+                     ": dst=0x%08x len=%u src=0x%08x\n",
+                     i, idx,
+                     page + A6700_CP_SLOTS + a6700_cp_off(idx),
+                     ddst, dlen, dsrc);
+    }
+}
+
+/* Observe one page; reads only.  Logs when its (flag, head, tail) changed. */
+static void a6700_cp_observe(A6700CpStub *s, unsigned ch, unsigned mode)
+{
+    A6700CpPage *p = &s->pg[ch * 2 + mode];
+    uint64_t page = A6700_CP_RING0_PA + ch * A6700_CP_CH_STEP +
+                    mode * A6700_CP_MODE_STEP;
+    uint32_t flag, head, tail, len, dst, src;
+    uint8_t desc[32];
+    uint64_t pa;
+
+    a6700_cp_read(s->as, page + A6700_CP_DONE, &flag, 4);
+    a6700_cp_read(s->as, page + A6700_CP_HEAD, &head, 4);
+    a6700_cp_read(s->as, page + A6700_CP_TAIL, &tail, 4);
+    if (!p->seen && !flag && !head && !tail) {
+        return;     /* untouched page: nothing to report */
+    }
+    if (p->seen && flag == p->flag && head == p->head && tail == p->tail) {
+        return;     /* edge-detect: no change since the last look */
+    }
+    p->seen = true;
+    p->flag = flag;
+    p->head = head;
+    p->tail = tail;
+    p->changes++;
+    if (p->changes <= 64 || p->changes % 100 == 0) {
+        error_printf("a6700-cp: ch %u mode %u PA 0x%" PRIx64
+                     " flag=%u head=%u tail=%u (change %u)\n",
+                     ch, mode, page, flag, head, tail, p->changes);
+    }
+
+    if (head >= 62 || tail >= 62 || (flag && head == tail)) {
+        /*
+         * [O] Fail closed: attention without a consumable entry, or an index
+         * outside 0..61, is not a decoded ring state.
+         */
+        s->undecoded_state++;
+        if (s->undecoded_state == 1 || s->undecoded_state % 100 == 0) {
+            error_printf("a6700-cp: undecoded ring state ch %u mode %u"
+                         " flag=%u head=%u tail=%u (count %u); no reply\n",
+                         ch, mode, flag, head, tail, s->undecoded_state);
+        }
+        return;
+    }
+    if (head == tail) {
+        return;     /* empty ring, no attention */
+    }
+    if (p->decoded && p->dec_head == head && p->dec_tail == tail) {
+        return;     /* flag-only change for an entry already decoded */
+    }
+    p->decoded = true;
+    p->dec_head = head;
+    p->dec_tail = tail;
+
+    /*
+     * [O] The queue core (pcie-if.ko 0x428/0x5b0) peeks at slot(head).  The
+     * old read of slot(tail) took the next free slot (dst=0 len=0, E9214 §7).
+     */
+    pa = page + A6700_CP_SLOTS + a6700_cp_off(head);
+    a6700_cp_read(s->as, pa, desc, sizeof(desc));
+    if (!s->dumped) {
+        unsigned b;
+
+        s->dumped = true;
+        error_printf("a6700-cp: first request slot PA 0x%" PRIx64
+                     " (head=%u tail=%u) raw:", pa, head, tail);
+        for (b = 0; b < sizeof(desc); b++) {
+            error_printf(" %02x", desc[b]);
+        }
+        error_printf("\n");
+    }
+    memcpy(&pa, desc + 0x00, 8);
+    memcpy(&len, desc + 0x08, 4);
+    memcpy(&dst, desc + 0x0c, 4);
+    memcpy(&src, desc + 0x10, 4);
+
+    s->refused++;
+    if (dst == A6700_CP_UFP_QID && len == 8 && pa >= 0x400000000ULL &&
+        pa < 0x500000000ULL) {
+        uint32_t cmd;
+
+        a6700_cp_read(s->as, pa, &cmd, 4);
+        if (cmd == A6700_CP_UFP_CMD) {
+            error_printf("a6700-cp: cmd-4 request ch %u mode %u (head=%u"
+                         " tail=%u src=0x%08x) recognised; reply path awaits"
+                         " the peer-copy model, no reply (refused %u)\n",
+                         ch, mode, head, tail, src, s->refused);
+            return;
+        }
+    }
+    /*
+     * [O] Fail closed and stay visible, bounded: the first refusal, each
+     * doubling of the count and every 100th one after it.  The pending
+     * summary shows what waits behind the refused entry.
+     */
+    if (s->refused == 1 || s->refused % 100 == 0 ||
+        (s->refused & (s->refused - 1)) == 0) {
+        error_printf("a6700-cp: unmodelled request dst=0x%08x len=%u "
+                     "(ch %u mode %u head=%u tail=%u, refused %u); no reply\n",
+                     dst, len, ch, mode, head, tail, s->refused);
+        a6700_cp_log_pending(s, page, head, tail);
+    }
+}
+
+/* ---- cp-peer=on: the CP side of the transport (see the block comment above) ---- */
+
+#define A6700_CP_DMM_QID    0x9061003CU   /* [O] alloc_core pool 1 / free_core / icdt */
+#define A6700_CP_ADF_QID    0x92840747U   /* [O] infra_wrapper_bb ADF audio service */
+
+/*
+ * cp-dmm-reply=on (E9215 3.8, boundary 11.4; analysis/cp-dmm-9061003c-contract.md
+ * section 10): the CP DMM pool-1 allocation `alloc_core` (appFw ELF 0x350d2d8)
+ * sends twice during App::init, unit type 0x63a, timeout -1, record tags 0x13
+ * and 0x14, each call with a fresh reply qid.  Request body [O], 0x28 bytes:
+ *
+ *   u16[0x00] = 0x20        message type (DMM alloc)
+ *   u32[0x04] = 0x63a       unit type
+ *   u32[0x0c] = 0xffffffff  timeout: infinite
+ *   u16[0x14] = 0           tag (left zero by the sender)
+ *   u16[0x16] = 1           mode: alloc + open
+ *   (0x08, 0x10, 0x18, 0x20 all zero)
+ *
+ * Reply [O], 0x28 bytes, zeroed before filling (dmm.ko .text 0x5488):
+ *
+ *   +0x00 u16 type 0x8020      +0x02 s16 result 0
+ *   +0x06 u16 tag              +0x08 u16 extent count 1
+ *   +0x0a u16 raw status 0     +0x0c u32 handle (bit 15 = CP pool [O])
+ *   +0x10 u32 unit echo        +0x18 u64 extent address
+ *   +0x20 u32 extent size
+ *
+ * +0x08/+0x0a are two u16 words: u32 stores there would zero the handle's low
+ * half (contract section 10.2).  The values marked [A] are chosen:
+ *  - handle 0x8001 then 0x8002, so the two records never alias and a later
+ *    free_core (type 0x23, routed by handle & 0x8000) is matchable;
+ *  - extent address 0x39F00000, the base of the CP DmmCfg extent id 0x22 the
+ *    unit's 0x700 sub-unit resolves to [I], size 0x80000 (the per-unit "off"
+ *    field) [A].  The contract's section 10.2 alternative (base + k*0x80000,
+ *    distinct carves) is not used: E9215 3.8 records the extent base and one
+ *    size, appFw never dereferences the CP physical address (the only
+ *    /dev/mem mmap takes the pool-0 phys), and both replies are logged;
+ *  - the reply tag is the boot record tag (0x13, then 0x14) rather than the
+ *    request's u16[0x14] echo [O] = 0: the request must carry tag 0 (the
+ *    byte-exact match below), appFw never reads +0x06 (contract section 4),
+ *    and the two otherwise identical replies stay distinguishable in the log.
+ *
+ * The reply is a CP->AP asynchronous message published exactly like the cmd-4
+ * reply: descriptor at slot(cp_tail_hi) in the AP's real HIGH window, tail
+ * word +0x2004, request flag +0x3CE8, payload served from the stub pool
+ * through the AP's bank-B pull, doorbell P17.4.  The dedupe key is the ring
+ * slot (the consume loop advances cp_head_hi; src qids are recycled by
+ * scoped_qid and are never used as a key).
+ *
+ * Stage gate: stage 3 only, like the cmd-4 reply ("everything behind cmd-4").
+ * A request that is not byte-exactly the decoded alloc, and any 0x92840747 ADF
+ * message, is a tripwire: visible log line, no ack, no reply, the request
+ * stays queued at slot(head).  Without cp-dmm-reply=on the 0x9061003C refusal
+ * is the previous default and nothing else changes.
+ */
+#define A6700_CP_DMM_REQ_LEN    0x28U       /* [O] */
+#define A6700_CP_DMM_REPLY_LEN  0x28U       /* [O] dmm.ko 0x5e90, one extent */
+#define A6700_CP_DMM_T_ALLOC    0x20U       /* [O] */
+#define A6700_CP_DMM_T_FREE     0x23U       /* [O] free_core, teardown only */
+#define A6700_CP_DMM_T_ICDT     0x2AU       /* [O] icdt.ko handle resolve */
+#define A6700_CP_DMM_UNIT       0x63AU      /* [O] */
+#define A6700_CP_DMM_MAX_ALLOC  2U          /* [O] record tags 0x13/0x14 */
+#define A6700_CP_DMM_HANDLE     0x8001U     /* [A]; bit 15 = CP pool [O] */
+#define A6700_CP_DMM_EXTENT     0x39F00000ULL   /* [A]/[I] DmmCfg extent 0x22 */
+#define A6700_CP_DMM_EXT_SIZE   0x80000U        /* [A] */
+#define A6700_CP_DMM_TAG0       0x13U       /* [A] boot record tag of alloc 0 */
+
+/*
+ * cp-opt-reply=on: the CP-side answer to the 0x90280964 OptionInstall /
+ * TimeManagement service, which today leaves initialize_time_manager blocked
+ * forever in osal_rcv_msg_tmo(0x8277096F, -1) behind the frozen ring.
+ *
+ * Three request shapes are pinned: request A from the stock boot's arrival
+ * snapshot (run-cp-arr1 idx 26, byte-identical at send and classify time);
+ * request B and is_empty from ELF decode only (libInfraOptionInstall.so via
+ * llvm-objdump -d -r, not runtime-observed).  All are len 16, async (waiter
+ * 0), src poison 0xA5A5A5A5, and all name the same AP-local reply qid at
+ * +0x04:
+ *
+ *   request A  w0=0x00000100 w1=0x8277096F w2/w3=0
+ *              bytes 00 01 00 00 | 6f 09 77 82 | 00*8
+ *              OptionInstaller::TimeManagement::initialize_time_manager(uint*)
+ *              ELF 0x17044-0x1706c: stp xzr,xzr zeroes 16 bytes, mov w1,#1 /
+ *              strb w1,[x0,#1] sets byte[1]=1, str w20,[x0,#4] stores the reply
+ *              qid, osal_snd_msg(0x90280964); the caller then blocks.
+ *              Erratum: cp-refused-heads-decode.md 6.6 calls this "byte[0]=1";
+ *              the store is at [x0,#1] (decoded this session, note unchanged).
+ *   request B  w0=0x00000200 w1=0x8277096F w2/w3=0
+ *              initialize_time_manager pair 2 (ELF 0x171d8 region,
+ *              byte[1]=2); also blocks in osal_rcv_msg_tmo.
+ *   is_empty   w0=0x00000301 w1=0x8277096F, w2 carries byte[8] bit 0, w3 the
+ *              caller's char at +0xc; is_empty_option_history(char)
+ *              (ELF 0x16ba4) is send-only (no osal_rcv_msg), and it names the
+ *              same reply qid.  ACK ONLY, never a reply: a reply published for
+ *              it would be consumed by the next waiter on 0x8277096F.
+ *
+ * Replies, as validated by the two receivers [O]:
+ *
+ *   A (ELF 0x170d4-0x1712c): 12 bytes, s16[+0x02] == 0 (ldrsb; cbz),
+ *     u32[+0x04] == 1, u32[+0x08] = the value (stored and logged by the
+ *     caller).  +0x00/+0x01 are never checked and stay zero.  The value is
+ *     [A] 0: its semantic meaning is [U].
+ *   B (ELF 0x17258-0x172c4): 12 bytes zeroed, s16[+0x02] == 0, and
+ *     (byte[+0x04] & 0xC1) == 0xC1 -> store 0xC1.  The read is a byte, so the
+ *     store is a byte too: a u32 store would zero +0x05..+0x07.  The
+ *     receiver's caller also reads u32[+0x08] (ELF 0x172c8) and sums it with
+ *     A's value (add at 0x172dc); the zeroed reply keeps that sum equal to
+ *     A's value, and the sum's semantic is [U].
+ *
+ * The reply is published exactly like the cmd-4 and DMM replies: one CP->AP
+ * producer (descriptor at slot(cp_tail_hi) in the AP's real HIGH window, tail
+ * +0x2004, flag +0x3CE8, payload from the stub pool via the AP's bank-B pull,
+ * doorbell P17.4), with m->dst = the request's w1 (the reply qid at +0x04;
+ * the descriptor's src is the poison) and m->src = 0x90280964.
+ *
+ * Stage gate: stage 3 only (same gate as cmd-4 and cp-dmm-reply).  Without
+ * the property the 0x90280964 destination keeps today's generic
+ * "destination not in the allow-list" refusal; with it, a wrong length, a w1
+ * other than 0x8277096F, an unknown w0, or a second A/B (no re-init is
+ * modelled) is a visible tripwire with no ack and no reply, and the request
+ * stays queued at slot(head).
+ */
+#define A6700_CP_OPT_QID        0x90280964U   /* [O] OptionInstall/TimeMgmt */
+#define A6700_CP_OPT_REQ_LEN    16U           /* [O] */
+#define A6700_CP_OPT_REPLY_LEN  12U           /* [O] both receivers read 12+ */
+#define A6700_CP_OPT_REPLY_QID  0x8277096FU   /* [O] AP-local, named at +0x04 */
+#define A6700_CP_OPT_A          0x00000100U   /* [O] initialize pair 1 */
+#define A6700_CP_OPT_B          0x00000200U   /* [O] initialize pair 2 */
+#define A6700_CP_OPT_EMPTY      0x00000301U   /* [O] is_empty, send-only */
+#define A6700_CP_OPT_VALUE      0U            /* [A]; meaning [U] */
+
+/*
+ * cp-capid-reply=on: the CP-side answer to the 0x9004015E capture-ID-table
+ * service, which today leaves mpr::capidtbl::Init blocked forever behind the
+ * frozen ring (analysis/cp-9004015e-decode.md; run-cp-full1 idx 47).
+ *
+ * Sender [O]: libmpr.so (SHA-256 95756ae2...) ELF VA 0x10fac8,
+ * mpr::capidtbl::SendCapIdTblCommand(uint cmd, ulong *out), called from
+ * mpr::capidtbl::Init() 0x110d10 with cmd 0x1000 (call 0x110d60).  Request:
+ * len 24, dst 0x9004015E, body {0, cmd, 0, 0, 0, 0} (the stack body is
+ * zeroed and only cmd is stored, at +0x04), src = the per-call dynamic id
+ * osal_dynamic_id(0x2a, 0x30, &id) = 0x80000000 | (0x30 << 16) | bitmap
+ * index (observed 0x803061CC), which is a one-shot reply mailbox: it is
+ * stamped as the message src and freed on every exit path.  The send is
+ * async, but the same function then blocks in osal_rcv_msg_tmo(src, -1)
+ * (0x10fcb8) for every cmd except 0x1003 and 0x1005 (0x10fc34-0x10fc40).
+ *
+ * Reply, validated by the sender's receiver [O] (0x10fcc4-0x10fd18):
+ * destination = the request's src, len 16, body {u32 1, u32 cmd, u64 token}.
+ * The receiver hard-checks msg[0] == 1 and msg[1] == cmd (else -1024) before
+ * looking at the command:
+ *   cmd 0x1000  -> *out = msg[2..3], the opaque CP table token.  It MUST be
+ *                  non-zero: with 0 the 16404-byte table block is never
+ *                  allocated (0x10e1cc, cmp x23,#0) and capidtbl::Init then
+ *                  stores through a null pointer at 0x110da0.  A6700_CP_
+ *                  CAPID_TOKEN is a chosen [A] constant, not a decoded CP
+ *                  value (what the token is: [U]).
+ *   0x1001/0x1002 -> 0x10fcec-0x10fd18: b.ls 0x10fd14, str xzr,[x25], i.e.
+ *                  the receiver forces *out = 0 and never reads msg[2..3], so
+ *                  the reply token is 0 (not stored, not used).
+ *   0x1003/0x1005 -> no wait at all: the transport ack alone frees the send.
+ *
+ * The reply is published exactly like the cmd-4 / DMM / OPT replies: one
+ * CP->AP producer (descriptor at slot(cp_tail_hi) in the AP's real HIGH
+ * window, tail +0x2004, flag +0x3CE8, payload from the stub pool through the
+ * AP's bank-B pull, doorbell P17.4), with m->dst = the request's src (the
+ * one-shot mailbox) and m->src = 0x9004015E.
+ *
+ * Stage gate: stage 3 only, like the cmd-4 / DMM / OPT replies.  Without the
+ * property the 0x9004015E destination keeps today's generic
+ * "destination not in the allow-list" refusal, byte for byte.  With it, a
+ * wrong length, a body other than {0,cmd,0,0,0,0}, a src outside the 0x8030
+ * dynamic-id base, an unknown command, or a 0x1000 attach beyond the
+ * modelled bound of 4 (repeated attaches are decoded-idempotent, decode
+ * section 13) is a visible tripwire with no ack and no reply, and the
+ * request stays queued at slot(head).
+ */
+#define A6700_CP_CAPID_QID        0x9004015EU   /* [O] mpr::capidtbl, CP 0x1004 */
+#define A6700_CP_CAPID_REQ_LEN    24U           /* [O] */
+#define A6700_CP_CAPID_REPLY_LEN  16U           /* [O] receiver reads msg[0..3] */
+#define A6700_CP_CAPID_SRC_BASE   0x80300000U   /* [O] dynamic-id base 0x30 */
+#define A6700_CP_CAPID_ATTACH     0x1000U       /* [O] attach, returns a token */
+#define A6700_CP_CAPID_0101       0x1001U       /* [O] table transaction step */
+#define A6700_CP_CAPID_0102       0x1002U       /* [O] table transaction step */
+#define A6700_CP_CAPID_0103       0x1003U       /* [O] completion, send-only */
+#define A6700_CP_CAPID_0105       0x1005U       /* [O] resume step, send-only */
+#define A6700_CP_CAPID_TOKEN      1ULL          /* [A] non-zero; real value [U] */
+
+/*
+ * cp-capidtbl-reply=on: the CP-side answer to the 0x92850750 capture-ID-table
+ * transfer RPC (analysis/cp-92850750-decode.md; run-cp-capid1 idx 49), which
+ * otherwise freezes the ring head behind mpr::capidtbl::Init's op-1 send.
+ *
+ * Sender [O]: five file-local helpers in libmpr.so, in ELF VA order 0x10e2b4
+ * (op 1, len 0x1000), 0x10e500 (op 2, len 16), 0x10e6bc (op 3, len 0x1000),
+ * 0x10eae4 (op 2 resume, len 16), 0x10ebbc (op 4, len 16), all serialized by
+ * the .bss mutex 0x3536b0 and ALL reply-waiting: valloc(0x92850750) ->
+ * osal_set_msg_src(0x8285074F) -> osal_snd_msg -> osal_rcv_msg_tmo(-1).
+ * The src is the FIXED AP-local qid 0x8285074F (mov w,#0x74f + movk
+ * #0x8285,lsl#16; the earlier 0x8285474F reading was a transcription error,
+ * decode section 12), never a per-call dynamic id.  Body: {u64 token, u32 op,
+ * u16 0, u16 0}; the token is the one the 0x9004015E cmd 0x1000 attach reply
+ * delivered (A6700_CP_CAPID_TOKEN); ops 1 and 3 add the five table-header
+ * words at +0x10..+0x20, op 3 up to 253 16-byte records after +0x24.  A
+ * tree-wide census over usr_full and av-cam.bin found no other producer of
+ * this destination in any encoding (decode section 7).
+ *
+ * Reply [O]: dst = the request's src 0x8285074F, len 24 (the deepest receiver
+ * read is u32 +0x14), body {u32 0, u32 acked, u32 0, u32 0, u32 0, u32 0}.
+ * NOTHING is validated by the receiver (decode section 4.3): no
+ * transport-status read, no msg[0] == 1 analogue, no echoed-op test, no
+ * length check, and the osal_rcv_msg_tmo return value is not even tested.
+ * Only two words are stored: +0x04 -> block+0x04 (the acked index, echoed
+ * back as +0x14 of a later op-1 request) and +0x14 -> the .bss status enum
+ * (only == 1 has an observable effect, via GetResumeCapIdTblCreated; 0 =
+ * "resume table not created" [A]).  The acked word echoes the request's own
+ * u32 +0x14 [A]; every other reply word stays zero [A].
+ *
+ * The property hard-requires cp-capid-reply=on: the exact-match rule below
+ * pins the token that the CAPID attach reply published, so with cp-capid-reply
+ * off nothing can ever match (and the boot freezes at 0x9004015E first
+ * anyway).
+ *
+ * Exact-match rule (decode section 9): src == 0x8285074F, token ==
+ * A6700_CP_CAPID_TOKEN (zero high half), len 16 with op 2 or 4 and
+ * +0x0c..+0x0f zero, or len 0x1000 with op 1 or 3, block[0] == 0x400 at
+ * +0x10, and for op 1 the +0x0c..+0x0f index pair zeroed.  The 0x3ff words at
+ * +0x14/+0x18/+0x1c are deliberately NOT checked (first-boot-only values,
+ * decode section 9: later table operations reuse the same shapes with
+ * different end indices), and block[4] at +0x20 is outside the 32-byte read
+ * window; the +0x24.. tail of an op-1 request is never written by the sender
+ * and is not validated either (decode section 10.1).  Anything else is a
+ * visible tripwire with no ack and no reply, and the request stays queued at
+ * slot(head).
+ *
+ * Bound: the five sites are mutex-serialized, but a boot can legitimately
+ * need several replies (op 1 at capidtbl::Init, then op-3 chunks and op 2/4
+ * later), so the bound trips at the 9th published reply rather than a
+ * single-use counter.  Stage 3 only.  Without the property the 0x92850750
+ * destination keeps today's generic "destination not in the allow-list"
+ * refusal, byte for byte.
+ */
+#define A6700_CP_CAPIDTBL_QID       0x92850750U  /* [O] capidtbl table RPC */
+#define A6700_CP_CAPIDTBL_SRC_QID   0x8285074FU  /* [O] fixed AP-local reply qid */
+#define A6700_CP_CAPIDTBL_REQ_LEN   16U          /* [O] ops 2 and 4, header only */
+#define A6700_CP_CAPIDTBL_REQ_LONG  0x1000U      /* [O] ops 1 and 3, fixed chunk */
+#define A6700_CP_CAPIDTBL_REPLY_LEN 24U          /* [O] deepest receiver read +0x14 */
+#define A6700_CP_CAPIDTBL_BODY_RD   32U          /* [I] header + block[0..3] window */
+#define A6700_CP_CAPIDTBL_COUNT     0x400U       /* [O] block[0] slot count 1024 */
+#define A6700_CP_CAPIDTBL_BOUND     8U           /* [A] 9th reply trips */
+
+/*
+ * cp-seq-reply=on: table-driven status-only replies for the two RPC steps of
+ * the appFw cold-boot HDMI sequence (sequence_cold_boot::run() ->
+ * init_hdmi) that freeze the ring after the capidtbl replies: head
+ * 0x92840747 cmd 0x032f (run-cp-capidtbl1), then 0x909A015A cmd 0x0102.
+ * Governing document: analysis/cp-seq-rpc-family-decode.md (sections 4, 5.1,
+ * 9); it CORRECTS cp-adf-92840747-decode.md: the status word the error
+ * mapper reads is u32[+0x08] of the reply, not u32[+0x00], and the
+ * 0x909A015A request cmd is 0x0102 with header {0x2500, 0x0102, 0x000c,
+ * 0x0001}.
+ *
+ * Shared reply contract [O] (decode section 5.1): both senders use
+ * send_and_wait_cmp_i (appFw FUN_035ad058).  The reply goes to the request's
+ * src (a one-shot 0x81CFxxxx scoped qid), at least 12 bytes, the status word
+ * read is u32[+0x08], header words +0x00..+0x07 are never validated, and the
+ * wait has no timeout.  A zero-filled 12-byte reply passes both receivers
+ * (mapper A for 0x92840747: 0 = success; mapper B for 0x909A015A: 0 and 1 =
+ * success); a non-zero status such as 0xEFFFFFFF would map to an error and
+ * SEQUENCE FATAL ERROR in init_hdmi.
+ *
+ * The table a6700_cp_seq_rows[] holds exactly two rows and nothing else on
+ * these two destinations is answered:
+ *   R1 adf_set_hdmi_format (decode 4.1): dst 0x92840747, len 10, bytes
+ *      {u16 0x200d, u16 0x032f, u16 0x000a, u16 0x8001, u8 fmt <= 1, u8 0}.
+ *   R2 hdmi_set_premium_photo (decode 4.2): dst 0x909A015A, len 12, bytes
+ *      {u16 0x2500, u16 0x0102, u16 0x000c, u16 0x0001, u8 mode <= 1, u8 0,
+ *      u8 0, u8 0}; the "unset" cache value 2 is never sent.
+ *
+ * Deliberately REFUSED (tripwire, no ack, no reply), decode sections 6 and
+ * 9.1: the data-returning commands 0x92840747 0x0326/0x0327/0x033e/0x033f/
+ * 0x0346/0x016a/0x0156/0x0140 and 0x909A015A 0x0203/0x0225 (a zero reply
+ * would fabricate peak level / directivity / face-recognition state); the
+ * DMM-coupled 0x0329 and 0x0342; the whole 0x909C015B and 0x912F0335
+ * services; the send-only and deferred-reply commands; every other command
+ * id, length or header word on either destination; and any row-matching
+ * request after the per-row bound.
+ *
+ * Reply shape: len 12, dst = the request's src, src = the row's dst qid,
+ * body = 12 zero bytes.  The status word at +0x08 is zero BY the memset of
+ * the message buffer: no store is made into the body, so no other word is
+ * written either.
+ *
+ * Bound [A]: each row is answered at most A6700_CP_SEQ_BOUND (4) times; the
+ * 5th matching request of a row trips.  The cache byte makes a re-issued
+ * identical premium-photo request impossible (decode 4.2) and init_hdmi runs
+ * once per boot, so more than a few replies means something is looping.
+ * The first trip of each why-class is logged unconditionally.
+ *
+ * Stage 3 only, like every other reply.  Without the property both
+ * destinations keep today's refusal byte for byte (0x92840747: the DMM/ADF
+ * tripwire with cp-dmm-reply=on, else the generic one; 0x909A015A: the
+ * generic "destination not in the allow-list").
+ */
+#define A6700_CP_SEQ_HDMI_QID     0x909A015AU   /* [O] HDMI service, CP 0x109A */
+#define A6700_CP_SEQ_REPLY_LEN    12U           /* [O] outlen of both senders */
+#define A6700_CP_SEQ_BOUND        4U            /* [A] 5th reply per row trips */
+#define A6700_CP_SEQ_NROWS        2U
+
+typedef enum {
+    A6700_CP_ACT_REFUSE = 0,
+    A6700_CP_ACT_ACK,           /* consume + ack (status 0), nothing else */
+    A6700_CP_ACT_CMD4,          /* consume + ack + CP->AP message {4, 0} */
+    A6700_CP_ACT_DMM,           /* consume + ack + CP->AP 0x8020 alloc reply */
+    A6700_CP_ACT_OPT_A,         /* consume + ack + CP->AP 12-byte OPT A reply */
+    A6700_CP_ACT_OPT_B,         /* consume + ack + CP->AP 12-byte OPT B reply */
+    A6700_CP_ACT_CAPID_1000,    /* consume + ack + CP->AP 16-byte capid token */
+    A6700_CP_ACT_CAPID_0102,    /* consume + ack + CP->AP 16-byte {1,cmd,0} */
+    A6700_CP_ACT_CAPIDTBL,      /* consume + ack + CP->AP 24-byte capidtbl */
+    A6700_CP_ACT_SEQ,           /* consume + ack + CP->AP 12-byte zero reply */
+} A6700CpAct;
+
+typedef struct A6700CpReq {
+    uint8_t desc[32];
+    uint64_t pa, waiter;
+    uint32_t len, dst, src, status;
+    uint32_t w[4];
+    uint8_t raw[32];            /* first payload bytes, for refusal logs */
+    uint32_t rawlen;
+    const char *why;
+    bool tripwire;              /* cp-dmm-reply=on: DMM/ADF refusal, log as such */
+    bool opt_tripwire;          /* cp-opt-reply=on: OPT refusal, log as such */
+    bool capid_tripwire;        /* cp-capid-reply=on: CAPID refusal, log as such */
+    uint32_t capid_cmd;         /* the matched capidtbl command word */
+    bool capidtbl_tripwire;     /* cp-capidtbl-reply=on: refusal, log as such */
+    uint32_t capidtbl_op;       /* the matched table-transfer op */
+    uint32_t capidtbl_acked;    /* the request's +0x14, echoed in the reply */
+    bool seq_tripwire;          /* cp-seq-reply=on: refusal, log as such */
+    unsigned seq_row;           /* the matched a6700_cp_seq_rows[] index */
+} A6700CpReq;
+
+static uint64_t a6700_cp_page_pa(unsigned ch, unsigned mode)
+{
+    return A6700_CP_RING0_PA + ch * A6700_CP_CH_STEP + mode * A6700_CP_MODE_STEP;
+}
+
+/* Slot index i (0..61) whose offset inside a window is `woff`, else -1. */
+static int a6700_cp_slot_index(uint32_t woff)
+{
+    unsigned i;
+
+    for (i = 0; i < A6700_CP_RING_N; i++) {
+        if (a6700_cp_off(i) == woff) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Ring page index (2*ch + mode) and offset of a PA inside the four pages. */
+static bool a6700_cp_page_of(uint64_t pa, unsigned *pg, uint32_t *woff)
+{
+    if (pa < A6700_CP_RING0_PA ||
+        pa >= A6700_CP_RING0_PA + A6700_CP_NPAGES * A6700_CP_PAGE_SIZE) {
+        return false;
+    }
+    *pg = (pa - A6700_CP_RING0_PA) / A6700_CP_PAGE_SIZE;
+    *woff = (pa - A6700_CP_RING0_PA) % A6700_CP_PAGE_SIZE;
+    return true;
+}
+
+static bool a6700_cp_ap_ram(A6700CpStub *s, uint64_t pa, uint32_t len)
+{
+    return len <= 0x100000 && pa >= A6700_RAM_BASE && s->ram_size >= len &&
+           pa - A6700_RAM_BASE <= s->ram_size - len;
+}
+
+/*
+ * The only writes the stub makes into the AP's real ring page: a 32-byte
+ * descriptor at a slot, a tail word (+4) or a flag word (+0x1CE8), in either
+ * window.  AP head words, +0x1CE0/+0x1CE4/+0x3CE0/+0x3CE4 and every other
+ * offset are rejected (design §2/§6: an allow-list, not an assertion that
+ * would crash the run).
+ */
+static bool a6700_cp_peer_put(A6700CpStub *s, uint64_t page, uint32_t woff,
+                              const void *buf, size_t len)
+{
+    uint32_t rel = woff >= A6700_CP_SLOTS ? woff - A6700_CP_SLOTS : woff;
+    bool ok = (len == 32 && a6700_cp_slot_index(rel) >= 0) ||
+              (len == 4 && (rel == A6700_CP_LOW_TAIL ||
+                            rel == A6700_CP_LOW_DONE));
+
+    if (!ok) {
+        s->bad_writes++;
+        error_printf("a6700-cp: BUG: write to AP page PA 0x%" PRIx64
+                     "+0x%x len %zu rejected (allow-list: slot, tail, flag)\n",
+                     page, woff, len);
+        return false;
+    }
+    address_space_rw(s->as, page + woff, MEMTXATTRS_UNSPECIFIED,
+                     (void *)buf, len, true);
+    return true;
+}
+
+static bool a6700_cp_peer_put32(A6700CpStub *s, uint64_t page, uint32_t woff,
+                                uint32_t v)
+{
+    uint32_t le = cpu_to_le32(v);
+
+    return a6700_cp_peer_put(s, page, woff, &le, 4);
+}
+
+/*
+ * Producer precondition (read only): nobody but the stub produced into this
+ * AP window (AP-visible tail == the stub's private tail) and the ring is not
+ * full against the AP's consumer index.
+ */
+static bool a6700_cp_peer_room(A6700CpStub *s, uint64_t page, bool high,
+                               uint32_t cp_tail)
+{
+    uint32_t base = high ? A6700_CP_SLOTS : 0;
+    uint32_t hd, tl;
+
+    a6700_cp_read(s->as, page + base, &hd, 4);
+    a6700_cp_read(s->as, page + base + 4, &tl, 4);
+    if (hd < A6700_CP_RING_N && tl == cp_tail &&
+        (cp_tail + 1) % A6700_CP_RING_N != hd) {
+        return true;
+    }
+    s->room_fail++;
+    if (s->room_fail <= 16 || s->room_fail % 100 == 0) {
+        error_printf("a6700-cp: peer %s window PA 0x%" PRIx64 ": producer "
+                     "precondition failed (AP head=%u tail=%u, cp tail=%u, "
+                     "count %u); nothing written\n",
+                     high ? "HIGH" : "LOW", page + base, hd, tl, cp_tail,
+                     s->room_fail);
+    }
+    return false;
+}
+
+/*
+ * Byte-exact match of the decoded pool-1 alloc.  The generic decode keeps only
+ * the first 32 payload bytes, which is shorter than the 0x28-byte request, so
+ * the full body is read again here.  `*why` names the tripwire class for the
+ * refusal log (the type word is in w0 of the same log line).
+ */
+static bool a6700_cp_dmm_is_alloc(A6700CpStub *s, const A6700CpReq *r,
+                                  const char **why)
+{
+    uint8_t want[A6700_CP_DMM_REQ_LEN] = { 0 };
+    uint8_t got[A6700_CP_DMM_REQ_LEN];
+    unsigned type;
+
+    if (r->len != A6700_CP_DMM_REQ_LEN) {
+        *why = "DMM request len is not 0x28";
+        return false;
+    }
+    a6700_cp_read(s->as, r->pa, got, sizeof(got));
+    stw_le_p(want + 0x00, A6700_CP_DMM_T_ALLOC);    /* u16 type 0x20 */
+    stl_le_p(want + 0x04, A6700_CP_DMM_UNIT);       /* u32 unit 0x63a */
+    stl_le_p(want + 0x0c, 0xffffffffU);             /* u32 timeout -1 */
+    stw_le_p(want + 0x14, 0);                       /* u16 tag 0 */
+    stw_le_p(want + 0x16, 1);                       /* u16 mode alloc+open */
+    if (!memcmp(got, want, sizeof(want))) {
+        return true;
+    }
+    type = lduw_le_p(got);
+    if (type == A6700_CP_DMM_T_FREE) {
+        *why = "free_core 0x23: teardown request, not modelled";
+    } else if (type == A6700_CP_DMM_T_ICDT) {
+        *why = "icdt handle resolve 0x2a: not modelled";
+    } else if (type == A6700_CP_DMM_T_ALLOC) {
+        *why = "alloc 0x20 with bytes other than the decoded unit 0x63a body";
+    } else {
+        *why = "unmodelled DMM request type";
+    }
+    return false;
+}
+
+/*
+ * The decoded reply (dmm.ko .text 0x5488).  The buffer is zeroed first: 0x04,
+ * 0x14, 0x1c and 0x24 are never written.  +0x08/+0x0a are u16 fields; a u32
+ * store there would zero the handle's low half.
+ */
+static void a6700_cp_dmm_build_reply(uint8_t out[A6700_CP_DMM_REPLY_LEN],
+                                     const A6700CpReq *r, unsigned k)
+{
+    memset(out, 0, A6700_CP_DMM_REPLY_LEN);
+    stw_le_p(out + 0x00, 0x8020);                    /* [O] type | 0x8000 */
+    stw_le_p(out + 0x02, 0);                         /* [O] s16 result 0 */
+    stw_le_p(out + 0x06, A6700_CP_DMM_TAG0 + k);     /* [A] record tag */
+    stw_le_p(out + 0x08, 1);                         /* [O] u16 extent count */
+    stw_le_p(out + 0x0a, 0);                         /* [O] u16 raw status */
+    stl_le_p(out + 0x0c, A6700_CP_DMM_HANDLE + k);   /* [A] bit 15 set [O] */
+    stl_le_p(out + 0x10, ldl_le_p(r->raw + 0x04));   /* [O] unit echo 0x63a */
+    stq_le_p(out + 0x18, A6700_CP_DMM_EXTENT);       /* [A]/[I] */
+    stl_le_p(out + 0x20, A6700_CP_DMM_EXT_SIZE);     /* [A] */
+}
+
+/*
+ * The 12-byte 0x90280964 replies (contract comment above).  The buffer is
+ * zeroed first: +0x00/+0x01 are never checked and stay zero.  Reply B's
+ * +0x04 is a byte field (ldrb) and only its 0xC1 bits are tested, so a u32
+ * store there would write 0x000000C1 and zero +0x05..+0x07.
+ */
+static void a6700_cp_opt_build_reply(uint8_t out[A6700_CP_OPT_REPLY_LEN],
+                                     bool a)
+{
+    memset(out, 0, A6700_CP_OPT_REPLY_LEN);
+    stw_le_p(out + 0x02, 0);                    /* [O] s16 status 0 */
+    if (a) {
+        stl_le_p(out + 0x04, 1);                /* [O] receiver checks == 1 */
+        stl_le_p(out + 0x08, A6700_CP_OPT_VALUE);   /* [A]; meaning [U] */
+    } else {
+        stb_p(out + 0x04, 0xC1);                /* [O] byte, not a u32 */
+    }
+}
+
+/*
+ * Shape verdict for 0x90280964 with cp-opt-reply=on at stage 3.  Requests A
+ * and B are byte-exact (len 16, w1 = reply qid, w2/w3 zero); is_empty is
+ * matched on w0/w1 only (its w2/w3 carry the flags and caller char) and is
+ * acked, never answered.  Everything else is a named tripwire.
+ */
+static A6700CpAct a6700_cp_opt_shape(A6700CpStub *s, A6700CpReq *r)
+{
+    if (r->len != A6700_CP_OPT_REQ_LEN) {
+        r->opt_tripwire = true;
+        r->why = "OPT 0x90280964 request len is not 16";
+        return A6700_CP_ACT_REFUSE;
+    }
+    if (r->w[1] != A6700_CP_OPT_REPLY_QID) {
+        r->opt_tripwire = true;
+        r->why = "OPT w1 is not the reply qid 0x8277096F";
+        return A6700_CP_ACT_REFUSE;
+    }
+    if (r->w[0] == A6700_CP_OPT_A && !r->w[2] && !r->w[3]) {
+        if (s->opt_a_replies) {
+            r->opt_tripwire = true;
+            r->why = "second OPT A: one init reply modelled, no re-init";
+            return A6700_CP_ACT_REFUSE;
+        }
+        return A6700_CP_ACT_OPT_A;
+    }
+    if (r->w[0] == A6700_CP_OPT_B && !r->w[2] && !r->w[3]) {
+        if (s->opt_b_replies) {
+            r->opt_tripwire = true;
+            r->why = "second OPT B: one init reply modelled, no re-init";
+            return A6700_CP_ACT_REFUSE;
+        }
+        return A6700_CP_ACT_OPT_B;
+    }
+    if (r->w[0] == A6700_CP_OPT_EMPTY) {
+        /* send-only producer: an ack frees the send; a reply would be picked
+         * up by the next waiter on 0x8277096F (never reply here). */
+        return A6700_CP_ACT_ACK;
+    }
+    r->opt_tripwire = true;
+    r->why = "unmodelled OPT 0x90280964 request shape";
+    return A6700_CP_ACT_REFUSE;
+}
+
+/*
+ * The 16-byte 0x9004015E reply (contract comment above).  Zeroed first: only
+ * the token case writes +0x08..+0x0f, and the receiver forces *out = 0 for
+ * 0x1001/0x1002 without ever reading msg[2..3], so their token stays zero.
+ */
+static void a6700_cp_capid_build_reply(uint8_t out[A6700_CP_CAPID_REPLY_LEN],
+                                       uint32_t cmd)
+{
+    memset(out, 0, A6700_CP_CAPID_REPLY_LEN);
+    stl_le_p(out + 0x00, 1);            /* [O] receiver checks msg[0] == 1 */
+    stl_le_p(out + 0x04, cmd);          /* [O] receiver checks msg[1] == cmd */
+    if (cmd == A6700_CP_CAPID_ATTACH) {
+        /* [A] non-zero: token 0 makes the caller skip its table block and
+         * then store through a null pointer (contract comment). */
+        stq_le_p(out + 0x08, A6700_CP_CAPID_TOKEN);
+    }
+}
+
+/*
+ * Shape verdict for 0x9004015E with cp-capid-reply=on at stage 3.  Every byte
+ * of the 24-byte request is decoded (zeroed body, cmd at +0x04), but the
+ * generic decode keeps w[0..3] over 16 bytes only, so the body is read again
+ * here to match bytes 0x08..0x17 as well.  Only the 0x8030 base of the
+ * per-call dynamic-id src is stable; the low half is a bitmap index.
+ */
+static A6700CpAct a6700_cp_capid_shape(A6700CpStub *s, A6700CpReq *r)
+{
+    uint8_t body[A6700_CP_CAPID_REQ_LEN];
+    uint32_t cmd;
+
+    if (r->len != A6700_CP_CAPID_REQ_LEN) {
+        r->capid_tripwire = true;
+        r->why = "CAPID 0x9004015E request len is not 24";
+        return A6700_CP_ACT_REFUSE;
+    }
+    a6700_cp_read(s->as, r->pa, body, sizeof(body));
+    cmd = ldl_le_p(body + 0x04);
+    if (ldl_le_p(body + 0x00) || ldl_le_p(body + 0x08) ||
+        ldl_le_p(body + 0x0c) || ldl_le_p(body + 0x10) ||
+        ldl_le_p(body + 0x14)) {
+        r->capid_tripwire = true;
+        r->why = "CAPID body is not {0,cmd,0,0,0,0} (24 B)";
+        return A6700_CP_ACT_REFUSE;
+    }
+    if ((r->src & 0xFFFF0000U) != A6700_CP_CAPID_SRC_BASE) {
+        r->capid_tripwire = true;
+        r->why = "CAPID src base is not the 0x8030 reply mailbox";
+        return A6700_CP_ACT_REFUSE;
+    }
+    switch (cmd) {
+    case A6700_CP_CAPID_ATTACH:
+        /*
+         * Repeated attaches are decoded-safe, not a re-init anomaly:
+         * the token consumer is idempotent (libmpr 0x10e238 reuses the
+         * existing table block, 0x10e254 just overwrites the stored
+         * token; cp-9004015e-decode.md 13).  A second mpr::Init in one
+         * boot is plausible, and refusing it would freeze the ring at
+         * exactly this qid again.  Fail-closed bound: the 5th attach
+         * trips (the bound counts published replies) instead of growing
+         * without limit.
+         */
+        if (s->capid_replies >= 4) {
+            r->capid_tripwire = true;
+            r->why = "CAPID 0x1000 attach #5: bounded at 4, no more";
+            return A6700_CP_ACT_REFUSE;
+        }
+        break;
+    case A6700_CP_CAPID_0101:
+    case A6700_CP_CAPID_0102:
+        /*
+         * Both wait for {1, cmd, ...} and discard the token (0x10fd14
+         * forces *out = 0), so one act builds both replies.  Unbounded
+         * by design: each caller allocates a fresh one-shot reply qid
+         * and retires the message on its receive-ack, so the 4-buffer
+         * message pool plus the pool slice bounds the run (the attach
+         * above is bounded because its token is boot-critical state).
+         */
+        r->capid_cmd = cmd;
+        return A6700_CP_ACT_CAPID_0102;
+    case A6700_CP_CAPID_0103:
+    case A6700_CP_CAPID_0105:
+        /* No osal_rcv_msg_tmo in the sender: the ack alone frees the send. */
+        r->capid_cmd = cmd;
+        return A6700_CP_ACT_ACK;
+    default:
+        r->capid_tripwire = true;
+        r->why = "unknown CAPID 0x9004015E cmd";
+        return A6700_CP_ACT_REFUSE;
+    }
+    r->capid_cmd = cmd;
+    return A6700_CP_ACT_CAPID_1000;
+}
+
+/*
+ * The 24-byte 0x92850750 reply (contract comment above).  Zeroed first: the
+ * receiver copies only +0x04 (the acked index) and +0x14 (the status enum,
+ * 0 = "resume table not created" [A]) and validates neither.
+ */
+static void a6700_cp_capidtbl_build_reply(
+        uint8_t out[A6700_CP_CAPIDTBL_REPLY_LEN], uint32_t acked)
+{
+    memset(out, 0, A6700_CP_CAPIDTBL_REPLY_LEN);
+    stl_le_p(out + 0x04, acked);        /* [A] echo of the request's +0x14 */
+}
+
+/*
+ * Shape verdict for 0x92850750 with cp-capidtbl-reply=on at stage 3
+ * (contract comment above).  The length is checked before the body read: the
+ * generic decode validated the payload PA for r->len bytes only.  The generic
+ * decode also keeps w[0..3] over 16 bytes, so the body is re-read here - 16
+ * bytes for the command forms, the first 32 for the 4096-byte table forms
+ * (every checked word lives in that window; the record area and the
+ * never-written op-1 tail are deliberately not validated).
+ */
+static A6700CpAct a6700_cp_capidtbl_shape(A6700CpStub *s, A6700CpReq *r)
+{
+    uint8_t body[A6700_CP_CAPIDTBL_BODY_RD];
+    uint32_t op;
+
+    if (r->len != A6700_CP_CAPIDTBL_REQ_LEN &&
+        r->len != A6700_CP_CAPIDTBL_REQ_LONG) {
+        r->capidtbl_tripwire = true;
+        r->why = "CAPIDTBL 0x92850750 request len is not 16 or 4096";
+        return A6700_CP_ACT_REFUSE;
+    }
+    memset(body, 0, sizeof(body));
+    a6700_cp_read(s->as, r->pa, body, MIN(r->len, sizeof(body)));
+    /* The src is a fixed qid, unlike 0x9004015E's dynamic mailbox. */
+    if (r->src != A6700_CP_CAPIDTBL_SRC_QID) {
+        r->capidtbl_tripwire = true;
+        r->why = "CAPIDTBL src is not the fixed qid 0x8285074F";
+        return A6700_CP_ACT_REFUSE;
+    }
+    if (ldq_le_p(body + 0x00) != A6700_CP_CAPID_TOKEN) {
+        r->capidtbl_tripwire = true;
+        r->why = "CAPIDTBL token is not the issued capid token";
+        return A6700_CP_ACT_REFUSE;
+    }
+    op = ldl_le_p(body + 0x08);
+    if (r->len == A6700_CP_CAPIDTBL_REQ_LEN) {
+        if (op != 2U && op != 4U) {
+            r->capidtbl_tripwire = true;
+            r->why = "CAPIDTBL op is not 2 or 4 for a 16-byte request";
+            return A6700_CP_ACT_REFUSE;
+        }
+        if (ldl_le_p(body + 0x0c)) {
+            r->capidtbl_tripwire = true;
+            r->why = "CAPIDTBL +0x0c..+0x0f not zero (16 B command)";
+            return A6700_CP_ACT_REFUSE;
+        }
+        r->capidtbl_acked = 0;      /* [A] no +0x14 word in the 16-byte form */
+    } else {
+        if (op != 1U && op != 3U) {
+            r->capidtbl_tripwire = true;
+            r->why = "CAPIDTBL op is not 1 or 3 for a 4096-byte request";
+            return A6700_CP_ACT_REFUSE;
+        }
+        if (ldl_le_p(body + 0x10) != A6700_CP_CAPIDTBL_COUNT) {
+            r->capidtbl_tripwire = true;
+            r->why = "CAPIDTBL block[0] at +0x10 is not 0x400";
+            return A6700_CP_ACT_REFUSE;
+        }
+        if (op == 1U && ldl_le_p(body + 0x0c)) {
+            r->capidtbl_tripwire = true;
+            r->why = "CAPIDTBL op-1 index pair +0x0c..+0x0f not zero";
+            return A6700_CP_ACT_REFUSE;
+        }
+        /*
+         * [A] The acked-index echo.  The 0x3ff first-boot words at
+         * +0x14/+0x18/+0x1c are deliberately not pinned here: later table
+         * operations reuse the same op shapes with different end indices
+         * (decode section 9).
+         */
+        r->capidtbl_acked = ldl_le_p(body + 0x14);
+    }
+    r->capidtbl_op = op;
+    if (s->capidtbl_replies >= A6700_CP_CAPIDTBL_BOUND) {
+        r->capidtbl_tripwire = true;
+        r->why = "CAPIDTBL reply #9: bounded at 8, no more";
+        return A6700_CP_ACT_REFUSE;
+    }
+    return A6700_CP_ACT_CAPIDTBL;
+}
+
+/* One row of the cp-seq-reply table (contract comment above). */
+typedef struct A6700CpSeqRow {
+    const char *name;           /* log name */
+    uint32_t dst;               /* the row's request qid, also the reply src */
+    uint32_t len;               /* exact request length */
+    uint32_t w0, w1;            /* exact first two header words */
+    uint8_t raw8_max;           /* raw[8] must be <= this */
+    uint32_t reply_len;         /* reply length, all-zero body */
+} A6700CpSeqRow;
+
+static const A6700CpSeqRow a6700_cp_seq_rows[A6700_CP_SEQ_NROWS] = {
+    {   /* R1: decode 4.1; raw[9..len-1] must be zero (len 10: raw[9] only) */
+        .name = "adf_set_hdmi_format",
+        .dst = A6700_CP_ADF_QID,
+        .len = 10,
+        .w0 = 0x032f200dU,      /* u16 0x200d | u16 0x032f << 16 */
+        .w1 = 0x8001000aU,      /* u16 0x000a | u16 0x8001 << 16 */
+        .raw8_max = 1,
+        .reply_len = A6700_CP_SEQ_REPLY_LEN,
+    },
+    {   /* R2: decode 4.2; raw[9..11] must be zero */
+        .name = "hdmi_set_premium_photo",
+        .dst = A6700_CP_SEQ_HDMI_QID,
+        .len = 12,
+        .w0 = 0x01022500U,      /* u16 0x2500 | u16 0x0102 << 16 */
+        .w1 = 0x0001000cU,      /* u16 0x000c | u16 0x0001 << 16 */
+        .raw8_max = 1,
+        .reply_len = A6700_CP_SEQ_REPLY_LEN,
+    },
+};
+
+/*
+ * Shape verdict for 0x92840747 / 0x909A015A with cp-seq-reply=on at stage 3
+ * (contract comment above).  A6700CpReq.raw holds the first 32 payload bytes
+ * and is filled for min(len, 32) bytes before the dispatch, so raw[8..11] of
+ * these 10/12-byte requests are read directly, with no extra AP DRAM read.
+ */
+static A6700CpAct a6700_cp_seq_shape(A6700CpStub *s, A6700CpReq *r)
+{
+    unsigned i, b;
+
+    for (i = 0; i < A6700_CP_SEQ_NROWS; i++) {
+        const A6700CpSeqRow *row = &a6700_cp_seq_rows[i];
+
+        if (r->dst != row->dst || r->len != row->len ||
+            r->w[0] != row->w0 || r->w[1] != row->w1 ||
+            r->rawlen < row->len || r->raw[8] > row->raw8_max) {
+            continue;
+        }
+        for (b = 9; b < row->len; b++) {
+            if (r->raw[b] != 0) {
+                break;
+            }
+        }
+        if (b < row->len) {
+            continue;
+        }
+        if (r->src == 0) {
+            r->seq_tripwire = true;
+            r->why = "SEQ request with src 0: nowhere to publish the reply";
+            return A6700_CP_ACT_REFUSE;
+        }
+        if (s->seq_replies[i] >= A6700_CP_SEQ_BOUND) {
+            r->seq_tripwire = true;
+            r->why = i == 0 ? "SEQ adf_set_hdmi_format: bounded at 4 "
+                              "replies, no more"
+                            : "SEQ hdmi_set_premium_photo: bounded at 4 "
+                              "replies, no more";
+            return A6700_CP_ACT_REFUSE;
+        }
+        r->seq_row = i;
+        return A6700_CP_ACT_SEQ;
+    }
+    r->seq_tripwire = true;
+    r->why = r->dst == A6700_CP_ADF_QID
+             ? "SEQ 0x92840747: not the adf_set_hdmi_format 0x032f row "
+               "(data-returning, DMM-coupled, send-only and other cmds are "
+               "not modelled)"
+             : "SEQ 0x909A015A: not the hdmi_set_premium_photo 0x0102 row "
+               "(0x0203/0x0225 and every other cmd are not modelled)";
+    return A6700_CP_ACT_REFUSE;
+}
+
+static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
+                                    unsigned mode, A6700CpReq *r)
+{
+    unsigned i;
+    const char *why;
+
+    r->pa = ldq_le_p(r->desc);
+    r->len = ldl_le_p(r->desc + 0x08);
+    r->dst = ldl_le_p(r->desc + 0x0c);
+    r->src = ldl_le_p(r->desc + 0x10);
+    r->status = ldl_le_p(r->desc + 0x14);
+    r->waiter = ldq_le_p(r->desc + 0x18);
+    memset(r->w, 0, sizeof(r->w));
+    memset(r->raw, 0, sizeof(r->raw));
+    r->rawlen = 0;
+    r->why = NULL;
+    r->tripwire = false;
+    r->opt_tripwire = false;
+    r->capid_tripwire = false;
+    r->capid_cmd = 0;
+    r->capidtbl_tripwire = false;
+    r->capidtbl_op = 0;
+    r->capidtbl_acked = 0;
+    r->seq_tripwire = false;
+    r->seq_row = 0;
+
+    if (r->len >= 4 && a6700_cp_ap_ram(s, r->pa, r->len)) {
+        r->rawlen = MIN(r->len, sizeof(r->raw));
+        a6700_cp_read(s->as, r->pa, r->raw, r->rawlen);
+        memcpy(r->w, r->raw, MIN(r->rawlen, sizeof(r->w)));
+        for (i = 0; i < 4; i++) {
+            r->w[i] = le32_to_cpu(r->w[i]);
+        }
+    }
+    if (r->status != 1) {
+        r->why = "descriptor status is not 1 (request)";
+    } else if ((mode == 1) != (r->waiter != 0)) {
+        r->why = "page mode and desc+0x18 disagree (undecoded sync/async)";
+    } else if (mode == 1) {
+        r->why = "sync request: 0xf64/0x3160 paths not modelled";
+    } else if (ch != 0) {
+        r->why = "channel 1: no doorbell line modelled";
+    } else if (r->len < 4 || !a6700_cp_ap_ram(s, r->pa, r->len)) {
+        r->why = "payload PA outside AP DRAM or len < 4";
+    } else {
+        switch (r->dst) {
+        case 0x92A208FCU:   /* upm off-sequence notify, 96 B */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if (r->len == 96 && r->w[0] == 0 && r->w[1] <= 0xff) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x92A208FC: not len 96 / w0 0 / w1 <= 0xff";
+            }
+            break;
+        case 0x9092083FU:   /* upm cp-comm forward */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if (r->len >= 8 && r->len <= 0x84 && !(r->len & 3) &&
+                       (r->w[0] >> 16) == 0x92) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x9092083F: not len 8..0x84 mult. of 4 / w0>>16 0x92";
+            }
+            break;
+        case 0x928708F7U:   /* upm framework core up / av-cam task notify */
+            /*
+             * Two fire-and-forget producers share this destination and must
+             * stay separate classes (cp-unresolved-idx19-20-decode.md):
+             *  - upm's upm_notify_wrapper_async sites send {0x0092015A, 1,
+             *    0, 0} and stamp src 0x80920021;
+             *  - the av-cam.bin (LIRO image) task notify at image file
+             *    0x2fb394 sends {0x0092015A, 1, 1, 0} with a constant w2=1
+             *    and src 0x82C408AE, then loops in osal_rcv_msg_tmo on its
+             *    own event queue (0x82C408AE) - an event loop, not a reply
+             *    wait for this message.  Arrival-verified in run-cp-arr1
+             *    idx 19 (byte-identical at send and classify time).
+             */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if (r->len == 16 && r->w[0] == 0x0092015AU &&
+                       r->w[1] == 1 && r->w[2] == 0 && r->w[3] == 0) {
+                return A6700_CP_ACT_ACK;
+            } else if (r->len == 16 && r->w[0] == 0x0092015AU &&
+                       r->w[1] == 1 && r->w[2] == 1 && r->w[3] == 0 &&
+                       r->src == 0x82C408AEU) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x928708F7: not {0x0092015A, 1, 0/1, 0} (16 B)";
+            }
+            break;
+        case 0x902808ADU: {
+            /*
+             * av-cam.bin front/CA-key relay (image file 0x2fb2b0,
+             * cp-unresolved-idx19-20-decode.md problem 2): valloc(36),
+             * copies the caller payload, stores the sub-command relay id
+             * at +0x20, never calls osal_set_msg_src (poison), fire and
+             * forget.  The five decoded callers pass 0x902808C1..C4 and
+             * 0x902802CB.  Structural match: the first 0x20 body bytes
+             * were never logged, so only len and the +0x20 relay id are
+             * matched; anything else tripwires visibly.
+             */
+            uint8_t body[36];
+            uint32_t sub;
+
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+                break;
+            }
+            if (r->len != 36 || !a6700_cp_ap_ram(s, r->pa, 36)) {
+                r->why = "0x902808AD: not len 36";
+                break;
+            }
+            a6700_cp_read(s->as, r->pa, body, sizeof(body));
+            sub = ldl_le_p(body + 0x20);
+            if (sub == 0x902808C1U || sub == 0x902808C2U ||
+                sub == 0x902808C3U || sub == 0x902808C4U ||
+                sub == 0x902802CBU) {
+                return A6700_CP_ACT_ACK;
+            }
+            r->why = "0x902808AD: relay id at +0x20 not 0x902808C1..C4/CB";
+            break;
+        }
+        /*
+         * The five classes below are the ACK-OK verdicts of
+         * artifacts/a6700-boot/analysis/cp-refused-heads-decode.md
+         * (sections 6.1-6.5): every decoded sender is an async
+         * fire-and-forget send (FUN_001d5abc flags 0 or the equivalent
+         * valloc/set_msg_src/snd_msg pattern, no osal_rcv_msg* for an
+         * answer).  A sync variant of the same destinations can never
+         * reach these cases: mode-1/sync requests are refused upstream.
+         */
+        case 0x9101085CU:   /* libObj InfraTp settings (decode 6.1) */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if ((r->len == 16 && r->w[0] == 1) ||
+                       (r->len == 8 && (r->w[0] == 2 || r->w[0] == 5))) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x9101085C: not len 16/w0 1 or len 8/w0 2|5";
+            }
+            break;
+        case 0x916C0738U:   /* libObj InfraHotshoe events (decode 6.2) */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if (r->len == 16) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x916C0738: not len 16";
+            }
+            break;
+        case 0x92A007ECU:   /* libObj InfraSircs ctor/dtor (decode 6.3) */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if (r->len == 0x38) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x92A007EC: not len 56";
+            }
+            break;
+        case 0x92F00962U:   /* libAiDictionary notifies (decode 6.4) */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if ((r->len == 4 && (r->w[0] == 1 || r->w[0] == 3)) ||
+                       r->len == 0x68) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x92F00962: not len 4/w0 1|3 or len 0x68";
+            }
+            break;
+        case 0x92B4086FU:   /* libObj GPS/geo regions (decode 6.5) */
+            if (s->stage < 2) {
+                r->why = "stage 1: acks disabled";
+            } else if (r->len == 1504 &&
+                       (r->w[0] == 0x2300U || r->w[0] == 0x2301U ||
+                        r->w[0] == 0x2302U || r->w[0] == 0x2303U ||
+                        r->w[0] == 0x2304U || r->w[0] == 0x23ffU)) {
+                return A6700_CP_ACT_ACK;
+            } else {
+                r->why = "0x92B4086F: not len 1504 with w0 0x2300..0x2304/23ff";
+            }
+            break;
+        case A6700_CP_UFP_QID:
+            /*
+             * Stage 3 reply {4, 0} to the updater cmd-4.  Compiled since
+             * E9215 and first exercised in run-cp-full1 (two requests,
+             * both pulled and receive-acked, gate cp-reply at guest
+             * 14.95 s) once the allow-list covered the senders ahead of
+             * it in the ring.  Unbounded by design: the two udtr_ufp_exit
+             * waiters own one-shot reply qids and retire each message on
+             * the receive-ack, so the 4-buffer pool bounds the run.
+             */
+            if (s->stage < 3) {
+                r->why = "0x912503D0 recognised; reply not enabled at this "
+                         "stage";
+            } else if (r->len == 8 && r->w[0] == A6700_CP_UFP_CMD) {
+                if (r->src == 0) {
+                    r->why = "cmd-4 with reply qid 0";
+                    break;
+                }
+                return A6700_CP_ACT_CMD4;
+            } else {
+                r->why = "0x912503D0: not len 8 / cmd 4";
+            }
+            break;
+        case A6700_CP_DMM_QID:
+            /*
+             * cp-dmm-reply=on: the two pool-1 allocations of appFw init
+             * (E9215 3.8).  Stage 3 only, like the cmd-4 reply.  Without the
+             * property this is the unchanged default refusal.
+             */
+            if (!s->dmm_reply) {
+                r->why = "DMM 0x9061003C: reply is a separate opt-in, not modelled";
+                break;
+            }
+            if (s->stage < 3) {
+                r->why = "DMM 0x9061003C recognised; reply is stage 3 only";
+                break;
+            }
+            if (a6700_cp_dmm_is_alloc(s, r, &why)) {
+                if (r->src == 0) {
+                    r->tripwire = true;
+                    r->why = "alloc with reply qid 0 (nowhere to publish)";
+                    break;
+                }
+                if (s->dmm_allocs >= A6700_CP_DMM_MAX_ALLOC) {
+                    r->tripwire = true;
+                    r->why = "third alloc: no free unit modelled, so no handle";
+                    break;
+                }
+                return A6700_CP_ACT_DMM;
+            }
+            r->tripwire = true;
+            r->why = why;
+            break;
+        case A6700_CP_OPT_QID:
+            /*
+             * cp-opt-reply=on: the OptionInstall/TimeManagement service
+             * (contract comment above).  Stage 3 only, like the cmd-4 and
+             * DMM replies.  Without the property this destination keeps
+             * today's generic refusal, byte for byte.
+             */
+            if (!s->opt_reply) {
+                r->why = "destination not in the allow-list";
+                break;
+            }
+            if (s->stage < 3) {
+                r->why = "OPT 0x90280964 recognised; reply is stage 3 only";
+                break;
+            }
+            return a6700_cp_opt_shape(s, r);
+        case A6700_CP_CAPID_QID:
+            /*
+             * cp-capid-reply=on: the mpr::capidtbl capture-ID-table service
+             * (contract comment above).  Stage 3 only, like the cmd-4, DMM
+             * and OPT replies.  Without the property this destination keeps
+             * today's generic refusal, byte for byte.
+             */
+            if (!s->capid_reply) {
+                r->why = "destination not in the allow-list";
+                break;
+            }
+            if (s->stage < 3) {
+                r->why = "CAPID 0x9004015E recognised; reply is stage 3 only";
+                break;
+            }
+            return a6700_cp_capid_shape(s, r);
+        case A6700_CP_CAPIDTBL_QID:
+            /*
+             * cp-capidtbl-reply=on: the mpr::capidtbl table-transfer RPC
+             * (contract comment above).  Stage 3 only, like the cmd-4, DMM,
+             * OPT and CAPID replies.  Without the property this destination
+             * keeps today's generic refusal, byte for byte.
+             */
+            if (!s->capidtbl_reply) {
+                r->why = "destination not in the allow-list";
+                break;
+            }
+            if (s->stage < 3) {
+                r->why = "CAPIDTBL 0x92850750 recognised; reply is stage 3 "
+                         "only";
+                break;
+            }
+            return a6700_cp_capidtbl_shape(s, r);
+        case A6700_CP_SEQ_HDMI_QID:
+        case A6700_CP_ADF_QID:
+            /*
+             * cp-seq-reply=on: the two cold-boot HDMI sequence RPCs, ONE
+             * table-driven dispatch for both destinations (contract comment
+             * above).  Stage 3 only.  With the property off, 0x909A015A is
+             * the generic refusal and 0x92840747 falls through to the
+             * unchanged ADF handling below, byte for byte.
+             */
+            if (s->seq_reply && s->stage >= 3) {
+                return a6700_cp_seq_shape(s, r);
+            }
+            if (r->dst == A6700_CP_SEQ_HDMI_QID) {
+                r->why = "destination not in the allow-list";
+                break;
+            }
+            /*
+             * Voice-guidance / beep ADF audio service (E9215 10.4): no shape
+             * is modelled.  Only a named tripwire with cp-dmm-reply=on;
+             * otherwise the generic refusal below is unchanged.
+             */
+            if (!s->dmm_reply) {
+                r->why = "destination not in the allow-list";
+                break;
+            }
+            r->tripwire = true;
+            r->why = "ADF 0x92840747 (voice guidance playback not modelled)";
+            break;
+        default:
+            r->why = "destination not in the allow-list";
+            break;
+        }
+    }
+    return A6700_CP_ACT_REFUSE;
+}
+
+/* Bounded read-only summary of the shadow's pending requests. */
+static void a6700_cp_peer_log_pending(A6700CpStub *s, A6700CpPage *p,
+                                      unsigned ch, unsigned mode,
+                                      uint32_t head, uint32_t tail,
+                                      uint32_t cap)
+{
+    uint32_t n = (tail + A6700_CP_RING_N - head) % A6700_CP_RING_N;
+    uint32_t i;
+
+    if (n > cap) {
+        n = cap;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t idx = (head + i) % A6700_CP_RING_N;
+        const uint8_t *d = p->shadow + A6700_CP_SLOTS + a6700_cp_off(idx);
+        uint64_t pa = ldq_le_p(d);
+        uint32_t len = ldl_le_p(d + 0x08);
+        uint8_t pay[16];
+        unsigned b;
+
+        error_printf("a6700-cp: peer pending slot %u (idx %u): dst=0x%08x "
+                     "len=%u src=0x%08x", i, idx, ldl_le_p(d + 0x0c), len,
+                     ldl_le_p(d + 0x10));
+        /*
+         * First payload bytes of every entry, not only of the refused head
+         * (cp-refused-heads-decode.md 10.4): the refused idx-19/20 senders
+         * are undecoded, and the stock 0x90280964 request shape was not
+         * visible in the old dst/len/src-only summary.
+         */
+        if (len >= 4 && len <= 0x100000 && a6700_cp_ap_ram(s, pa, len)) {
+            unsigned n_pay = MIN(len, 16);
+
+            memset(pay, 0, sizeof(pay));
+            a6700_cp_read(s->as, pa, pay, n_pay);
+            error_printf(" pay16:");
+            for (b = 0; b < n_pay; b++) {
+                error_printf(" %02x", pay[b]);
+            }
+        }
+        error_printf("\n");
+    }
+}
+
+/*
+ * Arrival snapshot: read the payload bytes of every newly-landed request
+ * from AP DRAM now, at DMA-arrival time, and keep them per ring slot so the
+ * classify-time read can be compared against the send-time bytes
+ * (cp-refused-heads-decode.md 7.5: the two readings of the refused idx-19
+ * request differ in whether {0x0092015A,1,1,0} was already present at send
+ * time or modified after the descriptor DMA; only this snapshot separates
+ * them).  Read-only: nothing is written to the AP or the shadow.
+ */
+static void a6700_cp_peer_arrival(A6700CpStub *s, A6700CpPage *p,
+                                  unsigned ch, unsigned mode,
+                                  uint32_t from, uint32_t to)
+{
+    uint32_t i;
+
+    for (i = from; i != to; i = (i + 1) % A6700_CP_RING_N) {
+        const uint8_t *d = p->shadow + A6700_CP_SLOTS + a6700_cp_off(i);
+        uint64_t pa = ldq_le_p(d);
+        uint32_t len = ldl_le_p(d + 0x08);
+        uint8_t pay[16];
+        unsigned n, b;
+
+        p->arr_valid[i] = false;
+        p->arr_diff_logged[i] = false;
+        if (len < 4 || len > 0x100000 || !a6700_cp_ap_ram(s, pa, len)) {
+            continue;
+        }
+        n = MIN(len, 16);
+        memset(pay, 0, sizeof(pay));
+        a6700_cp_read(s->as, pa, pay, n);
+        memcpy(p->arr_pay[i], pay, sizeof(pay));
+        p->arr_valid[i] = true;
+        error_printf("a6700-cp: arrival ch %u mode %u idx %u: dst=0x%08x "
+                     "len=%u src=0x%08x pay16:", ch, mode, i,
+                     ldl_le_p(d + 0x0c), len, ldl_le_p(d + 0x10));
+        for (b = 0; b < n; b++) {
+            error_printf(" %02x", pay[b]);
+        }
+        error_printf("\n");
+    }
+}
+
+/* Once per run: where the first cmd-4 / DMM request sits in the queue. */
+static void a6700_cp_peer_scan(A6700CpStub *s, A6700CpPage *p, unsigned ch,
+                               unsigned mode, uint32_t head, uint32_t tail)
+{
+    uint32_t n = (tail + A6700_CP_RING_N - head) % A6700_CP_RING_N;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        uint32_t idx = (head + i) % A6700_CP_RING_N;
+        const uint8_t *d = p->shadow + A6700_CP_SLOTS + a6700_cp_off(idx);
+        uint32_t dst = ldl_le_p(d + 0x0c);
+
+        if (dst == A6700_CP_UFP_QID && !s->seen_cmd4) {
+            s->seen_cmd4 = true;
+            error_printf("a6700-cp: cmd-4 request (dst 0x912503D0) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x\n", ch, mode, i, idx,
+                         head, tail, ldl_le_p(d + 0x08), ldl_le_p(d + 0x10));
+        }
+        if (dst == A6700_CP_DMM_QID && !s->seen_dmm) {
+            s->seen_dmm = true;
+            error_printf("a6700-cp: DMM request (dst 0x9061003C) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; %s\n", ch, mode, i, idx,
+                         head, tail, ldl_le_p(d + 0x08), ldl_le_p(d + 0x10),
+                         s->dmm_reply ? "cp-dmm-reply=on"
+                                      : "no reply modelled");
+        }
+        if (dst == A6700_CP_OPT_QID && !s->seen_opt) {
+            s->seen_opt = true;
+            error_printf("a6700-cp: OPT request (dst 0x90280964) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; %s\n", ch, mode, i, idx,
+                         head, tail, ldl_le_p(d + 0x08), ldl_le_p(d + 0x10),
+                         s->opt_reply ? "cp-opt-reply=on"
+                                      : "no reply modelled");
+        }
+        if (dst == A6700_CP_CAPID_QID && !s->seen_capid) {
+            s->seen_capid = true;
+            error_printf("a6700-cp: CAPID request (dst 0x9004015E) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; %s\n", ch, mode, i, idx,
+                         head, tail, ldl_le_p(d + 0x08), ldl_le_p(d + 0x10),
+                         s->capid_reply ? "cp-capid-reply=on"
+                                        : "no reply modelled");
+        }
+        if (dst == A6700_CP_CAPIDTBL_QID && !s->seen_capidtbl) {
+            s->seen_capidtbl = true;
+            error_printf("a6700-cp: CAPIDTBL request (dst 0x92850750) queued: "
+                         "ch %u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; %s\n", ch, mode, i, idx,
+                         head, tail, ldl_le_p(d + 0x08), ldl_le_p(d + 0x10),
+                         s->capidtbl_reply ? "cp-capidtbl-reply=on"
+                                           : "no reply modelled");
+        }
+        if (dst == A6700_CP_ADF_QID && !s->seen_seq_adf && s->seq_reply) {
+            s->seen_seq_adf = true;
+            error_printf("a6700-cp: SEQ request (dst 0x92840747) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; cp-seq-reply=on\n", ch,
+                         mode, i, idx, head, tail, ldl_le_p(d + 0x08),
+                         ldl_le_p(d + 0x10));
+        }
+        if (dst == A6700_CP_SEQ_HDMI_QID && !s->seen_seq_hdmi &&
+            s->seq_reply) {
+            s->seen_seq_hdmi = true;
+            error_printf("a6700-cp: SEQ request (dst 0x909A015A) queued: ch "
+                         "%u mode %u pending slot %u (idx %u, head=%u "
+                         "tail=%u) len=%u src=0x%08x; cp-seq-reply=on\n", ch,
+                         mode, i, idx, head, tail, ldl_le_p(d + 0x08),
+                         ldl_le_p(d + 0x10));
+        }
+    }
+}
+
+/*
+ * Read-only watch of the AP's real page: proves what the AP itself wrote
+ * (head/tail/flag of both windows) now that its DMA no longer lands there.
+ */
+static void a6700_cp_peer_ap_words(A6700CpStub *s, unsigned ch, unsigned mode,
+                                   uint32_t k[6])
+{
+    uint64_t page = a6700_cp_page_pa(ch, mode);
+
+    a6700_cp_read(s->as, page + 0x2000, &k[0], 4);              /* HIGH head */
+    a6700_cp_read(s->as, page + 0x2004, &k[1], 4);              /* HIGH tail */
+    a6700_cp_read(s->as, page + A6700_CP_DONE, &k[2], 4);       /* HIGH flag */
+    a6700_cp_read(s->as, page + 0x0000, &k[3], 4);              /* LOW head */
+    a6700_cp_read(s->as, page + A6700_CP_LOW_TAIL, &k[4], 4);   /* LOW tail */
+    a6700_cp_read(s->as, page + A6700_CP_LOW_DONE, &k[5], 4);   /* LOW flag */
+}
+
+/* One unconditional snapshot of the AP's own page words (read only). */
+static void a6700_cp_peer_ap_snapshot(A6700CpStub *s, unsigned ch,
+                                      unsigned mode, unsigned shadow_change)
+{
+    uint64_t page = a6700_cp_page_pa(ch, mode);
+    uint32_t k[6], idx[2];
+
+    a6700_cp_peer_ap_words(s, ch, mode, k);
+    a6700_cp_read(s->as, page + A6700_CP_LOW_IDX, &idx[0], 4);
+    a6700_cp_read(s->as, page + A6700_CP_HIGH_IDX, &idx[1], 4);
+    error_printf("a6700-cp: ap-page snapshot at shadow change %u, ch %u mode "
+                 "%u PA 0x%" PRIx64 " (AP DRAM, read only): HIGH head=%u "
+                 "tail=%u flag=%u LOW head=%u tail=%u flag=%u (AP-local idx "
+                 "+0x1CE4=%u +0x3CE4=%u)\n", shadow_change, ch, mode, page,
+                 k[0], k[1], k[2], k[3], k[4], k[5], idx[0], idx[1]);
+}
+
+static void a6700_cp_peer_watch_ap(A6700CpStub *s, unsigned ch, unsigned mode)
+{
+    A6700CpPage *p = &s->pg[ch * 2 + mode];
+    uint64_t page = a6700_cp_page_pa(ch, mode);
+    uint32_t k[6], idx[2];
+    bool any;
+
+    a6700_cp_peer_ap_words(s, ch, mode, k);
+    any = k[0] || k[1] || k[2] || k[3] || k[4] || k[5];
+    if (!p->ap_seen && !any) {
+        return;
+    }
+    if (p->ap_seen && !memcmp(k, p->ap_key, sizeof(k))) {
+        return;
+    }
+    p->ap_seen = true;
+    memcpy(p->ap_key, k, sizeof(k));
+    p->ap_changes++;
+    if (p->ap_changes <= 64 || p->ap_changes % 100 == 0) {
+        a6700_cp_read(s->as, page + A6700_CP_LOW_IDX, &idx[0], 4);
+        a6700_cp_read(s->as, page + A6700_CP_HIGH_IDX, &idx[1], 4);
+        error_printf("a6700-cp: ap-page ch %u mode %u PA 0x%" PRIx64 " (AP "
+                     "DRAM, read only): HIGH head=%u tail=%u flag=%u LOW "
+                     "head=%u tail=%u flag=%u (AP-local idx +0x1CE4=%u "
+                     "+0x3CE4=%u, change %u)\n", ch, mode, page, k[0], k[1],
+                     k[2], k[3], k[4], k[5], idx[0], idx[1], p->ap_changes);
+    }
+}
+
+/* The AP's attention flags of the producer page (ch 0, async). */
+static bool a6700_cp_peer_ap_flags(A6700CpStub *s)
+{
+    uint64_t page = a6700_cp_page_pa(0, 0);
+    uint32_t hi, lo;
+
+    a6700_cp_read(s->as, page + A6700_CP_DONE, &hi, 4);
+    a6700_cp_read(s->as, page + A6700_CP_LOW_DONE, &lo, 4);
+    return hi || lo;
+}
+
+/*
+ * Doorbell P17.4 (INTID 92, level).  Held high until the AP's handlers have
+ * cleared both attention flags (pcie-if rcv_int/snd_int, 0xa18-0xa3c and
+ * 0x2e2c/0x2e3c) so the interrupt is not lost; dropped at the start of a tick
+ * before new production, raised after it, so a following batch is a fresh
+ * rising edge.
+ */
+static void a6700_cp_peer_bell_drop(A6700CpStub *s, uint64_t now)
+{
+    if (!s->bell_high) {
+        return;
+    }
+    if (now - s->bell_t >= 200000000ULL) {
+        error_printf("a6700-cp: doorbell P17.4 held 200 ms with AP flags "
+                     "still set; dropped\n");
+    } else if (a6700_cp_peer_ap_flags(s) || now - s->bell_t < 1000000ULL) {
+        return;
+    }
+    qemu_set_irq(s->p17_4, 0);
+    s->bell_high = false;
+    s->bell_drop_t = now;
+}
+
+static void a6700_cp_peer_bell_raise(A6700CpStub *s, uint64_t now, bool work)
+{
+    if (s->bell_high || !s->handshake_pulsed) {
+        return;
+    }
+    if (!work && !(a6700_cp_peer_ap_flags(s) &&
+                   now - s->bell_drop_t >= 500000000ULL)) {
+        return;
+    }
+    qemu_set_irq(s->p17_4, 1);
+    s->bell_high = true;
+    s->bell_t = now;
+    s->bells++;
+    if (s->bells <= 32 || s->bells % 100 == 0) {
+        error_printf("a6700-cp: doorbell P17.4 raised%s (bell %u)\n",
+                     work ? "" : " (retry: AP flag still set)", s->bells);
+    }
+}
+
+/* Process one ring page.  Returns true when something was produced to the AP. */
+static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
+{
+    unsigned pgi = ch * 2 + mode;
+    A6700CpPage *p = &s->pg[pgi];
+    uint64_t page = a6700_cp_page_pa(ch, mode);
+    uint8_t *sh = p->shadow;
+    uint32_t flag = ldl_le_p(sh + A6700_CP_DONE);
+    uint32_t tail = ldl_le_p(sh + A6700_CP_TAIL);
+    uint32_t lflag = ldl_le_p(sh + A6700_CP_LOW_DONE);
+    uint32_t ltail = ldl_le_p(sh + A6700_CP_LOW_TAIL);
+    bool set_lo = false, set_hi = false;
+    unsigned guard;
+
+    if (!p->sh_seen && !flag && !tail && !lflag && !ltail) {
+        return false;
+    }
+    if (!p->sh_seen || flag != p->sh_flag || tail != p->sh_tail ||
+        lflag != p->sh_lo_flag || ltail != p->sh_lo_tail) {
+        uint32_t arr_from = p->sh_tail;
+
+        p->sh_seen = true;
+        p->sh_flag = flag;
+        p->sh_tail = tail;
+        p->sh_lo_flag = lflag;
+        p->sh_lo_tail = ltail;
+        p->sh_changes++;
+        if (p->sh_changes <= 64 || p->sh_changes % 100 == 0) {
+            error_printf("a6700-cp: shadow ch %u mode %u PA 0x%" PRIx64
+                         " (CP-side copy): HIGH flag=%u head=%u tail=%u LOW "
+                         "flag=%u head=%u tail=%u (change %u)\n", ch, mode,
+                         page, flag, p->cp_head_hi, tail, lflag,
+                         p->cp_head_lo, ltail, p->sh_changes);
+        }
+        if (p->sh_changes == 1 || p->sh_changes % 16 == 0) {
+            a6700_cp_peer_ap_snapshot(s, ch, mode, p->sh_changes);
+        }
+        if (tail < A6700_CP_RING_N && p->cp_head_hi < A6700_CP_RING_N) {
+            a6700_cp_peer_scan(s, p, ch, mode, p->cp_head_hi, tail);
+        }
+        if (tail < A6700_CP_RING_N) {
+            a6700_cp_peer_arrival(s, p, ch, mode, arr_from, tail);
+        }
+    }
+
+    /*
+     * Absorb the AP's receive-acks (shadow LOW window): retire the matching
+     * in-flight CP->AP message.  Nothing is written to the AP (design §5).
+     */
+    if (ltail >= A6700_CP_RING_N) {
+        p->anomalies++;
+        error_printf("a6700-cp: shadow LOW tail %u out of range (ch %u mode "
+                     "%u); not absorbed\n", ltail, ch, mode);
+    } else {
+        for (guard = 0; p->cp_head_lo != ltail && guard < A6700_CP_RING_N;
+             guard++) {
+            const uint8_t *d = sh + a6700_cp_off(p->cp_head_lo);
+            uint64_t dpa = ldq_le_p(d);
+            unsigned k;
+            bool matched = false;
+
+            for (k = 0; k < A6700_CP_MSG_N; k++) {
+                A6700CpMsg *m = &p->msg[k];
+
+                if (m->used && dpa == A6700_CP_POOL_BASE +
+                    pgi * A6700_CP_POOL_SLICE + k * A6700_CP_MSG_BUF) {
+                    error_printf("a6700-cp: absorbed AP receive-ack ch %u mode "
+                                 "%u: msg buffer %u dst=0x%08x delivery "
+                                 "status %u, payload pulled=%d; retired\n",
+                                 ch, mode, k, m->dst, ldl_le_p(d + 0x14),
+                                 m->pulled);
+                    m->used = false;
+                    matched = true;
+                    p->absorbed++;
+                    break;
+                }
+            }
+            if (!matched) {
+                p->anomalies++;
+                error_printf("a6700-cp: ANOMALY absorbed AP receive-ack with "
+                             "no in-flight message: ch %u mode %u desc "
+                             "pa=0x%" PRIx64 " len=%u dst=0x%08x src=0x%08x "
+                             "status=%u (count %u)\n", ch, mode, dpa,
+                             ldl_le_p(d + 0x08), ldl_le_p(d + 0x0c),
+                             ldl_le_p(d + 0x10), ldl_le_p(d + 0x14),
+                             p->anomalies);
+            }
+            p->cp_head_lo = (p->cp_head_lo + 1) % A6700_CP_RING_N;
+        }
+    }
+
+    /* Consume the AP's requests from the shadow HIGH window. */
+    for (guard = 0; guard < A6700_CP_RING_N; guard++) {
+        uint32_t head = p->cp_head_hi;
+        const uint8_t *slot;
+        A6700CpReq r;
+        A6700CpAct act;
+        bool need_msg;
+        A6700CpMsg *m = NULL;
+        unsigned k = 0;
+
+        tail = ldl_le_p(sh + A6700_CP_TAIL);
+        if (head >= A6700_CP_RING_N || tail >= A6700_CP_RING_N) {
+            s->undecoded_state++;
+            if (s->undecoded_state == 1 || s->undecoded_state % 100 == 0) {
+                error_printf("a6700-cp: undecoded shadow ring state ch %u "
+                             "mode %u head=%u tail=%u (count %u); no reply\n",
+                             ch, mode, head, tail, s->undecoded_state);
+            }
+            break;
+        }
+        if (head == tail) {
+            break;
+        }
+        if (p->refused_valid && p->refused_head == head &&
+            p->refused_tail == tail) {
+            break;      /* same refused state: already reported */
+        }
+        slot = sh + A6700_CP_SLOTS + a6700_cp_off(head);
+        memcpy(r.desc, slot, sizeof(r.desc));
+        if (!s->dumped) {
+            unsigned b;
+
+            s->dumped = true;
+            error_printf("a6700-cp: first request (shadow PA 0x%" PRIx64
+                         "+0x%x, head=%u tail=%u) raw:", page,
+                         A6700_CP_SLOTS + a6700_cp_off(head), head, tail);
+            for (b = 0; b < sizeof(r.desc); b++) {
+                error_printf(" %02x", r.desc[b]);
+            }
+            error_printf("\n");
+        }
+        act = a6700_cp_classify(s, ch, mode, &r);
+        /*
+         * Compare the classify-time payload against the arrival snapshot:
+         * a difference proves the message body was rewritten between the
+         * send DMA and the stub's lazy read (read-only observation; the
+         * verdict below still uses the current bytes, fail-closed).
+         */
+        if (p->arr_valid[head] && !p->arr_diff_logged[head]) {
+            uint8_t cur[16];
+            unsigned b;
+
+            memset(cur, 0, sizeof(cur));
+            memcpy(cur, r.raw, MIN(r.rawlen, 16));
+            if (memcmp(cur, p->arr_pay[head], sizeof(cur)) != 0) {
+                error_printf("a6700-cp: PAYLOAD CHANGED AFTER ARRIVAL ch %u "
+                             "mode %u idx %u dst=0x%08x len=%u: arrival:",
+                             ch, mode, head, r.dst, r.len);
+                for (b = 0; b < 16; b++) {
+                    error_printf(" %02x", p->arr_pay[head][b]);
+                }
+                error_printf(" classify:");
+                for (b = 0; b < 16; b++) {
+                    error_printf(" %02x", cur[b]);
+                }
+                error_printf("\n");
+            }
+            p->arr_diff_logged[head] = true;
+        }
+        if (act == A6700_CP_ACT_REFUSE) {
+            bool first_trip = false;
+
+            p->refused_valid = true;
+            p->refused_head = head;
+            p->refused_tail = tail;
+            s->refused++;
+            if (r.tripwire) {
+                unsigned w;
+
+                s->dmm_trips++;
+                for (w = 0; w < s->dmm_why_n; w++) {
+                    if (s->dmm_why_seen[w] == r.why) {
+                        break;
+                    }
+                }
+                if (w == s->dmm_why_n && w < ARRAY_SIZE(s->dmm_why_seen)) {
+                    s->dmm_why_seen[w] = r.why;
+                    s->dmm_why_n++;
+                    first_trip = true;
+                }
+            } else if (r.opt_tripwire) {
+                unsigned w;
+
+                s->opt_trips++;
+                for (w = 0; w < s->opt_why_n; w++) {
+                    if (s->opt_why_seen[w] == r.why) {
+                        break;
+                    }
+                }
+                if (w == s->opt_why_n && w < ARRAY_SIZE(s->opt_why_seen)) {
+                    s->opt_why_seen[w] = r.why;
+                    s->opt_why_n++;
+                    first_trip = true;
+                }
+            } else if (r.capid_tripwire) {
+                unsigned w;
+
+                s->capid_trips++;
+                for (w = 0; w < s->capid_why_n; w++) {
+                    if (s->capid_why_seen[w] == r.why) {
+                        break;
+                    }
+                }
+                if (w == s->capid_why_n && w < ARRAY_SIZE(s->capid_why_seen)) {
+                    s->capid_why_seen[w] = r.why;
+                    s->capid_why_n++;
+                    first_trip = true;
+                }
+            } else if (r.capidtbl_tripwire) {
+                unsigned w;
+
+                s->capidtbl_trips++;
+                for (w = 0; w < s->capidtbl_why_n; w++) {
+                    if (s->capidtbl_why_seen[w] == r.why) {
+                        break;
+                    }
+                }
+                if (w == s->capidtbl_why_n &&
+                    w < ARRAY_SIZE(s->capidtbl_why_seen)) {
+                    s->capidtbl_why_seen[w] = r.why;
+                    s->capidtbl_why_n++;
+                    first_trip = true;
+                }
+            } else if (r.seq_tripwire) {
+                unsigned w;
+
+                s->seq_trips++;
+                for (w = 0; w < s->seq_why_n; w++) {
+                    if (s->seq_why_seen[w] == r.why) {
+                        break;
+                    }
+                }
+                if (w == s->seq_why_n && w < ARRAY_SIZE(s->seq_why_seen)) {
+                    s->seq_why_seen[w] = r.why;
+                    s->seq_why_n++;
+                    first_trip = true;
+                }
+            }
+            if (first_trip || s->refused == 1 || s->refused % 100 == 0 ||
+                (s->refused & (s->refused - 1)) == 0) {
+                unsigned b;
+
+                if (r.tripwire) {
+                    error_printf("a6700-cp: cp-dmm TRIPWIRE ch %u mode %u "
+                                 "head=%u tail=%u dst=0x%08x len=%u "
+                                 "src=0x%08x w0=0x%08x w1=0x%08x: %s "
+                                 "(trips %u); no ack, no reply, request stays "
+                                 "queued; payload PA 0x%" PRIx64
+                                 " first %u bytes:", ch, mode, head, tail,
+                                 r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
+                                 s->dmm_trips, r.pa, r.rawlen);
+                } else if (r.opt_tripwire) {
+                    error_printf("a6700-cp: cp-opt TRIPWIRE ch %u mode %u "
+                                 "head=%u tail=%u dst=0x%08x len=%u "
+                                 "src=0x%08x w0=0x%08x w1=0x%08x: %s "
+                                 "(trips %u); no ack, no reply, request stays "
+                                 "queued; payload PA 0x%" PRIx64
+                                 " first %u bytes:", ch, mode, head, tail,
+                                 r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
+                                 s->opt_trips, r.pa, r.rawlen);
+                } else if (r.capid_tripwire) {
+                    error_printf("a6700-cp: cp-capid TRIPWIRE ch %u mode %u "
+                                 "head=%u tail=%u dst=0x%08x len=%u "
+                                 "src=0x%08x w0=0x%08x w1=0x%08x: %s "
+                                 "(trips %u); no ack, no reply, request stays "
+                                 "queued; payload PA 0x%" PRIx64
+                                 " first %u bytes:", ch, mode, head, tail,
+                                 r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
+                                 s->capid_trips, r.pa, r.rawlen);
+                } else if (r.capidtbl_tripwire) {
+                    error_printf("a6700-cp: cp-capidtbl TRIPWIRE ch %u mode %u "
+                                 "head=%u tail=%u dst=0x%08x len=%u "
+                                 "src=0x%08x w0=0x%08x w1=0x%08x: %s "
+                                 "(trips %u); no ack, no reply, request stays "
+                                 "queued; payload PA 0x%" PRIx64
+                                 " first %u bytes:", ch, mode, head, tail,
+                                 r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
+                                 s->capidtbl_trips, r.pa, r.rawlen);
+                } else if (r.seq_tripwire) {
+                    error_printf("a6700-cp: cp-seq TRIPWIRE ch %u mode %u "
+                                 "head=%u tail=%u dst=0x%08x len=%u "
+                                 "src=0x%08x w0=0x%08x w1=0x%08x: %s "
+                                 "(trips %u); no ack, no reply, request stays "
+                                 "queued; payload PA 0x%" PRIx64
+                                 " first %u bytes:", ch, mode, head, tail,
+                                 r.dst, r.len, r.src, r.w[0], r.w[1], r.why,
+                                 s->seq_trips, r.pa, r.rawlen);
+                } else {
+                    error_printf("a6700-cp: peer refuse ch %u mode %u head=%u "
+                                 "tail=%u dst=0x%08x len=%u src=0x%08x "
+                                 "w0=0x%08x w1=0x%08x: %s (refused %u); no "
+                                 "ack, request stays queued; payload PA 0x%"
+                                 PRIx64 " first %u bytes:", ch, mode, head,
+                                 tail, r.dst, r.len, r.src, r.w[0], r.w[1],
+                                 r.why, s->refused, r.pa, r.rawlen);
+                }
+                for (b = 0; b < r.rawlen; b++) {
+                    error_printf(" %02x", r.raw[b]);
+                }
+                error_printf("\n");
+                a6700_cp_peer_log_pending(s, p, ch, mode, head, tail, 16);
+            }
+            /*
+             * One-time full pending dump at the run's first refusal: every
+             * queued entry with its first 16 payload bytes, so undecoded
+             * senders behind the frozen head (cp-refused-heads-decode.md
+             * 10.4) are visible in the receipt.
+             */
+            if (s->refused == 1) {
+                a6700_cp_peer_log_pending(s, p, ch, mode, head, tail,
+                                          A6700_CP_RING_N);
+            }
+            break;
+        }
+        if (!s->handshake_pulsed) {
+            break;      /* the doorbell line is still the handshake line */
+        }
+        need_msg = act == A6700_CP_ACT_CMD4 || act == A6700_CP_ACT_DMM ||
+                   act == A6700_CP_ACT_OPT_A || act == A6700_CP_ACT_OPT_B ||
+                   act == A6700_CP_ACT_CAPID_1000 ||
+                   act == A6700_CP_ACT_CAPIDTBL ||
+                   act == A6700_CP_ACT_SEQ ||
+                   act == A6700_CP_ACT_CAPID_0102;
+        if (!a6700_cp_peer_room(s, page, false, p->cp_tail_lo)) {
+            break;
+        }
+        if (need_msg) {
+            if (!a6700_cp_peer_room(s, page, true, p->cp_tail_hi)) {
+                break;
+            }
+            for (k = 0; k < A6700_CP_MSG_N && p->msg[k].used; k++) {
+            }
+            if (k == A6700_CP_MSG_N) {
+                error_printf("a6700-cp: no free message buffer (ch %u mode "
+                             "%u); %s reply deferred\n", ch, mode,
+                             act == A6700_CP_ACT_DMM ? "DMM" :
+                             act == A6700_CP_ACT_CMD4 ? "cmd-4" :
+                             act == A6700_CP_ACT_OPT_A ? "OPT A" :
+                             act == A6700_CP_ACT_OPT_B ? "OPT B" :
+                             act == A6700_CP_ACT_CAPID_1000 ? "CAPID 0x1000" :
+                             act == A6700_CP_ACT_CAPIDTBL ? "CAPIDTBL" :
+                             act == A6700_CP_ACT_SEQ ? "SEQ" :
+                             "CAPID 0x1001/0x1002");
+                break;
+            }
+            m = &p->msg[k];
+        }
+
+        /* CP->AP ack of the request: verbatim descriptor, status 0 (§4.2). */
+        {
+            uint8_t ack[32];
+            uint32_t new_tail = (p->cp_tail_lo + 1) % A6700_CP_RING_N;
+
+            memcpy(ack, r.desc, sizeof(ack));
+            stl_le_p(ack + 0x14, 0);
+            if (!a6700_cp_peer_put(s, page, a6700_cp_off(p->cp_tail_lo), ack,
+                                   sizeof(ack)) ||
+                !a6700_cp_peer_put32(s, page, A6700_CP_LOW_TAIL, new_tail)) {
+                break;
+            }
+            p->cp_tail_lo = new_tail;
+            p->acks++;
+            set_lo = true;
+        }
+        error_printf("a6700-cp: peer ack ch %u mode %u: dst=0x%08x len=%u "
+                     "src=0x%08x w0=0x%08x w1=0x%08x status 0 (acks %u, "
+                     "head %u->%u)%s\n", ch, mode, r.dst, r.len, r.src,
+                     r.w[0], r.w[1], p->acks, head,
+                     (head + 1) % A6700_CP_RING_N,
+                     need_msg ? "" :
+                     (r.dst == A6700_CP_CAPID_QID ||
+                      r.dst == A6700_CP_OPT_QID ?
+                      " (send-only cmd: the sender never waits, nothing is "
+                      "dropped)" :
+                      " [A] CP-side effect not modelled; message dropped "
+                      "after ack"));
+
+        if (need_msg) {
+            /*
+             * The CP->AP message to the request's reply qid (§4.1, bank-B
+             * pull): the cmd-4 reply {4, 0}, the 0x28-byte DMM alloc reply
+             * (cp-dmm-reply, E9215 3.8), the 12-byte OPT A/B reply
+             * (cp-opt-reply), the 16-byte CAPID reply, the 24-byte CAPIDTBL
+             * reply and the 12-zero-byte SEQ replies.  One shared publisher
+             * for all reply kinds: one descriptor writer, one tail writer,
+             * one doorbell.
+             *
+             * Ordering note: the LOW send-ack is published above, before
+             * this HIGH reply.  If the HIGH peer_put fails, the loop breaks
+             * without advancing cp_head_hi and the next tick re-acks the
+             * request; reachable only through the room-failure path, and
+             * bounded by the 4-buffer message pool plus receive-ack
+             * retirement (the ack itself is idempotent for the AP).
+             */
+            uint8_t md[32] = { 0 };
+            uint64_t ppa = A6700_CP_POOL_BASE + pgi * A6700_CP_POOL_SLICE +
+                           k * A6700_CP_MSG_BUF;
+            uint32_t new_tail = (p->cp_tail_hi + 1) % A6700_CP_RING_N;
+
+            memset(m, 0, sizeof(*m));
+            m->used = true;
+            m->dst = r.src;
+            if (act == A6700_CP_ACT_OPT_A || act == A6700_CP_ACT_OPT_B) {
+                bool a = act == A6700_CP_ACT_OPT_A;
+
+                m->len = A6700_CP_OPT_REPLY_LEN;
+                m->src = A6700_CP_OPT_QID;
+                /* The descriptor's src is the sender's poison; the reply goes
+                 * to the qid the request names at +0x04 (w1, exact-matched). */
+                m->dst = r.w[1];
+                a6700_cp_opt_build_reply(m->data, a);
+            } else if (act == A6700_CP_ACT_CAPID_1000 ||
+                       act == A6700_CP_ACT_CAPID_0102) {
+                m->len = A6700_CP_CAPID_REPLY_LEN;
+                m->src = A6700_CP_CAPID_QID;
+                /* m->dst stays r.src: the per-call one-shot reply mailbox. */
+                a6700_cp_capid_build_reply(m->data, r.capid_cmd);
+            } else if (act == A6700_CP_ACT_CAPIDTBL) {
+                m->len = A6700_CP_CAPIDTBL_REPLY_LEN;
+                m->src = A6700_CP_CAPIDTBL_QID;
+                /* m->dst stays r.src: the fixed AP-local qid 0x8285074F. */
+                a6700_cp_capidtbl_build_reply(m->data, r.capidtbl_acked);
+            } else if (act == A6700_CP_ACT_SEQ) {
+                m->len = a6700_cp_seq_rows[r.seq_row].reply_len;
+                m->src = a6700_cp_seq_rows[r.seq_row].dst;
+                /*
+                 * m->dst stays r.src: the one-shot 0x81CFxxxx scoped qid.
+                 * The body is the 12 zero bytes of the memset(m, 0, ...)
+                 * above: the status word at +0x08 is zero BY that memset and
+                 * no other word is written (contract comment above).
+                 */
+            } else if (act == A6700_CP_ACT_DMM) {
+                m->len = A6700_CP_DMM_REPLY_LEN;
+                m->src = A6700_CP_DMM_QID;
+                a6700_cp_dmm_build_reply(m->data, &r, s->dmm_allocs);
+            } else {
+                m->len = 8;
+                m->src = A6700_CP_UFP_QID;
+                stl_le_p(m->data, A6700_CP_UFP_CMD);
+                stl_le_p(m->data + 4, 0);
+            }
+            stq_le_p(md, ppa);
+            stl_le_p(md + 0x08, m->len);
+            stl_le_p(md + 0x0c, m->dst);
+            stl_le_p(md + 0x10, m->src);
+            stl_le_p(md + 0x14, 0);
+            if (!a6700_cp_peer_put(s, page, A6700_CP_SLOTS +
+                                   a6700_cp_off(p->cp_tail_hi), md,
+                                   sizeof(md)) ||
+                !a6700_cp_peer_put32(s, page, A6700_CP_SLOTS + 4, new_tail)) {
+                m->used = false;
+                break;
+            }
+            p->cp_tail_hi = new_tail;
+            p->msgs++;
+            set_hi = true;
+            if (act == A6700_CP_ACT_OPT_A || act == A6700_CP_ACT_OPT_B) {
+                bool a = act == A6700_CP_ACT_OPT_A;
+
+                if (a) {
+                    s->opt_a_replies++;
+                } else {
+                    s->opt_b_replies++;
+                }
+                s->seen_opt = true;
+                error_printf("a6700-cp: replied OPT %c (request w0=0x%08x, "
+                             "reply qid 0x%08x): message %u bytes {%s} to qid "
+                             "0x%08x published (payload pool PA 0x%" PRIx64
+                             ", ring tail %u, msgs %u, opt A %u B %u)\n",
+                             a ? 'A' : 'B', r.w[0], r.w[1],
+                             A6700_CP_OPT_REPLY_LEN,
+                             a ? "s16 result 0, u32 +4 = 1, value 0" :
+                                 "s16 result 0, byte +4 = 0xc1",
+                             m->dst, ppa, new_tail, p->msgs,
+                             s->opt_a_replies, s->opt_b_replies);
+            } else if (act == A6700_CP_ACT_CAPID_1000 ||
+                       act == A6700_CP_ACT_CAPID_0102) {
+                bool attach = act == A6700_CP_ACT_CAPID_1000;
+
+                if (attach) {
+                    s->capid_replies++;
+                }
+                s->seen_capid = true;
+                error_printf("a6700-cp: replied CAPID (cmd 0x%04x, reply qid "
+                             "0x%08x): message %u bytes {u32 +0x00 = 1, u32 "
+                             "+0x04 = 0x%04x, u64 +0x08 token 0x%" PRIx64 "%s}"
+                             " to qid 0x%08x published (payload pool PA 0x%"
+                             PRIx64 ", ring tail %u, msgs %u, capid replies "
+                             "%u)\n", r.capid_cmd, r.src,
+                             A6700_CP_CAPID_REPLY_LEN, ldl_le_p(m->data + 0x04),
+                             ldq_le_p(m->data + 0x08),
+                             attach ? " [A] chosen non-zero" :
+                                      " (receiver forces 0)",
+                             m->dst, ppa, new_tail, p->msgs,
+                             s->capid_replies);
+            } else if (act == A6700_CP_ACT_CAPIDTBL) {
+                s->capidtbl_replies++;
+                s->seen_capidtbl = true;
+                error_printf("a6700-cp: replied CAPIDTBL (op %u, request len "
+                             "%u, reply qid 0x%08x): message %u bytes {u32 "
+                             "+0x04 acked 0x%08x [A], rest zero} to qid "
+                             "0x%08x published (payload pool PA 0x%" PRIx64
+                             ", ring tail %u, msgs %u, capidtbl replies "
+                             "%u)\n", r.capidtbl_op, r.len, r.src,
+                             A6700_CP_CAPIDTBL_REPLY_LEN, r.capidtbl_acked,
+                             m->dst, ppa, new_tail, p->msgs,
+                             s->capidtbl_replies);
+            } else if (act == A6700_CP_ACT_SEQ) {
+                s->seq_replies[r.seq_row]++;
+                if (r.dst == A6700_CP_ADF_QID) {
+                    s->seen_seq_adf = true;
+                } else {
+                    s->seen_seq_hdmi = true;
+                }
+                error_printf("a6700-cp: replied SEQ %s (dst 0x%08x, cmd "
+                             "0x%04x, reply qid 0x%08x): message %u bytes "
+                             "{zero, status +0x08 = 0} to qid 0x%08x published "
+                             "(payload pool PA 0x%" PRIx64 ", ring tail %u, "
+                             "msgs %u, seq replies %u/%u)\n",
+                             a6700_cp_seq_rows[r.seq_row].name, r.dst,
+                             r.w[0] >> 16, r.src, m->len, m->dst, ppa,
+                             new_tail, p->msgs, s->seq_replies[0],
+                             s->seq_replies[1]);
+            } else if (act == A6700_CP_ACT_DMM) {
+                error_printf("a6700-cp: replied DMM alloc #%u (tag 0x%x, "
+                             "src 0x%08x): message 0x%x bytes {result 0, "
+                             "extent count 1, handle 0x%08x, unit 0x%03x, "
+                             "extent PA 0x%" PRIx64 " size 0x%x} to qid "
+                             "0x%08x published (payload pool PA 0x%" PRIx64
+                             ", ring tail %u, msgs %u, allocs %u)\n",
+                             s->dmm_allocs, A6700_CP_DMM_TAG0 + s->dmm_allocs,
+                             r.src, A6700_CP_DMM_REPLY_LEN,
+                             ldl_le_p(m->data + 0x0c),
+                             ldl_le_p(m->data + 0x10),
+                             ldq_le_p(m->data + 0x18),
+                             ldl_le_p(m->data + 0x20), m->dst, ppa,
+                             new_tail, p->msgs, s->dmm_allocs + 1);
+                s->dmm_allocs++;
+                s->seen_dmm = true;
+            } else {
+                error_printf("a6700-cp: replied cmd 4: message {4, 0} to qid "
+                             "0x%08x published (payload pool PA 0x%" PRIx64
+                             ", ring tail %u, msgs %u)\n", m->dst, ppa,
+                             new_tail, p->msgs);
+            }
+        }
+        p->cp_head_hi = (head + 1) % A6700_CP_RING_N;
+    }
+
+    if (set_lo || set_hi) {
+        smp_wmb();      /* descriptors and tails before the flags */
+        if (set_lo) {
+            a6700_cp_peer_put32(s, page, A6700_CP_LOW_DONE, 1);
+        }
+        if (set_hi) {
+            a6700_cp_peer_put32(s, page, A6700_CP_SLOTS + A6700_CP_LOW_DONE, 1);
+        }
+        smp_wmb();
+        return true;
+    }
+    return false;
+}
+
+static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
+{
+    bool work = false;
+    unsigned ch, mode;
+
+    if (now - s->hb_t >= 5000000000ULL) {
+        A6700CpPage *p0 = &s->pg[0];
+        char dmm[64], opt[64], capid[64], capidtbl[64], seq[64];
+
+        /* Virtual-time marker: the guest UART can be silent for minutes. */
+        s->hb_t = now;
+        dmm[0] = '\0';
+        if (s->dmm_reply) {
+            snprintf(dmm, sizeof(dmm), " dmm allocs %u trips %u",
+                     s->dmm_allocs, s->dmm_trips);
+        }
+        opt[0] = '\0';
+        if (s->opt_reply) {
+            snprintf(opt, sizeof(opt), " opt replies A %u B %u trips %u",
+                     s->opt_a_replies, s->opt_b_replies, s->opt_trips);
+        }
+        capid[0] = '\0';
+        if (s->capid_reply) {
+            snprintf(capid, sizeof(capid), " capid replies %u trips %u",
+                     s->capid_replies, s->capid_trips);
+        }
+        capidtbl[0] = '\0';
+        if (s->capidtbl_reply) {
+            snprintf(capidtbl, sizeof(capidtbl), " capidtbl replies %u trips %u",
+                     s->capidtbl_replies, s->capidtbl_trips);
+        }
+        seq[0] = '\0';
+        if (s->seq_reply) {
+            snprintf(seq, sizeof(seq), " seq replies %u/%u trips %u",
+                     s->seq_replies[0], s->seq_replies[1], s->seq_trips);
+        }
+        error_printf("a6700-cp: peer heartbeat virtual t=%.1f s: acks %u "
+                     "msgs %u absorbed %u refused %u shadow head=%u tail=%u "
+                     "bells %u pulls %u%s%s%s%s%s\n", now / 1e9, p0->acks,
+                     p0->msgs, p0->absorbed, s->refused, p0->cp_head_hi,
+                     ldl_le_p(p0->shadow + A6700_CP_TAIL), s->bells,
+                     s->pulls, dmm, opt, capid, capidtbl, seq);
+    }
+    a6700_cp_peer_bell_drop(s, now);
+    for (ch = 0; ch < 2; ch++) {
+        for (mode = 0; mode < 2; mode++) {
+            a6700_cp_peer_watch_ap(s, ch, mode);
+            work |= a6700_cp_peer_page(s, ch, mode);
+        }
+    }
+    a6700_cp_peer_bell_raise(s, now, work);
+}
+
+static void a6700_cp_stub_tick(void *opaque)
+{
+    A6700CpStub *s = opaque;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t rel = now - s->start_ns;
+    unsigned ch, mode;
+
+    /*
+     * The module init samples P17.4 once (4.59 s; the first window starts after pcie-if has registered INTID 92)
+     * and its INTID 92 handler also runs pcieif_snd_init_done.  Hold the line
+     * high over two short windows rather than for one instant: a zero-length
+     * level pulse is not observable by either path.
+     */
+    if (!s->handshake_pulsed) {
+        if (rel >= 5050000000ULL && rel < 5250000000ULL) {
+            qemu_set_irq(s->p17_4, 1);
+        } else if (rel >= 5250000000ULL && rel < 5450000000ULL) {
+            qemu_set_irq(s->p17_4, 0);
+        } else if (rel >= 6000000000ULL && rel < 6200000000ULL) {
+            qemu_set_irq(s->p17_4, 1);
+        } else if (rel >= 6200000000ULL) {
+            qemu_set_irq(s->p17_4, 0);
+            s->handshake_pulsed = true;
+            error_printf("a6700-cp: handshake windows done (P17.4 low)\n");
+        }
+    }
+
+    if (s->peer) {
+        a6700_cp_peer_tick(s, now);
+    } else {
+        for (ch = 0; ch < 2; ch++) {
+            for (mode = 0; mode < 2; mode++) {
+                a6700_cp_observe(s, ch, mode);
+            }
+        }
+    }
+    timer_mod(s->timer, now + (s->handshake_pulsed && !s->bell_high ? 5 : 1) *
+              1000000ULL);
+}
+
+/*
+ * Opt-in PCIe endpoint behind pcie_i (pcie-ep=on).
+ *
+ * The CP message transport needs one PCI function: pci_ep_cp.ko binds
+ * 1556:1100 and its probe calls pcidma_connect(0,1), the only located arming
+ * path for channel 0 (pciedma-contract.md §2/§8). That probe is
+ * pci_enable_device + pcidma_connect, with no ioremap, and the module's id
+ * table masks class and subsystem ids (pci_ep_cp.ko .rodata: 1556, 1100,
+ * 0xffffffff, 0xffffffff), so no BAR and no capability beyond the id is used.
+ *
+ * Two windows, transplanted from the a7c/a7m3 machines
+ * (artifacts/a6700-boot/analysis/a7c-pcie-port-reuse.md §3):
+ *
+ *  - 0xF7000000: DBI/ctrl storage, byte-merge A6700Regs like the rest of the
+ *    machine. The guest hand-over writes vendor/device 0x104d:0x911d, class
+ *    0x0604, bus numbers 0/1/0xff, command 0x107 and all eight iATU viewports
+ *    itself (run-gpio-1/unimp.log:12871-12981); with storage those words read
+ *    back, and the CTRL_2 read-back at +0x908 that produces
+ *    "outbound iATU is not being enabled" (run-applog-13/uart0.log:189)
+ *    returns the enable bit the guest wrote. Only words the guest never writes
+ *    are preloaded, below. One word is not plain storage: +0x104 is the
+ *    write-1-to-clear error status that dw_plat_pcie_err_clr/err_stat use to
+ *    fail a config access (see a6700_regs_write).
+ *  - 0xDFFC0000: config window, one static type-0 endpoint at 0000:01:00.0
+ *    with no BAR. Every other offset reads zero and ignores writes.
+ *  - 0xF11E0000: one PHY page that reports link up, the bit dw_pcie_valid_config
+ *    needs before it allows any access below the root bus (see below).
+ *
+ * No INTA line and no hot-plug slot: enumeration and the probe need no
+ * interrupt, and the completion path is the DMA engine's INTID 198.
+ */
+#define A6700_PCIE_I_DBI_BASE    0xF7000000ULL  /* DT pcie_i ctrlreg [O] */
+#define A6700_PCIE_I_DBI_SIZE    0x1000        /* observed registers end at +0x92C [O] */
+#define A6700_PCIE_I_CFG_BASE    0xDFFC0000ULL   /* DT pcie_i "config" [O] */
+#define A6700_PCIE_I_CFG_SIZE    0x00020000     /* DT size, cfg0 + cfg1 halves [O] */
+#define A6700_PCIE_I_CFG_HALF    0x00010000     /* cfg1_base = cfg0_base + half [O] */
+/* iATU outbound window, region 1, as dw_pcie_prog_outbound_atu writes it [O]. */
+#define A6700_PCIE_I_ATU_VIEWPORT 0x900   /* [O] 0x5fd4: region index */
+#define A6700_PCIE_I_ATU_TYPE     0x904   /* [O] 0x606c: 4 = cfg0, 5 = cfg1 */
+#define A6700_PCIE_I_ATU_ENABLE   0x908   /* [O] 0x6084: bit 31 enables */
+#define A6700_PCIE_I_ATU_BASE_LO  0x90C   /* [O] 0x5fec: cfgX_base low */
+#define A6700_PCIE_I_ATU_BASE_HI  0x910   /* [O] 0x6004: cfgX_base high */
+#define A6700_PCIE_I_ATU_TARGET   0x918   /* [O] 0x603c: bus<<24|dev<<19|fn<<16 */
+#define A6700_PCIE_I_ATU_TARGET_HI 0x91C  /* [O] 0x6050: upper target */
+
+/*
+ * Endpoint config space, dwords 0x00..0x3C (pciedma-contract.md §8,
+ * a7c-pcie-port-reuse.md §3 item 4). [O] vendor/device from pci_ep_cp.ko's id
+ * table and .rodata. [U] the class word: the a7c report has no value, the id
+ * table masks class and the probe never reads the field, so it stays 0 instead
+ * of a fabricated class. [I] the report's PCIe cap at 0x34 and INTA at 0x3C
+ * overlap (a 0x34-aligned PCIe cap would own 0x34..0x47); neither driver walks
+ * past the cap id, so the layout follows the report word for word.
+ */
+static const uint32_t a6700_pcie_ep_cfg[16] = {
+    0x11001556,     /* 0x00 vendor 0x1556, device 0x1100 [O pci_ep_cp.ko] */
+    0x00100000,     /* 0x04 command 0, status: capabilities list [O report] */
+    0x00000000,     /* 0x08 class code/revision [U] */
+    0x00000000,     /* 0x0C header type 0x00 (type-0 endpoint), BIST 0 */
+    0x00000000,     /* 0x10 BAR0  \                                    */
+    0x00000000,     /* 0x14 BAR1   | no BAR is claimed: the probe never   */
+    0x00000000,     /* 0x18 BAR2   | ioremaps one and pci_enable_resources  */
+    0x00000000,     /* 0x1C BAR3   | then has nothing to enable           */
+    0x00000000,     /* 0x20 BAR4   |                                       */
+    0x00000000,     /* 0x24 BAR5  /                                       */
+    0x00000000,     /* 0x28 cardbus CIS pointer */
+    0x00000000,     /* 0x2C subsystem vendor/device ids [O masked by the id table] */
+    0x00000000,     /* 0x30 expansion ROM base */
+    0x00020010,     /* 0x34 PCIe cap: id 0x10, next 0, version 2, endpoint [O report] */
+    0x00000000,     /* 0x38 device capabilities */
+    0x00000100,     /* 0x3C INTA: interrupt line 0, pin 1 [O report item 4] */
+};
+
+typedef struct A6700PcieEp {
+    MemoryRegion mr;
+    A6700Regs *dbi;     /* DBI storage, for the iATU window shadow */
+    uint32_t unowned;   /* config accesses that are not 0000:01:00.0 */
+} A6700PcieEp;
+
+/*
+ * Does the config window address 0000:01:00.0?
+ *
+ * [O] The guest's config accesses are not ECAM. dw_pcie_rd_conf
+ * (vmlinux 0xffffff80082c76a8) and dw_pcie_wr_conf (0xffffff80082c7518) put
+ * the bus in the iATU target instead of the CPU address, so the only window
+ * offset is `where`:
+ *
+ *  0x76e8  bl   dw_pcie_valid_device.isra.2   link-up gate, dev 0 only
+ *  0x7724  b.eq bus->number == pci->root_bus_nr -> dw_pcie_rd_own_conf
+ *                                             (DBI, never this window)
+ *  0x7730  bl   dw_plat_check_prsnt           0 -> 0xffffffff, no access
+ *  0x7784  ubfiz w21, w21, #19, #5            dev  = (devfn >> 3) & 0x1f
+ *  0x778c  ubfiz w4, w22, #16, #3             fn   = devfn & 7
+ *  0x779c  orr  w4, w4, w0, lsl #24           bus  = bus->number
+ *  0x77b8  and  x4, x4, #0xffff0000           target = bus<<24|dev<<19|fn<<16
+ *  0x7858  (parent == root bus) type 4, cpu_addr = cfg0_base, size = cfg0_size
+ *  0x77a8  (deeper bus)         type 5, cpu_addr = cfg1_base, size = cfg1_size
+ *  0x77c4  bl   dw_pcie_prog_outbound_atu     index = 1
+ *  0x77d0  add  x0, x19, w24, sxtw            read  = cfgX_va + where
+ *  0x77dc  bl   dw_pcie_read                  size = the access size
+ *
+ * dw_pcie_prog_outbound_atu (0xffffff80082c5f78) writes the DBI ATU window
+ * around the viewport register, exactly as A6700Regs stores it:
+ *  0x5fd4         0x900 <- index 1 (outbound)       [VIEWPORT]
+ *  0x5fec         0x90C <- lower_32(cpu_addr)       [LOWER_BASE]
+ *  0x6004         0x910 <- upper_32(cpu_addr)       [UPPER_BASE]
+ *  0x6020         0x914 <- cpu_addr + size - 1      [LIMIT]
+ *  0x603c         0x918 <- lower_32(pci_addr)       [LOWER_TARGET]
+ *  0x6050         0x91C <- upper_32(pci_addr)       [UPPER_TARGET]
+ *  0x606c         0x904 <- type 4 (cfg0) / 5 (cfg1) [CR1]
+ *  0x6084         0x908 <- 0x80000000               [CR2, enable]
+ *  0x608c..0x60b4 5x read of 0x908, bit 31 = accepted
+ * The other ATU block (0x60e0: 0x300000 + index*0x200) is only used when
+ * pci->iatu_unroll_enabled is set, which dw_pcie_setup_rc derives from
+ * DBI+0x900 reading 0xffffffff (0x8570-0x8580); the storage here reads 0,
+ * so the DBI window above is what the guest programs.
+ *
+ * dw_pcie_host_init splits the DT "config" reg (0xDFFC0000+0x20000) in half:
+ * cfg0_base 0xDFFC0000 and cfg1_base 0xDFFD0000 (0x7ad0-0x7b20).
+ *
+ * So a window access belongs to 0000:01:00.0 only while the ATU really holds
+ * an outbound cfg transfer for bus 1, dev 0, fn 0 through the matching half.
+ * Anything else, including a stale region-0 MEM window, keeps reading 0.
+ */
+static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
+{
+    uint32_t viewport, type, ctrl2, base_lo, base_hi, tgt_lo, tgt_hi;
+    hwaddr where;
+
+    if (!s->dbi) {
+        return false;
+    }
+    viewport = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_VIEWPORT);
+    type     = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TYPE);
+    ctrl2    = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_ENABLE);
+    base_lo  = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_BASE_LO);
+    base_hi  = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_BASE_HI);
+    tgt_lo   = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TARGET);
+    tgt_hi   = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TARGET_HI);
+
+    /* [O] 0x900 = PCIE_ATU_REGION_OUTBOUND | 1, 0x908 bit 31 = enabled. */
+    if (viewport != 1 || !(ctrl2 & BIT(31))) {
+        return false;
+    }
+    /* [O] 0x918 = bus<<24 | dev<<19 | fn<<16 must name bus 1, dev 0, fn 0. */
+    if (tgt_lo != 0x01000000 || tgt_hi != 0) {
+        return false;
+    }
+    /* [O] type 4 pairs with cfg0_base, type 5 with cfg1_base. */
+    if (type == 4) {
+        if (base_lo != (uint32_t)A6700_PCIE_I_CFG_BASE || base_hi != 0) {
+            return false;
+        }
+        where = off;
+    } else if (type == 5) {
+        if (base_lo != (uint32_t)(A6700_PCIE_I_CFG_BASE +
+                                  A6700_PCIE_I_CFG_HALF) || base_hi != 0) {
+            return false;
+        }
+        if (off < A6700_PCIE_I_CFG_HALF) {
+            return false;
+        }
+        where = off - A6700_PCIE_I_CFG_HALF;
+    } else {
+        return false;
+    }
+    /* [O] `where` is the 0..0xFFF config dword offset inside one function. */
+    return where < 0x1000;
+}
+
+static uint64_t a6700_pcie_cfg_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700PcieEp *s = opaque;
+    hwaddr reg = off & 0xFFF;
+    uint32_t v = 0;
+
+    if (a6700_pcie_ep_owns(s, off)) {
+        /* Words above the 0x40-byte type-0 header are unimplemented: read 0. */
+        if (reg < 0x40) {
+            v = a6700_pcie_ep_cfg[reg >> 2];
+        }
+    } else {
+        /*
+         * [O] Fail closed and stay visible: log the first access that the ATU
+         * does not attribute to 0000:01:00.0, then every 1000th, so a scan
+         * that keeps probing empty slots cannot hide behind one line.
+         */
+        s->unowned++;
+        if (s->unowned == 1 || s->unowned % 1000 == 0) {
+            error_printf("a6700-pcie-ep: config read +0x%x is no modelled "
+                         "device (count %u); reads 0\n",
+                         (unsigned)off, s->unowned);
+        }
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    A6700PcieEp *s = opaque;
+
+    /*
+     * The header is static: no command, BAR or capability write changes it,
+     * which is exactly what "no BAR" means for this endpoint.
+     */
+    (void)val;
+    (void)size;
+    if (!a6700_pcie_ep_owns(s, off)) {
+        s->unowned++;
+        if (s->unowned == 1 || s->unowned % 1000 == 0) {
+            error_printf("a6700-pcie-ep: config write +0x%x is no modelled "
+                         "device (count %u); ignored\n",
+                         (unsigned)off, s->unowned);
+        }
+    }
+}
+
+static const MemoryRegionOps a6700_pcie_cfg_ops = {
+    .read = a6700_pcie_cfg_read,
+    .write = a6700_pcie_cfg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * The PCIe PHY page behind the driver's link-up callback. Sony's
+ * dw_plat_pcie_linkup reads PHY+0x201B8 and returns bit 1
+ * (vmlinux 0xffffff80082c9330: readl through the PHY base at pci+0x160, then
+ * ubfx #1); the same PHY base is what the boot's 0xF11E0xxx accesses go to.
+ * dw_pcie_valid_config refuses every bus other than the root bus while
+ * dw_pcie_link_up is false (vmlinux 0xffffff80082c74b0), so without this bit
+ * the endpoint on bus 1 can never be read.
+ *
+ * This page changes exactly one dword compared with the a6700-soc catch-all:
+ * every other PHY offset still reads zero and every write is still dropped, so
+ * no other PHY behaviour is claimed. Link-up alone says nothing about training,
+ * width or speed.
+ */
+#define A6700_PCIE_I_PHY_BASE    0xF11E0000ULL  /* PHY 0xF11C0000 + 0x20000 [O] */
+#define A6700_PCIE_I_PHY_SIZE    0x1000
+#define A6700_PCIE_I_PHY_LINKUP  0x1B8     /* PHY+0x201B8, bit 1 = link up [O] */
+
+static uint64_t a6700_pcie_phy_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v = (off & ~3ULL) == A6700_PCIE_I_PHY_LINKUP ? BIT(1) : 0;
+
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_pcie_phy_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    /* No PHY write is modelled; the catch-all drop is kept. */
+}
+
+static const MemoryRegionOps a6700_pcie_phy_ops = {
+    .read = a6700_pcie_phy_read,
+    .write = a6700_pcie_phy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a6700_create_pcie_ep(MemoryRegion *sysmem)
+{
+    A6700PcieEp *s = g_new0(A6700PcieEp, 1);
+    A6700Regs *dbi = a6700_create_regs(sysmem, "a6700-pcie-i-dbi",
+                                       A6700_PCIE_I_DBI_BASE,
+                                       A6700_PCIE_I_DBI_SIZE, false);
+
+    /*
+     * Preload only what the guest never writes. The guest itself writes
+     * vendor/device, class, revision, bus numbers, command and the iATU
+     * viewports through this window (a7c-pcie-port-reuse.md §2), so those
+     * words keep their storage semantics.
+     */
+    dbi->r[0x0C / 4] = 0x00010000;      /* header type 1: PCI-PCI bridge [O a7c:1412] */
+    dbi->r[0x34 / 4] = 0x70;            /* capabilities pointer [O a7c:1413] */
+    dbi->r[0x70 / 4] = 0x01420010;      /* PCIe cap v2, root port [O a7c:1423] */
+    dbi->r[0x74 / 4] = 0x00008000;      /* device cap: role-based err report [O a7c:1434] */
+    dbi->r[0x7C / 4] = 0x00100011;      /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435] */
+    dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    /*
+     * Link-up gates bus-1 config: dw_pcie_valid_config refuses every bus other
+     * than the root bus while the link is down (vmlinux 0xffffff80082c74b0 ->
+     * dw_pcie_link_up). The a7c machines force the equivalent bit on read
+     * (sony_a7c.c:1548); here the DBI word the guest never writes is preloaded
+     * for the generic dw_pcie_link_up fallback (PHY debug R1, bit 4:
+     * (val & 0x20000010) == 0x10, vmlinux 0xffffff80082c6788), and the PHY page
+     * carries the bit Sony's dw_plat_pcie_linkup reads [O].
+     */
+    dbi->r[0x72C / 4] = 0x10;           /* PHY debug R1 bit 4: link up [O] */
+
+    s->dbi = dbi;
+    memory_region_init_io(&s->mr, NULL, &a6700_pcie_cfg_ops, s,
+                          "a6700-pcie-i-cfg", A6700_PCIE_I_CFG_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_CFG_BASE,
+                                        &s->mr, 1);
+    {
+        MemoryRegion *phy = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(phy, NULL, &a6700_pcie_phy_ops, NULL,
+                              "a6700-pcie-i-phy", A6700_PCIE_I_PHY_SIZE);
+        memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_PHY_BASE,
+                                            phy, 1);
+    }
+    error_printf("a6700-pcie-ep: 1556:1100 at 0000:01:00.0 (no BAR, no IRQ)\n");
+}
+
+/*
+ * Opt-in pcidma channel-0 engine (pciedma=on, requires pcie-ep=on).
+ *
+ * Register contract from pciedma-contract.md §4/§5/§8. Only the bank A/B issue
+ * registers 0x010/0x030 start work: they are the last writes of dma_start
+ * (kick[q], slot fields, issue = q), so the slot is complete when they land.
+ * The engine copies synchronously in the write handler; its only consumer today
+ * is pcie-if's send path, which then waits for the DMA callback.
+ *
+ * Fail closed: a segment outside guest DRAM, an unknown command or an unknown
+ * segment kind copies nothing and raises the error bit 16+q instead of bit q, so
+ * the driver sees status -1 rather than a fabricated success; an issue value
+ * that is not a queue index is only logged and programs nothing. Undecoded
+ * offsets are logged once and ignored.
+ */
+#define A6700_PCIEDMA_BASE       0xF7380000ULL  /* pcie_dmacs ch0 +0x1248 [O] */
+#define A6700_PCIEDMA_SIZE       0x1000        /* one channel block, contract §8 [O] */
+#define A6700_PCIEDMA_INTID      198            /* DT pcie_i <0 0xa6 4> [O] */
+#define A6700_PCIEDMA_GIC_INPUT  (A6700_PCIEDMA_INTID - 32)
+
+#define A6700_PCIEDMA_ENABLE_A   0x00C   /* IRQ enable latch, bank A [O] */
+#define A6700_PCIEDMA_ENABLE_B   0x02C   /* IRQ enable latch, bank B [O] */
+#define A6700_PCIEDMA_ISSUE_A    0x010   /* issue/select = queue index [O] */
+#define A6700_PCIEDMA_ISSUE_B    0x030   /* same, bank B [O] */
+#define A6700_PCIEDMA_STATUS_A   0x04C   /* latched done 0..7 / error 16..23 [O] */
+#define A6700_PCIEDMA_STATUS_B   0x0A0   /* same, bank B [O] */
+#define A6700_PCIEDMA_ACK_A      0x058   /* per-bit W1C ack [O] */
+#define A6700_PCIEDMA_ACK_B      0x0AC   /* same, bank B [O] */
+#define A6700_PCIEDMA_KICK_A     0x128   /* +4q, written first, no effect [O] */
+#define A6700_PCIEDMA_KICK_B     0x168   /* +4q, bank B [O] */
+#define A6700_PCIEDMA_ARM_A      0x090   /* host_cb writes 0x00FF0000 [O] */
+#define A6700_PCIEDMA_ARM_B      0x0C4   /* host_cb writes 0x00FF0000, bank B [O] */
+#define A6700_PCIEDMA_DROP_A     0x054   /* intr0 writes 0xffffffff [O] */
+#define A6700_PCIEDMA_DROP_B     0x0A8   /* same, bank B [O] */
+#define A6700_PCIEDMA_SLOT_A(q)  (0x200 + 0x200 * (q))   /* slot RAM, bank A [O] */
+#define A6700_PCIEDMA_SLOT_B(q)  (0x300 + 0x200 * (q))   /* slot RAM, bank B [O] */
+#define A6700_PCIEDMA_SLOT_WORDS (0x24 / 4)  /* command slot, 0x24 bytes [O] */
+#define A6700_PCIEDMA_CMD_COPY   0x008   /* slot +0x00: plain copy [O] */
+#define A6700_PCIEDMA_CMD_LIST   0x300   /* slot +0x00: run command list [O] */
+#define A6700_PCIEDMA_KIND_COPY  1       /* list entry +0x00 [O] */
+#define A6700_PCIEDMA_KIND_CONST 9       /* const/flag publish, driver writes it
+                                          * after the segment loop (analyzed
+                                          * 0x104128 mov w1,#9; str w1,[x5]);
+                                          * the live list dump shows entry 2
+                                          * {kind 9, len 4, ring+0x1CE0 ->
+                                          * ring+0x3CE8}, the request-publish
+                                          * copy of pcieif-ring-protocol.md
+                                          * section 2 [O] */
+#define A6700_PCIEDMA_KIND_END   6       /* list terminator [O] */
+#define A6700_PCIEDMA_LIST_MAX   4       /* 0x60 bytes / 0x18 [O contract §8] */
+#define A6700_PCIEDMA_LIST_ENTRY 0x18    /* kind, len, src lo/hi, dst lo/hi [O] */
+/*
+ * [O] pcie-if rejects payload lengths above 0x100000 (pcieif-ring-protocol.md
+ * §3); the same bound keeps a bogus descriptor from spinning a synchronous
+ * copy far past the ring payloads this engine serves today.
+ */
+#define A6700_PCIEDMA_MAX_COPY   0x100000
+
+typedef struct A6700Pciedma {
+    MemoryRegion mr;
+    qemu_irq irq;
+    uint32_t *r;            /* register and slot RAM, 0x1000 bytes */
+    uint32_t status[2];     /* latched 0x04C (bank A) / 0x0A0 (bank B) */
+    uint64_t ram_base;
+    uint64_t ram_size;
+    bool bad_logged;        /* first refused command */
+    bool copy_logged;       /* first successful segment copy */
+    uint32_t undecoded;     /* writes outside the decoded register map */
+    /*
+     * Diagnostic counters (no semantics): a retry loop around a refused or
+     * successful command is a primary stall signature, so the first few
+     * occurrences of every event class are logged instead of only the first.
+     */
+    uint32_t bad_count;
+    uint32_t issue_count;
+    uint32_t write_count;
+    bool enable_logged[2];
+    /* cp-peer=on: route ring DMA by bank to the stub's shadow (NULL = off) */
+    A6700CpStub *peer;
+    uint32_t peer_routed;
+    uint32_t peer_refused;
+} A6700Pciedma;
+
+static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
+{
+    return pa >= s->ram_base && len <= s->ram_size &&
+           pa - s->ram_base <= s->ram_size - len;
+}
+
+static uint32_t a6700_pciedma_ld32(uint64_t pa)
+{
+    uint8_t b[4];
+
+    address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                     b, sizeof(b), false);
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static uint64_t a6700_pciedma_ld64(uint64_t pa)
+{
+    return a6700_pciedma_ld32(pa) | ((uint64_t)a6700_pciedma_ld32(pa + 4) << 32);
+}
+
+static uint32_t a6700_pciedma_word(A6700Pciedma *s, hwaddr off)
+{
+    return off + 4 <= A6700_PCIEDMA_SIZE ? s->r[off >> 2] : 0;
+}
+
+/*
+ * 64-bit read from the model's own register/slot file.  ld32/ld64 above read
+ * GUEST DRAM by physical address (the command list); the slot fields live in
+ * the register file and must be read here instead - reading them with ld64
+ * produced list/src/dst = 0 from guest PA 0x21C and silently failed every
+ * transfer (measured run-cp-ep-8 + run-arg-12).
+ */
+static uint64_t a6700_pciedma_reg64(A6700Pciedma *s, hwaddr off)
+{
+    return ((uint64_t)a6700_pciedma_word(s, off + 4) << 32) |
+           a6700_pciedma_word(s, off);
+}
+
+static void a6700_pciedma_copy(uint64_t src, uint64_t dst, uint32_t len)
+{
+    uint8_t buf[512];
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint32_t n = MIN(len - done, (uint32_t)sizeof(buf));
+
+        address_space_rw(&address_space_memory, src + done,
+                         MEMTXATTRS_UNSPECIFIED, buf, n, false);
+        address_space_rw(&address_space_memory, dst + done,
+                         MEMTXATTRS_UNSPECIFIED, buf, n, true);
+        done += n;
+    }
+}
+
+static void a6700_pciedma_update_irq(A6700Pciedma *s)
+{
+    uint32_t pend = (s->status[0] & s->r[A6700_PCIEDMA_ENABLE_A >> 2]) |
+                    (s->status[1] & s->r[A6700_PCIEDMA_ENABLE_B >> 2]);
+
+    qemu_set_irq(s->irq, pend != 0);
+}
+
+static void a6700_pciedma_bad(A6700Pciedma *s, const char *what, uint64_t a,
+                              uint64_t b, uint32_t len)
+{
+    s->bad_count++;
+    if (s->bad_count <= 16 || s->bad_count % 1000 == 0) {
+        error_printf("a6700-pciedma: %s (src=0x%" PRIx64 " dst=0x%" PRIx64
+                     " len=0x%x, count %u); error bit set, no copy\n",
+                     what, a, b, len, s->bad_count);
+    }
+}
+
+/* Returns true when the segment was copied, false when it was rejected. */
+static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
+                                  uint32_t len, uint64_t src, uint64_t dst)
+{
+    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
+        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
+        return false;
+    }
+    if (len > A6700_PCIEDMA_MAX_COPY || !a6700_pciedma_in_ram(s, src, len) ||
+        !a6700_pciedma_in_ram(s, dst, len)) {
+        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
+        return false;
+    }
+    a6700_pciedma_copy(src, dst, len);
+    /*
+     * [O] Positive gate marker: the first segment the transport really moved
+     * says the ring DMA path is live, which the refusal lines cannot show.
+     */
+    if (!s->copy_logged) {
+        s->copy_logged = true;
+        error_printf("a6700-pciedma: first copy q=%u len=%u src=%" PRIx64
+                     " dst=%" PRIx64 "\n", q, len, src, dst);
+    }
+    return true;
+}
+
+/*
+ * cp-peer=on routing (pciedma-direction-decode.md §5).  The bank is the only
+ * direction signal: bank A (write engine) puts local DRAM on the peer, bank B
+ * (read engine) pulls the peer into local DRAM.  Peer addresses are never
+ * looked up in AP DRAM; the ring-page addresses name the stub's shadow and the
+ * pool addresses name its payload buffers.  The whole list is validated
+ * before anything is copied, and every shape not in the table is refused
+ * visibly (error bit 16+q, nothing copied, no fallback to a DRAM copy).
+ */
+typedef struct A6700PciedmaEnt {
+    uint32_t kind, len;
+    uint64_t src, dst;
+} A6700PciedmaEnt;
+
+static void a6700_pciedma_peer_log(A6700Pciedma *s, unsigned bank, unsigned q,
+                                   uint32_t cmd, const A6700PciedmaEnt *e,
+                                   unsigned nent, const char *route, bool ok)
+{
+    uint32_t n = ok ? ++s->peer_routed : ++s->peer_refused;
+    unsigned i;
+
+    if (n > 64 && n % 100 != 0) {
+        return;
+    }
+    error_printf("a6700-pciedma: peer %s bank %c q=%u cmd=0x%x: %s (%s #%u)",
+                 ok ? "route" : "REFUSE", bank ? 'B' : 'A', q, cmd, route,
+                 ok ? "routed" : "refused", n);
+    for (i = 0; i < nent; i++) {
+        error_printf(" [kind %u len 0x%x src 0x%" PRIx64 " dst 0x%" PRIx64 "]",
+                     e[i].kind, e[i].len, e[i].src, e[i].dst);
+    }
+    error_printf("\n");
+}
+
+static bool a6700_pciedma_peer_issue(A6700Pciedma *s, unsigned bank,
+                                     uint32_t q, hwaddr base, uint32_t cmd)
+{
+    A6700CpStub *cp = s->peer;
+    A6700PciedmaEnt e[A6700_PCIEDMA_LIST_MAX];
+    unsigned nent = 0, n = 0, i;
+    const char *why = NULL;
+    const char *route = "";
+    bool parsed = false;
+
+    memset(e, 0, sizeof(e));
+    if (cmd == A6700_PCIEDMA_CMD_LIST) {
+        uint64_t list = a6700_pciedma_reg64(s, base + 0x1C);
+
+        if (a6700_pciedma_in_ram(s, list, A6700_PCIEDMA_LIST_ENTRY *
+                                 A6700_PCIEDMA_LIST_MAX)) {
+            for (i = 0; i < A6700_PCIEDMA_LIST_MAX; i++) {
+                uint64_t a = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+
+                e[i].kind = a6700_pciedma_ld32(a);
+                e[i].len = a6700_pciedma_ld32(a + 0x04);
+                e[i].src = a6700_pciedma_ld64(a + 0x08);
+                e[i].dst = a6700_pciedma_ld64(a + 0x10);
+                nent++;
+                if (e[i].kind == A6700_PCIEDMA_KIND_END) {
+                    parsed = true;
+                    n = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (q != 0) {
+        why = "q != 0: not pcie-if (A5/B3)";
+    } else if (cmd != A6700_PCIEDMA_CMD_LIST) {
+        why = "plain copy or unknown command (A4/B2)";
+    } else if (!parsed) {
+        why = "list outside DRAM or not terminated by a kind-6 link";
+    } else if (bank == 0 && n == 3) {
+        /* A1/A2: slot, tail, flag of one window of one ring page */
+        unsigned pg0, pg1, pg2;
+        uint32_t w0, w1, w2;
+
+        if (e[0].kind != A6700_PCIEDMA_KIND_COPY ||
+            e[1].kind != A6700_PCIEDMA_KIND_COPY ||
+            e[2].kind != A6700_PCIEDMA_KIND_CONST || e[0].len != 0x20 ||
+            e[1].len != 4 || e[2].len != 4) {
+            why = "A4: bank A 3-segment list is not {1,1,9} x {0x20,4,4}";
+        } else if (!a6700_cp_page_of(e[0].dst, &pg0, &w0) ||
+                   !a6700_cp_page_of(e[1].dst, &pg1, &w1) ||
+                   !a6700_cp_page_of(e[2].dst, &pg2, &w2)) {
+            why = "A4: bank A dst is not in a ring page";
+        } else {
+            bool high = w0 >= A6700_CP_SLOTS;
+            uint32_t win = high ? A6700_CP_SLOTS : 0;
+            int slot = a6700_cp_slot_index(w0 - win);
+
+            if (pg1 != pg0 || pg2 != pg0 || w1 != win + A6700_CP_LOW_TAIL ||
+                w2 != win + A6700_CP_LOW_DONE || slot < 0) {
+                why = "A4: dsts are not slot/tail/flag of one window";
+            } else if (!a6700_pciedma_in_ram(s, e[0].src, 0x20) ||
+                       !a6700_pciedma_in_ram(s, e[1].src, 4) ||
+                       !a6700_pciedma_in_ram(s, e[2].src, 4)) {
+                why = "A4: bank A src outside AP DRAM";
+            } else {
+                uint8_t *sh = cp->pg[pg0].shadow;
+                uint8_t buf[0x20];
+
+                for (i = 0; i < 3; i++) {
+                    address_space_rw(&address_space_memory, e[i].src,
+                                     MEMTXATTRS_UNSPECIFIED, buf, e[i].len,
+                                     false);
+                    memcpy(sh + (e[i].dst - A6700_CP_RING0_PA -
+                                 pg0 * A6700_CP_PAGE_SIZE), buf, e[i].len);
+                }
+                route = high ? "A1 AP send -> shadow HIGH window"
+                             : "A2 AP receive-ack -> shadow LOW window";
+            }
+        }
+    } else if (bank == 0) {
+        why = "A3/A4: bank A single/other shape (sync write-back not modelled)";
+    } else if (n == 1 && e[0].kind == A6700_PCIEDMA_KIND_CONST) {
+        /* B1: pull a stub payload into AP DRAM */
+        uint64_t off;
+        unsigned pg = 0, k = 0;
+        A6700CpMsg *m = NULL;
+
+        if (e[0].src >= A6700_CP_POOL_BASE &&
+            e[0].src < A6700_CP_POOL_BASE + A6700_CP_NPAGES *
+                       A6700_CP_POOL_SLICE) {
+            pg = (e[0].src - A6700_CP_POOL_BASE) / A6700_CP_POOL_SLICE;
+            off = (e[0].src - A6700_CP_POOL_BASE) % A6700_CP_POOL_SLICE;
+            k = off / A6700_CP_MSG_BUF;
+            if (k < A6700_CP_MSG_N && off % A6700_CP_MSG_BUF == 0 &&
+                cp->pg[pg].msg[k].used) {
+                m = &cp->pg[pg].msg[k];
+            }
+        }
+        if (!m) {
+            why = "B2: bank B src is not an in-flight CP payload";
+        } else if (e[0].len == 0 || e[0].len > m->len) {
+            why = "B2: bank B len exceeds the in-flight message";
+        } else if (!a6700_pciedma_in_ram(s, e[0].dst, e[0].len)) {
+            why = "B2: bank B dst outside AP DRAM";
+        } else {
+            address_space_rw(&address_space_memory, e[0].dst,
+                             MEMTXATTRS_UNSPECIFIED, m->data, e[0].len, true);
+            m->pulled = true;
+            cp->pulls++;
+            route = "B1 CP payload pool -> AP DRAM";
+        }
+    } else {
+        why = "B2: bank B shape is not {9,6}";
+    }
+
+    if (why) {
+        a6700_pciedma_peer_log(s, bank, q, cmd, e, nent, why, false);
+        return false;
+    }
+    a6700_pciedma_peer_log(s, bank, q, cmd, e, nent, route, true);
+    if (!s->copy_logged) {
+        s->copy_logged = true;
+        error_printf("a6700-pciedma: first copy q=%u len=%u src=%" PRIx64
+                     " dst=%" PRIx64 " (peer route: %s)\n", q, e[0].len,
+                     e[0].src, e[0].dst, route);
+    }
+    return true;
+}
+
+static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
+{
+    hwaddr base;
+    uint32_t cmd;
+    bool ok = true;
+
+    if (q > 7) {
+        /* [O] contract §4: the issue value is the queue index 0..7. */
+        if (!s->bad_logged) {
+            s->bad_logged = true;
+            error_printf("a6700-pciedma: issue value 0x%x is not a queue index; "
+                         "nothing programmed\n", q);
+        }
+        return;
+    }
+    base = bank ? A6700_PCIEDMA_SLOT_B(q) : A6700_PCIEDMA_SLOT_A(q);
+    if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE) {
+        /* Slot RAM beyond the modelled 0x1000 window is not decoded. */
+        a6700_pciedma_bad(s, "slot outside the modelled register window",
+                          base, 0, 0);
+        s->status[bank] |= BIT(16 + q);
+        a6700_pciedma_update_irq(s);
+        return;
+    }
+    /* [O] contract §4: the completion handler owns and clears bit 3. */
+    cmd = a6700_pciedma_word(s, base) & ~BIT(3);
+    if (s->peer) {
+        ok = a6700_pciedma_peer_issue(s, bank, q, base, cmd);
+    } else if (cmd == A6700_PCIEDMA_CMD_COPY) {
+        uint32_t len = a6700_pciedma_word(s, base + 0x08);
+        uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);
+        uint64_t dst = a6700_pciedma_reg64(s, base + 0x14);
+
+        ok = a6700_pciedma_segment(s, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
+    } else if (cmd == A6700_PCIEDMA_CMD_LIST) {
+        uint64_t list = a6700_pciedma_reg64(s, base + 0x1C);
+        unsigned i;
+
+        if (!a6700_pciedma_in_ram(s, list, A6700_PCIEDMA_LIST_ENTRY *
+                                  A6700_PCIEDMA_LIST_MAX)) {
+            /*
+             * [I] Diagnostic (bounded): the full slot as the model sees it at
+             * the trigger, plus the last writes that reached the device, so a
+             * trigger-order mismatch is visible in one model.log line.
+             */
+            if (s->bad_count <= 16 || s->bad_count % 1000 == 0) {
+                error_printf("a6700-pciedma: slot q=%u cmd=0x%x list=0x%"
+                             PRIx64 " len=0x%x src=0x%" PRIx64
+                             " dst=0x%" PRIx64 "\n", q, cmd, list,
+                             a6700_pciedma_word(s, base + 0x08),
+                             a6700_pciedma_reg64(s, base + 0x0C),
+                             a6700_pciedma_reg64(s, base + 0x14));
+            }
+            a6700_pciedma_bad(s, "command list outside guest DRAM",
+                              list, 0, 0);
+            ok = false;
+        } else {
+            /*
+             * [I] Diagnostic (once): the raw command-list bytes, so the
+             * entry layout the guest actually wrote is decodable from
+             * model.log without another probe run.
+             */
+            if (!s->copy_logged && s->issue_count <= 16) {
+                unsigned b;
+                char hexdump[96 / 2 * 5 + 1];
+
+                for (b = 0; b < 96 / 4; b++) {
+                    snprintf(hexdump + b * 5, 6, "%04x ",
+                             a6700_pciedma_ld32(list + b * 4));
+                }
+                error_printf("a6700-pciedma: list at 0x%" PRIx64 ": %s\n",
+                             list, hexdump);
+            }
+            for (i = 0; i < A6700_PCIEDMA_LIST_MAX; i++) {
+                uint64_t e = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+                uint32_t kind = a6700_pciedma_ld32(e);
+                uint32_t len = a6700_pciedma_ld32(e + 0x04);
+                uint64_t src = a6700_pciedma_ld64(e + 0x08);
+                uint64_t dst = a6700_pciedma_ld64(e + 0x10);
+
+                if (kind == A6700_PCIEDMA_KIND_END) {
+                    break;
+                }
+                if (!a6700_pciedma_segment(s, q, kind, len, src, dst)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    } else {
+        a6700_pciedma_bad(s, "unknown slot command", 0, 0, cmd);
+        ok = false;
+    }
+    s->status[bank] |= ok ? BIT(q) : BIT(16 + q);
+    a6700_pciedma_update_irq(s);
+}
+
+static uint64_t a6700_pciedma_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700Pciedma *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = 0;
+
+    if (word == A6700_PCIEDMA_STATUS_A) {
+        v = s->status[0];
+    } else if (word == A6700_PCIEDMA_STATUS_B) {
+        v = s->status[1];
+    } else if (word == A6700_PCIEDMA_ENABLE_A || word == A6700_PCIEDMA_ENABLE_B ||
+               word == A6700_PCIEDMA_ISSUE_A || word == A6700_PCIEDMA_ISSUE_B ||
+               word == A6700_PCIEDMA_ARM_A || word == A6700_PCIEDMA_ARM_B ||
+               (word >= A6700_PCIEDMA_SLOT_A(0) && word < A6700_PCIEDMA_SIZE)) {
+        v = a6700_pciedma_word(s, word);
+    }
+    /* Everything else, including the 0x05C/0x0B4/0x0B8 error detail, reads 0. */
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_pciedma_write(void *opaque, hwaddr off, uint64_t val,
+                                unsigned size)
+{
+    A6700Pciedma *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v;
+
+    /*
+     * [I] Diagnostic (bounded): the first 48 writes with offset and value,
+     * so the guest's program choreography around the issue write is visible
+     * in model.log and a trigger-order mismatch is provable.
+     */
+    s->write_count++;
+    if (s->write_count <= 48) {
+        error_printf("a6700-pciedma: write +0x%03x <- 0x%08x (n=%u)\n",
+                     (unsigned)word, (uint32_t)val, s->write_count);
+    }
+
+    if (size != 4) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+
+        v = (a6700_pciedma_word(s, word) & ~mask) |
+            (((uint32_t)val << shift) & mask);
+    } else {
+        v = (uint32_t)val;
+    }
+
+    if (word == A6700_PCIEDMA_ENABLE_A || word == A6700_PCIEDMA_ENABLE_B) {
+        unsigned bank = word == A6700_PCIEDMA_ENABLE_B;
+
+        s->r[word >> 2] = v;
+        if (!s->enable_logged[bank]) {
+            s->enable_logged[bank] = true;
+            error_printf("a6700-pciedma: IRQ enable bank %c <- 0x%x "
+                         "(completions can now raise INTID 198)\n",
+                         bank ? 'B' : 'A', v);
+        }
+        a6700_pciedma_update_irq(s);
+    } else if (word == A6700_PCIEDMA_ISSUE_A ||
+               word == A6700_PCIEDMA_ISSUE_B) {
+        s->r[word >> 2] = v;
+        s->issue_count++;
+        if (s->issue_count <= 16 || s->issue_count % 1000 == 0) {
+            error_printf("a6700-pciedma: issue bank %c <- q=%u (count %u)\n",
+                         word == A6700_PCIEDMA_ISSUE_B ? 'B' : 'A',
+                         (unsigned)(v & 0xff), s->issue_count);
+        }
+        a6700_pciedma_issue(s, word == A6700_PCIEDMA_ISSUE_B, v);
+    } else if (word == A6700_PCIEDMA_ACK_A) {
+        s->status[0] &= ~v;
+        a6700_pciedma_update_irq(s);
+    } else if (word == A6700_PCIEDMA_ACK_B) {
+        s->status[1] &= ~v;
+        a6700_pciedma_update_irq(s);
+    } else if (word == A6700_PCIEDMA_STATUS_A || word == A6700_PCIEDMA_STATUS_B) {
+        /* status is read-only */
+    } else if (word == A6700_PCIEDMA_DROP_A || word == A6700_PCIEDMA_DROP_B) {
+        /*
+         * [O] pcidma_intr0 writes 0xFFFFFFFF here before waking the thread and
+         * pcidma_intr writes 0 at the end; the latch in 0x04C/0x0A0 must survive
+         * both, or the threaded handler returns without calling the callback.
+         */
+    } else if (word == A6700_PCIEDMA_ARM_A || word == A6700_PCIEDMA_ARM_B) {
+        s->r[word >> 2] = v;
+    } else if ((word >= A6700_PCIEDMA_KICK_A && word < A6700_PCIEDMA_KICK_A + 32) ||
+               (word >= A6700_PCIEDMA_KICK_B && word < A6700_PCIEDMA_KICK_B + 32)) {
+        /* per-queue kick: stored nowhere, the issue write is the only trigger */
+    } else if (word >= A6700_PCIEDMA_SLOT_A(0) && word < A6700_PCIEDMA_SIZE) {
+        s->r[word >> 2] = v;
+    } else {
+        /*
+         * [O] Fail closed and stay visible: the first undecoded write and every
+         * 1000th after it, so a register the engine keeps poking is not hidden
+         * by a single line.
+         */
+        s->undecoded++;
+        if (s->undecoded == 1 || s->undecoded % 1000 == 0) {
+            error_printf("a6700-pciedma: undecoded write +0x%x <- 0x%x ignored "
+                         "(count %u)\n", (unsigned)word, v, s->undecoded);
+        }
+    }
+}
+
+static const MemoryRegionOps a6700_pciedma_ops = {
+    .read = a6700_pciedma_read,
+    .write = a6700_pciedma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static A6700Pciedma *a6700_create_pciedma(MemoryRegion *sysmem, DeviceState *gic,
+                                          uint64_t ram_size)
+{
+    A6700Pciedma *s = g_new0(A6700Pciedma, 1);
+
+    s->r = g_new0(uint32_t, A6700_PCIEDMA_SIZE / 4);
+    s->ram_base = A6700_RAM_BASE;
+    s->ram_size = ram_size;
+    s->irq = qdev_get_gpio_in(gic, A6700_PCIEDMA_GIC_INPUT);
+    memory_region_init_io(&s->mr, NULL, &a6700_pciedma_ops, s,
+                          "a6700-pciedma", A6700_PCIEDMA_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A6700_PCIEDMA_BASE, &s->mr, 2);
+    error_printf("a6700-pciedma: channel 0 at 0xF7380000, INTID %u, "
+                 "DRAM 0x%" PRIx64 "+0x%" PRIx64 "\n",
+                 A6700_PCIEDMA_INTID, s->ram_base, s->ram_size);
+    return s;
+}
 
 static bool sony_a6700_get_gpe_execute(Object *obj, Error **errp)
 {
@@ -2822,6 +6170,20 @@ static void sony_a6700_set_gpio_reset_high(Object *obj, const char *value,
     s->gpio_reset_high = g_strdup(value);
 }
 
+static bool sony_a6700_get_cp_stub(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_stub;
+}
+
+static void sony_a6700_set_cp_stub(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_stub = value;
+}
+
 static bool sony_a6700_get_crypt_window_wait(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -2835,6 +6197,147 @@ static void sony_a6700_set_crypt_window_wait(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->crypt_window_wait = value;
+}
+
+static bool sony_a6700_get_pcie_ep(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->pcie_ep;
+}
+
+static void sony_a6700_set_pcie_ep(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->pcie_ep = value;
+}
+
+static bool sony_a6700_get_pciedma(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->pciedma;
+}
+
+static void sony_a6700_set_pciedma(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->pciedma = value;
+}
+
+static bool sony_a6700_get_cp_peer(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_peer;
+}
+
+static void sony_a6700_set_cp_peer(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_peer = value;
+}
+
+static void sony_a6700_get_cp_peer_stage(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint32_t value = s->cp_peer_stage ? s->cp_peer_stage :
+                     A6700_CP_PEER_STAGE_DEFAULT;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void sony_a6700_set_cp_peer_stage(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 1 || value > 3) {
+        error_setg(errp, "cp-peer-stage must be 1, 2 or 3 (got %u)", value);
+        return;
+    }
+    s->cp_peer_stage = value;
+}
+
+static bool sony_a6700_get_cp_dmm_reply(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_dmm_reply;
+}
+
+static void sony_a6700_set_cp_dmm_reply(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_dmm_reply = value;
+}
+
+static bool sony_a6700_get_cp_opt_reply(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_opt_reply;
+}
+
+static void sony_a6700_set_cp_opt_reply(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_opt_reply = value;
+}
+
+static bool sony_a6700_get_cp_capid_reply(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_capid_reply;
+}
+
+static void sony_a6700_set_cp_capid_reply(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_capid_reply = value;
+}
+
+static bool sony_a6700_get_cp_capidtbl_reply(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_capidtbl_reply;
+}
+
+static void sony_a6700_set_cp_capidtbl_reply(Object *obj, bool value,
+                                             Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_capidtbl_reply = value;
+}
+
+static bool sony_a6700_get_cp_seq_reply(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_seq_reply;
+}
+
+static void sony_a6700_set_cp_seq_reply(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_seq_reply = value;
 }
 
 static void sony_a6700_instance_init(Object *obj)
@@ -2852,8 +6355,57 @@ static void sony_a6700_init(MachineState *machine)
     DeviceState *gic;
     SysBusDevice *gicbus;
     A6700CryptWindow *crypt_window = NULL;
+    A6700CpStub *cp_state = NULL;
     unsigned i;
 
+    if (ms->cp_peer && !(ms->cp_stub && ms->pciedma && ms->pcie_ep)) {
+        error_report("cp-peer requires cp-stub=on, pciedma=on and pcie-ep=on: "
+                     "the peer transport is the stub's consumer and pciedma's "
+                     "router, and pciedma needs the endpoint");
+        exit(1);
+    }
+    if (ms->cp_peer_stage && !ms->cp_peer) {
+        error_report("cp-peer-stage is only accepted with cp-peer=on");
+        exit(1);
+    }
+    if (ms->cp_dmm_reply && !ms->cp_peer) {
+        error_report("cp-dmm-reply requires cp-peer=on: the DMM reply is "
+                     "published through the peer transport's CP->AP producer "
+                     "path (descriptor, tail, flag, doorbell)");
+        exit(1);
+    }
+    if (ms->cp_opt_reply && !ms->cp_peer) {
+        error_report("cp-opt-reply requires cp-peer=on: the 0x90280964 reply "
+                     "is published through the peer transport's CP->AP "
+                     "producer path (descriptor, tail, flag, doorbell)");
+        exit(1);
+    }
+    if (ms->cp_capid_reply && !ms->cp_peer) {
+        error_report("cp-capid-reply requires cp-peer=on: the 0x9004015E "
+                     "reply is published through the peer transport's CP->AP "
+                     "producer path (descriptor, tail, flag, doorbell)");
+        exit(1);
+    }
+    if (ms->cp_capidtbl_reply && !ms->cp_peer) {
+        error_report("cp-capidtbl-reply requires cp-peer=on: the 0x92850750 "
+                     "reply is published through the peer transport's CP->AP "
+                     "producer path (descriptor, tail, flag, doorbell)");
+        exit(1);
+    }
+    if (ms->cp_capidtbl_reply && !ms->cp_capid_reply) {
+        error_report("cp-capidtbl-reply requires cp-capid-reply=on: the "
+                     "0x92850750 requests carry the token the 0x9004015E "
+                     "cmd 0x1000 attach reply delivers, so without "
+                     "cp-capid-reply the exact-match rule can never pass");
+        exit(1);
+    }
+    if (ms->cp_seq_reply && !ms->cp_peer) {
+        error_report("cp-seq-reply requires cp-peer=on: the 0x92840747 / "
+                     "0x909A015A replies are published through the peer "
+                     "transport's CP->AP producer path (descriptor, tail, "
+                     "flag, doorbell)");
+        exit(1);
+    }
     memory_region_add_subregion(sysmem, A6700_RAM_BASE, machine->ram);
 
     gic = qdev_new(gic_class_name());
@@ -2916,7 +6468,77 @@ static void sony_a6700_init(MachineState *machine)
         a6700_create_adc(sysmem, gic, ms->adc_released);
     }
     if (ms->gpio_model) {
-        a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
+        DeviceState *gpio = a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
+
+        if (ms->cp_stub) {
+            A6700CpStub *cp = g_new0(A6700CpStub, 1);
+
+            cp->as = &address_space_memory;
+            cp->p17_4 = qdev_get_gpio_in(gpio, A6700_GPIO_INT_PORT * 32 + 4);
+            cp->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            cp->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_cp_stub_tick, cp);
+            timer_mod(cp->timer, cp->start_ns + 1000000000ULL);
+            error_printf("a6700-cp: stub enabled (read-only observer, handshake pulses only)\n");
+            if (ms->cp_peer) {
+                Error *blocker = NULL;
+                unsigned pg;
+
+                cp->peer = true;
+                cp->stage = ms->cp_peer_stage ? ms->cp_peer_stage :
+                            A6700_CP_PEER_STAGE_DEFAULT;
+                cp->dmm_reply = ms->cp_dmm_reply;
+                cp->opt_reply = ms->cp_opt_reply;
+                cp->capid_reply = ms->cp_capid_reply;
+                cp->capidtbl_reply = ms->cp_capidtbl_reply;
+                cp->seq_reply = ms->cp_seq_reply;
+                cp->ram_size = machine->ram_size;
+                for (pg = 0; pg < A6700_CP_NPAGES; pg++) {
+                    cp->pg[pg].shadow = g_malloc0(A6700_CP_PAGE_SIZE);
+                }
+                if (cp->dmm_reply && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-dmm-reply=on but stage %u < 3: "
+                                 "DMM replies stay disabled (the cmd-4 reply "
+                                 "gate comes first)\n", cp->stage);
+                }
+                if (cp->opt_reply && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-opt-reply=on but stage %u < 3: "
+                                 "OPT replies stay disabled (the cmd-4 reply "
+                                 "gate comes first)\n", cp->stage);
+                }
+                if (cp->capid_reply && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-capid-reply=on but stage %u < "
+                                 "3: CAPID replies stay disabled (the cmd-4 "
+                                 "reply gate comes first)\n", cp->stage);
+                }
+                if (cp->capidtbl_reply && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-capidtbl-reply=on but stage %u "
+                                 "< 3: CAPIDTBL replies stay disabled (the "
+                                 "cmd-4 reply gate comes first)\n", cp->stage);
+                }
+                if (cp->seq_reply && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-seq-reply=on but stage %u < "
+                                 "3: SEQ replies stay disabled (the cmd-4 "
+                                 "reply gate comes first)\n", cp->stage);
+                }
+                /*
+                 * The shadow pages, stub indices and in-flight messages are
+                 * host-private and not in any vmstate: a savevm/loadvm would
+                 * restore guest RAM against a stale shadow.  Block snapshots
+                 * and migration instead of saving a half-state.
+                 */
+                error_setg(&blocker, "cp-peer=on keeps the CP-side ring "
+                           "shadow outside vmstate; snapshots are blocked");
+                migrate_add_blocker(&blocker, &error_fatal);
+                error_printf("a6700-cp: peer transport enabled (cp-peer=on, "
+                             "stage %u): AP ring DMA lands in a stub-private "
+                             "shadow; snapshots blocked\n", cp->stage);
+            }
+            cp_state = cp;
+        }
+    } else if (ms->cp_stub) {
+        error_report("cp-stub requires gpio-model=on: the handshake line is "
+                     "P17.4 and INTID 92 is its GPIO interrupt");
+        exit(1);
     }
     a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute,
                      ms->sfifo_complete, ms->gpe_draw, machine->ram_size);
@@ -2931,6 +6553,22 @@ static void sony_a6700_init(MachineState *machine)
     create_unimplemented_device("a6700-pcie", 0xF6000000, 0x02000000);
     create_unimplemented_device("a6700-pcie-i-cfg", 0xDFFC0000, 0x00020000);
     create_unimplemented_device("a6700-pcie-i-range", 0xDFFE0000, 0x00010000);
+    if (ms->pciedma && !ms->pcie_ep) {
+        error_report("pciedma requires pcie-ep=on: the engine is armed only by "
+                     "pci_ep_cp's probe of the 1556:1100 endpoint on bus 1");
+        exit(1);
+    }
+    if (ms->pcie_ep) {
+        a6700_create_pcie_ep(sysmem);
+        if (ms->pciedma) {
+            A6700Pciedma *dma = a6700_create_pciedma(sysmem, gic,
+                                                     machine->ram_size);
+
+            if (ms->cp_peer) {
+                dma->peer = cp_state;
+            }
+        }
+    }
     {
         /* eSRAM, 16 MiB at 0xFE000000 (CXD900XX_ESRAM_BASE/SIZE) */
         MemoryRegion *esram = g_new(MemoryRegion, 1);
@@ -3158,6 +6796,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
     object_class_property_set_description(oc, "gpio-reset-high",
                                           "port.pin list driven high at GPIO reset; operator input "
                                           "from a decoded key table, not a decoded table");
+    object_class_property_add_bool(oc, "cp-stub",
+                                   sony_a6700_get_cp_stub,
+                                   sony_a6700_set_cp_stub);
+    object_class_property_set_description(oc, "cp-stub",
+                                          "Opt-in, fail-closed co-processor message stub: "
+                                          "completes the pcie-if handshake (P17.4/INTID 92) and "
+                                          "answers only the decoded updater request "
+                                          "{dst 0x912503D0, len 8, cmd 4} with {4, 0}; any other "
+                                          "request stops without a reply (default: off)");
     object_class_property_add_bool(oc, "crypt-window-wait",
                                    sony_a6700_get_crypt_window_wait,
                                    sony_a6700_set_crypt_window_wait);
@@ -3166,6 +6813,122 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "the 0xF8000000 crypt window until the DMA330/PIO "
                                           "producer has filled the requested range "
                                           "(default: RAM-backed window, no gating)");
+    object_class_property_add_bool(oc, "pcie-ep",
+                                   sony_a6700_get_pcie_ep,
+                                   sony_a6700_set_pcie_ep);
+    object_class_property_set_description(oc, "pcie-ep",
+                                          "Back the pcie_i DBI/ctrl window 0xF7000000 with "
+                                          "storage (byte-merge, iATU CTRL_2 read-back) and the "
+                                          "config window 0xDFFC0000 with one static 1556:1100 "
+                                          "type-0 endpoint at 0000:01:00.0, no BARs and no IRQ; "
+                                          "every other config offset reads zero "
+                                          "(default: off, both windows stay read-zero)");
+    object_class_property_add_bool(oc, "pciedma",
+                                   sony_a6700_get_pciedma,
+                                   sony_a6700_set_pciedma);
+    object_class_property_set_description(oc, "pciedma",
+                                          "Model pcidma channel 0 at 0xF7380000: the issue "
+                                          "writes 0x010/0x030 run the slot's 0x300 command list "
+                                          "as synchronous DRAM copies and latch 0x04C with "
+                                          "INTID 198; out-of-range segments and unknown "
+                                          "commands set the error bit and copy nothing "
+                                          "(requires pcie-ep=on; default: off)");
+    object_class_property_add(oc, "cp-peer-stage", "uint32",
+                              sony_a6700_get_cp_peer_stage,
+                              sony_a6700_set_cp_peer_stage, NULL, NULL);
+    object_class_property_set_description(oc, "cp-peer-stage",
+                                          "cp-peer behaviour level 1|2|3 (only with "
+                                          "cp-peer=on; default 2): 1 redirect and absorb, "
+                                          "nothing acked; 2 acks allow-listed async upm "
+                                          "requests; 3 also the cmd-4 reply (compiled, "
+                                          "not exercised)");
+    object_class_property_add_bool(oc, "cp-peer",
+                                   sony_a6700_get_cp_peer,
+                                   sony_a6700_set_cp_peer);
+    object_class_property_set_description(oc, "cp-peer",
+                                          "Peer-copy CP transport: pciedma routes the AP's "
+                                          "ring DMA by bank into a stub-private shadow of "
+                                          "the ring pages instead of the AP's own page, and "
+                                          "the stub acks only allow-listed async requests "
+                                          "as a producer into the AP page; every other "
+                                          "shape is refused visibly. Blocks snapshots "
+                                          "(requires cp-stub=on, pcie-ep=on and "
+                                          "pciedma=on; default: "
+                                          "off)");
+    object_class_property_add_bool(oc, "cp-dmm-reply",
+                                   sony_a6700_get_cp_dmm_reply,
+                                   sony_a6700_set_cp_dmm_reply);
+    object_class_property_set_description(oc, "cp-dmm-reply",
+                                          "Answer the two decoded CP DMM pool-1 allocations "
+                                          "(dst 0x9061003C, len 0x28, unit 0x63a) with the "
+                                          "dmm.ko 0x8020 single-extent reply, published "
+                                          "through the cp-peer producer path; every other "
+                                          "0x9061003C request and any 0x92840747 ADF message "
+                                          "is a visible tripwire with no ack and no reply "
+                                          "(requires cp-peer=on; stage 3 only; default: off)");
+    object_class_property_add_bool(oc, "cp-opt-reply",
+                                   sony_a6700_get_cp_opt_reply,
+                                   sony_a6700_set_cp_opt_reply);
+    object_class_property_set_description(oc, "cp-opt-reply",
+                                          "Answer the 0x90280964 OptionInstall/"
+                                          "TimeManagement requests A (w0 0x100) and B "
+                                          "(w0 0x200) with the 12-byte reply the two "
+                                          "initialize_time_manager receivers validate "
+                                          "(s16 +0x02 = 0, u32 +0x04 = 1 / byte +0x04 = "
+                                          "0xC1), published through the cp-peer producer "
+                                          "path to the request's reply qid 0x8277096F; the "
+                                          "send-only is_empty shape is acked, never "
+                                          "answered, and every other shape is a visible "
+                                          "tripwire with no ack and no reply (requires "
+                                          "cp-peer=on; stage 3 only; default: off)");
+    object_class_property_add_bool(oc, "cp-capid-reply",
+                                   sony_a6700_get_cp_capid_reply,
+                                   sony_a6700_set_cp_capid_reply);
+    object_class_property_set_description(oc, "cp-capid-reply",
+                                          "Answer the 0x9004015E mpr::capidtbl "
+                                          "capture-ID-table service: the 0x1000 attach "
+                                          "gets the 16-byte {u32 1, u32 cmd, u64 token} "
+                                          "reply with a declared non-zero synthetic "
+                                          "token, 0x1001/0x1002 the same reply with a "
+                                          "zero token (the sender forces *out = 0), and "
+                                          "the send-only 0x1003/0x1005 shapes are acked; "
+                                          "published through the cp-peer producer path to "
+                                          "the request's one-shot 0x8030xxxx dynamic-id "
+                                          "mailbox and every other shape is a visible "
+                                          "tripwire with no ack and no reply (requires "
+                                          "cp-peer=on; stage 3 only; default: off)");
+    object_class_property_add_bool(oc, "cp-capidtbl-reply",
+                                   sony_a6700_get_cp_capidtbl_reply,
+                                   sony_a6700_set_cp_capidtbl_reply);
+    object_class_property_set_description(oc, "cp-capidtbl-reply",
+                                          "Answer the 0x92850750 mpr::capidtbl "
+                                          "table-transfer RPC: the exact request "
+                                          "shapes (src pinned to the fixed qid "
+                                          "0x8285074F, the token the cp-capid-reply "
+                                          "attach delivered, len 16 with op 2/4 or "
+                                          "len 4096 with op 1/3, block[0] 0x400, "
+                                          "op-1 indices zeroed) get the 24-byte "
+                                          "{0, acked, 0, 0, 0, 0} reply echoing the "
+                                          "request's +0x14, published through the "
+                                          "cp-peer producer path to the request's "
+                                          "src; every other shape is a visible "
+                                          "tripwire with no ack and no reply "
+                                          "(requires cp-peer=on and cp-capid-reply=on; "
+                                          "stage 3 only; default: off)");
+    object_class_property_add_bool(oc, "cp-seq-reply",
+                                   sony_a6700_get_cp_seq_reply,
+                                   sony_a6700_set_cp_seq_reply);
+    object_class_property_set_description(oc, "cp-seq-reply",
+                                          "Answer the two cold-boot HDMI sequence RPCs "
+                                          "through a two-row table: 0x92840747 "
+                                          "adf_set_hdmi_format (cmd 0x032f, len 10) and "
+                                          "0x909A015A hdmi_set_premium_photo (cmd 0x0102, "
+                                          "len 12) get a 12-byte all-zero reply published "
+                                          "through the cp-peer producer path to the "
+                                          "request's src; every other command on these "
+                                          "destinations is a visible tripwire with no ack "
+                                          "and no reply (requires cp-peer=on; stage 3 "
+                                          "only; default: off)");
 }
 
 static const TypeInfo sony_a6700_machine_type = {
