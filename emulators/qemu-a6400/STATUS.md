@@ -1,5 +1,11 @@
 # QEMU `sony-a6400`: findings and next steps
 
+## `RAW+JPEG` (`.ARW` + `.JPG`) Still Capture & Pre-`CamPig1` Timing Fixes (2026-11-28 / E0789)
+
+- **`RAW+JPEG` Capture & Fresh-Restart Reopen:** `Cxd90045RcrawIdtState` (`0xF3030000`) now accepts DDR-B (`0x80000000..0xC0000000`) `cRAW2` destinations (`rcraw_pa_valid()`), and `capture-raw --verify-reopen` (`set_file_format_raw_jpeg()`, `verify_arw()`, `after_shutter` polling) verifies `DSC00001.ARW` (`24,546,048 B`, `6048x4024`, `Compression=32767`, `[1616, 1080]` preview) + `DSC00001.JPG` (`6000x4000`) + reopen playback `MAE = 6.104 <= 12` on `qemu-system-arm` (`f4ef18b0...`, `33,596,888 B`, 0 warnings).
+- **Pre-`CamPig1` Timing Fixes:** Fixed CAIF `(3,2)->(3,10)` `200 us -> 2000 us` inter-message gap + `sony_a6400_sm_in_pulse` deferral and made `Cxd90045RcrawIdtState` `idtsa ch2..ch4` synchronous (`cxd90045_rcraw_idt_fire_ch()`). Multi-run stress reliability remains bounded by upstream 4-core `PREEMPT_RT` TCG SMP Oopses (`osal_uipc` `free_cb` / `__migrate_enable`).
+- **Verification:** `55/55` focused QEMU unit/qtests, `L0105` (`41/41`), `L0108` (`22/22`), `L0128b` (`3/3`), `2a` (`MAE = 4.786`), `2d` (`C0001.MP4`), and `ci_check --summary` (`6/6`). See [E0789](../../docs/evidence/0789-qemu-f01-raw-jpeg-capture-and-shutter-determinism.md).
+
 ## All 4 Stock WBI Media Flows Verified on Packaged `ILCE-6400` 2.00 Inputs (2026-11-28 / E0786)
 
 On reproducible packaged-updater `ILCE-6400` 2.00 inputs (`emulators/qemu-a6400/data/`, zero force probes, zero guest patches) and a single clean `qemu-system-arm` binary, all 4 interactive stock WBI media flows pass offline while preserving default `-M sony-a6400`, `L0108`/`E0761` (`0xF304`), and `E0757` `dfe-sensor` baselines:
