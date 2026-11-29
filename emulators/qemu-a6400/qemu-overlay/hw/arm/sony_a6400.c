@@ -276,6 +276,19 @@ static void sony_set_crcdc_model(Object *obj, bool enabled, Error **errp)
  * [assumption: the card reader is soldered on], slot power off at reset).
  * No endpoint is modelled: every config-window access answers unsupported
  * request, so the bus below the root port is empty.
+ *
+ * Opt-in card reader endpoint (pcie-card-reader=on, requires pcie-rootport=on).
+ * ILCE-7M3 4.04 /usr/kmod/mmc_drv.ko carries a PCI id table with 1217:8520
+ * (O2 Micro), and with the root port present mmc_drv reports "Slot 1 is PCI
+ * Bus" and waits for that reader.  f_pcie2_dme_map_irq (0x60121470) maps
+ * channel 1 INTA to ((1 + 0x1D) << 3) = GIC 240 (SPI 208).  The endpoint is
+ * qemu-a7c's a7c_create_card_reader: 1217:8520, class SD host / SDHCI with
+ * DMA, config byte 0xDF = 0x11 (mmc_drv's "FUJIN2" check on the ILCE-7C
+ * [?: not re-derived for this body]), BAR0 4 KiB = a standard QEMU SDHCI,
+ * BAR1 2 KiB plain storage [?].  The slot is empty: no SD card is attached
+ * and the ILCE-7C card-detect GPIO at 0xF2915010 is not ported, because this
+ * machine already models MODEREAD there.  Endpoint answers type-0 accesses
+ * to slot 0 function 0 only.
  */
 #define CXD90045_PCIE0_DBI       0xF0140000ULL
 #define CXD90045_PCIE_STRIDE     0x40000ULL
@@ -284,16 +297,28 @@ static void sony_set_crcdc_model(Object *obj, bool enabled, Error **errp)
 #define CXD90045_PCIE_ERR_OFF    0x1000
 #define CXD90045_PCIE_RP_CAP     0x70
 #define CXD90045_PCIE1_CFGWIN    0xBFE00000ULL
+#define CXD90045_PCIE_TARGET_OFF 0x1110
+#define CXD90045_PCIE1_INTA_SPI  (240 - 32)
+
+typedef struct CxdPcieEp {
+    MemoryRegion *sysmem;
+    MemoryRegion bar[2];
+    uint32_t bar_mask[2];
+    uint32_t cfg[64];
+    uint32_t bar1_store[0x800 / 4];
+} CxdPcieEp;
 
 typedef struct CxdPcieShell {
     MemoryRegion mmio;
     MemoryRegion cfgwin;
     bool root_port;
+    CxdPcieEp *ep;
     uint32_t regs[CXD90045_PCIE_STRIDE / 4];
 } CxdPcieShell;
 
 static bool sony_a6400_pcie_linkup;
 static bool sony_a6400_pcie_rootport;
+static bool sony_a6400_pcie_card_reader;
 
 static uint32_t cxd90045_pcie_merge(uint32_t old, hwaddr offset,
                                     uint64_t value, unsigned size)
@@ -397,22 +422,150 @@ static const MemoryRegionOps cxd90045_pcie_shell_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-/* No endpoint: every config-window access is an unsupported request. */
+static void cxd90045_pcie_ep_update_bars(CxdPcieEp *e)
+{
+    bool mem = e->cfg[1] & 2;
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t addr = e->cfg[4 + i] & ~0xFU;
+
+        if (memory_region_is_mapped(&e->bar[i])) {
+            memory_region_del_subregion(e->sysmem, &e->bar[i]);
+        }
+        if (mem && addr && addr != (e->bar_mask[i] & ~0xFU)) {
+            memory_region_add_subregion_overlap(e->sysmem, addr, &e->bar[i], 2);
+        }
+    }
+}
+
+static void cxd90045_pcie_ep_write(CxdPcieEp *e, hwaddr offset,
+                                   uint64_t value, unsigned size)
+{
+    unsigned reg = offset & ~3U;
+    uint32_t v;
+
+    if (reg >= 0x100) {
+        return;
+    }
+    v = cxd90045_pcie_merge(e->cfg[reg / 4], offset, value, size);
+    switch (reg) {
+    case 0x04:                      /* command; status bits read-only */
+        e->cfg[1] = (e->cfg[1] & 0xFFFF0000U) | (v & 0x0547);
+        cxd90045_pcie_ep_update_bars(e);
+        return;
+    case 0x10:
+    case 0x14:
+        e->cfg[reg / 4] = v & e->bar_mask[(reg - 0x10) / 4];
+        cxd90045_pcie_ep_update_bars(e);
+        return;
+    case 0x0C:
+        e->cfg[3] = (e->cfg[3] & ~0xFFU) | (v & 0xFF);   /* cache line */
+        return;
+    case 0x3C:
+        e->cfg[15] = (e->cfg[15] & ~0xFFU) | (v & 0xFF); /* interrupt line */
+        return;
+    default:
+        return;                     /* everything else read-only */
+    }
+}
+
+/* The endpoint answers type-0 accesses to slot 0 function 0. */
+static CxdPcieEp *cxd90045_pcie_target(CxdPcieShell *s)
+{
+    uint32_t t = s->regs[CXD90045_PCIE_TARGET_OFF / 4];
+
+    if (!s->ep || ((t >> 16) & 1) || (t & 0xFF) != 0) {
+        return NULL;
+    }
+    return s->ep;
+}
+
 static uint64_t cxd90045_pcie_cfgwin_read(void *opaque, hwaddr offset,
                                           unsigned size)
 {
     CxdPcieShell *s = opaque;
+    CxdPcieEp *e = cxd90045_pcie_target(s);
+    uint32_t v;
 
-    s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;
-    return size >= 4 ? 0xFFFFFFFFU : (1U << (size * 8)) - 1;
+    if (!e) {
+        s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;   /* unsupported request */
+        return size >= 4 ? 0xFFFFFFFFU : (1U << (size * 8)) - 1;
+    }
+    v = (offset & 0xFFC) < 0x100 ? e->cfg[(offset & 0xFFC) / 4] : 0;
+    if (size < 4) {
+        v = (v >> ((offset & 3) * 8)) & ((1U << (size * 8)) - 1);
+    }
+    return v;
 }
 
 static void cxd90045_pcie_cfgwin_write(void *opaque, hwaddr offset,
                                        uint64_t value, unsigned size)
 {
     CxdPcieShell *s = opaque;
+    CxdPcieEp *e = cxd90045_pcie_target(s);
 
-    s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;
+    if (!e) {
+        s->regs[CXD90045_PCIE_ERR_OFF / 4] |= 1;
+        return;
+    }
+    cxd90045_pcie_ep_write(e, offset & 0xFFF, value, size);
+}
+
+static uint64_t cxd90045_pcie_bar1_read(void *opaque, hwaddr offset,
+                                        unsigned size)
+{
+    CxdPcieEp *e = opaque;
+    uint32_t v = e->bar1_store[(offset & 0x7FF) >> 2];
+
+    if (size < 4) {
+        v = (v >> ((offset & 3) * 8)) & ((1U << (size * 8)) - 1);
+    }
+    return v;
+}
+
+static void cxd90045_pcie_bar1_write(void *opaque, hwaddr offset,
+                                     uint64_t value, unsigned size)
+{
+    CxdPcieEp *e = opaque;
+    unsigned i = (offset & 0x7FF) >> 2;
+
+    e->bar1_store[i] = cxd90045_pcie_merge(e->bar1_store[i], offset, value, size);
+}
+
+static const MemoryRegionOps cxd90045_pcie_bar1_ops = {
+    .read = cxd90045_pcie_bar1_read,
+    .write = cxd90045_pcie_bar1_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq)
+{
+    CxdPcieEp *e = g_new0(CxdPcieEp, 1);
+    DeviceState *sdhci = qdev_new(TYPE_SYSBUS_SDHCI);
+
+    e->sysmem = sysmem;
+    e->cfg[0x00 / 4] = 0x85201217;  /* O2 Micro 8520 (mmc_drv.ko id table) */
+    e->cfg[0x08 / 4] = 0x08050101;  /* SD host controller, SDHCI w/ DMA */
+    e->cfg[0x2C / 4] = 0x85201217;  /* subsystem ids [?] */
+    e->cfg[0x3C / 4] = 0x00000100;  /* INTA */
+    e->cfg[0xDC / 4] = 0x11000000;  /* byte 0xDF = 0x11 [?] */
+    e->bar_mask[0] = ~(0x1000U - 1);
+    e->bar_mask[1] = ~(0x800U - 1);
+
+    /* BAR0: a standard SDHCI, empty slot */
+    qdev_prop_set_uint8(sdhci, "sd-spec-version", 3);
+    qdev_prop_set_uint64(sdhci, "capareg", 0x05e830b0);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, irq);
+    memory_region_init(&e->bar[0], NULL, "cxd90045.pcie1.card.bar0", 0x1000);
+    memory_region_add_subregion(&e->bar[0], 0,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(sdhci), 0));
+    /* BAR1: O2-specific registers, plain storage [?] */
+    memory_region_init_io(&e->bar[1], NULL, &cxd90045_pcie_bar1_ops, e,
+                          "cxd90045.pcie1.card.bar1", 0x800);
+    return e;
 }
 
 static const MemoryRegionOps cxd90045_pcie_cfgwin_ops = {
@@ -433,7 +586,7 @@ static void cxd90045_pcie_shell_reset(void *opaque)
     }
 }
 
-static void cxd90045_create_pcie_shells(MemoryRegion *sysmem)
+static void cxd90045_create_pcie_shells(MemoryRegion *sysmem, qemu_irq *pic)
 {
     for (int ch = 0; ch < 2; ch++) {
         CxdPcieShell *s = g_new0(CxdPcieShell, 1);
@@ -445,6 +598,10 @@ static void cxd90045_create_pcie_shells(MemoryRegion *sysmem)
                               CXD90045_PCIE_STRIDE);
         memory_region_add_subregion_overlap(sysmem,
             CXD90045_PCIE0_DBI + ch * CXD90045_PCIE_STRIDE, &s->mmio, 0);
+        if (s->root_port && sony_a6400_pcie_card_reader) {
+            s->ep = cxd90045_create_card_reader(sysmem,
+                                                pic[CXD90045_PCIE1_INTA_SPI]);
+        }
         if (s->root_port) {
             memory_region_init_io(&s->cfgwin, NULL, &cxd90045_pcie_cfgwin_ops,
                                   s, "cxd90045.pcie1.cfg", 0x1000);
@@ -453,6 +610,20 @@ static void cxd90045_create_pcie_shells(MemoryRegion *sysmem)
         }
         qemu_register_reset(cxd90045_pcie_shell_reset, s);
     }
+}
+
+static bool sony_get_pcie_card_reader(Object *obj, Error **errp)
+{
+    return sony_a6400_pcie_card_reader;
+}
+
+static void sony_set_pcie_card_reader(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-card-reader is a startup option");
+        return;
+    }
+    sony_a6400_pcie_card_reader = enabled;
 }
 
 static bool sony_get_pcie_rootport(Object *obj, Error **errp)
@@ -7918,8 +8089,12 @@ static void sony_a6400_init(MachineState *machine)
         error_report("pcie-rootport=on requires pcie-linkup=on");
         exit(1);
     }
+    if (sony_a6400_pcie_card_reader && !sony_a6400_pcie_rootport) {
+        error_report("pcie-card-reader=on requires pcie-rootport=on");
+        exit(1);
+    }
     if (sony_a6400_pcie_linkup) {
-        cxd90045_create_pcie_shells(sysmem);
+        cxd90045_create_pcie_shells(sysmem, pic);
     }
 
     if (sony_a6400_pl310) {
@@ -8349,6 +8524,12 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "Map plain-storage PCIe RC0/RC1 DBI shells at 0xF0140000/0xF0180000 "
         "whose control word +0x20000 reports link up (bit 30); empty bus, "
         "no root port or endpoint (ILCE-7M3 pcie_ctl_start contract)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-card-reader",
+                                   sony_get_pcie_card_reader,
+                                   sony_set_pcie_card_reader);
+    object_class_property_set_description(OBJECT_CLASS(mc), "pcie-card-reader",
+        "With pcie-rootport=on, put an O2 Micro 1217:8520 SDHCI card reader "
+        "(empty slot) behind PCIe RC1 on GIC 240 (qemu-a7c contract)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-rootport",
                                    sony_get_pcie_rootport, sony_set_pcie_rootport);
     object_class_property_set_description(OBJECT_CLASS(mc), "pcie-rootport",

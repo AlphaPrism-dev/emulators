@@ -52,6 +52,8 @@
 # +0x20000 bit 30; empty bus, no root port or endpoint; ILCE-7M3 pcie_ctl_start contract).
 # PCIE_ROOTPORT=1 (with PCIE_LINKUP=1: RC1 type-1 root-port header, slot 2 hot-plug, and an
 # empty config window at 0xBFE00000; no endpoint; qemu-a7c contract).
+# PCIE_CARD_READER=1 (with PCIE_ROOTPORT=1: O2 Micro 1217:8520 SDHCI card reader behind RC1 on
+# GIC 240, empty slot; qemu-a7c contract).
 # MISCREG=1 (opt-in CXD90045 EFUSE_CHIPID 0xF2915000, MODEREAD 0xF2915010, and ASV 0xF2927000, E0643).
 # LINUX_BOOT=1 (opt-in standard ARMv7 Linux ATAGS/DTB boot contract on 1..4 cores with initrd at
 # 0x10000000; optional DTB=/path/to/board.dtb passes -dtb "$DTB").
@@ -482,6 +484,9 @@ if [ "${PCIE_LINKUP:-0}" = 1 ]; then
 fi
 if [ "${PCIE_ROOTPORT:-0}" = 1 ]; then
     MACHINE="$MACHINE,pcie-rootport=on"
+fi
+if [ "${PCIE_CARD_READER:-0}" = 1 ]; then
+    MACHINE="$MACHINE,pcie-card-reader=on"
 fi
 if [ "${MISCREG:-0}" = 1 ]; then
     MACHINE="$MACHINE,miscreg=on"
