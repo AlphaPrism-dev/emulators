@@ -19,6 +19,15 @@
  *       +0x3C00..+0x3C28: Peak/VU level meters & channel DMA status
  *   - 0xF3428000..0xF3428FFF: CXD90045 extended codec / jack-detect block
  *     (previously uncovered by the 0x8000 regfile; 0x639e93f6 accesses +0x8000..+0x8038)
+ *
+ * PCM ring channels (+0x1000/+0x1400/+0x1800): the write pointer +0x14 holds
+ * the address of the last 32-bit word written (av-cam's AIP position reply at
+ * 0x63d64448 returns WP + 3 as the last byte).  A started channel advances at
+ * 48 kHz x 4 bytes of virtual time, and the position is brought up to date on
+ * every +0x14 read, so the guest sees a continuous DMA instead of 1920-byte
+ * steps every 10 ms.  With 10 ms steps the av-cam audio-pin stream stalled
+ * for exactly one ring period (0x10E000 B / 192000 B/s = 5.76 s) in about
+ * half of the movie starts, and the clip was not written.
  */
 
 #include "qemu/osdep.h"
@@ -54,6 +63,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045AudioState, CXD90045_AUDIO)
 #define AUDIO_CH_REG_START  0x38u
 
 /* 48 kHz stereo 16-bit PCM = 192 bytes per ms -> 1920 bytes per 10 ms tick */
+#define AUDIO_RATE_HZ       48000u
 #define AUDIO_TICK_NS       (10 * 1000 * 1000LL)
 #define AUDIO_SAMPLES_TICK  480u
 #define AUDIO_BYTES_TICK    (AUDIO_SAMPLES_TICK * 4u)
@@ -76,6 +86,9 @@ struct Cxd90045AudioState {
     uint32_t sine_phase;
     bool ch_active[AUDIO_DMA_CH_COUNT];
     uint32_t ch_pos[AUDIO_DMA_CH_COUNT];
+    int64_t ch_t0_ns[AUDIO_DMA_CH_COUNT];   /* virtual time of START */
+    uint64_t ch_done[AUDIO_DMA_CH_COUNT];   /* sample frames written since START */
+    bool ch_clock_loaded;
 
     /* Telemetry */
     uint64_t capture_frames;
@@ -159,9 +172,52 @@ static void audio_fill_pcm_ring(Cxd90045AudioState *s, uint32_t base,
     s->regs[0x3C04 >> 2] = (uint32_t)peak;
 }
 
+/*
+ * Bring PCM ring channel @ch up to virtual time @now: write the sample frames
+ * due since START (48 kHz, 4 bytes each) and set +0x14 to the last word written.
+ */
+static void audio_ch_advance(Cxd90045AudioState *s, unsigned ch, int64_t now)
+{
+    uint32_t cb = AUDIO_DMA_CH_BASE + ch * AUDIO_DMA_CH_STRIDE;
+    uint32_t base = s->regs[(cb + AUDIO_CH_REG_BASE) >> 2];
+    uint32_t size = s->regs[(cb + AUDIO_CH_REG_SIZE) >> 2];
+    uint64_t target, n;
+    uint32_t cur;
+
+    if (!s->ch_active[ch] || size < 64u || size > AUDIO_MAX_RING ||
+        (size & 3u) != 0u || now <= s->ch_t0_ns[ch]) {
+        return;
+    }
+    target = muldiv64(now - s->ch_t0_ns[ch], AUDIO_RATE_HZ,
+                      NANOSECONDS_PER_SECOND);
+    if (target <= s->ch_done[ch]) {
+        return;
+    }
+    n = target - s->ch_done[ch];
+    cur = s->ch_pos[ch] % size;
+    if (n > size / 4u) {
+        /* More than one ring is due: only the last ring survives. */
+        cur = (uint32_t)((cur + (n - size / 4u) * 4u) % size);
+        n = size / 4u;
+    }
+    s->capture_frames += n;
+    while (n) {
+        uint32_t frames = (uint32_t)MIN(n, (uint64_t)MIN(AUDIO_SAMPLES_TICK,
+                                                         size / 4u));
+        audio_fill_pcm_ring(s, base, size, cur, frames * 4u);
+        cur = (cur + frames * 4u) % size;
+        n -= frames;
+    }
+    s->ch_pos[ch] = cur;
+    s->ch_done[ch] = target;
+    s->regs[(cb + AUDIO_CH_REG_WP) >> 2] =
+        base + (uint32_t)(((uint64_t)cur + size - 4u) % size);
+}
+
 static void audio_dma_tick(void *opaque)
 {
     Cxd90045AudioState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     bool active = false;
 
     /* Capture DMA channel (+0x3000..+0x300C) */
@@ -186,19 +242,7 @@ static void audio_dma_tick(void *opaque)
             continue;
         }
         active = true;
-        uint32_t cb = AUDIO_DMA_CH_BASE + ch * AUDIO_DMA_CH_STRIDE;
-        uint32_t base = s->regs[(cb + AUDIO_CH_REG_BASE) >> 2];
-        uint32_t size = s->regs[(cb + AUDIO_CH_REG_SIZE) >> 2];
-        if (size >= 64u && size <= AUDIO_MAX_RING && (size & 3u) == 0u) {
-            uint32_t step = MIN(AUDIO_BYTES_TICK, size);
-            uint32_t cur = s->ch_pos[ch] % size;
-            audio_fill_pcm_ring(s, base, size, cur, step);
-            cur = (cur + step) % size;
-            s->ch_pos[ch] = cur;
-            s->regs[(cb + AUDIO_CH_REG_WP) >> 2] =
-                base + (uint32_t)(((uint64_t)cur + size - 4u) % size);
-            s->capture_frames += step / 4u;
-        }
+        audio_ch_advance(s, ch, now);
     }
 
     /* Playback DMA channel (+0x3100..+0x310C) */
@@ -251,6 +295,13 @@ static uint64_t audioip_read(void *opaque, hwaddr off, unsigned size)
 
     if (idx >= AUDIOIP_WORDS) {
         return 0;
+    }
+    if ((off & ~3ULL) >= AUDIO_DMA_CH_BASE &&
+        (off & ~3ULL) < AUDIO_DMA_CH_BASE + AUDIO_DMA_CH_COUNT * AUDIO_DMA_CH_STRIDE &&
+        (off & ~3ULL) % AUDIO_DMA_CH_STRIDE == AUDIO_CH_REG_WP) {
+        audio_ch_advance(s, (unsigned)(((off & ~3ULL) - AUDIO_DMA_CH_BASE) /
+                                       AUDIO_DMA_CH_STRIDE),
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
     v = s->regs[idx];
 
@@ -306,6 +357,7 @@ static void audioip_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (reg == AUDIO_CH_REG_APPLY && (off & 3u) == 0u && (val & 1u)) {
             uint32_t ctl30 = s->regs[(cb + AUDIO_CH_REG_CTL) >> 2];
             if ((ctl30 & 0x40u) == 0u) {
+                audio_ch_advance(s, ch, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
                 if (s->ch_active[ch]) {
                     qemu_log_mask(LOG_UNIMP,
                                   "cxd90045.audio: ch%u STOP ctl30=0x%08x\n",
@@ -327,6 +379,8 @@ static void audioip_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             }
             s->ch_active[ch] = true;
             s->ch_pos[ch] = cur;
+            s->ch_t0_ns[ch] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            s->ch_done[ch] = 0;
             s->regs[(cb + AUDIO_CH_REG_STATUS) >> 2] = 1u;
             if (ring_sz >= 64u) {
                 s->regs[(cb + AUDIO_CH_REG_WP) >> 2] = base + cur;
@@ -357,6 +411,8 @@ static void audioip_reset(DeviceState *dev)
     s->sine_phase = 0;
     memset(s->ch_active, 0, sizeof(s->ch_active));
     memset(s->ch_pos, 0, sizeof(s->ch_pos));
+    memset(s->ch_t0_ns, 0, sizeof(s->ch_t0_ns));
+    memset(s->ch_done, 0, sizeof(s->ch_done));
 }
 
 static void audioip_realize(DeviceState *dev, Error **errp)
@@ -377,10 +433,64 @@ static void audioip_unrealize(DeviceState *dev)
     s->dma_timer = NULL;
 }
 
+static bool audio_ch_clock_needed(void *opaque)
+{
+    Cxd90045AudioState *s = opaque;
+
+    for (unsigned ch = 0; ch < AUDIO_DMA_CH_COUNT; ch++) {
+        if (s->ch_active[ch]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int audio_ch_clock_post_load(void *opaque, int version_id)
+{
+    CXD90045_AUDIO(opaque)->ch_clock_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxd90045_audio_ch_clock = {
+    .name = TYPE_CXD90045_AUDIO "/ch-clock",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = audio_ch_clock_needed,
+    .post_load = audio_ch_clock_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64_ARRAY(ch_t0_ns, Cxd90045AudioState, AUDIO_DMA_CH_COUNT),
+        VMSTATE_UINT64_ARRAY(ch_done, Cxd90045AudioState, AUDIO_DMA_CH_COUNT),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int audio_pre_load(void *opaque)
+{
+    CXD90045_AUDIO(opaque)->ch_clock_loaded = false;
+    return 0;
+}
+
+static int audio_post_load(void *opaque, int version_id)
+{
+    Cxd90045AudioState *s = opaque;
+
+    if (!s->ch_clock_loaded) {
+        /* State saved before the channel clock existed: restart it here. */
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        for (unsigned ch = 0; ch < AUDIO_DMA_CH_COUNT; ch++) {
+            s->ch_t0_ns[ch] = now;
+            s->ch_done[ch] = 0;
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_cxd90045_audio = {
     .name = TYPE_CXD90045_AUDIO,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = audio_pre_load,
+    .post_load = audio_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Cxd90045AudioState, AUDIOIP_WORDS),
         VMSTATE_UINT32(sine_phase, Cxd90045AudioState),
@@ -388,6 +498,10 @@ static const VMStateDescription vmstate_cxd90045_audio = {
         VMSTATE_UINT32_ARRAY(ch_pos, Cxd90045AudioState, AUDIO_DMA_CH_COUNT),
         VMSTATE_TIMER_PTR(dma_timer, Cxd90045AudioState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd90045_audio_ch_clock,
+        NULL
     }
 };
 
