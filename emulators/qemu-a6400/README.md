@@ -269,6 +269,36 @@ replay receipts must separately prove it was the same card reopened
 in a fresh QEMU process. Current firmware playback and capture
 limits are in [E0650](../../docs/evidence/0650-qemu-virtual-media-gates.md).
 
+### Movie codec limits: a measurement layer, not a gate
+
+`MOVIE_CODEC_HLE=1` replaces the IMOLA/ZIMA video encoder with a high-level model. By default it
+writes the same tiny 1920×1080 L4.2 stream for any request, so the clip size says nothing about
+the bit rate. `CODEC_LIMITS=1` (device property `cxd90045-imola.codec-limits=on`, default off)
+makes the model follow what av-cam asks for in `ENC_START`:
+
+- access units sized `target bit rate / frame rate` (H.264 filler-data NAL padding), so the
+  clip size follows the requested bit rate;
+- an SPS with the requested size, profile, level and frame rate, and an IDR every `N` pictures;
+- one user-data SEI per IDR that records the parameters the model received.
+
+`CODEC_REPORT=PATH` appends one JSON object per event (`create_ch`, `enc_start`, `enc_stop`). Each
+`enc_start` lists the load and its headroom against reference values, each with a class:
+**A** proven in the firmware or on the camera, **B** an external standard (H.264 Annex A
+Table A-1, SD speed classes), **C** an estimate. B and C references are report-only: they never
+refuse, stop or alter a recording. `CODEC_REF_CARD_BPS` (default 30 MB/s, the UHS Speed
+Class 3 / V30 minimum) and `CODEC_REF_ENCODER_MBPS` (default 983,040, the Level 5.1 MaxMBPS)
+change two of them.
+
+```bash
+python -m tools.research.qemu_wbi_media_flows movie --codec-limits --out-dir OUT ...
+python -m tools.research.qemu_codec_report OUT/codec-report.jsonl --clip OUT/export_movie/PRIVATE/M4ROOT/CLIP/C0001.MP4
+```
+
+Known limits: the model encodes no picture (zero-residual I slices, all-skip P slices, no
+B pictures); in the muxed clip only the IDR samples carry the model's bytes, the P samples
+are zero-filled (open, also with the layer off); the encoder is fed at ~29.97 pictures per
+virtual second whatever the declared frame rate; the SD card has no throughput model.
+
 ### USB baseline before streaming
 
 The virtual USB test resets the root port, reads descriptors on EP0, assigns

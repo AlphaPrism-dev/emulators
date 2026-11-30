@@ -92,6 +92,10 @@
 # IDT_CAM (opt-in original sabin/idt_cam.bin, captured boot profile only).
 # SD_IMAGE and SD_SHA256 (opt-in checked raw card; starts ejected).
 # SD_UHS_U3=1 (opt-in virtual UHS-I U3 / Class 10 / V30 speed-class advertising on mmc0/mmc2).
+# CODEC_LIMITS=1 (with MOVIE_CODEC_HLE=1: opt-in IMOLA codec-limits measurement layer; access
+# units follow the requested bit rate, SPS follows the start message, report-only headroom vs
+# class B/C references). CODEC_REPORT=PATH appends its JSON report; CODEC_REF_CARD_BPS and
+# CODEC_REF_ENCODER_MBPS override the report-only references (B/s, macroblocks/s).
 # SNAPSHOT_OVERLAY (opt-in qcow2 with saved VM state) and LOADVM (opt-in snapshot tag
 # passed to QEMU -loadvm): resume an already-booted machine in < 1 s.
 # KERNEL and INITRD (Custom OS tests only): boot this kernel/initrd pair instead of the captured
@@ -614,6 +618,25 @@ fi
 if [ "${MOVIE_CODEC_HLE:-0}" = 1 ]; then
     MACHINE="$MACHINE,movie-codec-hle=on"
     SA+=(-global cxd90014-sa.movie-codec-hle=on)
+fi
+if [ "${CODEC_LIMITS:-0}" = 1 ]; then
+    if [ "${MOVIE_CODEC_HLE:-0}" != 1 ]; then
+        echo "CODEC_LIMITS=1 needs MOVIE_CODEC_HLE=1" >&2
+        exit 2
+    fi
+    SA+=(-global cxd90045-imola.codec-limits=on)
+    if [ -n "${CODEC_REPORT:-}" ]; then
+        SA+=(-global "cxd90045-imola.codec-report=$CODEC_REPORT")
+    fi
+    if [ -n "${CODEC_REF_CARD_BPS:-}" ]; then
+        SA+=(-global "cxd90045-imola.ref-card-write-bps=$CODEC_REF_CARD_BPS")
+    fi
+    if [ -n "${CODEC_REF_ENCODER_MBPS:-}" ]; then
+        SA+=(-global "cxd90045-imola.ref-encoder-mbps=$CODEC_REF_ENCODER_MBPS")
+    fi
+elif [ -n "${CODEC_REPORT:-}" ]; then
+    echo "CODEC_REPORT needs CODEC_LIMITS=1" >&2
+    exit 2
 fi
 
 echo "machine: $MACHINE" >&2
