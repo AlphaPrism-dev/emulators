@@ -26,7 +26,7 @@ rather than a `TargetProfile` entry of the BIONZ X (`CXD90045`, ARM32) emulators
 
 | Input | Source | SHA-256 |
 | --- | --- | --- |
-| `vmlinux.bin` (AArch64 `Image`, 7,008,256 bytes, text offset `0x80000`) | `nflasha3` of the 2.00 update | `bf878384f09ac2fc7ca5cd673e7ededb803a214f3fb410e19102ce575d6b16da` |
+| `vmlinux.bin` (AArch64 `Image`, 6,610,952 bytes measured, text offset `0x80000`) | `nflasha3` of the 2.00 update | `bf878384f09ac2fc7ca5cd673e7ededb803a214f3fb410e19102ce575d6b16da` |
 | `initrd.img` (raw ext2, 5,218,304 bytes) | `nflasha3` of the 2.00 update | `76e56da1585c60b3addede9e6180f8695a8aca7ab4077d3253300472df9a5a19` |
 | `cxd90057.dtb` (16,875 bytes) | `/setting` (`nflasha2`) read from the camera, E9201 | `c5735ad9c6da8c48fb24eeee0bb743d07c486a47d5db19bef13b5eaea24ad280` |
 | `kemco.txt` (kernel parameters) | `/setting` read from the camera | not recorded here |
