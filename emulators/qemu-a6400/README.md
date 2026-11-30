@@ -206,7 +206,10 @@ python3 -m unittest tests.test_qemu_media.QemuRemovableSdTests \
 
 Use a **writable raw image made for this experiment**, with a separately approved
 SHA-256. For playback, put a known JPEG under `DCIM/100MSDCF/DSC00001.JPG` on
-the image before boot. Do not select a physical device, a captured partition,
+the image before boot. `tools.research.qemu_media.create_sdhc_fat32_image(path,
+size_gib=4, files={...})` builds such a card. Before E2762 it gave each folder one
+cluster, so a folder kept only its first 1,022 files (32 KiB clusters) and the rest
+were silently unreachable; rebuild any older card that has more files in one folder. Do not select a physical device, a captured partition,
 or the emulator's eMMC. Do not write to the image from the host while QEMU owns
 it. In WSL, with prepared inputs configured as below:
 
