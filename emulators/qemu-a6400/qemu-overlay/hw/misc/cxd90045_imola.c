@@ -484,6 +484,11 @@ static size_t imola_build_h264_au(uint8_t *buf, size_t cap,
  */
 #define CL_RATE_SCALE_MAX 15u
 
+/* Defaults of the report-only references (device properties ref-*). */
+#define CL_REF_CARD_BPS_DEFAULT     30000000ULL /* B: SD UHS-3 / V30 minimum write */
+#define CL_REF_ENCODER_MBPS_DEFAULT 983040u     /* B: H.264 Level 5.1 MaxMBPS */
+#define CL_REF_STOCK_MBPS_DEFAULT   978222u     /* C: stock 1080p119.88 request */
+
 static uint32_t cl_rate(const uint8_t *p, unsigned shift_base)
 {
     uint32_t w = ldl_le_p(p);
@@ -628,18 +633,28 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
         cl_ref(g, &first, "declared_level_max_nal_cpb", "B", a1, "bit",
                s->cl_cpb, (double)lv->max_cpb * nalf);
     }
-    cl_ref(g, &first, "encoder_reference_mbps", "B",
-           "ref-encoder-mbps (default H.264 L5.1 MaxMBPS 983040)", "MB/s",
-           mbps, s->ref_encoder_mbps);
-    cl_ref(g, &first, "stock_max_row_mbps", "C",
-           "ref-stock-mbps (default 978222 = stock 1080p119.88 row; highest load stock firmware requests, not a measured capacity)",
+    /*
+     * A reference the operator changed with -global (CODEC_REF_*) is no longer
+     * the standard or estimate it stands for: it is reported as class
+     * "operator" with an "operator-set" source.
+     */
+    bool enc_set = s->ref_encoder_mbps != CL_REF_ENCODER_MBPS_DEFAULT;
+    bool stock_set = s->ref_stock_mbps != CL_REF_STOCK_MBPS_DEFAULT;
+    bool card_set = s->ref_card_write_bps != CL_REF_CARD_BPS_DEFAULT;
+    cl_ref(g, &first, "encoder_reference_mbps", enc_set ? "operator" : "B",
+           enc_set ? "ref-encoder-mbps (operator-set value)"
+                   : "ref-encoder-mbps (default H.264 L5.1 MaxMBPS 983040)",
+           "MB/s", mbps, s->ref_encoder_mbps);
+    cl_ref(g, &first, "stock_max_row_mbps", stock_set ? "operator" : "C",
+           stock_set ? "ref-stock-mbps (operator-set value)"
+                     : "ref-stock-mbps (default 978222 macroblocks/s = the stock 1080p119.88 row request; not a measured capacity)",
            "MB/s", mbps, s->ref_stock_mbps);
     /* card load = video peak + LPCM 48 kHz 16-bit stereo (192000 B/s, E0786 audio ring) */
-    cl_ref(g, &first, "card_write_peak", "B",
-           "ref-card-write-bps (default 30 MB/s = SD UHS Speed Class 3 / V30 minimum sustained write)",
+    const char *card_src = card_set ? "ref-card-write-bps (operator-set value)"
+        : "ref-card-write-bps (default 30 MB/s = SD UHS Speed Class 3 / V30 minimum sustained write)";
+    cl_ref(g, &first, "card_write_peak", card_set ? "operator" : "B", card_src,
            "B/s", s->cl_peak / 8.0 + 192000.0, (double)s->ref_card_write_bps);
-    cl_ref(g, &first, "card_write_target", "B",
-           "ref-card-write-bps (default 30 MB/s = SD UHS Speed Class 3 / V30 minimum sustained write)",
+    cl_ref(g, &first, "card_write_target", card_set ? "operator" : "B", card_src,
            "B/s", s->cl_target / 8.0 + 192000.0, (double)s->ref_card_write_bps);
     /* class A: av-cam's own ES ring (CreateCh w9), in seconds of stream at peak */
     g_string_append_printf(g, "],\"es_ring_s_at_peak\":%.3f}",
@@ -1441,11 +1456,13 @@ static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_STRING("codec-report", CxdImolaState, report_path),
     /* class B, report only: SD UHS Speed Class 3 / V30 minimum write (SD spec) */
     DEFINE_PROP_UINT64("ref-card-write-bps", CxdImolaState, ref_card_write_bps,
-                       30000000),
+                       CL_REF_CARD_BPS_DEFAULT),
     /* class B, report only: H.264 Annex A Table A-1 Level 5.1 MaxMBPS */
-    DEFINE_PROP_UINT32("ref-encoder-mbps", CxdImolaState, ref_encoder_mbps, 983040),
+    DEFINE_PROP_UINT32("ref-encoder-mbps", CxdImolaState, ref_encoder_mbps,
+                       CL_REF_ENCODER_MBPS_DEFAULT),
     /* class C, report only: stock 1920x1080 119.88p row (8160 MB x 119.88) */
-    DEFINE_PROP_UINT32("ref-stock-mbps", CxdImolaState, ref_stock_mbps, 978222),
+    DEFINE_PROP_UINT32("ref-stock-mbps", CxdImolaState, ref_stock_mbps,
+                       CL_REF_STOCK_MBPS_DEFAULT),
 };
 
 static void cxd90045_imola_class_init(ObjectClass *oc, const void *data)

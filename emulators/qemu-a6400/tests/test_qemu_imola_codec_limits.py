@@ -27,6 +27,8 @@ Checks (no firmware boot; the test plays av-cam's side of the mailbox in guest R
   P.uncached     w1/w2 given as uncached 0xA... aliases decode like their 0x8... PA
   P.odd_size     odd width or height: enc_start valid=false (the 4:2:0 crop cannot show it)
   P.sps_fields   1440x1080 at 25 fps: the SPS carries that size (with the crop) and timing
+  O.override     a reference set by the operator (ref-card-write-bps, ref-encoder-mbps) is
+                 reported as class "operator", not as the class B standard it replaces
 
 Run from the repository root:
   A6400_QEMU_DIR=~/sony-a6400-qemu-11.1.3 python3 -m unittest \\
@@ -320,10 +322,10 @@ class ImolaCodecLimits(unittest.TestCase):
 class ImolaCodecLimitsReviewFixes(unittest.TestCase):
     """Regression tests for the #860 review findings."""
 
-    def session(self, es_size=ES_SIZE):
+    def session(self, es_size=ES_SIZE, extra=()):
         self.rep = Path(tempfile.mkdtemp(prefix="imola-cl-")) / "report.jsonl"
         q = Qtest(["-global", "cxd90045-imola.codec-limits=on",
-                   "-global", f"cxd90045-imola.codec-report={self.rep}"])
+                   "-global", f"cxd90045-imola.codec-report={self.rep}", *extra])
         self.addCleanup(q.close)
         vcd = Vcd(q)
         self.assertEqual(vcd.create(es_size) & 0xFFFF, 0)
@@ -402,6 +404,18 @@ class ImolaCodecLimitsReviewFixes(unittest.TestCase):
         vcd.start(w1_block(1920, 1081), STOCK_W2)
         starts = [e for e in self.events() if e["ev"] == "enc_start"]
         self.assertEqual([e["valid"] for e in starts], [False, False])
+
+    def test_operator_override_is_labelled(self):
+        q, vcd = self.session(extra=("-global", "cxd90045-imola.ref-card-write-bps=10000000",
+                                     "-global", "cxd90045-imola.ref-encoder-mbps=500000"))
+        vcd.start(STOCK_W1, STOCK_W2)
+        start = next(e for e in self.events() if e["ev"] == "enc_start")
+        refs = {r["name"]: r for r in start["refs"]}
+        for name in ("card_write_peak", "card_write_target", "encoder_reference_mbps"):
+            self.assertEqual(refs[name]["class"], "operator", name)
+            self.assertIn("operator-set", refs[name]["source"])
+        self.assertEqual(refs["declared_level_max_mbps"]["class"], "B")
+        self.assertEqual(refs["stock_max_row_mbps"]["class"], "C")
 
     def test_sps_carries_size_and_timing(self):
         q, vcd = self.session()
