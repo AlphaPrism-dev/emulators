@@ -179,6 +179,7 @@ testing streaming.
 
 - Virtual touchscreen input is enabled by default in `rear_panel.py` (`touchscreen=on` -> FocalTech `0x20` on `i2c0` IRQ 199 + `P0.12` IRQ 133 + VPH Console 0 `abs`/`btn` handler, [E0700](../../docs/evidence/0700-qemu-touchscreen-peripherals-and-multimodel.md)): clicking and swiping `#lcd` drives `MenuTouchFull` through Sony's unmodified `i2c.ko` -> `av-cam.bin` -> `0x007b0026` -> `libObj.so` `I-TpMain` path. Earlier queue-level replays remain documented in [2026-11-19 firmware qualification](../../docs/evidence/mods/2026-11-19-firmware-qualification.md#native-touch-follow-up). Popup setting commits and physical glass timing still require camera verification.
 - The guest tmpfs at `/tmp_bt` and the `/setting` staging exist only in the disposable overlay.
+- Movie mods that change bit rate, GOP or level: the movie codec is a high-level model. Run with `CODEC_LIMITS=1 CODEC_REPORT=...` ([README](README.md#movie-codec-limits-a-measurement-layer-not-a-gate)) to see what av-cam asked the encoder for and the headroom against H.264 levels and the card. Those references are report-only, so a QEMU pass says nothing about real encoder throughput, buffer overflow, card speed or heat.
 - A QEMU pass covers the tested contract. Camera use still needs an explicit go-ahead and a
   RAM-only verification for physical peripherals and timing.
 
