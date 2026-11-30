@@ -46,20 +46,22 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 QEMU="${A7C_QEMU:-$HERE/qemu/build/qemu-system-arm}"
 QIMG="${A7C_QEMU_IMG:-$(dirname "$QEMU")/qemu-img}"
-OUT="$HERE/out"; mkdir -p "$OUT"
+FW_DIR="${A7C_FW_DIR:-$HERE/fw}"
+IMG_DIR="${A7C_IMG_DIR:-$HERE/img}"
+OUT="${A7C_OUT:-$HERE/out}"; mkdir -p "$OUT"
 
-for f in fw/VMLINUX.BIN fw/INITRD.IMG fw/proc_cmdline img/a7c_emmc.img; do
-    [ -f "$HERE/$f" ] || { echo "missing $f - run: python3 tools/a7c_extract.py \"<dump dir>\"" >&2; exit 1; }
+for f in "$FW_DIR/VMLINUX.BIN" "$FW_DIR/INITRD.IMG" "$FW_DIR/proc_cmdline" "$IMG_DIR/a7c_emmc.img"; do
+    [ -f "$f" ] || { echo "missing $f - run the extractor for this camera profile" >&2; exit 1; }
 done
 
 if [ "${A7C_FRESH:-0}" = "1" ] || [ ! -f "$OUT/emmc.qcow2" ]; then
     rm -f "$OUT/emmc.qcow2"
-    "$QIMG" create -q -f qcow2 -F raw -b "$HERE/img/a7c_emmc.img" "$OUT/emmc.qcow2"
+    "$QIMG" create -q -f qcow2 -F raw -b "$IMG_DIR/a7c_emmc.img" "$OUT/emmc.qcow2"
 fi
 
 # Stock cmdline from the camera.  console=ttynull -> ttyAM0 so the kernel
 # console goes to UART0 (A7C_STOCK_CONSOLE=1 keeps the camera's setting).
-CMDLINE="$(sed 's/^ *//' "$HERE/fw/proc_cmdline")"
+CMDLINE="$(sed 's/^ *//' "$FW_DIR/proc_cmdline")"
 if [ "${A7C_STOCK_CONSOLE:-0}" != "1" ]; then
     CMDLINE="${CMDLINE/console=ttynull/console=ttyAM0,115200 amba2.console=1}"
 fi
@@ -78,8 +80,8 @@ if [ "${A7C_FULL:-1}" = "1" ]; then
     case ",${A7C_MACHINE_OPTS:-}," in *,evsel=*) ;; *) A7C_MACHINE_OPTS="${A7C_MACHINE_OPTS:+$A7C_MACHINE_OPTS,}evsel=on" ;; esac
     # the switched-on camera's own micro frames, when captured (fw/, private): with the
     # power-off snapshot frames the camera never reports a memory card (docs §7.18)
-    if [ -z "${A7C_SUBMICRO_FILE:-}" ] && [ -f "$HERE/fw/submicro_frames_live.bin" ]; then
-        export A7C_SUBMICRO_FILE="$HERE/fw/submicro_frames_live.bin"
+    if [ -z "${A7C_SUBMICRO_FILE:-}" ] && [ -f "$FW_DIR/submicro_frames_live.bin" ]; then
+        export A7C_SUBMICRO_FILE="$FW_DIR/submicro_frames_live.bin"
     fi
     export A7C_SLOTC="${A7C_SLOTC:-1}" A7C_CARD_SLOT="${A7C_CARD_SLOT:-1}" \
            A7C_REAR_CONTROLS="${A7C_REAR_CONTROLS:-1}" A7C_GPIO_LIVE="${A7C_GPIO_LIVE:-1}" \
@@ -91,7 +93,7 @@ fi
 
 # A7C_SUBMICRO_FILE=fw/submicro_frames_live.bin uses frames captured from the
 # running camera (capture tool: Sony A7C Emulator\a7c-live-capture) instead.
-SM_FILE="${A7C_SUBMICRO_FILE:-$HERE/fw/submicro_frames.bin}"
+SM_FILE="${A7C_SUBMICRO_FILE:-$FW_DIR/submicro_frames.bin}"
 [ -f "$SM_FILE" ] || SM_FILE="$HERE/$SM_FILE"
 if [ -f "$SM_FILE" ] && [ "${A7C_SUBMICRO:-1}" != "0" ]; then
     MACHINE="$MACHINE,submicro=$SM_FILE"
@@ -151,7 +153,7 @@ if [ -z "${A7C_DISPLAY:-}" ]; then
 fi
 
 exec "$QEMU" -M "$MACHINE" -smp 4 \
-    -kernel "$HERE/fw/VMLINUX.BIN" -initrd "$HERE/fw/INITRD.IMG" -append "$CMDLINE" \
+    -kernel "$FW_DIR/VMLINUX.BIN" -initrd "$FW_DIR/INITRD.IMG" -append "$CMDLINE" \
     -drive if=sd,format=qcow2,file="$OUT/emmc.qcow2" \
     -serial "${A7C_SERIAL:-mon:stdio}" -display "$A7C_DISPLAY" \
     -monitor unix:"$OUT/monitor.sock",server,nowait \
