@@ -1785,6 +1785,31 @@ static void cxd90045_create_ldec(MemoryRegion *sysmem, hwaddr base, qemu_irq irq
     vmstate_register(NULL, 0, &vmstate_cxd_ldec, s);
 }
 
+/*
+ * XDMAC0/1 at 0xF0000000/0xF0010000, four channels from +0x10, stride 0x30.
+ * Channel block (offsets from the channel base): +0x00 TBC = byte count - 1,
+ * +0x04 SSA source, +0x08 DSA destination, +0x0C SAC / +0x10 DAC access
+ * configuration, +0x14 descriptor link, +0x18 DES (non-zero starts the job),
+ * +0x1C DPC, +0x20 DSD status (0x8 = normal end; writing 0 acknowledges).
+ * The block layout matches the Milbeaut XDMAC (Linux milbeaut-xdmac.c,
+ * XDTBC..XDDSD, IS_NORMAL 0x8).  A job completes synchronously.
+ *
+ * Descriptor chain (E0804): av-cam's movie writer moves the stream from its
+ * staging buffer to the 4 MiB card-write buffer on XDMAC0 channel 1, one job
+ * per 256 KiB unit of that buffer.  The registers hold the first segment;
+ * +0x14 holds a 32-byte aligned descriptor address with bit 0 set.  Each
+ * descriptor repeats the block +0x00..+0x14 (TBC, SSA, DSA, SAC, DAC, link)
+ * for the next segment; link 0 ends the chain.  Words 6 and 7 were 0 in every
+ * captured descriptor and are not interpreted.  In all 40 chained jobs of a
+ * stock movie run the segments are contiguous in the destination and end
+ * exactly at the next unit, so the chain is part of the job: copying only the
+ * register segment left every access unit that starts inside a unit zero in
+ * the clip.  A descriptor that cannot be read or a chain longer than
+ * XDMAC_CHAIN_MAX stops the job there (logged under -d guest_errors).
+ */
+#define XDMAC_CHAIN_MAX          4096u
+#define XDMAC_SEG_MAX            (16u * 1024u * 1024u)
+
 typedef struct CxdXdmac {
     MemoryRegion mmio;
     qemu_irq irqs[4];
@@ -1811,6 +1836,57 @@ static uint64_t cxd90045_xdmac_read(void *opaque, hwaddr offset, unsigned size)
     return 0;
 }
 
+/* One segment: count bytes (TBC + 1) from ssa to dsa. */
+static void cxd90045_xdmac_segment(uint32_t ssa, uint32_t dsa, uint32_t count)
+{
+    if (dsa >= CXD90045_LDEC_IN_BASE &&
+        dsa < CXD90045_LDEC_IN_BASE + CXD90045_LDEC_IN_SIZE) {
+        cxd90045_ldec_feed((uint32_t)(dsa - CXD90045_LDEC_IN_BASE), ssa, count);
+    } else if (count > 0 && count <= XDMAC_SEG_MAX) {
+        uint8_t buf[4096];
+        uint32_t rem = count;
+        uint32_t off = 0;
+        while (rem > 0) {
+            uint32_t chunk = rem > sizeof(buf) ? sizeof(buf) : rem;
+            address_space_read(&address_space_memory, ssa + off,
+                               MEMTXATTRS_UNSPECIFIED, buf, chunk);
+            address_space_write(&address_space_memory, dsa + off,
+                                MEMTXATTRS_UNSPECIFIED, buf, chunk);
+            off += chunk;
+            rem -= chunk;
+        }
+    }
+}
+
+/* The register segment, then every descriptor linked from +0x14. */
+static void cxd90045_xdmac_run(CxdXdmac *s, int ch, hwaddr ch_base)
+{
+    uint32_t link = s->regs[(ch_base + 0x14) >> 2];
+    unsigned n;
+
+    cxd90045_xdmac_segment(s->regs[(ch_base + 0x04) >> 2],
+                           s->regs[(ch_base + 0x08) >> 2],
+                           s->regs[(ch_base + 0x00) >> 2] + 1);
+    for (n = 0; (link & 1u) && n < XDMAC_CHAIN_MAX; n++) {
+        uint8_t d[32];
+        hwaddr pa = link & ~0x1Fu;
+        if (address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                               d, sizeof(d)) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d descriptor at "
+                          "0x%08" HWADDR_PRIx " not readable, chain stopped\n",
+                          ch, pa);
+            return;
+        }
+        cxd90045_xdmac_segment(ldl_le_p(d + 0x04), ldl_le_p(d + 0x08),
+                               ldl_le_p(d + 0x00) + 1);
+        link = ldl_le_p(d + 0x14);
+    }
+    if (link & 1u) {
+        qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d chain longer than %u "
+                      "descriptors, stopped\n", ch, XDMAC_CHAIN_MAX);
+    }
+}
+
 static void cxd90045_xdmac_write(void *opaque, hwaddr offset, uint64_t value,
                                  unsigned size)
 {
@@ -1824,27 +1900,7 @@ static void cxd90045_xdmac_write(void *opaque, hwaddr offset, uint64_t value,
         hwaddr ch_off = (offset - 0x10) % 0x30;
         hwaddr ch_base = 0x10 + (hwaddr)ch * 0x30;
         if (ch_off == 0x18 && value != 0) {
-            uint32_t tbc = s->regs[(ch_base + 0x00) >> 2] + 1;
-            uint32_t ssa = s->regs[(ch_base + 0x04) >> 2];
-            uint32_t dsa = s->regs[(ch_base + 0x08) >> 2];
-            if (dsa >= CXD90045_LDEC_IN_BASE &&
-                dsa < CXD90045_LDEC_IN_BASE + CXD90045_LDEC_IN_SIZE) {
-                cxd90045_ldec_feed((uint32_t)(dsa - CXD90045_LDEC_IN_BASE),
-                                   ssa, tbc);
-            } else if (tbc > 0 && tbc <= (16 * 1024 * 1024)) {
-                uint8_t buf[4096];
-                uint32_t rem = tbc;
-                uint32_t off = 0;
-                while (rem > 0) {
-                    uint32_t chunk = rem > sizeof(buf) ? sizeof(buf) : rem;
-                    address_space_read(&address_space_memory, ssa + off,
-                                       MEMTXATTRS_UNSPECIFIED, buf, chunk);
-                    address_space_write(&address_space_memory, dsa + off,
-                                        MEMTXATTRS_UNSPECIFIED, buf, chunk);
-                    off += chunk;
-                    rem -= chunk;
-                }
-            }
+            cxd90045_xdmac_run(s, ch, ch_base);
             s->regs[(ch_base + 0x20) >> 2] = 0x8;
             qemu_irq_raise(s->irqs[ch]);
         } else if (ch_off == 0x20 && value == 0) {
