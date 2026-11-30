@@ -102,6 +102,7 @@ struct CxdImolaState {
     uint8_t cl_chroma, cl_depth;
     bool cl_valid;
     uint32_t cl_frames, cl_idr, cl_wraps, cl_au_max;
+    uint32_t cl_dropped; /* report-only, reset at ENC_START; not in vmstate */
     uint64_t cl_es_bytes;
     int64_t cl_t_first, cl_t_last;
     uint32_t cl_idr_count;
@@ -472,11 +473,25 @@ static size_t imola_build_h264_au(uint8_t *buf, size_t cap,
 
 /* ---------------- codec-limits layer (opt-in, codec-limits=on) ---------------- */
 
+/*
+ * av-cam rate word: bits[31:8] = value_minus1, bits[7:0] = scale; value =
+ * (value_minus1 + 1) << (shift_base + scale), like H.264 HRD bit_rate_scale /
+ * cpb_size_scale.  Those scales are 4-bit fields, so a scale above 15 is not a
+ * rate and decodes as 0 (invalid; a zero target makes the start block invalid).
+ * With scale <= 15 the shift is at most 21 and the 25-bit value fits in 64 bits
+ * before the saturation to UINT32_MAX.  tools/research/qemu_codec_report.py
+ * decode_rate() applies the same rule (shared RATE_BOUNDARY_VECTORS).
+ */
+#define CL_RATE_SCALE_MAX 15u
+
 static uint32_t cl_rate(const uint8_t *p, unsigned shift_base)
 {
-    /* av-cam rate word: bits[31:8] = value_minus1, bits[7:0] = scale */
     uint32_t w = ldl_le_p(p);
-    uint64_t v = ((uint64_t)(w >> 8) + 1u) << (shift_base + (w & 0xFFu));
+    uint32_t scale = w & 0xFFu;
+    if (scale > CL_RATE_SCALE_MAX) {
+        return 0;
+    }
+    uint64_t v = ((uint64_t)(w >> 8) + 1u) << (shift_base + scale);
     return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
 }
 
@@ -533,8 +548,8 @@ static void cl_ref(GString *g, bool *first, const char *name, const char *cls,
 
 static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 {
-    uint32_t w1 = ldl_le_p(cmd + 12);
-    uint32_t w2 = ldl_le_p(cmd + 16);
+    uint32_t w1 = imola_to_pa(ldl_le_p(cmd + 12));
+    uint32_t w2 = imola_to_pa(ldl_le_p(cmd + 16));
     uint8_t b1[0x20], b2[0x40];
 
     s->cl_valid = false;
@@ -560,11 +575,19 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
     s->cl_cpb = cl_rate(b2 + 0x2C, 4);
     s->cl_nuit = lduw_le_p(b2 + 0x36);
     s->cl_timescale = ldl_le_p(b2 + 0x38);
+    /*
+     * The SPS this layer writes is 4:2:0 with frame_mbs_only, so its cropping
+     * unit is 2 pixels: an odd width or height would come out one pixel larger.
+     * Such a start block is reported valid=false and the layer stays off for it
+     * (default HLE output), instead of writing a stream of another size.
+     */
     s->cl_valid = s->cl_w >= 16u && s->cl_h >= 16u && s->cl_w <= 8192u &&
-                  s->cl_h <= 8192u && cl_fps(s) > 0.0 && s->cl_target != 0;
+                  s->cl_h <= 8192u && !(s->cl_w & 1u) && !(s->cl_h & 1u) &&
+                  cl_fps(s) > 0.0 && s->cl_target != 0;
     s->cl_frames = 0;
     s->cl_idr = 0;
     s->cl_wraps = 0;
+    s->cl_dropped = 0;
     s->cl_au_max = 0;
     s->cl_es_bytes = 0;
     s->cl_t_first = 0;
@@ -637,11 +660,12 @@ static void cl_report_stop(CxdImolaState *s, const char *why)
     g_autoptr(GString) g = g_string_new(NULL);
     g_string_append_printf(g,
         "{\"ev\":\"enc_stop\",\"why\":\"%s\",\"frames\":%u,\"idr\":%u,"
-        "\"es_bytes\":%" PRIu64 ",\"au_max\":%u,\"es_wraps\":%u,"
+        "\"es_bytes\":%" PRIu64 ",\"au_max\":%u,\"es_wraps\":%u,\"au_dropped\":%u,"
         "\"stream_s\":%.4f,\"stream_bps\":%.0f,\"target_bps\":%u,"
         "\"virtual_s\":%.4f,\"virtual_fps\":%.3f,\"declared_fps\":%.3f,"
         "\"feed_ratio\":%.4f}",
         why, s->cl_frames, s->cl_idr, s->cl_es_bytes, s->cl_au_max, s->cl_wraps,
+        s->cl_dropped,
         stream_s, stream_s > 0.0 ? s->cl_es_bytes * 8.0 / stream_s : 0.0,
         s->cl_target, virt_s, virt_fps, fps, fps > 0.0 ? virt_fps / fps : 0.0);
     cl_report(s, g->str);
@@ -951,26 +975,39 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             }
             s->enc_es_wp = 0;
         }
+        /*
+         * The AU goes into the ring only as a whole: NonVCL at the write
+         * pointer, VCL at the next 64-byte boundary.  An AU whose footprint
+         * does not fit the ring (or whose write fails) is not written, its
+         * completion advertises 0 bytes for the part that was not written, the
+         * write pointer stays, and the codec-limits report counts it as
+         * au_dropped (an "au_dropped" event per picture) instead of adding it
+         * to es_bytes.  Only bytes present in guest RAM are ever published.
+         */
         uint32_t nonvcl_wp = s->enc_es_wp;
-        if (nonvcl_len > 0 &&
-            (uint64_t)nonvcl_wp + nonvcl_len <= s->enc_es_size &&
-            imola_ram_ok(s->enc_es_bus_base, (uint64_t)nonvcl_wp + nonvcl_len)) {
+        uint32_t vcl_wp = nonvcl_wp + (uint32_t)((nonvcl_len + 63u) & ~63u);
+        bool fits = (uint64_t)vcl_wp + vcl_len <= s->enc_es_size &&
+                    imola_ram_ok(s->enc_es_bus_base, (uint64_t)vcl_wp + vcl_len);
+        bool nonvcl_ok = fits && nonvcl_len > 0 &&
             address_space_write(&address_space_memory,
                                 s->enc_es_bus_base + nonvcl_wp,
-                                MEMTXATTRS_UNSPECIFIED, au, nonvcl_len);
-        }
-        s->enc_es_wp += (uint32_t)((nonvcl_len + 63u) & ~63u);
-
-        uint32_t vcl_wp = s->enc_es_wp;
-        if (vcl_len > 0 &&
-            (uint64_t)vcl_wp + vcl_len <= s->enc_es_size &&
-            imola_ram_ok(s->enc_es_bus_base, (uint64_t)vcl_wp + vcl_len)) {
+                                MEMTXATTRS_UNSPECIFIED, au, nonvcl_len) == MEMTX_OK;
+        bool vcl_ok = fits && vcl_len > 0 &&
             address_space_write(&address_space_memory,
                                 s->enc_es_bus_base + vcl_wp,
                                 MEMTXATTRS_UNSPECIFIED, au + nonvcl_len,
-                                vcl_len);
+                                vcl_len) == MEMTX_OK;
+        bool au_written = (nonvcl_ok || !nonvcl_len) && (vcl_ok || !vcl_len);
+        if (!nonvcl_ok) {
+            nonvcl_len = 0;
         }
-        s->enc_es_wp += (uint32_t)((vcl_len + 63u) & ~63u);
+        if (!vcl_ok) {
+            vcl_len = 0;
+        }
+        if (au_written) {
+            s->enc_es_wp = vcl_wp + (uint32_t)((vcl_len + 63u) & ~63u);
+        }
+        size_t au_out = nonvcl_len + vcl_len;
 
         uint64_t pts90k = 90000ULL + (uint64_t)s->enc_frame_idx * 1501ULL;
         if (cl) {
@@ -984,8 +1021,17 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             s->cl_frames++;
             s->cl_idr += is_idr ? 1u : 0u;
             s->cl_idr_count += is_idr ? 1u : 0u;
-            s->cl_es_bytes += au_len;
-            s->cl_au_max = MAX(s->cl_au_max, (uint32_t)au_len);
+            s->cl_es_bytes += au_out;
+            s->cl_au_max = MAX(s->cl_au_max, (uint32_t)au_out);
+            if (!au_written) {
+                char js[160];
+                s->cl_dropped++;
+                snprintf(js, sizeof(js),
+                         "{\"ev\":\"au_dropped\",\"picture\":%u,\"au_bytes\":%zu,"
+                         "\"published_bytes\":%zu,\"es_size\":%u}",
+                         s->enc_frame_idx, au_len, au_out, s->enc_es_size);
+                cl_report(s, js);
+            }
         }
         bool first_idr = (s->enc_frame_idx == 0u);
         uint16_t nonvcl_flags = 0x0080u |
