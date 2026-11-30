@@ -174,6 +174,30 @@ to the Linux filesystem once (boot to the menu 63 s → 35 s, E0577).
 
 ### Booting captured `ILCE-6400A` 1.01 firmware
 
+**Preparing the inputs from a raw dump.** A dump made of the raw `nflasha1.bin`..`nflasha18.bin`,
+`nflashaB0.bin` and `nflashaB1.bin` files, without `manifest.json` or `nflasha-head-1m.bin`, needs
+the SDM partition table that sits in front of the first partition.
+`tools/research/qemu_boot_inputs_17part.py` takes it as a file. The ILCE-6400A 1.01 package and the
+public ILCE-6400 2.00 updater ship the same `0300_partconf/partinf.conf` (SHA-256 `fc23dc2e…`,
+E0665, E0674), so the header can be built from the public updater
+([E2765](../../docs/evidence/2765-ilce-6400a-emulator-from-a-raw-dump-and-mlv2-build-prerequisite.md)):
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from tools.research.qemu_packaged_inputs import encode_sdm_header, parse_partinf
+rows = parse_partinf(Path('firmware.tar_unpacked/0300_partconf/partinf.conf').read_text(encoding='latin-1'))
+Path('sdm-header.bin').write_bytes(encode_sdm_header(rows).ljust(0x10000, b'\0'))  # nflasha1 starts at 0x10000
+PY
+python3 -m tools.research.qemu_boot_inputs_17part --dump DUMP_DIR --sdm-header sdm-header.bin \
+  --report-dir "$HOME/a6400-inputs/a6400a-v101-from-dump"
+```
+
+Keep the dump and the prepared directory out of the repository. Then start the panel as below with
+that `--inputs` directory, `--camera-model ilce_6400a`, and `IDT_CAM` set to the dump's own
+`sabin/idt_cam.bin` (`nflasha3`). Mod Loader v2 for this body is built with `--target ilce_6400a`
+([mods/ilce_6400a/README.md](../../mods/ilce_6400a/README.md), toolchain note there).
+
 With the verified `ILCE-6400A` 1.01 prepared inputs staged on Linux ext4 and the 384-byte powered
 sub-micro RX frames extracted from the camera's own WBI1 (`nflasha5.bin`, SHA-256 `5effe8d4…`,
 [E0678](../../docs/evidence/0678-qemu-ilce-6400a-captured-firmware-boot.md)), pass `ULOGIO=` so the
