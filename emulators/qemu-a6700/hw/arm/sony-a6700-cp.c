@@ -423,6 +423,32 @@ static const hwaddr cp_tdlaif_ports_bases[CP_TDLAIF_PORTS_PAGES] = {
     0xF3A58000ULL,
 };
 /*
+ * [O] The RdcL0 group bases (E9291 §2-§4). The image binds the class
+ * N6Camera7CamCore5RdcL0E (vtable 0xD34104, typeinfo 0xD34128, E9291 §2.1) to
+ * three units per CamCore container, built on base 0xF3410000 for CAM0
+ * (FUN_0077311A -> FUN_0076D154, idx 0..2) and on 0xF3510000 for CAM1 (the
+ * second container, ctx+0xB70). This CORRECTS the "AIF control block" label of
+ * E9237 §6 and E9262 §2: the block is the CAM0 layer-0 RdcL0 group, and the
+ * port page 0xF3411000 sits inside it as page 1 (owned by cp-aif-window, E9228).
+ *
+ * [A] cp-rdcl0-groups=N (0..2) maps, for each of the first N groups, exactly
+ * two 4 KiB plain-storage pages: B and B+0x2000 (E9291 §5.1, §8.1). Measured
+ * accesses are on pages 0 and 2 of each group only (cp-run-251, E9291 §4.1:
+ * 11 distinct addresses per group, the CAM1 sequence equal to CAM0). B+0x1000
+ * is never created by this family; with cp-aif-window / cp-aif-window2 off it
+ * stays unmapped and fails closed. Plain storage: reset 0, writes read back,
+ * no exception word, no status, no clock, no interrupt, no transfer
+ * (E9291 §6). The kick word B+0x2004 and the RMW reads of B+0xA0/B+0xAC are
+ * stored as the guest wrote them; their hardware meaning is [U].
+ */
+#define CP_RDCL0_GROUPS 2
+#define CP_RDCL0_PAGE   0x1000
+#define CP_RDCL0_SUB_OFFSET 0x2000
+static const hwaddr cp_rdcl0_group_bases[CP_RDCL0_GROUPS] = {
+    0xF3410000ULL,
+    0xF3510000ULL,
+};
+/*
  * [O] The AIC port page family of the TDL groups, in the measured first-touch
  * order of E9265 cp-run-212 (E9268 §2-§3 and §6, E9266 for the first page):
  *
@@ -571,6 +597,7 @@ typedef struct SonyA6700CpState {
     bool camtdl_window;
     uint32_t tdlaif_ports;
     uint32_t camtdl_ports;
+    uint32_t rdcl0_groups;
     bool dmac_model;
     bool mmio_stop;
     char *cp_link;
@@ -2773,6 +2800,24 @@ static void sony_a6700_cp_init(MachineState *machine)
         cp_create_regs(sysmem, name, cp_camtdl_ports_bases[i],
                        CP_CAMTDL_PORTS_PAGE, false);
     }
+    for (unsigned i = 0; i < s->rdcl0_groups; i++) {
+        /*
+         * [A] cp-rdcl0-groups: for each of the first N groups (E9291 §8.1),
+         * exactly the two measured pages B (control, E9291 §4.1 entries
+         * 1..11) and B + 0x2000 (sub-block page, entries 6..7). Plain
+         * storage, reset 0, writes read back. Page B + 0x1000 is deliberately
+         * not created here: it is the AIF port page of cp-aif-window /
+         * cp-aif-window2, and this family never maps it.
+         */
+        g_autofree char *name = g_strdup_printf("cp-rdcl0-group%d", (int)i);
+        g_autofree char *sub = g_strdup_printf("cp-rdcl0-group%d-sub", (int)i);
+
+        cp_create_regs(sysmem, name, cp_rdcl0_group_bases[i], CP_RDCL0_PAGE,
+                       false);
+        cp_create_regs(sysmem, sub,
+                       cp_rdcl0_group_bases[i] + CP_RDCL0_SUB_OFFSET,
+                       CP_RDCL0_PAGE, false);
+    }
     if (s->loader_exec) {
         /*
          * [A] The loader's PCIe controller register traffic (diagnostic
@@ -3120,6 +3165,28 @@ static void cp_set_camtdl_ports(Object *obj, Visitor *v, const char *name,
     s->camtdl_ports = n;
 }
 
+static void cp_get_rdcl0_groups(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->rdcl0_groups, errp);
+}
+
+static void cp_set_rdcl0_groups(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+    uint32_t n;
+
+    if (!visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n > CP_RDCL0_GROUPS) {
+        error_setg(errp, "cp-rdcl0-groups must be 0..%d", CP_RDCL0_GROUPS);
+        return;
+    }
+    s->rdcl0_groups = n;
+}
+
 static bool cp_get_dmac_model(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->dmac_model;
@@ -3183,6 +3250,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->camtdl_window = false;
     SONY_A6700_CP_MACHINE(obj)->tdlaif_ports = 0;
     SONY_A6700_CP_MACHINE(obj)->camtdl_ports = 0;
+    SONY_A6700_CP_MACHINE(obj)->rdcl0_groups = 0;
     SONY_A6700_CP_MACHINE(obj)->dmac_model = false;
     SONY_A6700_CP_MACHINE(obj)->cp_link = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->mmio_stop = true;
@@ -3358,6 +3426,19 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, void *data)
                                           "status bits, the AIF pages "
                                           "0xF3A2E000/0xF3A2F000/0xF3A58000 "
                                           "and any alias region stay out "
+                                          "(default: 0/none)");
+    object_class_property_add(oc, "cp-rdcl0-groups", "uint32",
+                              cp_get_rdcl0_groups, cp_set_rdcl0_groups,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "cp-rdcl0-groups",
+                                          "Map the first N (0..2) RdcL0 groups "
+                                          "(E9291): group 0 at 0xF3410000 "
+                                          "(CAM0) and group 1 at 0xF3510000 "
+                                          "(CAM1), each as exactly two 4 KiB "
+                                          "plain-storage pages B and B+0x2000, "
+                                          "reset 0, writes read back, no side "
+                                          "effect; B+0x1000 (the AIF port page) "
+                                          "is never mapped by this property "
                                           "(default: 0/none)");
     object_class_property_add_bool(oc, "cp-dmac-model", cp_get_dmac_model,
                                    cp_set_dmac_model);
