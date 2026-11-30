@@ -22,6 +22,8 @@
 # SGC1_EVENT_A=1 (opt-in Sgc1 event A and IRQ 35, E0569).
 # DFE_SENSOR=1 (opt-in CXD90045 DFE sensor front-end: Leo CRG, DFE mailbox,
 #   DfeTop, SyncSeq, DrvSGC0/1, P2S Ch 1 frame-sync gate, SLVS-EC, RdcW0).
+# DFE_PATH_END=1 (with DFE_SENSOR=1: DfeTop +0x14/+0x20/+0x2C read as status; newly enabled
+#   path-end bits latch after 5 ms on VIC channel 23; ILCE-7M3 DFECore complex callbacks).
 # SYSV_COLD=1 (opt-in cold SYSV start: hold SYSV 0xF3402000 stopped at reset
 #   until guest writes SYSV control).
 # GATE_FORCE_PROBE=1 (declared stimulus cond. PROBE gate-force: one-shot patch
@@ -55,7 +57,8 @@
 # PCIE_CARD_READER=1 (with PCIE_ROOTPORT=1: O2 Micro 1217:8520 SDHCI card reader behind RC1 on
 # GIC 240, empty slot; qemu-a7c contract).
 # FE_DMAC_POLL=1 (opt-in polled Front-End DMAC at 0xFC01D000, channels 0..5: FE-local copies
-# without IRQ mode complete at once with +0x14 status 5; ILCE-7M3 av-cam 0x637AB50C contract).
+# without IRQ mode complete at once with +0x14 status 5; ILCE-7M3 av-cam 0x637AB50C contract;
+# with STILL_CAPTURE / MOVIE_CODEC_HLE it covers channel 5 only, above the Front-End DMAC model).
 # DFE_DDR_READY=1 (opt-in DFE DDR3 status: Denali 0xFC01C0E8 reads bits 16|3, DdyPhy 0xFC02CF20
 # busy bit 0 reads clear; ILCE-7M3 av-cam DFE DDR3 Init, qemu-a7c Denali contract; DRAM not modelled).
 # DFE_DDR_LP=1 (with DFE_DDR_READY=1: Denali 0xFC01C060 low-power state 0x24/0x33 in bits 21:16
@@ -83,6 +86,8 @@
 # (the verified 384-byte A/C/B extract from that same capture), or
 # SUBMICRO_SYNTHETIC=1 (opt-in seed-free powered idle A/C/B synthesis in QEMU).
 # SUBMICRO_LENS_POWER=1 (opt-in lens rail status in slot B; no lens protocol).
+# SUBMICRO_MEM=1 (opt-in sub-micro memory window: CPU frame 0x41 answered with type 0x40 in the
+#   next exchange from zero-filled regions; sony-a6000 / qemu-a7c contract, ILCE-7M3 power-off reads).
 # HDMI_PLUGGED=0/1 (opt-in initial HDMI HPD cable state when HDMI_CEC=1 or PERIPHERALS=1).
 # IDT_CAM (opt-in original sabin/idt_cam.bin, captured boot profile only).
 # SD_IMAGE and SD_SHA256 (opt-in checked raw card; starts ejected).
@@ -446,6 +451,9 @@ fi
 if [ "${SUBMICRO_LENS_POWER:-0}" = 1 ]; then
     MACHINE="$MACHINE,submicro-lens-power=on"
 fi
+if [ "${SUBMICRO_MEM:-0}" = 1 ]; then
+    MACHINE="$MACHINE,submicro-mem=on"
+fi
 if [ "${SD_UHS_U3:-0}" = 1 ]; then
     MACHINE="$MACHINE,sd-uhs-u3=on"
 fi
@@ -566,6 +574,9 @@ if [ "${STILL_CAPTURE:-0}" = 1 ]; then
 fi
 if [ "${DFE_SENSOR:-0}" = 1 ]; then
     MACHINE="$MACHINE,dfe-sensor=on"
+fi
+if [ "${DFE_PATH_END:-0}" = 1 ]; then
+    MACHINE="$MACHINE,dfe-path-end=on"
 fi
 if [ "${SYSV_COLD:-0}" = 1 ]; then
     MACHINE="$MACHINE,sysv-cold=on"

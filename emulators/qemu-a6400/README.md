@@ -409,7 +409,15 @@ hdmi.ko's HPD executor gives up after 21 retries of `0xF292C160` (`oLWAITSTAT`) 
 deadlocks, so a `warm` suspend stalls in the HDMI UDIF driver. `HDMI_LWAITSTAT=1` (with
 `PERIPHERALS=1` or `HDMI_CEC=1`; assumed: the bit reads 1 with no sink) lets it pass HDMI; it then
 stops in av-cam's suspend entry (`[LIRO]: entry_suspend:635c6068`)
-([E0798](../../docs/evidence/0798-ilce-7m3-warm-suspend-hdmi-tx-worker-self-deadlock-and-lwaitstat.md)). To skip the
+([E0798](../../docs/evidence/0798-ilce-7m3-warm-suspend-hdmi-tx-worker-self-deadlock-and-lwaitstat.md)). On the power-lever path the
+power-off CaptureManager capture needs DFE path-end factors: `STILL_CAPTURE=1` now runs next to
+`FE_DMAC_POLL=1` (the latter then covers DMAC channel 5 only) and lets it finish, while
+`DFE_PATH_END=1` (with `DFE_SENSOR=1`; latched path-end status words, assumed 5 ms) covers only
+part of it. CamMain then waits for the sub-micro's `0x0D20` state: `MOVIE_CODEC_HLE=1` lets
+`SUBMICRO_LENS_POWER=1` mirror the CPU's TLV `0x0a` into slot-B TLV `0x03`, and `SUBMICRO_MEM=1`
+answers the CPU's sub-micro memory requests (frame `0x41` → `0x40`, zero-filled regions, the
+`sony-a6000`/`qemu-a7c` contract), but av-cam's RAM-access read still does not complete
+([E0801](../../docs/evidence/0801-ilce-7m3-power-off-capture-dfe-path-end-and-submicro-ram-access.md)). To skip the
 wizard, take an HMP `savevm` on the shooting screen and resume with `SNAPSHOT_OVERLAY` and
 `LOADVM`. With a reused `PERSIST_EMMC_OVERLAY`, `BACKUP_PICK_NEWER=1` preloads `Backup.bin` or
 `Backup.bak` using backup.ko's own load rule

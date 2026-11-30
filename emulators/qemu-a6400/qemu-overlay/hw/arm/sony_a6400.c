@@ -690,8 +690,13 @@ static void sony_set_pcie_rootport(Object *obj, bool enabled, Error **errp)
  * synchronous and status 5 is the hardware's success code (inferred from the
  * classifier, not from a camera register trace).  Every other start (callback
  * mode, addresses outside the FE-local window, channel > 5) is logged as
- * LOG_UNIMP and left busy, as before.  This overlaps the still-capture /
- * movie-codec-hle Front-End model and is refused together with it.
+ * LOG_UNIMP and left busy, as before.
+ *
+ * With still-capture / movie-codec-hle the Front-End model (cxd90045_fe.c)
+ * owns the DMAC window but services channels 0..4 only (+0x10..+0x5F).  In
+ * that case this model is mapped only over channel 5 (+0x60..+0x6F, an alias
+ * above the Front-End model), so the ILCE-7M3 polled channel-5 register read
+ * keeps working while channels 0..4 stay with the Front-End model.
  */
 #define CXD90045_FE_DMAC_BASE       0xFC01D000ULL
 #define CXD90045_FE_DMAC_CHANS      6u
@@ -786,14 +791,24 @@ static void cxd90045_fe_dmac_poll_reset(void *opaque)
     memset(s->regs, 0, sizeof(s->regs));
 }
 
-static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem)
+static void cxd90045_create_fe_dmac_poll(MemoryRegion *sysmem, bool ch5_only)
 {
     CxdFeDmacPoll *s = g_new0(CxdFeDmacPoll, 1);
 
     memory_region_init_io(&s->mmio, NULL, &cxd90045_fe_dmac_poll_ops, s,
                           "cxd90045.fe-dmac-poll", 0x100);
-    memory_region_add_subregion_overlap(sysmem, CXD90045_FE_DMAC_BASE,
-                                        &s->mmio, -400);
+    if (ch5_only) {
+        MemoryRegion *ch5 = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(ch5, NULL, "cxd90045.fe-dmac-poll-ch5",
+                                 &s->mmio, 0x60, 0x10);
+        memory_region_add_subregion_overlap(sysmem,
+                                            CXD90045_FE_DMAC_BASE + 0x60,
+                                            ch5, -300);
+    } else {
+        memory_region_add_subregion_overlap(sysmem, CXD90045_FE_DMAC_BASE,
+                                            &s->mmio, -400);
+    }
     qemu_register_reset(cxd90045_fe_dmac_poll_reset, s);
 }
 
@@ -6825,6 +6840,134 @@ static void sony_a6400_submicro_init_rail_state(void)
     sony_a6400_sm_mode_0d20 = status ? ((status[1] & BIT(6)) != 0) : false;
 }
 
+/*
+ * Opt-in sub-micro memory window (submicro-mem=on, default off).
+ *
+ * A CPU frame of type 0x41 is a sub-micro memory request: bytes 1..4 =
+ * micro address (LE), byte 5 = length (<= 0x78; bit 7 = write, data at
+ * 6..).  The micro answers in the same position of the NEXT exchange with
+ * type 0x40: bytes 1..4 address echo, byte 5 length, data at 6.. (a write is
+ * answered with length 0).  Contract and region table as modelled by the
+ * sony-a6000 (emulators/a6000 sony_a6000.c, from docs/reference/RE_REBOOT.md
+ * A.4 of that project) and qemu-a7c (sony_a7c.c) machines.
+ *
+ * ILCE-7M3 4.04 av-cam: the power-off path of the sub-micro mode controller
+ * (0x637719D4, request 0x0D20) sends {0x20000500, 0x100} and then
+ * {0x00030100, 0x100} to the RAM-access task (queue 0x2804C1, receive
+ * 0x63A8B7A8).  That task fills both 128-byte halves of a 256-byte exchange
+ * with type 0x41 (0x63A92698, payload 0x63A91478, 0xF0 bytes per exchange)
+ * and accepts the answer only when both halves are type 0x40 (0x63A91FE6 ->
+ * 0x63A91724: length at +5 & 0x7F, data at +6, into a 0x200 buffer); it
+ * then logs RAM_ACC_RECV_DWN_FIN and replies to the controller.
+ * The 256-byte exchange reaches the link as two 128-byte transfers (TCG
+ * probes on 0x63A91FE6: with a per-transfer answer the reply pairs arrive
+ * shifted by one frame and are discarded), so the model tracks the position
+ * inside each logical exchange: 0x21 opens one (position 0), 0x61 is its
+ * second frame, and a 0x41 is position 1 only right after a position-0
+ * 0x21/0x41.  A request latched at position p is answered at position p of
+ * the next logical exchange; slot-B frames (0x31) are left alone.
+ * Limit (ILCE-7M3 E0801): av-cam's receiver accepts these pairs but the
+ * transfer does not complete; it only ever processes the answers to its
+ * second request pair.  The micro's answer timing for back-to-back request
+ * exchanges is not known, so the power-off read stays open.
+ * [assumption] The region contents are unknown and start zero-filled, as on
+ * the other two machines; nothing on the power-off path is known to check
+ * them.  Requests outside the four regions are answered with zeros.
+ */
+static bool sony_a6400_sm_mem_enabled;
+static bool sony_a6400_sm_rd_cur[2];       /* latched in this exchange */
+static bool sony_a6400_sm_rd_due[2];       /* answered in this exchange */
+static uint8_t sony_a6400_sm_rd_cur_hdr[2][5];
+static uint8_t sony_a6400_sm_rd_due_hdr[2][5];
+static uint8_t sony_a6400_sm_next_pos;
+static uint8_t sony_a6400_sm_mem[4][0x180];
+
+static const struct {
+    uint32_t addr, len;
+} sony_a6400_sm_regions[4] = {
+    { 0x00010100, 0x080 },
+    { 0x00020280, 0x180 },
+    { 0x20000500, 0x100 },
+    { 0x00030100, 0x100 },
+};
+
+static uint8_t *sony_a6400_sm_mem_ptr(uint32_t addr, unsigned n)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(sony_a6400_sm_regions); i++) {
+        uint32_t off = addr - sony_a6400_sm_regions[i].addr;
+        if (addr >= sony_a6400_sm_regions[i].addr &&
+            off + n <= sony_a6400_sm_regions[i].len) {
+            return sony_a6400_sm_mem[i] + off;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP, "sony-a6400: sub-micro memory 0x%08x+%u "
+                  "outside the known regions (zeros)\n", addr, n);
+    return NULL;
+}
+
+static void sony_a6400_submicro_crc(uint8_t frame[128]);
+
+/* Position of this 128-byte CPU frame in its logical exchange. */
+static unsigned sony_a6400_submicro_mem_pos(uint8_t type)
+{
+    unsigned p;
+
+    if (type == 0x21) {
+        p = 0;
+    } else if (type == 0x61) {
+        p = 1;
+    } else if (type == 0x41) {
+        p = sony_a6400_sm_next_pos;
+    } else {
+        /* slot B (0x31) and other frames: outside the A/C pair, no answer */
+        return 2;
+    }
+    if (p == 0) {
+        memcpy(sony_a6400_sm_rd_due, sony_a6400_sm_rd_cur,
+               sizeof(sony_a6400_sm_rd_due));
+        memcpy(sony_a6400_sm_rd_due_hdr, sony_a6400_sm_rd_cur_hdr,
+               sizeof(sony_a6400_sm_rd_due_hdr));
+        memset(sony_a6400_sm_rd_cur, 0, sizeof(sony_a6400_sm_rd_cur));
+    }
+    sony_a6400_sm_next_pos = (p == 0 && (type == 0x21 || type == 0x41)) ? 1 : 0;
+    return p;
+}
+
+/* Answer the request latched at this position in the previous exchange. */
+static void sony_a6400_submicro_mem_reply(unsigned k, uint8_t out[128])
+{
+    const uint8_t *hdr = sony_a6400_sm_rd_due_hdr[k];
+    bool wr = (hdr[4] & 0x80) != 0;
+    unsigned n = wr ? 0 : MIN(hdr[4] & 0x7fu, 0x78u);
+    uint8_t *m = n ? sony_a6400_sm_mem_ptr(ldl_le_p(hdr), n) : NULL;
+
+    memset(out, 0, 128);
+    out[0] = 0x40;
+    memcpy(out + 1, hdr, 4);
+    out[5] = n;
+    if (m) {
+        memcpy(out + 6, m, n);
+    }
+    sony_a6400_submicro_crc(out);
+}
+
+/* Latch this exchange's request at position k (answered next exchange). */
+static void sony_a6400_submicro_mem_tx(unsigned k, const uint8_t tx[128])
+{
+    sony_a6400_sm_rd_cur[k] = tx[0] == 0x41;
+    if (!sony_a6400_sm_rd_cur[k]) {
+        return;
+    }
+    memcpy(sony_a6400_sm_rd_cur_hdr[k], tx + 1, 5);
+    if (tx[5] & 0x80) {
+        unsigned n = MIN(tx[5] & 0x7fu, 0x78u);
+        uint8_t *m = sony_a6400_sm_mem_ptr(ldl_le_p(tx + 1), n);
+        if (m) {
+            memcpy(m, tx + 6, n);
+        }
+    }
+}
+
 static void sony_a6400_submicro_lens_reply(const uint8_t tx[128],
                                            uint8_t reply[128])
 {
@@ -7067,14 +7210,24 @@ static void sony_a6400_submicro_xfer(void *opaque, int ch, uint32_t mode,
     }
     size_t n = (size_t)MIN(len, 384) & ~(size_t)127;
     for (size_t off = 0; off + 128 <= n; off += 128) {
-        size_t slot_off = sony_a6400_submicro_slot_offset(
-            buf[off], off == 0 ? 0 : 256);
-        memcpy(out + off, sony_a6400_sm_frames + slot_off, 128);
-        if (out[off] == 0x20) {
-            sony_a6400_patch_slot_a(out + off);
-        } else if (sony_a6400_sm_lens_power && buf[off] == 0x31 &&
-                   out[off] == 0x30) {
-            sony_a6400_submicro_lens_reply(buf + off, out + off);
+        unsigned k = sony_a6400_sm_mem_enabled ?
+                     sony_a6400_submicro_mem_pos(buf[off]) : 2;
+        if (k < 2 && sony_a6400_sm_rd_due[k]) {
+            sony_a6400_sm_rd_due[k] = false;
+            sony_a6400_submicro_mem_reply(k, out + off);
+        } else {
+            size_t slot_off = sony_a6400_submicro_slot_offset(
+                buf[off], off == 0 ? 0 : 256);
+            memcpy(out + off, sony_a6400_sm_frames + slot_off, 128);
+            if (out[off] == 0x20) {
+                sony_a6400_patch_slot_a(out + off);
+            } else if (sony_a6400_sm_lens_power && buf[off] == 0x31 &&
+                       out[off] == 0x30) {
+                sony_a6400_submicro_lens_reply(buf + off, out + off);
+            }
+        }
+        if (k < 2) {
+            sony_a6400_submicro_mem_tx(k, buf + off);
         }
     }
     memcpy(buf, out, n);
@@ -7083,6 +7236,20 @@ static void sony_a6400_submicro_xfer(void *opaque, int ch, uint32_t mode,
 static char *sony_a6400_get_sm_file(Object *obj, Error **errp)
 {
     return g_strdup(sony_a6400_sm_file);
+}
+
+static bool sony_a6400_get_sm_mem(Object *obj, Error **errp)
+{
+    return sony_a6400_sm_mem_enabled;
+}
+
+static void sony_a6400_set_sm_mem(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "submicro-mem is a startup option");
+        return;
+    }
+    sony_a6400_sm_mem_enabled = enabled;
 }
 
 static bool sony_a6400_get_sm_lens_power(Object *obj, Error **errp)
@@ -7151,6 +7318,12 @@ typedef struct SonyA6400BoardMig {
     bool shutter_full;
     uint16_t wheel_count;
     int32_t adc_owner[2];
+    bool sm_rd_cur[2];
+    bool sm_rd_due[2];
+    uint8_t sm_rd_cur_hdr[2 * 5];
+    uint8_t sm_rd_due_hdr[2 * 5];
+    uint8_t sm_next_pos;
+    uint8_t sm_mem[4 * 0x180];
 } SonyA6400BoardMig;
 
 static SonyA6400BoardMig sony_a6400_board_mig;
@@ -7172,6 +7345,12 @@ static int sony_a6400_board_pre_save(void *opaque)
     m->wheel_count = sony_a6400_wheel_count;
     m->adc_owner[0] = (int32_t)sony_a6400_adc_owner[0];
     m->adc_owner[1] = (int32_t)sony_a6400_adc_owner[1];
+    memcpy(m->sm_rd_cur, sony_a6400_sm_rd_cur, sizeof(m->sm_rd_cur));
+    memcpy(m->sm_rd_due, sony_a6400_sm_rd_due, sizeof(m->sm_rd_due));
+    memcpy(m->sm_rd_cur_hdr, sony_a6400_sm_rd_cur_hdr, sizeof(m->sm_rd_cur_hdr));
+    memcpy(m->sm_rd_due_hdr, sony_a6400_sm_rd_due_hdr, sizeof(m->sm_rd_due_hdr));
+    m->sm_next_pos = sony_a6400_sm_next_pos;
+    memcpy(m->sm_mem, sony_a6400_sm_mem, sizeof(m->sm_mem));
     return 0;
 }
 
@@ -7193,8 +7372,39 @@ static int sony_a6400_board_post_load(void *opaque, int version_id)
     sony_a6400_wheel_count = m->wheel_count;
     sony_a6400_adc_owner[0] = (QKeyCode)m->adc_owner[0];
     sony_a6400_adc_owner[1] = (QKeyCode)m->adc_owner[1];
+    if (sony_a6400_sm_mem_enabled) {
+        memcpy(sony_a6400_sm_rd_cur, m->sm_rd_cur, sizeof(m->sm_rd_cur));
+        memcpy(sony_a6400_sm_rd_due, m->sm_rd_due, sizeof(m->sm_rd_due));
+        memcpy(sony_a6400_sm_rd_cur_hdr, m->sm_rd_cur_hdr,
+               sizeof(m->sm_rd_cur_hdr));
+        memcpy(sony_a6400_sm_rd_due_hdr, m->sm_rd_due_hdr,
+               sizeof(m->sm_rd_due_hdr));
+        sony_a6400_sm_next_pos = m->sm_next_pos & 1;
+        memcpy(sony_a6400_sm_mem, m->sm_mem, sizeof(m->sm_mem));
+    }
     return 0;
 }
+
+static bool sony_a6400_board_sm_mem_needed(void *opaque)
+{
+    return sony_a6400_sm_mem_enabled;
+}
+
+static const VMStateDescription vmstate_sony_a6400_board_sm_mem = {
+    .name = "sony-a6400-board/submicro-mem",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sony_a6400_board_sm_mem_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(sm_rd_cur, SonyA6400BoardMig, 2),
+        VMSTATE_BOOL_ARRAY(sm_rd_due, SonyA6400BoardMig, 2),
+        VMSTATE_UINT8_ARRAY(sm_rd_cur_hdr, SonyA6400BoardMig, 2 * 5),
+        VMSTATE_UINT8_ARRAY(sm_rd_due_hdr, SonyA6400BoardMig, 2 * 5),
+        VMSTATE_UINT8(sm_next_pos, SonyA6400BoardMig),
+        VMSTATE_UINT8_ARRAY(sm_mem, SonyA6400BoardMig, 4 * 0x180),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_sony_a6400_board = {
     .name = "sony-a6400-board",
@@ -7217,6 +7427,10 @@ static const VMStateDescription vmstate_sony_a6400_board = {
         VMSTATE_UINT16(wheel_count, SonyA6400BoardMig),
         VMSTATE_INT32_ARRAY(adc_owner, SonyA6400BoardMig, 2),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sony_a6400_board_sm_mem,
+        NULL
     }
 };
 
@@ -7571,7 +7785,22 @@ static void sony_set_movie_codec_hle(Object *obj, bool enabled, Error **errp)
 }
 
 static bool sony_a6400_dfe_sensor;
+static bool sony_a6400_dfe_path_end;
 static bool sony_a6400_sysv_cold;
+
+static bool sony_get_dfe_path_end(Object *obj, Error **errp)
+{
+    return sony_a6400_dfe_path_end;
+}
+
+static void sony_set_dfe_path_end(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "dfe-path-end is a startup option");
+        return;
+    }
+    sony_a6400_dfe_path_end = enabled;
+}
 
 static bool sony_get_dfe_sensor(Object *obj, Error **errp)
 {
@@ -8719,14 +8948,14 @@ static void sony_a6400_init(MachineState *machine)
     if (sony_a6400_pcie_linkup) {
         cxd90045_create_pcie_shells(sysmem, pic);
     }
-    if (sony_a6400_fe_dmac_poll &&
-        (sony_a6400_still_capture || sony_a6400_movie_codec_hle)) {
-        error_report("fe-dmac-poll=on overlaps the still-capture / "
-                     "movie-codec-hle Front-End DMAC model");
+    if (sony_a6400_dfe_path_end && !sony_a6400_dfe_sensor) {
+        error_report("dfe-path-end=on requires dfe-sensor=on");
         exit(1);
     }
     if (sony_a6400_fe_dmac_poll) {
-        cxd90045_create_fe_dmac_poll(sysmem);
+        /* Channel 5 only when the Front-End model owns channels 0..4. */
+        cxd90045_create_fe_dmac_poll(sysmem, sony_a6400_still_capture ||
+                                             sony_a6400_movie_codec_hle);
     }
     if (sony_a6400_dfe_ddr_ready) {
         cxd90045_create_dfe_ddr_ready_block(sysmem, "cxd90045.dfe-denali",
@@ -8849,10 +9078,12 @@ static void sony_a6400_init(MachineState *machine)
                                                sony_a6400_liveview_source,
                                                &error_fatal);
             }
-            cxd90045_dfe_create(machine, sysmem, p2s1, vph_dev,
-                                &sony_a6400_lv_src,
-                                pic[CXD90045_DFE_IRQ_MAIN_GIC - 32],
-                                pic[CXD90045_DFE_IRQ_ERR_GIC - 32]);
+            DeviceState *dfe = cxd90045_dfe_create(machine, sysmem, p2s1,
+                                                   vph_dev,
+                                                   &sony_a6400_lv_src,
+                                                   pic[CXD90045_DFE_IRQ_MAIN_GIC - 32],
+                                                   pic[CXD90045_DFE_IRQ_ERR_GIC - 32]);
+            cxd90045_dfe_set_path_end_hle(dfe, sony_a6400_dfe_path_end);
         } else if (sony_a6400_still_capture || sony_a6400_movie_codec_hle) {
             DeviceState *fe = qdev_new(TYPE_CXD90045_FE);
             SysBusDevice *fesbd = SYS_BUS_DEVICE(fe);
@@ -9057,6 +9288,12 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
                                    sony_a6400_set_sm_lens_power);
     object_class_property_set_description(OBJECT_CLASS(mc), "submicro-lens-power",
         "Model the sub-micro lens power rail status (no lens protocol)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "submicro-mem",
+                                   sony_a6400_get_sm_mem,
+                                   sony_a6400_set_sm_mem);
+    object_class_property_set_description(OBJECT_CLASS(mc), "submicro-mem",
+        "Answer sub-micro memory requests (CPU frame 0x41 -> type 0x40 in the "
+        "next exchange) from zero-filled regions (sony-a6000/qemu-a7c contract)");
     object_class_property_add_str(OBJECT_CLASS(mc), "hostwin",
                                   sony_a6400_get_hostwin, sony_a6400_set_hostwin);
     object_class_property_set_description(OBJECT_CLASS(mc), "hostwin",
@@ -9351,6 +9588,13 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "dfe-sensor",
         "Enable stateful CXD90045 DFE sensor front-end (Leo CRG, DFE mailbox, "
         "DfeTop, SyncSeq, DrvSGC0/1, P2S frame-sync gate, SLVS-EC, RdcW0)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-path-end",
+                                   sony_get_dfe_path_end,
+                                   sony_set_dfe_path_end);
+    object_class_property_set_description(OBJECT_CLASS(mc), "dfe-path-end",
+        "With dfe-sensor: DfeTop +0x14/+0x20/+0x2C read as status and newly "
+        "enabled path-end bits latch after 5 ms on VIC channel 23 (ILCE-7M3 "
+        "DFECore complex-callback contract)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "sysv-cold",
                                    sony_get_sysv_cold,
                                    sony_set_sysv_cold);

@@ -34,4 +34,7 @@ DeviceState *cxd90045_dfe_create(MachineState *machine,
                                  qemu_irq irq_main,
                                  qemu_irq irq_err);
 
+/* Opt-in DfeTop path-end events (machine dfe-path-end=on); off by default. */
+void cxd90045_dfe_set_path_end_hle(DeviceState *dev, bool enabled);
+
 #endif /* HW_MISC_CXD90045_DFE_H */
