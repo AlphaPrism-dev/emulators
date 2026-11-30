@@ -231,6 +231,11 @@ QEMU_EXTRA="-icount shift=0,sleep=on -net none -qmp unix:$QMP,server=on,wait=off
    card-present-at-boot control, use `SD_IMAGE` and `SD_SHA256` with
    `python3 -m tools.research.qemu_boot_probe --sd-at-boot --inputs "$A6400_QEMU_DATA_DIR" --report-dir artifacts/qemu-a6400/NEW-SD-BOOT --guest-command "cat /proc/partitions"`.
    By default, QEMU's `sd-card` reports Class 0 in `ACMD13` `SD_STATUS`. Opting in to `SD_UHS_U3=1` (`-M sd-uhs-u3=on`, or `--sd-uhs-u3` in `rear_panel.py`, setting `sd-card.x-sony-uhs-u3=on` on `mmc0`/`mmc2`) advertises `SPEED_CLASS = 0x04` (Class 10), `AU_SIZE = 0x9` (4 MiB), `UHS_SPEED_GRADE = 3` (`U3`, 30 MB/s) with `UHS_AU_SIZE = 9` (`0x39`), `VIDEO_SPEED_CLASS = 30` (`V30`), and SDHC/SDXC `SD_SECURITY` + `SD_SPEC4` in `SCR` for XAVC S 4K card-admission experiments without altering default `-M sony-a6400` SD behavior.
+   **Snapshots with a card:** a writable raw card node blocks `savevm`/`loadvm`. Start with
+   `SD_SLOT=empty` (slot without a node), save or load the snapshot, then attach the checked card:
+   `python3 -m tools.research.qemu_media sd-attach --qmp "$QMP" --image "$SD_IMAGE" --sha256 "$SD_SHA256" --inputs "$A6400_QEMU_DATA_DIR" --run-dir "$RUN_DIR"`.
+   On `sony-a7m3` 4.04 the stock firmware mounts it and shows it as SLOT 1
+   ([E0805](../../docs/evidence/0805-ilce-7m3-virtual-sd-slot1-mount-and-sd-staged-diagnostic.md)).
 2. **Playback:** Compare Play with the slot empty and with the fixture inserted.
    Send QMP `send-key` with qcode `p` and `hold-time` 250, or use the rear
    panel's Play button. Capture the original display on both heads with QMP
