@@ -3309,6 +3309,10 @@ typedef struct SonyA6700MachineState {
     bool cp_adf_async;
     bool cp_img_set_ack;
     bool cp_adf_status_reply;
+    /* E9292/E9298: per-row opt-ins behind cp-adf-status-reply (default off) */
+    bool cp_adf_st5;            /* 0x0429 ACK-only row */
+    bool cp_adf_st6;            /* 0x0500 ACK-only row */
+    bool cp_adf_st7;            /* 0x0147 ACK + 12-byte status-0 reply row */
     bool cp_dmatx;
     /* display-scanout=on: stage-1 diagnostic tap of the guest's own GPE draws */
     bool display_scanout;
@@ -3537,8 +3541,12 @@ typedef struct A6700CpStub {
     unsigned img_set_why_n;
     /* cp-adf-status-reply=on: the 0x0159 / 0x013d / 0x014c / 0x011a ADF status rows */
     bool adf_status_reply;
+    /* E9298: the ST5..ST7 rows (0x0429, 0x0500, 0x0147), each its own opt-in */
+    bool adf_st5;
+    bool adf_st6;
+    bool adf_st7;
     bool seen_adf_status;
-    unsigned adf_status_acks[4];    /* per-row acks (ST1..ST4, 0..8 each) */
+    unsigned adf_status_acks[7];    /* per-row acks (ST1..ST7, 0..8 each) */
     unsigned adf_status_replies;    /* ST2..ST4 replies published (0..24) */
     unsigned adf_status_trips;      /* cp-adf-status TRIPWIRE refusals */
     const char *adf_status_why_seen[8]; /* first trip of each why-class */
@@ -5143,12 +5151,24 @@ static int a6700_cp_img_set_row(const A6700CpReq *r)
  * (or the stage below 3) every 0x92840747 shape keeps its previous verdict
  * byte for byte, including the cp-seq tripwire for these exact rows.
  */
+/*
+ * E9292 / E9298: ST5 0x0429 and ST6 0x0500 are send-only (ACK only, no
+ * reply); ST7 0x0147 is a status-only wait (ACK + 12-byte status-0 reply).
+ * Each row is behind its own opt-in property (cp-adf-st5, cp-adf-st6,
+ * cp-adf-st7), which requires cp-adf-status-reply=on.  The 680-byte ST7
+ * body is AP-derived and is NOT interpreted: the matcher pins only the
+ * header, the constant bytes raw[8], raw[10], raw[11] and src/len; raw[9]
+ * (the AP table byte) is not pinned.  The CP's use of the body is [A]
+ * "CP accepted", not a verified geometry application.
+ */
 #define A6700_CP_ADF_STATUS_BOUND        8U     /* [A] 9th row match trips */
 #define A6700_CP_ADF_STATUS_REPLY_LEN    12U    /* [O] outlen of both waits */
 #define A6700_CP_ADF_STATUS_STATUS       0U     /* [A] CP accepted */
-#define A6700_CP_ADF_STATUS_NROWS        4U
+#define A6700_CP_ADF_STATUS_NROWS        7U
 #define A6700_CP_ADF_STATUS_ST3_LEN      40U    /* [O] 0x014c frame length */
 #define A6700_CP_ADF_STATUS_ST4_LEN      14U    /* [O] 0x011a frame length (E9276) */
+#define A6700_CP_ADF_STATUS_ST7_LEN      0x2a8U /* [O] 0x0147 frame length (E9292) */
+#define A6700_CP_ADF_STATUS_ST7_RAW_MIN  12U    /* [O] raw[0..11] pinned by ST7 */
 #define A6700_CP_ADF_STATUS_RAW_MAX      32U    /* A6700CpReq.raw capacity */
 
 typedef struct A6700CpAdfStatusRow {
@@ -5187,6 +5207,27 @@ static const A6700CpAdfStatusRow
         .bound_why = "ADF status 0x011a: bounded at 8 replies, no more",
         .cmd = 0x011a,
         .len = 14,
+        .replies = true,
+    },
+    {   /* E9292 section 3.1: send_no_wait_i, scoped qid freed, no wait */
+        .name = "ST5",
+        .bound_why = "ADF status 0x0429: bounded at 8 acks, no more",
+        .cmd = 0x0429,
+        .len = 10,
+        .replies = false,
+    },
+    {   /* E9292 section 3.2: send_no_wait_with_main_thread_i, no wait */
+        .name = "ST6",
+        .bound_why = "ADF status 0x0500: bounded at 8 acks, no more",
+        .cmd = 0x0500,
+        .len = 10,
+        .replies = false,
+    },
+    {   /* E9292 section 3.3: send_and_wait_cmp_i, outlen 0xc, mapper A */
+        .name = "ST7",
+        .bound_why = "ADF status 0x0147: bounded at 8 replies, no more",
+        .cmd = 0x0147,
+        .len = A6700_CP_ADF_STATUS_ST7_LEN,
         .replies = true,
     },
 };
@@ -5269,7 +5310,76 @@ static int a6700_cp_adf_status_row(const A6700CpReq *r)
         r->raw[13] == 0x00U) {
         return 3;
     }
+    /* ST5 0x0429 (E9292 section 6.2): len 10, send-only, raw[8] == 0. */
+    if (r->len == 10 &&
+        r->rawlen >= 10 &&
+        r->w[0] == 0x0429200DU &&
+        r->w[1] == 0x8001000AU &&
+        r->raw[8] == 0x00U &&
+        r->raw[9] == 0x00U) {
+        return 4;
+    }
+    /* ST6 0x0500 (E9292 section 6.2): len 10, send-only, raw[8] in {0, 1}. */
+    if (r->len == 10 &&
+        r->rawlen >= 10 &&
+        r->w[0] == 0x0500200DU &&
+        r->w[1] == 0x8001000AU &&
+        (r->raw[8] == 0x00U || r->raw[8] == 0x01U) &&
+        r->raw[9] == 0x00U) {
+        return 5;
+    }
+    /*
+     * ST7 0x0147 (E9292 section 6.2): len 680, status-only wait.  raw[9] is
+     * the AP table byte and is not pinned; raw[8], raw[10], raw[11] are.
+     */
+    if (r->len == A6700_CP_ADF_STATUS_ST7_LEN &&
+        r->rawlen >= A6700_CP_ADF_STATUS_ST7_RAW_MIN &&
+        r->w[0] == 0x0147200DU &&
+        r->w[1] == 0x800102A8U &&
+        r->raw[8] == 0x01U &&
+        r->raw[10] == 0x00U &&
+        r->raw[11] == 0x02U) {
+        return 6;
+    }
     return -1;
+}
+
+/*
+ * E9292 / E9298 per-row opt-in: ST5..ST7 match only when their own property
+ * is on.  A disabled row is "no match", so its body keeps the verdict the
+ * pipeline behind this gate gives it today (byte for byte, flag off).
+ */
+static bool a6700_cp_adf_st567_enabled(const A6700CpStub *s, int row)
+{
+    switch (row) {
+    case 4:
+        return s->adf_st5;
+    case 5:
+        return s->adf_st6;
+    case 6:
+        return s->adf_st7;
+    default:
+        return true;
+    }
+}
+
+/*
+ * Malformed-variant tripwire for the E9292 rows, only when their own opt-in is
+ * on: the 0x0429 / 0x0500 command word at len 10, or the 0x0147 command word at
+ * len 680.  A disabled row never trips here.
+ */
+static bool a6700_cp_adf_st567_family(const A6700CpStub *s,
+                                      const A6700CpReq *r)
+{
+    if (r->dst != A6700_CP_ADF_QID) {
+        return false;
+    }
+    if (r->len == 10) {
+        return (s->adf_st5 && (r->w[0] >> 16) == 0x0429U) ||
+               (s->adf_st6 && (r->w[0] >> 16) == 0x0500U);
+    }
+    return s->adf_st7 && r->len == A6700_CP_ADF_STATUS_ST7_LEN &&
+           (r->w[0] >> 16) == 0x0147U;
 }
 
 /*
@@ -5848,6 +5958,9 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
             if (s->adf_status_reply && s->stage >= 3 &&
                 r->dst == A6700_CP_ADF_QID) {
                 row = a6700_cp_adf_status_row(r);
+                if (row >= 0 && !a6700_cp_adf_st567_enabled(s, row)) {
+                    row = -1;   /* E9292/E9298: this row's opt-in is off */
+                }
                 if (row >= 0) {
                     if (a6700_cp_adf_status_rows[row].replies &&
                         r->src == 0) {
@@ -5879,6 +5992,13 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                     r->why = "ADF status 0x92840747: a 0x0159 / 0x013d / "
                              "0x014c / 0x011a shape whose body is not the exact status "
                              "row (not modelled)";
+                    break;
+                }
+                if (a6700_cp_adf_st567_family(s, r)) {
+                    r->adf_status_tripwire = true;
+                    r->why = "ADF status 0x92840747: a 0x0429 / 0x0500 / 0x0147 "
+                             "shape whose body is not the exact status row "
+                             "(not modelled)";
                     break;
                 }
             }
@@ -6871,8 +6991,9 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
             s->adf_status_acks[r.adf_status_row]++;
             s->seen_adf_status = true;
             error_printf("a6700-cp: adf-status ack %s (cmd 0x%04x, len %u): "
-                         "%s (row acks %u/%u; cp-adf-status acks %u/%u/%u/%u "
-                         "replies %u trips %u)\n", st->name, st->cmd, r.len,
+                         "%s (row acks %u/%u; cp-adf-status acks %u/%u/%u/%u/"
+                         "%u/%u/%u replies %u trips %u)\n", st->name, st->cmd,
+                         r.len,
                          st->replies
                          ? "status wait row: 12-byte status-0 reply follows "
                            "the shared publisher"
@@ -6881,7 +7002,8 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                          s->adf_status_acks[r.adf_status_row],
                          A6700_CP_ADF_STATUS_BOUND, s->adf_status_acks[0],
                          s->adf_status_acks[1], s->adf_status_acks[2],
-                         s->adf_status_acks[3],
+                         s->adf_status_acks[3], s->adf_status_acks[4],
+                         s->adf_status_acks[5], s->adf_status_acks[6],
                          s->adf_status_replies, s->adf_status_trips);
         }
 
@@ -7123,12 +7245,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                              "0x%08x): message %u bytes {zero, status +8=%u} "
                              "to qid 0x%08x published (payload pool PA 0x%"
                              PRIx64 ", ring tail %u, msgs %u, cp-adf-status "
-                             "acks %u/%u/%u/%u replies %u)\n", st->cmd, r.src,
-                             (unsigned)A6700_CP_ADF_STATUS_REPLY_LEN,
+                             "acks %u/%u/%u/%u/%u/%u/%u replies %u)\n", st->cmd,
+                             r.src, (unsigned)A6700_CP_ADF_STATUS_REPLY_LEN,
                              ldl_le_p(m->data + 0x08), m->dst, ppa, new_tail,
                              p->msgs, s->adf_status_acks[0],
                              s->adf_status_acks[1], s->adf_status_acks[2],
-                             s->adf_status_acks[3], s->adf_status_replies);
+                             s->adf_status_acks[3], s->adf_status_acks[4],
+                             s->adf_status_acks[5], s->adf_status_acks[6],
+                             s->adf_status_replies);
             } else if (act == A6700_CP_ACT_DMM) {
                 error_printf("a6700-cp: replied DMM alloc #%u (tag 0x%x, "
                              "src 0x%08x): message 0x%x bytes {result 0, "
@@ -7268,9 +7392,11 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
         adfstatus[0] = '\0';
         if (s->adf_status_reply) {
             snprintf(adfstatus, sizeof(adfstatus), " adf-status acks "
-                     "%u/%u/%u/%u replies %u trips %u", s->adf_status_acks[0],
-                     s->adf_status_acks[1], s->adf_status_acks[2],
-                     s->adf_status_acks[3],
+                     "%u/%u/%u/%u/%u/%u/%u replies %u trips %u",
+                     s->adf_status_acks[0], s->adf_status_acks[1],
+                     s->adf_status_acks[2], s->adf_status_acks[3],
+                     s->adf_status_acks[4], s->adf_status_acks[5],
+                     s->adf_status_acks[6],
                      s->adf_status_replies, s->adf_status_trips);
         }
         error_printf("a6700-cp: peer heartbeat virtual t=%.1f s: acks %u "
@@ -10393,6 +10519,49 @@ static void sony_a6700_set_cp_adf_status_reply(Object *obj, bool value,
     s->cp_adf_status_reply = value;
 }
 
+/* E9298: the three per-row opt-ins (ST5 0x0429, ST6 0x0500, ST7 0x0147). */
+static bool sony_a6700_get_cp_adf_st5(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_st5;
+}
+
+static void sony_a6700_set_cp_adf_st5(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_st5 = value;
+}
+
+static bool sony_a6700_get_cp_adf_st6(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_st6;
+}
+
+static void sony_a6700_set_cp_adf_st6(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_st6 = value;
+}
+
+static bool sony_a6700_get_cp_adf_st7(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_st7;
+}
+
+static void sony_a6700_set_cp_adf_st7(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_st7 = value;
+}
+
 static bool sony_a6700_get_cp_dmatx(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -10769,6 +10938,13 @@ static void sony_a6700_init(MachineState *machine)
                      "flag, doorbell)");
         exit(1);
     }
+    if ((ms->cp_adf_st5 || ms->cp_adf_st6 || ms->cp_adf_st7) &&
+        !ms->cp_adf_status_reply) {
+        error_report("cp-adf-st5 / cp-adf-st6 / cp-adf-st7 require "
+                     "cp-adf-status-reply=on: each row is an opt-in inside that "
+                     "property's gate");
+        exit(1);
+    }
     if (ms->cp_adf_status_reply && !ms->cp_peer) {
         error_report("cp-adf-status-reply requires cp-peer=on: the "
                      "0x0159/0x013d/0x014c/0x011a acks and the three 12-byte "
@@ -10955,6 +11131,9 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf_async = ms->cp_adf_async;
                 cp->img_set_ack = ms->cp_img_set_ack;
                 cp->adf_status_reply = ms->cp_adf_status_reply;
+                cp->adf_st5 = ms->cp_adf_st5;
+                cp->adf_st6 = ms->cp_adf_st6;
+                cp->adf_st7 = ms->cp_adf_st7;
                 cp->dmatx = ms->cp_dmatx;
                 cp->ram_size = machine->ram_size;
                 for (pg = 0; pg < A6700_CP_NPAGES; pg++) {
@@ -11642,6 +11821,37 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "is a visible tripwire with no ack "
                                           "(requires cp-peer=on; stage 3 only; "
                                           "default: off)");
+    object_class_property_add_bool(oc, "cp-adf-st5",
+                                   sony_a6700_get_cp_adf_st5,
+                                   sony_a6700_set_cp_adf_st5);
+    object_class_property_set_description(oc, "cp-adf-st5",
+                                          "E9292 ST5: answer the 0x92840747 "
+                                          "0x0429 len 10 row (body 0d 20 29 04 "
+                                          "0a 00 01 80 00 00) with the LOW "
+                                          "send-ack only; no reply. Needs "
+                                          "cp-adf-status-reply=on (stage 3, "
+                                          "cp-peer=on; default: off)");
+    object_class_property_add_bool(oc, "cp-adf-st6",
+                                   sony_a6700_get_cp_adf_st6,
+                                   sony_a6700_set_cp_adf_st6);
+    object_class_property_set_description(oc, "cp-adf-st6",
+                                          "E9292 ST6: answer the 0x92840747 "
+                                          "0x0500 len 10 row (body 0d 20 00 05 "
+                                          "0a 00 01 80 {00,01} 00) with the LOW "
+                                          "send-ack only; no reply. Needs "
+                                          "cp-adf-status-reply=on (stage 3, "
+                                          "cp-peer=on; default: off)");
+    object_class_property_add_bool(oc, "cp-adf-st7",
+                                   sony_a6700_get_cp_adf_st7,
+                                   sony_a6700_set_cp_adf_st7);
+    object_class_property_set_description(oc, "cp-adf-st7",
+                                          "E9292 ST7: answer the 0x92840747 "
+                                          "0x0147 len 680 row (header 0d 20 47 "
+                                          "01 a8 02 01 80, raw[8] 01, raw[10] "
+                                          "00, raw[11] 02) with the LOW send-ack "
+                                          "and the 12-byte status-0 reply to "
+                                          "src. Needs cp-adf-status-reply=on "
+                                          "(stage 3, cp-peer=on; default: off)");
     object_class_property_add_bool(oc, "cp-dmatx",
                                    sony_a6700_get_cp_dmatx,
                                    sony_a6700_set_cp_dmatx);
