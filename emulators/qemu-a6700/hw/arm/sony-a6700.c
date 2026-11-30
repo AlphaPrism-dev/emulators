@@ -3308,6 +3308,7 @@ typedef struct SonyA6700MachineState {
     bool cp_adf016a_reply;
     bool cp_adf_async;
     bool cp_img_set_ack;
+    bool cp_adf_img401c;        /* E9307: the 0x90030001 pid 0x401c row */
     bool cp_adf_status_reply;
     /* E9292/E9298: per-row opt-ins behind cp-adf-status-reply (default off) */
     bool cp_adf_st5;            /* 0x0429 ACK-only row */
@@ -3543,6 +3544,10 @@ typedef struct A6700CpStub {
     unsigned img_set_trips;     /* cp-img-set TRIPWIRE refusals */
     const char *img_set_why_seen[8]; /* first trip of each why-class */
     unsigned img_set_why_n;
+    /* cp-adf-img401c=on (E9307): the 0x90030001 pid 0x401c set_shut_drive row */
+    bool adf_img401c;
+    bool seen_img401c;
+    unsigned img401c_acks;      /* 0..8 (A6700_CP_IMG401C_BOUND) */
     /* cp-adf-status-reply=on: the 0x0159 / 0x013d / 0x014c / 0x011a ADF status rows */
     bool adf_status_reply;
     /* E9298: the ST5..ST7 rows (0x0429, 0x0500, 0x0147), each its own opt-in */
@@ -4253,6 +4258,7 @@ typedef enum {
     A6700_CP_ACT_ADF016A,       /* consume + ack + CP->AP 0x12-byte 0x016a */
     A6700_CP_ACT_ADF_ASYNC,     /* consume + ack + CP->AP 12-byte 0x1118 */
     A6700_CP_ACT_IMG_SET,       /* consume + ack only (send-only PID set) */
+    A6700_CP_ACT_IMG_401C,      /* consume + ack only (send-only 0x401c set) */
     A6700_CP_ACT_ADF_STATUS,    /* consume + ack + CP->AP 12-byte status */
     A6700_CP_ACT_ADF_STATUS_ACK,/* consume + ack only (send-only row ST1) */
     A6700_CP_ACT_SVC909C,       /* consume + ack + CP->AP 16-byte 0x0101 status */
@@ -5099,6 +5105,68 @@ static int a6700_cp_img_set_row(const A6700CpReq *r)
         }
     }
     return -1;
+}
+
+/*
+ * cp-adf-img401c=on (E9307; needs cp-adf-status-reply=on and cp-img-set-ack=on,
+ * stage 3): the second 0x90030001 imaging PID set the AP boot head reaches, the
+ * pid 0x401c row the E9305 run froze on (run-9004-svc-on-b/model.log:617/620).
+ * Live request (len 12, src 0x80020002):
+ *   05 00 1c 40 03 00 00 80 00 00 00 00
+ * = {u16 0x0005 TYPE_PARAM_SET, u16 0x401c PID_SET_SHUT_DRIVE,
+ *    u32 0x80000003, u32 0}.
+ *
+ * Decode (:8090 read-only, E9307 sections 3.1/3.2):
+ *   The id 0x401c is registered as PID_SET_SHUT_DRIVE by the appFw id table
+ *   (Ghidra 0x1995bf0/0x1995bf8: adrp/add 0x41b3869 "PID_SET_SHUT_DRIVE" then
+ *   mov w1,#0x401c; bl 0x35d3674).
+ *   The only sender is FUN_035fe984, whose own assert names it
+ *   infra_wrapper_imaging::detail::set_shut_drive(const set_shut_drive_in_t&,
+ *   set_shut_drive_out_t&).  It writes +0x00 = 5, +0x02 = 0x401c,
+ *   +0x04 = in[0], +0x08 = in[1] & 0xff, +0x09 = (in[2] == 1), and calls
+ *   execute_infra_cmd_i FUN_035f2360(0x90030001, body, 0xc, 0, 0, 0) with a
+ *   NULL reply buffer and reply length 0.  That is the send-only mode: no
+ *   future, no pid key, no wait.  The output struct is written 0
+ *   unconditionally and its only caller FUN_0356796c (a table entry at
+ *   0x4f42f90, config words +0x1bc/+0x1c0/+0x1c4) ignores it.
+ *   So E9270/E9274's send-only classification stands for this pid as well:
+ *   the AP never reads an answer, and the E9305 stop is the model's own
+ *   refusal to consume the row, not a missing completion.
+ *
+ * CP side (:8089 read-only, E9307 section 3.3): the E9270 census still holds -
+ *   cpapp-b.bin forms 0x90030001 as a source stamp (22 set_msg_src sites) and
+ *   as four source compares, and never as a blocking receive or a send target.
+ *   No CP code forms the pid 0x401c as a code immediate; the four movw hits are
+ *   data addresses (0x17b401c, 0xe50024).  The CP's parameter-id attribute
+ *   table at 0xd718c0 lists {attribute 1, pid 0x401c} at 0xd71908, the same
+ *   attribute as the E9274 rows, so the CP's own image of the row is "settable
+ *   parameter", not a request with a reply.  The dispatch that stores it stays
+ *   [U] (E9270 section 6.2); no completion is invented.
+ *
+ * Strict matcher: len 12, rawlen >= 12, src 0x80020002, header 05 00 1c 40,
+ * and the observed body words exactly (w1 0x80000003, w2 0).
+ * Action: the shared LOW ack only, no reply and no CP->AP message.
+ * Bound [A]: 8 acks; the 9th exact match, a wrong body on the same pid and a
+ * different length are named cp-img-set tripwires with no ack.  With the
+ * property off the row falls through to the E9274 matcher and keeps the
+ * byte-identical "not one of the four decoded TYPE_PARAM_SET rows" refusal of
+ * run-9004-svc-on-b/model.log:620.
+ */
+#define A6700_CP_IMG401C_PID         0x401cU     /* [O] PID_SET_SHUT_DRIVE */
+#define A6700_CP_IMG401C_W1          0x80000003U /* [O] observed in[0] */
+#define A6700_CP_IMG401C_W2          0x00000000U /* [O] observed +0x08 */
+#define A6700_CP_IMG401C_BOUND       8U          /* [A] 9th match trips */
+
+static bool a6700_cp_img401c_is_request(const A6700CpReq *r)
+{
+    return r->dst == A6700_CP_IMG_SET_QID &&
+           r->len == A6700_CP_IMG_SET_LEN &&
+           r->rawlen >= A6700_CP_IMG_SET_LEN &&
+           r->src == A6700_CP_IMG_SET_SRC &&
+           r->raw[0] == 0x05U && r->raw[1] == 0x00U &&
+           r->raw[2] == 0x1cU && r->raw[3] == 0x40U &&
+           r->w[1] == A6700_CP_IMG401C_W1 &&
+           r->w[2] == A6700_CP_IMG401C_W2;
 }
 
 /*
@@ -6291,8 +6359,38 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                 r->why = "destination not in the allow-list";
                 break;
             }
+            /*
+             * E9307: the pid 0x401c set_shut_drive row is its own opt-in.  With
+             * cp-adf-img401c off the row falls through to the named tripwire
+             * below and keeps the byte-identical E9305 refusal; with it on, a
+             * 0x401c shape that is not the decoded row is a named tripwire, not
+             * a generic mismatch.
+             */
             row = a6700_cp_img_set_row(r);
             if (row < 0) {
+                if (s->adf_img401c &&
+                    (r->w[0] >> 16) == A6700_CP_IMG401C_PID) {
+                    if (!a6700_cp_img401c_is_request(r)) {
+                        r->img_set_tripwire = true;
+                        r->why = "0x90030001 pid 0x401c (set_shut_drive): not "
+                                 "the decoded len 12 row "
+                                 "05 00 1c 40 03 00 00 80 00 00 00 00";
+                        break;
+                    }
+                    if (!s->adf_status_reply) {
+                        r->img_set_tripwire = true;
+                        r->why = "0x90030001 pid 0x401c (set_shut_drive): "
+                                 "cp-adf-img401c needs cp-adf-status-reply=on";
+                        break;
+                    }
+                    if (s->img401c_acks >= A6700_CP_IMG401C_BOUND) {
+                        r->img_set_tripwire = true;
+                        r->why = "0x90030001 pid 0x401c (set_shut_drive): "
+                                 "bounded at 8 acks, no more";
+                        break;
+                    }
+                    return A6700_CP_ACT_IMG_401C;
+                }
                 r->img_set_tripwire = true;
                 r->why = "0x90030001: not one of the four decoded "
                          "TYPE_PARAM_SET rows (IMG-0..IMG-3)";
@@ -7263,6 +7361,9 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                      need_msg ? "" :
                      act == A6700_CP_ACT_OSD_ACK ?
                      " (osd 0x2002: fire-and-forget, nothing is dropped)" :
+                     act == A6700_CP_ACT_IMG_401C ?
+                     " (img-401c: send-only PID set 0x401c set_shut_drive, "
+                     "ack only; CP-side store not modelled)" :
                      act == A6700_CP_ACT_IMG_SET ?
                      " (img-set: send-only PID set, ack only; CP-side store "
                      "not modelled)" :
@@ -7290,6 +7391,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                          A6700_CP_IMG_SET_BOUND, s->img_set_acks[0],
                          s->img_set_acks[1], s->img_set_acks[2],
                          s->img_set_acks[3]);
+        }
+        if (act == A6700_CP_ACT_IMG_401C) {
+            s->img401c_acks++;
+            s->seen_img401c = true;
+            error_printf("a6700-cp: img-401c ack (PID 0x401c set_shut_drive, "
+                         "w1=0x%08x w2=0x%08x): send-only PID set consumed, "
+                         "nothing published (img-401c acks %u/%u)\n", r.w[1],
+                         r.w[2], s->img401c_acks, A6700_CP_IMG401C_BOUND);
         }
         if (act == A6700_CP_ACT_ADF_STATUS ||
             act == A6700_CP_ACT_ADF_STATUS_ACK) {
@@ -7754,7 +7863,7 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
         A6700CpPage *p0 = &s->pg[0];
         char dmm[64], opt[64], capid[64], capidtbl[64], seq[64], osd[64];
         char icdt[64], adf016a[64], adfasync[64], imgset[96], dmatx[96];
-        char adfstatus[96];
+        char adfstatus[96], img401c[64];
 
         /* Virtual-time marker: the guest UART can be silent for minutes. */
         s->hb_t = now;
@@ -7815,6 +7924,11 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
                      "%u", s->img_set_acks[0], s->img_set_acks[1],
                      s->img_set_acks[2], s->img_set_acks[3], s->img_set_trips);
         }
+        img401c[0] = '\0';
+        if (s->adf_img401c) {
+            snprintf(img401c, sizeof(img401c), " img-401c acks %u",
+                     s->img401c_acks);
+        }
         adfstatus[0] = '\0';
         if (s->adf_status_reply) {
             snprintf(adfstatus, sizeof(adfstatus), " adf-status acks "
@@ -7827,11 +7941,12 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
         }
         error_printf("a6700-cp: peer heartbeat virtual t=%.1f s: acks %u "
                      "msgs %u absorbed %u refused %u shadow head=%u tail=%u "
-                     "bells %u pulls %u%s%s%s%s%s%s%s%s%s%s%s%s\n", now / 1e9,
+                     "bells %u pulls %u%s%s%s%s%s%s%s%s%s%s%s%s%s\n", now / 1e9,
                      p0->acks, p0->msgs, p0->absorbed, s->refused,
                      p0->cp_head_hi, ldl_le_p(p0->shadow + A6700_CP_TAIL),
                      s->bells, s->pulls, dmm, opt, capid, capidtbl, seq, osd,
-                     icdt, adf016a, adfasync, imgset, adfstatus, dmatx);
+                     icdt, adf016a, adfasync, imgset, img401c, adfstatus,
+                     dmatx);
     }
     a6700_cp_peer_bell_drop(s, now);
     for (ch = 0; ch < 2; ch++) {
@@ -10930,6 +11045,21 @@ static void sony_a6700_set_cp_img_set_ack(Object *obj, bool value,
     s->cp_img_set_ack = value;
 }
 
+static bool sony_a6700_get_cp_adf_img401c(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_img401c;
+}
+
+static void sony_a6700_set_cp_adf_img401c(Object *obj, bool value,
+                                          Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_img401c = value;
+}
+
 static bool sony_a6700_get_cp_adf_status_reply(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -11451,6 +11581,13 @@ static void sony_a6700_init(MachineState *machine)
                      "that property's gate");
         exit(1);
     }
+    if (ms->cp_adf_img401c &&
+        (!ms->cp_adf_status_reply || !ms->cp_img_set_ack)) {
+        error_report("cp-adf-img401c requires cp-adf-status-reply=on and "
+                     "cp-img-set-ack=on: the 0x90030001 pid 0x401c "
+                     "set_shut_drive row is an opt-in inside both gates");
+        exit(1);
+    }
     if (ms->cp_adf_status_reply && !ms->cp_peer) {
         error_report("cp-adf-status-reply requires cp-peer=on: the "
                      "0x0159/0x013d/0x014c/0x011a acks and the three 12-byte "
@@ -11636,6 +11773,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf016a_reply = ms->cp_adf016a_reply;
                 cp->adf_async = ms->cp_adf_async;
                 cp->img_set_ack = ms->cp_img_set_ack;
+                cp->adf_img401c = ms->cp_adf_img401c;
                 cp->adf_status_reply = ms->cp_adf_status_reply;
                 cp->adf_st5 = ms->cp_adf_st5;
                 cp->adf_st6 = ms->cp_adf_st6;
@@ -11707,6 +11845,12 @@ static void sony_a6700_init(MachineState *machine)
                     error_printf("a6700-cp: cp-img-set-ack=on but stage %u < "
                                  "3: 0x90030001 acks stay disabled (the cmd-4 "
                                  "reply gate comes first)\n", cp->stage);
+                }
+                if (cp->adf_img401c && cp->stage < 3) {
+                    error_printf("a6700-cp: cp-adf-img401c=on but stage %u < "
+                                 "3: the 0x90030001 pid 0x401c ack stays "
+                                 "disabled (the cmd-4 reply gate comes "
+                                 "first)\n", cp->stage);
                 }
                 if (cp->adf_status_reply && cp->stage < 3) {
                     error_printf("a6700-cp: cp-adf-status-reply=on but stage "
@@ -12410,6 +12554,23 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "the request value, status +8=0xF000. "
                                           "Needs cp-adf-status-reply=on (stage "
                                           "3, cp-peer=on; default: off)");
+    object_class_property_add_bool(oc, "cp-adf-img401c",
+                                   sony_a6700_get_cp_adf_img401c,
+                                   sony_a6700_set_cp_adf_img401c);
+    object_class_property_set_description(oc, "cp-adf-img401c",
+                                          "E9307: ack the 0x90030001 pid 0x401c "
+                                          "len 12 send-only PID set "
+                                          "PID_SET_SHUT_DRIVE (body 05 00 1c 40 "
+                                          "03 00 00 80 00 00 00 00, src "
+                                          "0x80020002) with the LOW send-ack "
+                                          "only; the sender "
+                                          "set_shut_drive calls "
+                                          "execute_infra_cmd_i with a NULL "
+                                          "reply buffer, so no reply exists or "
+                                          "is invented. Needs "
+                                          "cp-adf-status-reply=on and "
+                                          "cp-img-set-ack=on (stage 3, "
+                                          "cp-peer=on; default: off)");
     object_class_property_add_bool(oc, "cp-dmatx",
                                    sony_a6700_get_cp_dmatx,
                                    sony_a6700_set_cp_dmatx);
