@@ -3315,6 +3315,7 @@ typedef struct SonyA6700MachineState {
     bool cp_adf_st7;            /* 0x0147 ACK + 12-byte status-0 reply row */
     bool cp_adf_svc909c;        /* E9302: 0x909C015B cmd 0x0101 status row */
     bool cp_adf_svc909a;        /* E9303: 0x909A015A cmd 0x0109 status row */
+    bool cp_adf_svc9284;        /* E9304: 0x92840747 cmd 0x0161 status row */
     bool cp_dmatx;
     /* display-scanout=on: stage-1 diagnostic tap of the guest's own GPE draws */
     bool display_scanout;
@@ -3557,6 +3558,11 @@ typedef struct A6700CpStub {
     bool seen_svc909a;
     unsigned svc909a_acks;          /* 0..8 (A6700_CP_SVC909A_BOUND) */
     unsigned svc909a_replies;
+    /* E9304: the 0x92840747 cmd 0x0161 row (12-byte status reply), own opt-in */
+    bool adf_svc9284;
+    bool seen_svc9284;
+    unsigned svc9284_acks;          /* 0..8 (A6700_CP_SVC9284_BOUND) */
+    unsigned svc9284_replies;
     bool seen_adf_status;
     unsigned adf_status_acks[7];    /* per-row acks (ST1..ST7, 0..8 each) */
     unsigned adf_status_replies;    /* ST2..ST4 replies published (0..24) */
@@ -4245,6 +4251,7 @@ typedef enum {
     A6700_CP_ACT_ADF_STATUS_ACK,/* consume + ack only (send-only row ST1) */
     A6700_CP_ACT_SVC909C,       /* consume + ack + CP->AP 16-byte 0x0101 status */
     A6700_CP_ACT_SVC909A,       /* consume + ack + CP->AP 12-byte 0x0109 status */
+    A6700_CP_ACT_SVC9284,       /* consume + ack + CP->AP 12-byte 0x0161 status */
 } A6700CpAct;
 
 typedef struct A6700CpReq {
@@ -5509,6 +5516,48 @@ static void a6700_cp_svc909a_build_reply(uint8_t out[A6700_CP_SVC909A_REPLY_LEN]
     stl_le_p(out + 0x08, 0);     /* [A] status 0 -> mapper B -> 0 (only read word) */
 }
 
+/*
+ * cp-adf-svc9284=on (E9304; needs cp-adf-status-reply=on, stage 3): the
+ * 0x92840747 cmd 0x0161 len 10 row, sender FUN_035b1704 (ELF 0x34b1704;
+ * Ghidra :8090 read-only, appFw.so).  Decode, all [O]:
+ *   request, 10 bytes: u16 0x200d | u16 0x0161 | u16 0x000a | u16 0x8001 |
+ *   u8 mode | u8 0.  The mode byte comes from a 5-entry jump table on the
+ *   consumer's *(this+0x1bc): 0 -> 1, 1 -> 2, 2 -> 4, 3 -> 3, 4 -> not
+ *   written (0), and a value above 4 logs an error and is sent with mode 0.
+ *   So the sender can only produce raw[8] in {0..4}, raw[9] = 0.
+ *   Reply wait: send_and_wait_cmp_i (FUN_035ad058), outlen 0xc, no timeout.  The
+ *   only reply word read is u32 +0x08, mapped by mapper A FUN_035aada8
+ *   (0 -> 0).  No echo is compared.  Initial out +0x08 is 0 (not the
+ *   0xEFFFFFFF sentinel of 0x0109), which matters only if no reply arrives.
+ *   Consumer FUN_03557d94 (sequence_set_gamma_disp_assist): result 0 calls
+ *   FUN_03594ac4 -> FUN_035b1858, which is `str wzr,[x1]` only: no second CP
+ *   request.  Nonzero result takes the error branch.
+ * Reply: 12 bytes to the request's src (one-shot 0x81CFxxxx scoped qid),
+ * memset 0, u32 +0x08 = 0 (status 0 -> mapper A -> 0).  m->src 0x92840747.
+ * Bound [A]: 8 replies; the 9th match is refused with no ack.  A matched
+ * request with src 0 is refused (nowhere to publish).  With the property off
+ * this matcher is never reached and the 0x92840747 verdict is unchanged.
+ */
+#define A6700_CP_SVC9284_LEN         10U         /* [O] request len 0xa */
+#define A6700_CP_SVC9284_REPLY_LEN   12U         /* [O] outlen 0xc */
+#define A6700_CP_SVC9284_BOUND       8U          /* [A] 9th match is refused */
+
+static bool a6700_cp_svc9284_is_request(const A6700CpReq *r)
+{
+    return r->len == A6700_CP_SVC9284_LEN &&
+           r->rawlen >= A6700_CP_SVC9284_LEN &&
+           r->w[0] == 0x0161200DU &&        /* u16 0x200d | u16 0x0161 << 16 */
+           r->w[1] == 0x8001000AU &&        /* u16 0x000a | u16 0x8001 << 16 */
+           r->raw[8] <= 4U &&               /* mode byte: the sender's {0..4} */
+           r->raw[9] == 0x00U;
+}
+
+static void a6700_cp_svc9284_build_reply(uint8_t out[A6700_CP_SVC9284_REPLY_LEN])
+{
+    memset(out, 0, A6700_CP_SVC9284_REPLY_LEN);
+    stl_le_p(out + 0x08, 0);     /* [A] status 0 -> mapper A -> 0 (only read word) */
+}
+
 /* One row of the cp-seq-reply table (contract comment above). */
 typedef struct A6700CpSeqRow {
     const char *name;           /* log name */
@@ -6016,6 +6065,28 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                     break;
                 }
                 return A6700_CP_ACT_SVC909A;
+            }
+            /*
+             * E9304: cp-adf-svc9284=on (needs cp-adf-status-reply=on): the
+             * 0x92840747 cmd 0x0161 len 10 row (contract comment above).
+             * Stage 3 only.  Checked before the 016a / async / status / cp-seq
+             * handling; the exact matcher cannot match any of their rows.
+             * With the property off this block is skipped.
+             */
+            if (r->dst == A6700_CP_ADF_QID && s->adf_svc9284 &&
+                s->adf_status_reply && s->stage >= 3 &&
+                a6700_cp_svc9284_is_request(r)) {
+                if (r->src == 0) {
+                    r->why = "0x92840747 cmd 0x0161 with reply qid 0 (nowhere "
+                             "to publish the 12-byte reply)";
+                    break;
+                }
+                if (s->svc9284_acks >= A6700_CP_SVC9284_BOUND) {
+                    r->why = "0x92840747 cmd 0x0161: bounded at 8 replies, no "
+                             "more";
+                    break;
+                }
+                return A6700_CP_ACT_SVC9284;
             }
             /*
              * cp-adf-016a-reply=on: the panelevf device info RPC (contract
@@ -7033,6 +7104,7 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                    act == A6700_CP_ACT_ADF_STATUS ||
                    act == A6700_CP_ACT_SVC909C ||
                    act == A6700_CP_ACT_SVC909A ||
+                   act == A6700_CP_ACT_SVC9284 ||
                    act == A6700_CP_ACT_CAPID_0102;
         if (!a6700_cp_peer_room(s, page, false, p->cp_tail_lo)) {
             break;
@@ -7059,6 +7131,7 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                              act == A6700_CP_ACT_ADF_ASYNC ? "ADF 0x0118" :
                              act == A6700_CP_ACT_SVC909C ? "SVC 0x909C015B" :
                              act == A6700_CP_ACT_SVC909A ? "SVC 0x909A015A" :
+                             act == A6700_CP_ACT_SVC9284 ? "SVC 0x92840747" :
                              "CAPID 0x1001/0x1002");
                 break;
             }
@@ -7161,6 +7234,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                          "status wait row, 12-byte reply follows the shared "
                          "publisher (acks %u/%u)\n", r.len, s->svc909a_acks,
                          A6700_CP_SVC909A_BOUND);
+        }
+        if (act == A6700_CP_ACT_SVC9284) {
+            s->svc9284_acks++;
+            s->seen_svc9284 = true;
+            error_printf("a6700-cp: svc 0x92840747 ack (cmd 0x0161, len %u): "
+                         "status wait row, 12-byte reply follows the shared "
+                         "publisher (acks %u/%u)\n", r.len, s->svc9284_acks,
+                         A6700_CP_SVC9284_BOUND);
         }
 
         if (need_msg) {
@@ -7272,6 +7353,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                  * 0x81CFxxxx scoped qid (E9303 section 3.2).
                  */
                 a6700_cp_svc909a_build_reply(m->data);
+            } else if (act == A6700_CP_ACT_SVC9284) {
+                m->len = A6700_CP_SVC9284_REPLY_LEN;
+                m->src = A6700_CP_ADF_QID;
+                /*
+                 * m->dst stays r.src: the send_and_wait_cmp_i one-shot
+                 * 0x81CFxxxx scoped qid (E9304 section 3).
+                 */
+                a6700_cp_svc9284_build_reply(m->data);
             } else if (act == A6700_CP_ACT_ICDT) {
                 m->len = A6700_CP_DMM_REPLY_LEN;
                 m->src = A6700_CP_DMM_QID;
@@ -7449,6 +7538,17 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                              (unsigned)A6700_CP_SVC909A_REPLY_LEN,
                              ldl_le_p(m->data + 0x08), m->dst, ppa, new_tail,
                              p->msgs, s->svc909a_acks, s->svc909a_replies);
+            } else if (act == A6700_CP_ACT_SVC9284) {
+                s->svc9284_replies++;
+                s->seen_svc9284 = true;
+                error_printf("a6700-cp: replied svc 0x92840747 cmd 0x0161 "
+                             "(reply qid 0x%08x): message %u bytes {zero, "
+                             "status +8=%u} to qid 0x%08x published (payload "
+                             "pool PA 0x%" PRIx64 ", ring tail %u, msgs %u, "
+                             "svc 0x92840747 acks %u replies %u)\n", r.src,
+                             (unsigned)A6700_CP_SVC9284_REPLY_LEN,
+                             ldl_le_p(m->data + 0x08), m->dst, ppa, new_tail,
+                             p->msgs, s->svc9284_acks, s->svc9284_replies);
             } else if (act == A6700_CP_ACT_DMM) {
                 error_printf("a6700-cp: replied DMM alloc #%u (tag 0x%x, "
                              "src 0x%08x): message 0x%x bytes {result 0, "
@@ -10786,6 +10886,20 @@ static void sony_a6700_set_cp_adf_svc909a(Object *obj, bool value, Error **errp)
     s->cp_adf_svc909a = value;
 }
 
+static bool sony_a6700_get_cp_adf_svc9284(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_svc9284;
+}
+
+static void sony_a6700_set_cp_adf_svc9284(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_svc9284 = value;
+}
+
 static bool sony_a6700_get_cp_dmatx(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -11181,6 +11295,12 @@ static void sony_a6700_init(MachineState *machine)
                      "property's gate");
         exit(1);
     }
+    if (ms->cp_adf_svc9284 && !ms->cp_adf_status_reply) {
+        error_report("cp-adf-svc9284 requires cp-adf-status-reply=on: the "
+                     "0x92840747 cmd 0x0161 row is an opt-in inside that "
+                     "property's gate");
+        exit(1);
+    }
     if (ms->cp_adf_status_reply && !ms->cp_peer) {
         error_report("cp-adf-status-reply requires cp-peer=on: the "
                      "0x0159/0x013d/0x014c/0x011a acks and the three 12-byte "
@@ -11372,6 +11492,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf_st7 = ms->cp_adf_st7;
                 cp->adf_svc909c = ms->cp_adf_svc909c;
                 cp->adf_svc909a = ms->cp_adf_svc909a;
+                cp->adf_svc9284 = ms->cp_adf_svc9284;
                 cp->dmatx = ms->cp_dmatx;
                 cp->ram_size = machine->ram_size;
                 for (pg = 0; pg < A6700_CP_NPAGES; pg++) {
@@ -12114,6 +12235,17 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "(mapper B -> 0). Needs "
                                           "cp-adf-status-reply=on (stage 3, "
                                           "cp-peer=on; default: off)");
+    object_class_property_add_bool(oc, "cp-adf-svc9284",
+                                   sony_a6700_get_cp_adf_svc9284,
+                                   sony_a6700_set_cp_adf_svc9284);
+    object_class_property_set_description(oc, "cp-adf-svc9284",
+                                          "E9304: answer the 0x92840747 cmd "
+                                          "0x0161 len 10 row (body 0d 20 61 01 "
+                                          "0a 00 01 80 {00..04} 00) with the "
+                                          "LOW send-ack and a 12-byte reply to "
+                                          "src: status 0 at +0x08 (mapper A "
+                                          "-> 0). Needs cp-adf-status-reply=on "
+                                          "(stage 3, cp-peer=on; default: off)");
     object_class_property_add_bool(oc, "cp-dmatx",
                                    sony_a6700_get_cp_dmatx,
                                    sony_a6700_set_cp_dmatx);
