@@ -16,6 +16,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
+#include "chardev/char-fe.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
@@ -2683,6 +2684,15 @@ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
     }
 }
 
+/*
+ * Typed AP <-> CP link backend (see docs/A6700_CP_LINK_AP.md).  A backend is
+ * either the local cp-peer stub or the opt-in chardev endpoint below; the
+ * interface is deliberately small so a routing decision never depends on
+ * which one is installed.
+ */
+typedef struct A6700LinkBackend A6700LinkBackend;
+typedef struct A6700LinkChardev A6700LinkChardev;
+
 typedef struct SonyA6700MachineState {
     MachineState parent_obj;
     bool gpe_execute;
@@ -2701,6 +2711,8 @@ typedef struct SonyA6700MachineState {
     bool pciedma;
     bool cp_peer;
     uint32_t cp_peer_stage;     /* 0 = not given (default applies) */
+    char *cp_link;              /* chardev id of the typed link peer; empty = off */
+    A6700LinkChardev *cp_link_dev;
     bool cp_dmm_reply;
     bool cp_opt_reply;
     bool cp_capid_reply;
@@ -2826,6 +2838,7 @@ typedef struct A6700CpStub {
     unsigned refused;           /* decoded requests the stub does not answer */
     /* cp-peer=on */
     bool peer;
+    bool link_peer;             /* cp-link=on: external bell needs the drop path */
     unsigned stage;             /* cp-peer-stage 1..3 */
     uint64_t ram_size;
     bool bell_high;             /* P17.4 doorbell level */
@@ -2884,6 +2897,96 @@ typedef struct A6700CpStub {
     const char *osd_why_seen[8];    /* first trip of each why-class logged */
     unsigned osd_why_n;
 } A6700CpStub;
+
+/*
+ * ---------------------------------------------------------------------------
+ * Typed AP <-> CP link layer (cp-link=<chardev id>), docs/A6700_CP_LINK_AP.md
+ * ---------------------------------------------------------------------------
+ * Frame header, magic and HELLO/ACK/ERROR bodies are those of
+ * tools/research/a6700_link.py (stage 1 at this checkout); WRITE, READ_REQ,
+ * READ_RESP and BELL are the AP-side extension this model defines.  The
+ * stream is one direction of frames per side, length-prefixed, and no frame
+ * is applied before the HELLO handshake has completed.  Outbound frames
+ * never wait for the peer: the bounded backlog (A6700_LINK_TXQ_MAX) plus a
+ * 1 ms drain timer replace the blocking write_all of the first version, so
+ * a stalled peer fails the link visibly instead of freezing the VM.
+ */
+#define A6700_LINK_MAGIC            0x4C41U     /* "AL", little endian */
+#define A6700_LINK_VERSION          1
+#define A6700_LINK_HEADER_SIZE      16
+#define A6700_LINK_MAX_PAYLOAD      0x1000      /* CP send core: len <= 0x1000 */
+#define A6700_LINK_MIN_PAYLOAD      64
+#define A6700_LINK_RX_MAX           (A6700_LINK_HEADER_SIZE + A6700_LINK_MAX_PAYLOAD)
+
+#define A6700_LINK_F_HELLO          0x01
+#define A6700_LINK_F_ACK            0x02
+#define A6700_LINK_F_NACK           0x03
+#define A6700_LINK_F_ERROR          0x04
+#define A6700_LINK_F_BELL           0x20        /* Doorbell body: ch,kind,level */
+#define A6700_LINK_F_WRITE          0x30
+#define A6700_LINK_F_READ_REQ       0x31
+#define A6700_LINK_F_READ_RESP      0x32
+
+#define A6700_LINK_FLAG_ACK_REQ     0x0001U
+#define A6700_LINK_FLAG_MASK        0x0001U
+#define A6700_LINK_NO_SEQUENCE      0xFFFFFFFFU
+
+#define A6700_LINK_ROLE_AP          1
+#define A6700_LINK_ROLE_CP          2
+
+/* WRITE/READ address spaces.  CP_RING pa is the CP-local PA (0x03F8xxxx). */
+#define A6700_LINK_SPACE_CP_RING    0
+#define A6700_LINK_SPACE_AP         1
+#define A6700_LINK_SPACE_CP_POOL    2
+
+/* [O] AP mirror minus CP page: bit 34 -> CP-local 0x03F8_0000. */
+#define A6700_LINK_CP_TO_AP_OFF     0x400000000ULL
+#define A6700_LINK_MAX_PARTS        4
+#define A6700_LINK_PART_SIZE        16          /* {u64 pa, u32 len, u32 rsv} */
+#define A6700_LINK_WRITE_HDR        8           /* space, nparts, 6 reserved */
+#define A6700_LINK_READ_REQ_SIZE    24
+#define A6700_LINK_BELL_SIZE        4
+
+/*
+ * Outbound backlog bound (docs/A6700_CP_LINK_AP.md 2.2).  Every frame leaves
+ * through qemu_chr_fe_write, which is non-blocking: the socket chardev
+ * returns a short write or EAGAIN instead of waiting (char.c
+ * qemu_chr_write_buffer only sleeps inside qemu_chr_fe_write_all).  A frame
+ * the peer has not taken yet is parked in the bounded backlog below and
+ * retried from the drain timer, so a peer that stops reading can never
+ * block the vCPU or the main loop.  The bound is one full ring burst: the
+ * guest's own 61-outstanding send rule caps a publish burst at ~7 KiB, so a
+ * peer that keeps reading never queues a byte, and a stalled peer can wedge
+ * at most this much before the link fails visibly (no silent drops: the
+ * refused frame is logged and the guest's DMA issue gets its error bit).
+ */
+#define A6700_LINK_TXQ_MAX         (8 * 1024)
+#define A6700_LINK_TX_RETRY_NS     1000000ULL  /* 1 ms, QEMU_CLOCK_VIRTUAL */
+
+typedef struct A6700LinkOps {
+    const char *name;
+    /* One contiguous write into `space`: CP ring page, AP DRAM page or CP pool. */
+    bool (*write)(void *opaque, unsigned space, uint64_t pa, uint32_t len,
+                  const uint8_t *bytes);
+    /* Commit the writes since the last flush as one ordered WRITE frame. */
+    bool (*flush)(void *opaque);
+    /* Ask the peer for `len` bytes of `space`/`pa`; the answer arrives later. */
+    bool (*read_req)(void *opaque, uint32_t id, unsigned space, uint64_t pa,
+                     uint32_t len);
+    /* One CP ring-back event (P17.4 / INTID 92, event only, never a level). */
+    void (*bell)(void *opaque, unsigned ch);
+    bool (*ready)(void *opaque);
+} A6700LinkOps;
+
+struct A6700LinkBackend {
+    const A6700LinkOps *ops;
+    void *opaque;
+};
+
+static A6700LinkChardev *a6700_link_chardev_create(const char *id,
+                                                   A6700CpStub *stub);
+static void a6700_link_chardev_bind_dma(A6700LinkChardev *l, void *dma);
+
 
 #define A6700_CP_RING0_PA   0x403F80000ULL
 #define A6700_CP_MODE_STEP  0x20000ULL    /* [O] pcie-if.ko 0x7c8, 0x1fd0 */
@@ -3433,15 +3536,23 @@ static bool a6700_cp_ap_ram(A6700CpStub *s, uint64_t pa, uint32_t len)
  * offset are rejected (design §2/§6: an allow-list, not an assertion that
  * would crash the run).
  */
+/*
+ * The allow-list predicate alone: a 32-byte descriptor at a real slot, or the
+ * tail/flag word of either window.  Split out so an inbound link WRITE can be
+ * validated in full before any part is applied (all-or-nothing).
+ */
+static bool a6700_cp_peer_put_ok(uint32_t woff, size_t len)
+{
+    uint32_t rel = woff >= A6700_CP_SLOTS ? woff - A6700_CP_SLOTS : woff;
+
+    return (len == 32 && a6700_cp_slot_index(rel) >= 0) ||
+           (len == 4 && (rel == A6700_CP_LOW_TAIL || rel == A6700_CP_LOW_DONE));
+}
+
 static bool a6700_cp_peer_put(A6700CpStub *s, uint64_t page, uint32_t woff,
                               const void *buf, size_t len)
 {
-    uint32_t rel = woff >= A6700_CP_SLOTS ? woff - A6700_CP_SLOTS : woff;
-    bool ok = (len == 32 && a6700_cp_slot_index(rel) >= 0) ||
-              (len == 4 && (rel == A6700_CP_LOW_TAIL ||
-                            rel == A6700_CP_LOW_DONE));
-
-    if (!ok) {
+    if (!a6700_cp_peer_put_ok(woff, len)) {
         s->bad_writes++;
         error_printf("a6700-cp: BUG: write to AP page PA 0x%" PRIx64
                      "+0x%x len %zu rejected (allow-list: slot, tail, flag)\n",
@@ -5264,6 +5375,14 @@ static void a6700_cp_stub_tick(void *opaque)
     if (s->peer) {
         a6700_cp_peer_tick(s, now);
     } else {
+        if (s->link_peer) {
+            /*
+             * cp-link: an inbound BELL raised P17.4; drop it once the AP's
+             * handlers have cleared both attention flags (same rule as the
+             * local peer's doorbell).
+             */
+            a6700_cp_peer_bell_drop(s, now);
+        }
         for (ch = 0; ch < 2; ch++) {
             for (mode = 0; mode < 2; mode++) {
                 a6700_cp_observe(s, ch, mode);
@@ -5666,6 +5785,18 @@ typedef struct A6700Pciedma {
     A6700CpStub *peer;
     uint32_t peer_routed;
     uint32_t peer_refused;
+    /* cp-link=<chardev>: typed frame backend (NULL = off) */
+    A6700LinkBackend *link;
+    struct {
+        bool used;
+        uint32_t id;
+        unsigned q;
+        uint64_t dst;
+        uint32_t len;
+    } link_pull;
+    uint32_t link_read_id;
+    uint32_t link_refused;
+    bool link_resp_logged;       /* first READ_RESP completion hex receipt */
 } A6700Pciedma;
 
 static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
@@ -5932,6 +6063,1042 @@ static bool a6700_pciedma_peer_issue(A6700Pciedma *s, unsigned bank,
     return true;
 }
 
+/* ------------------------------------------------------------------------- */
+/* cp-link=<chardev id>: the typed AP <-> CP link endpoint                    */
+/* ------------------------------------------------------------------------- */
+
+static void a6700_pciedma_link_read_resp(A6700Pciedma *s, uint32_t id,
+                                         uint16_t status, const uint8_t *data,
+                                         uint32_t len);
+
+struct A6700LinkChardev {
+    CharBackend chr;
+    A6700CpStub *stub;
+    A6700Pciedma *dma;
+    A6700LinkBackend link;
+    uint8_t rx[A6700_LINK_RX_MAX];
+    size_t rx_len;
+    uint32_t tx_seq, rx_seq;
+    bool opened, hello_sent, ready, failed;
+    unsigned writes_in, writes_out, reads_out, bells_in, errors;
+    /*
+     * Bounded outbound backlog (A6700_LINK_TXQ_MAX).  All send sites run
+     * under the BQL (vCPU MMIO writes, this endpoint's read/event handlers
+     * and the drain timer), so the backlog needs no lock of its own.
+     */
+    QEMUTimer *tx_timer;
+    uint8_t txq[A6700_LINK_TXQ_MAX];
+    size_t txq_len;             /* bytes the peer has not taken yet */
+    unsigned txq_frames;        /* frames ever buffered (log counter) */
+    unsigned txq_overflows;    /* frames refused at the bound */
+    /* one pending outbound WRITE batch (parts, then their bytes) */
+    unsigned nparts;
+    uint64_t part_pa[A6700_LINK_MAX_PARTS];
+    uint32_t part_len[A6700_LINK_MAX_PARTS];
+    uint8_t tx_data[A6700_LINK_MAX_PAYLOAD];
+    size_t tx_len;
+    uint32_t next_read_id;
+};
+
+static void a6700_link_fail(A6700LinkChardev *l, const char *why);
+
+/*
+ * Park `len` bytes of a frame the peer has not taken yet.  Returns false at
+ * the bound: the caller fails the link visibly (the frame is refused, not
+ * dropped silently, and the guest's DMA issue takes its error path).
+ */
+static bool a6700_link_txq_push(A6700LinkChardev *l, const uint8_t *frame,
+                                uint32_t len)
+{
+    if (l->txq_len + len > A6700_LINK_TXQ_MAX) {
+        return false;
+    }
+    memcpy(l->txq + l->txq_len, frame, len);
+    l->txq_len += len;
+    l->txq_frames++;
+    if (l->txq_frames <= 8 || l->txq_frames % 100 == 0) {
+        error_printf("a6700-cp-link: peer is not taking bytes: frame "
+                     "buffered (%zu bytes pending, %u buffered so far)\n",
+                     l->txq_len, l->txq_frames);
+    }
+    return true;
+}
+
+/* Retry the backlog from the main loop; never blocks, never drops. */
+static void a6700_link_txq_drain(A6700LinkChardev *l)
+{
+    while (l->txq_len && !l->failed && l->opened) {
+        int n = qemu_chr_fe_write(&l->chr, l->txq, l->txq_len);
+
+        if (n <= 0) {
+            break;              /* EAGAIN, or the chardev died (CLOSED follows) */
+        }
+        memmove(l->txq, l->txq + n, l->txq_len - n);
+        l->txq_len -= n;
+    }
+    if (l->txq_len && !l->failed && l->opened) {
+        timer_mod(l->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  A6700_LINK_TX_RETRY_NS);
+    }
+}
+
+static void a6700_link_txq_tick(void *opaque)
+{
+    a6700_link_txq_drain(opaque);
+}
+
+static bool a6700_link_send(A6700LinkChardev *l, uint8_t type,
+                            const uint8_t *body, uint32_t len)
+{
+    uint8_t frame[A6700_LINK_RX_MAX];
+    uint32_t total;
+    int n;
+
+    if (l->failed || !l->opened || len > A6700_LINK_MAX_PAYLOAD) {
+        return false;
+    }
+    stw_le_p(frame + 0, A6700_LINK_MAGIC);
+    frame[2] = A6700_LINK_VERSION;
+    frame[3] = type;
+    stw_le_p(frame + 4, 0);                       /* flags: none set */
+    stw_le_p(frame + 6, A6700_LINK_HEADER_SIZE);
+    stl_le_p(frame + 8, l->tx_seq);
+    stl_le_p(frame + 12, len);
+    memcpy(frame + A6700_LINK_HEADER_SIZE, body, len);
+    total = A6700_LINK_HEADER_SIZE + len;
+
+    /*
+     * Non-blocking write path.  qemu_chr_fe_write returns whatever the
+     * socket took; a short or refused write parks the rest in the bounded
+     * backlog and the drain timer retries it.  The old qemu_chr_fe_write_all
+     * waited here (g_usleep(100) retries under the BQL), so a peer that
+     * stopped reading froze the VM; now the worst case is a visible link
+     * failure at A6700_LINK_TXQ_MAX bytes of backlog.
+     */
+    if (l->txq_len) {
+        /* Keep the stream in order: never write past a buffered frame. */
+        if (!a6700_link_txq_push(l, frame, total)) {
+            goto overflow;
+        }
+    } else {
+        n = qemu_chr_fe_write(&l->chr, frame, total);
+        if (n < 0) {
+            n = 0;               /* EAGAIN: the whole frame is buffered */
+        }
+        if (n != (int)total && !a6700_link_txq_push(l, frame + n, total - n)) {
+            goto overflow;
+        }
+    }
+    l->tx_seq++;
+    if (l->txq_len) {
+        a6700_link_txq_drain(l);
+    }
+    return true;
+
+overflow:
+    l->txq_overflows++;
+    error_printf("a6700-cp-link: outbound backlog is full (%zu of %d bytes "
+                 "pending, overflow %u): the %u-byte %s frame is refused and "
+                 "the link is closed; the guest's DMA issue takes its error "
+                 "bit\n", l->txq_len, A6700_LINK_TXQ_MAX, l->txq_overflows,
+                 total, type == A6700_LINK_F_HELLO ? "HELLO" :
+                 type == A6700_LINK_F_ACK ? "ACK" :
+                 type == A6700_LINK_F_WRITE ? "WRITE" :
+                 type == A6700_LINK_F_READ_REQ ? "READ_REQ" :
+                 type == A6700_LINK_F_BELL ? "BELL" : "ERROR");
+    l->failed = true;
+    l->rx_len = 0;
+    return false;
+}
+
+static void a6700_link_send_error(A6700LinkChardev *l, const char *why)
+{
+    uint8_t body[4 + 120];
+    size_t n = strlen(why);
+
+    if (n > sizeof(body) - 4) {
+        n = sizeof(body) - 4;
+    }
+    stw_le_p(body + 0, 1);                        /* [A] code 1: protocol */
+    stw_le_p(body + 2, n);
+    memcpy(body + 4, why, n);
+    a6700_link_send(l, A6700_LINK_F_ERROR, body, 4 + n);
+}
+
+/*
+ * All-or-nothing application of an inbound WRITE.  Each part is validated
+ * against the same allow-list the cp-peer producer uses (a 32-byte slot or
+ * the LOW/HIGH tail/flag word of one of the four AP ring pages, inside the
+ * first MiB of AP DRAM); nothing is written when any part is refused.
+ */
+static bool a6700_link_apply_write(A6700LinkChardev *l, unsigned space,
+                                   const uint8_t *p, size_t plen)
+{
+    A6700CpStub *stub = l->stub;
+    const uint8_t *data;
+    uint64_t pa[A6700_LINK_MAX_PARTS];
+    uint32_t len[A6700_LINK_MAX_PARTS];
+    uint32_t data_len = 0;
+    unsigned i, n;
+
+    if (plen < A6700_LINK_WRITE_HDR) {
+        a6700_link_fail(l, "WRITE body shorter than 8 bytes");
+        return false;
+    }
+    n = p[1];
+    if (p[2] || p[3] || p[4] || p[5] || p[6] || p[7]) {
+        a6700_link_fail(l, "WRITE reserved bytes are not zero");
+        return false;
+    }
+    if (n < 1 || n > A6700_LINK_MAX_PARTS ||
+        plen < A6700_LINK_WRITE_HDR + n * A6700_LINK_PART_SIZE) {
+        a6700_link_fail(l, "WRITE part count/length is invalid");
+        return false;
+    }
+    data = p + A6700_LINK_WRITE_HDR + n * A6700_LINK_PART_SIZE;
+    for (i = 0; i < n; i++) {
+        const uint8_t *e = p + A6700_LINK_WRITE_HDR + i * A6700_LINK_PART_SIZE;
+
+        pa[i] = ldq_le_p(e);
+        len[i] = ldl_le_p(e + 8);
+        if (ldl_le_p(e + 12) != 0) {
+            a6700_link_fail(l, "WRITE part reserved word is not zero");
+            return false;
+        }
+        if (len[i] == 0 || len[i] > A6700_LINK_MAX_PAYLOAD ||
+            data_len > A6700_LINK_MAX_PAYLOAD - len[i]) {
+            a6700_link_fail(l, "WRITE part length is invalid");
+            return false;
+        }
+        data_len += len[i];
+    }
+    if (A6700_LINK_WRITE_HDR + n * A6700_LINK_PART_SIZE + data_len != plen) {
+        a6700_link_fail(l, "WRITE declares parts that do not match its body");
+        return false;
+    }
+    if (space != A6700_LINK_SPACE_AP) {
+        a6700_link_fail(l, "WRITE into a non-AP space is refused");
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        unsigned pg;
+        uint32_t woff;
+
+        if (!a6700_cp_ap_ram(stub, pa[i], len[i]) ||
+            !a6700_cp_page_of(pa[i], &pg, &woff) ||
+            woff + len[i] > A6700_CP_PAGE_SIZE ||
+            !a6700_cp_peer_put_ok(woff, len[i])) {
+            a6700_link_fail(l, "WRITE is outside the AP-page allow-list");
+            return false;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        unsigned pg;
+        uint32_t woff;
+
+        a6700_cp_page_of(pa[i], &pg, &woff);
+        if (!a6700_cp_peer_put(stub, A6700_CP_RING0_PA +
+                               pg * A6700_CP_PAGE_SIZE, woff,
+                               data, len[i])) {
+            a6700_link_fail(l, "WRITE application was refused");
+            return false;
+        }
+        data += len[i];
+    }
+    l->writes_in++;
+    if (l->writes_in <= 8) {
+        unsigned j;
+        char hex[3 * 32 + 1];
+        const uint8_t *first = p + A6700_LINK_WRITE_HDR +
+                               n * A6700_LINK_PART_SIZE;
+        unsigned shown = MIN(len[0], 32U);
+
+        for (j = 0; j < shown; j++) {
+            snprintf(hex + j * 3, 4, "%02x ", first[j]);
+        }
+        hex[shown * 3] = '\0';
+        error_printf("a6700-cp-link: WRITE #%u space AP parts %u:", l->writes_in, n);
+        for (j = 0; j < n; j++) {
+            error_printf(" [PA 0x%" PRIx64 " len %u]", pa[j], len[j]);
+        }
+        error_printf(" first %u bytes: %s\n", shown, hex);
+    }
+    return true;
+}
+
+static void a6700_link_handle(A6700LinkChardev *l, uint8_t type, uint16_t flags,
+                              uint32_t sequence, const uint8_t *p, uint32_t plen)
+{
+    A6700CpStub *stub = l->stub;
+
+    (void)flags;
+    if (sequence != l->rx_seq) {
+        a6700_link_fail(l, "frame sequence is not the expected one");
+        return;
+    }
+    l->rx_seq++;
+
+    if (type == A6700_LINK_F_HELLO) {
+        uint32_t role, max_payload;
+
+        if (l->hello_sent || plen != 8) {
+            a6700_link_fail(l, "HELLO is repeated or malformed");
+            return;
+        }
+        role = ldl_le_p(p);
+        max_payload = ldl_le_p(p + 4);
+        if (role != A6700_LINK_ROLE_CP ||
+            max_payload < A6700_LINK_MIN_PAYLOAD ||
+            max_payload > A6700_LINK_MAX_PAYLOAD) {
+            a6700_link_fail(l, "HELLO role or payload bound is not accepted");
+            return;
+        }
+        l->hello_sent = true;
+        l->ready = true;
+        error_printf("a6700-cp-link: handshake open (CP role, max payload %u)\n",
+                     max_payload);
+        return;
+    }
+    if (!l->ready) {
+        a6700_link_fail(l, "frame before the HELLO handshake");
+        return;
+    }
+    switch (type) {
+    case A6700_LINK_F_ACK:
+        if (plen != 8 || ldl_le_p(p) >= l->tx_seq) {
+            a6700_link_fail(l, "ACK is malformed or names an unsent sequence");
+        }
+        return;
+    case A6700_LINK_F_NACK:
+        if (plen != 8) {
+            a6700_link_fail(l, "NACK is malformed");
+            return;
+        }
+        error_printf("a6700-cp-link: peer NACK sequence %u reason %u; link closed\n",
+                     ldl_le_p(p), lduw_le_p(p + 4));
+        l->failed = true;
+        return;
+    case A6700_LINK_F_ERROR:
+        if (plen < 4 || lduw_le_p(p + 2) != plen - 4) {
+            a6700_link_fail(l, "ERROR is malformed");
+            return;
+        }
+        error_printf("a6700-cp-link: peer ERROR %u: %.*s; link closed\n",
+                     lduw_le_p(p), (int)(plen - 4), (const char *)(p + 4));
+        l->failed = true;
+        return;
+    case A6700_LINK_F_WRITE:
+        a6700_link_apply_write(l, p[0], p, plen);
+        return;
+    case A6700_LINK_F_READ_REQ:
+        a6700_link_fail(l, "READ_REQ from the peer is not served by the AP");
+        return;
+    case A6700_LINK_F_READ_RESP: {
+        uint32_t id, len;
+
+        if (plen < 8) {
+            a6700_link_fail(l, "READ_RESP is shorter than 8 bytes");
+            return;
+        }
+        id = ldl_le_p(p);
+        len = lduw_le_p(p + 6);
+        if (len != plen - 8) {
+            a6700_link_fail(l, "READ_RESP length does not match its body");
+            return;
+        }
+        if (!l->dma) {
+            a6700_link_fail(l, "READ_RESP with no pciedma engine bound");
+            return;
+        }
+        l->reads_out++;
+        error_printf("a6700-cp-link: READ_RESP id %u status %u len %u "
+                     "(read %u)\n", id, lduw_le_p(p + 4), len, l->reads_out);
+        a6700_pciedma_link_read_resp(l->dma, id, lduw_le_p(p + 4), p + 8, len);
+        return;
+    }
+    case A6700_LINK_F_BELL:
+        if (plen != A6700_LINK_BELL_SIZE || p[0] > 1 ||
+            (p[1] != 1 && p[1] != 2) || p[2] > 1 || p[3] != 0) {
+            a6700_link_fail(l, "BELL body is invalid");
+            return;
+        }
+        l->bells_in++;
+        error_printf("a6700-cp-link: BELL ch %u kind %u level %u -> P17.4 "
+                     "(bell %u)\n", p[0], p[1], p[2], l->bells_in);
+        a6700_cp_peer_bell_raise(stub, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                 true);
+        return;
+    default:
+        a6700_link_fail(l, "unknown frame type");
+        return;
+    }
+}
+
+/* A malformed or contradictory frame is terminal for this connection. */
+static void a6700_link_fail(A6700LinkChardev *l, const char *why)
+{
+    if (l->failed) {
+        return;
+    }
+    l->errors++;
+    error_printf("a6700-cp-link: ERROR: %s (error %u); no further frame is "
+                 "applied\n", why, l->errors);
+    a6700_link_send_error(l, why);
+    l->failed = true;
+    l->rx_len = 0;
+}
+
+static int a6700_link_can_read(void *opaque)
+{
+    A6700LinkChardev *l = opaque;
+
+    return sizeof(l->rx) - l->rx_len;
+}
+
+static void a6700_link_read(void *opaque, const uint8_t *buf, int size)
+{
+    A6700LinkChardev *l = opaque;
+
+    if (l->failed || size <= 0) {
+        return;
+    }
+    if ((size_t)size > sizeof(l->rx) - l->rx_len) {
+        a6700_link_fail(l, "receive buffer overflow");
+        return;
+    }
+    memcpy(l->rx + l->rx_len, buf, size);
+    l->rx_len += size;
+
+    while (!l->failed && l->rx_len >= A6700_LINK_HEADER_SIZE) {
+        const uint8_t *h = l->rx;
+        uint16_t magic = lduw_le_p(h);
+        uint8_t version = h[2];
+        uint8_t type = h[3];
+        uint16_t flags = lduw_le_p(h + 4);
+        uint16_t header_len = lduw_le_p(h + 6);
+        uint32_t sequence = ldl_le_p(h + 8);
+        uint32_t payload_len = ldl_le_p(h + 12);
+        size_t frame_len;
+
+        if (magic != A6700_LINK_MAGIC) {
+            a6700_link_fail(l, "frame magic is not 0x4C41");
+            break;
+        }
+        if (version != A6700_LINK_VERSION) {
+            a6700_link_fail(l, "frame version is not 1");
+            break;
+        }
+        if (header_len != A6700_LINK_HEADER_SIZE) {
+            a6700_link_fail(l, "frame header length is not 16");
+            break;
+        }
+        if (flags & ~A6700_LINK_FLAG_MASK) {
+            a6700_link_fail(l, "frame has unknown flag bits");
+            break;
+        }
+        if (payload_len > A6700_LINK_MAX_PAYLOAD) {
+            a6700_link_fail(l, "frame payload exceeds 4096 bytes");
+            break;
+        }
+        frame_len = A6700_LINK_HEADER_SIZE + payload_len;
+        if (l->rx_len < frame_len) {
+            break;                 /* wait for the rest of the frame */
+        }
+        a6700_link_handle(l, type, flags, sequence,
+                          l->rx + A6700_LINK_HEADER_SIZE, payload_len);
+        if (!l->failed && (flags & A6700_LINK_FLAG_ACK_REQ) &&
+            type != A6700_LINK_F_ACK) {
+            uint8_t ack[8];
+
+            stl_le_p(ack + 0, sequence);
+            stl_le_p(ack + 4, 0);
+            a6700_link_send(l, A6700_LINK_F_ACK, ack, sizeof(ack));
+        }
+        if (l->failed) {
+            l->rx_len = 0;
+            break;
+        }
+        memmove(l->rx, l->rx + frame_len, l->rx_len - frame_len);
+        l->rx_len -= frame_len;
+    }
+    qemu_chr_fe_accept_input(&l->chr);
+}
+
+static void a6700_link_event(void *opaque, QEMUChrEvent event)
+{
+    A6700LinkChardev *l = opaque;
+
+    if (event == CHR_EVENT_OPENED) {
+        uint8_t hello[8];
+
+        l->opened = true;
+        l->failed = false;
+        l->hello_sent = false;
+        l->ready = false;
+        l->rx_len = 0;
+        if (l->txq_len) {
+            error_printf("a6700-cp-link: discarding %zu stale backlog bytes "
+                         "from the previous connection\n", l->txq_len);
+            l->txq_len = 0;
+        }
+        l->tx_seq = 0;
+        l->rx_seq = 0;
+        l->next_read_id = 1;
+        l->nparts = 0;
+        l->tx_len = 0;
+        stl_le_p(hello + 0, A6700_LINK_ROLE_AP);
+        stl_le_p(hello + 4, A6700_LINK_MAX_PAYLOAD);
+        error_printf("a6700-cp-link: chardev opened; sending HELLO (AP role, "
+                     "max payload %u)\n", A6700_LINK_MAX_PAYLOAD);
+        a6700_link_send(l, A6700_LINK_F_HELLO, hello, sizeof(hello));
+    } else if (event == CHR_EVENT_CLOSED) {
+        l->opened = false;
+        l->ready = false;
+        l->rx_len = 0;
+        if (l->txq_len) {
+            error_printf("a6700-cp-link: discarding %zu backlog bytes the "
+                         "peer never took; the link is closed\n", l->txq_len);
+            l->txq_len = 0;
+        }
+        error_printf("a6700-cp-link: chardev closed; the peer is no longer "
+                     "ready\n");
+    }
+}
+
+static bool a6700_link_write(void *opaque, unsigned space, uint64_t pa,
+                             uint32_t len, const uint8_t *bytes)
+{
+    A6700LinkChardev *l = opaque;
+
+    if (!l->opened || !l->ready || l->failed) {
+        error_printf("a6700-cp-link: outbound write while the peer is not "
+                     "ready; refused\n");
+        return false;
+    }
+    if (space != A6700_LINK_SPACE_CP_RING &&
+        space != A6700_LINK_SPACE_CP_POOL) {
+        error_printf("a6700-cp-link: outbound write to space %u is not a "
+                     "peer space; refused\n", space);
+        return false;
+    }
+    if (len == 0 || l->nparts >= A6700_LINK_MAX_PARTS ||
+        len > A6700_LINK_MAX_PAYLOAD - l->tx_len) {
+        error_printf("a6700-cp-link: outbound write of %u bytes does not fit "
+                     "one WRITE frame; refused\n", len);
+        return false;
+    }
+    l->part_pa[l->nparts] = pa;
+    l->part_len[l->nparts] = len;
+    memcpy(l->tx_data + l->tx_len, bytes, len);
+    l->tx_len += len;
+    l->nparts++;
+    return true;
+}
+
+static bool a6700_link_flush(void *opaque)
+{
+    A6700LinkChardev *l = opaque;
+    uint8_t body[A6700_LINK_MAX_PAYLOAD];
+    uint32_t body_len;
+    bool ok = true;
+    unsigned i;
+
+    if (l->nparts == 0) {
+        return true;
+    }
+    body_len = A6700_LINK_WRITE_HDR + l->nparts * A6700_LINK_PART_SIZE +
+               l->tx_len;
+    body[0] = A6700_LINK_SPACE_CP_RING;
+    body[1] = l->nparts;
+    memset(body + 2, 0, A6700_LINK_WRITE_HDR - 2);
+    for (i = 0; i < l->nparts; i++) {
+        uint8_t *e = body + A6700_LINK_WRITE_HDR + i * A6700_LINK_PART_SIZE;
+
+        stq_le_p(e, l->part_pa[i]);
+        stl_le_p(e + 8, l->part_len[i]);
+        stl_le_p(e + 12, 0);
+    }
+    memcpy(body + A6700_LINK_WRITE_HDR +
+           l->nparts * A6700_LINK_PART_SIZE, l->tx_data, l->tx_len);
+    if (a6700_link_send(l, A6700_LINK_F_WRITE, body, body_len)) {
+        l->writes_out++;
+        if (l->writes_out <= 16) {
+            error_printf("a6700-cp-link: WRITE #%u to peer: parts %u bytes %zu\n",
+                         l->writes_out, l->nparts, l->tx_len);
+            for (i = 0; i < l->nparts; i++) {
+                error_printf("a6700-cp-link:   part %u PA 0x%" PRIx64
+                             " len %u\n", i, l->part_pa[i], l->part_len[i]);
+            }
+        }
+    } else {
+        ok = false;
+    }
+    l->nparts = 0;
+    l->tx_len = 0;
+    return ok;
+}
+
+static bool a6700_link_read_req(void *opaque, uint32_t id, unsigned space,
+                                uint64_t pa, uint32_t len)
+{
+    A6700LinkChardev *l = opaque;
+    uint8_t body[A6700_LINK_READ_REQ_SIZE];
+
+    if (space != A6700_LINK_SPACE_CP_RING &&
+        space != A6700_LINK_SPACE_CP_POOL) {
+        error_printf("a6700-cp-link: READ_REQ space %u is not a peer space; "
+                     "refused\n", space);
+        return false;
+    }
+    if (len == 0 || len > A6700_LINK_MAX_PAYLOAD) {
+        error_printf("a6700-cp-link: READ_REQ length %u is outside 1..4096; "
+                     "refused\n", len);
+        return false;
+    }
+    stl_le_p(body + 0, id);
+    body[4] = space;
+    body[5] = body[6] = body[7] = 0;
+    stq_le_p(body + 8, pa);
+    stl_le_p(body + 16, len);
+    stl_le_p(body + 20, 0);
+    if (!a6700_link_send(l, A6700_LINK_F_READ_REQ, body, sizeof(body))) {
+        return false;
+    }
+    error_printf("a6700-cp-link: READ_REQ id %u space %u PA 0x%" PRIx64
+                 " len %u -> peer\n", id, space, pa, len);
+    return true;
+}
+
+static void a6700_link_bell(void *opaque, unsigned ch)
+{
+    A6700LinkChardev *l = opaque;
+    uint8_t body[A6700_LINK_BELL_SIZE] = { ch, 1, 1, 0 };
+
+    a6700_link_send(l, A6700_LINK_F_BELL, body, sizeof(body));
+}
+
+static bool a6700_link_ready(void *opaque)
+{
+    A6700LinkChardev *l = opaque;
+
+    return l->ready && !l->failed;
+}
+
+static const A6700LinkOps a6700_link_chardev_ops = {
+    .name = "chardev",
+    .write = a6700_link_write,
+    .flush = a6700_link_flush,
+    .read_req = a6700_link_read_req,
+    .bell = a6700_link_bell,
+    .ready = a6700_link_ready,
+};
+
+static A6700LinkChardev *a6700_link_chardev_create(const char *id,
+                                                   A6700CpStub *stub)
+{
+    A6700LinkChardev *l = g_new0(A6700LinkChardev, 1);
+    Chardev *chr = qemu_chr_find(id);
+    Error *err = NULL;
+
+    if (!chr) {
+        error_report("cp-link=%s: no chardev with that id "
+                     "(add -chardev ...,id=%s)", id, id);
+        exit(1);
+    }
+    l->stub = stub;
+    l->link.ops = &a6700_link_chardev_ops;
+    l->link.opaque = l;
+    if (!qemu_chr_fe_init(&l->chr, chr, &err)) {
+        error_report_err(err);
+        exit(1);
+    }
+    qemu_chr_fe_set_handlers(&l->chr, a6700_link_can_read, a6700_link_read,
+                             a6700_link_event, NULL, l, NULL, true);
+    l->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_link_txq_tick, l);
+    error_printf("a6700-cp-link: typed link backend on chardev '%s' "
+                 "(HELLO/WRITE/READ_REQ/READ_RESP/BELL/ERROR)\n", id);
+    return l;
+}
+
+static void a6700_link_chardev_bind_dma(A6700LinkChardev *l, void *dma)
+{
+    l->dma = dma;
+}
+
+/*
+ * The local backend: the same interface implemented over the in-process
+ * A6700CpStub.  It exists so the routing layer can be exercised without a
+ * chardev (and so the backend contract has a reference implementation); the
+ * cp-peer machine option keeps its own richer producer path, which is checked
+ * before this backend in a6700_pciedma_issue().
+ */
+typedef struct A6700LinkLocal {
+    A6700CpStub *stub;
+    A6700Pciedma *dma;
+    A6700LinkBackend link;
+} A6700LinkLocal;
+
+static bool a6700_link_local_write(void *opaque, unsigned space, uint64_t pa,
+                                   uint32_t len, const uint8_t *bytes)
+{
+    A6700LinkLocal *l = opaque;
+    A6700CpStub *stub = l->stub;
+
+    if (space == A6700_LINK_SPACE_AP) {
+        unsigned pg;
+        uint32_t woff;
+
+        if (!a6700_cp_ap_ram(stub, pa, len) ||
+            !a6700_cp_page_of(pa, &pg, &woff)) {
+            return false;
+        }
+        return a6700_cp_peer_put(stub, A6700_CP_RING0_PA +
+                                 pg * A6700_CP_PAGE_SIZE, woff, bytes, len);
+    }
+    if (space == A6700_LINK_SPACE_CP_RING && stub->peer) {
+        unsigned pg;
+        uint32_t woff;
+
+        if (!a6700_cp_page_of(pa + A6700_LINK_CP_TO_AP_OFF, &pg, &woff) ||
+            woff + len > A6700_CP_PAGE_SIZE) {
+            return false;
+        }
+        memcpy(stub->pg[pg].shadow + woff, bytes, len);
+        return true;
+    }
+    return false;
+}
+
+static bool a6700_link_local_flush(void *opaque)
+{
+    return true;
+}
+
+static bool a6700_link_local_read_req(void *opaque, uint32_t id,
+                                      unsigned space, uint64_t pa, uint32_t len)
+{
+    A6700LinkLocal *l = opaque;
+    A6700CpStub *stub = l->stub;
+    A6700CpMsg *m = NULL;
+    unsigned pg, k;
+    uint64_t off;
+
+    if (space != A6700_LINK_SPACE_CP_POOL ||
+        pa < A6700_CP_POOL_BASE ||
+        pa >= A6700_CP_POOL_BASE + A6700_CP_NPAGES * A6700_CP_POOL_SLICE) {
+        return false;
+    }
+    pg = (pa - A6700_CP_POOL_BASE) / A6700_CP_POOL_SLICE;
+    off = (pa - A6700_CP_POOL_BASE) % A6700_CP_POOL_SLICE;
+    k = off / A6700_CP_MSG_BUF;
+    if (k < A6700_CP_MSG_N && off % A6700_CP_MSG_BUF == 0 &&
+        stub->pg[pg].msg[k].used && len <= stub->pg[pg].msg[k].len) {
+        m = &stub->pg[pg].msg[k];
+    }
+    if (!m || !l->dma) {
+        return false;
+    }
+    m->pulled = true;
+    a6700_pciedma_link_read_resp(l->dma, id, 0, m->data, len);
+    return true;
+}
+
+static void a6700_link_local_bell(void *opaque, unsigned ch)
+{
+    A6700LinkLocal *l = opaque;
+
+    a6700_cp_peer_bell_raise(l->stub,
+                             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), true);
+}
+
+static bool a6700_link_local_ready(void *opaque)
+{
+    A6700LinkLocal *l = opaque;
+
+    return l->stub->peer && l->stub->handshake_pulsed;
+}
+
+static const A6700LinkOps a6700_link_local_ops = {
+    .name = "local-cp-stub",
+    .write = a6700_link_local_write,
+    .flush = a6700_link_local_flush,
+    .read_req = a6700_link_local_read_req,
+    .bell = a6700_link_local_bell,
+    .ready = a6700_link_local_ready,
+};
+
+static A6700LinkBackend *a6700_link_local_create(A6700CpStub *stub,
+                                                 A6700Pciedma *dma)
+{
+    A6700LinkLocal *l = g_new0(A6700LinkLocal, 1);
+
+    l->stub = stub;
+    l->dma = dma;
+    l->link.ops = &a6700_link_local_ops;
+    l->link.opaque = l;
+    return &l->link;
+}
+
+/*
+ * Bank A/B routing for the cp-link backend.  The validation mirrors the
+ * cp-peer route word for word; only the transfer itself differs: a publish
+ * becomes one WRITE frame with its three parts applied in order, and a
+ * bank-B pull becomes a READ_REQ whose completion is deferred until the
+ * READ_RESP bytes are written into AP DRAM.
+ */
+static bool a6700_pciedma_parse_list(A6700Pciedma *s, hwaddr base,
+                                     A6700PciedmaEnt *e, unsigned *n)
+{
+    uint64_t list = a6700_pciedma_reg64(s, base + 0x1C);
+    unsigned i;
+
+    if (!a6700_pciedma_in_ram(s, list, A6700_PCIEDMA_LIST_ENTRY *
+                              A6700_PCIEDMA_LIST_MAX)) {
+        return false;
+    }
+    for (i = 0; i < A6700_PCIEDMA_LIST_MAX; i++) {
+        uint64_t a = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+
+        e[i].kind = a6700_pciedma_ld32(a);
+        e[i].len = a6700_pciedma_ld32(a + 0x04);
+        e[i].src = a6700_pciedma_ld64(a + 0x08);
+        e[i].dst = a6700_pciedma_ld64(a + 0x10);
+        if (e[i].kind == A6700_PCIEDMA_KIND_END) {
+            *n = i;                /* entries before the terminator */
+            return true;
+        }
+    }
+    *n = A6700_PCIEDMA_LIST_MAX;
+    return false;
+}
+
+static void a6700_pciedma_link_refuse(A6700Pciedma *s, unsigned bank,
+                                      unsigned q, uint32_t cmd, const char *why,
+                                      const A6700PciedmaEnt *e, unsigned n)
+{
+    unsigned i;
+
+    s->link_refused++;
+    if (s->link_refused > 64 && s->link_refused % 100 != 0) {
+        return;
+    }
+    error_printf("a6700-pciedma: link REFUSE bank %c q=%u cmd=0x%x: %s "
+                 "(refused #%u)", bank ? 'B' : 'A', q, cmd, why,
+                 s->link_refused);
+    for (i = 0; i < n; i++) {
+        error_printf(" [kind %u len 0x%x src 0x%" PRIx64 " dst 0x%" PRIx64 "]",
+                     e[i].kind, e[i].len, e[i].src, e[i].dst);
+    }
+    error_printf("\n");
+}
+
+static bool a6700_pciedma_link_issue(A6700Pciedma *s, unsigned bank,
+                                     uint32_t q, hwaddr base, uint32_t cmd)
+{
+    A6700LinkBackend *link = s->link;
+    A6700PciedmaEnt e[A6700_PCIEDMA_LIST_MAX];
+    unsigned n = 0, i;
+    const char *why = NULL;
+
+    memset(e, 0, sizeof(e));
+    if (!link || !link->ops->ready(link->opaque)) {
+        a6700_pciedma_link_refuse(s, bank, q, cmd,
+                                  "the cp-link peer is not ready", e, n);
+        return false;
+    }
+    if (q != 0) {
+        why = "q != 0: not pcie-if (A5/B3)";
+    } else if (cmd != A6700_PCIEDMA_CMD_LIST) {
+        why = "plain copy or unknown command (A4/B2)";
+    } else if (!a6700_pciedma_parse_list(s, base, e, &n)) {
+        why = "list outside DRAM or not terminated by a kind-6 link";
+    } else if (bank == 0 && n == 3) {
+        unsigned pg0, pg1, pg2;
+        uint32_t w0, w1, w2;
+        bool high;
+        uint32_t win;
+        int slot;
+
+        why = "A4: bank A 3-segment list is not {1,1,9} x {0x20,4,4}";
+        if (e[0].kind != A6700_PCIEDMA_KIND_COPY ||
+            e[1].kind != A6700_PCIEDMA_KIND_COPY ||
+            e[2].kind != A6700_PCIEDMA_KIND_CONST || e[0].len != 0x20 ||
+            e[1].len != 4 || e[2].len != 4) {
+            goto refuse;
+        }
+        why = "A4: bank A dst is not in a ring page";
+        if (!a6700_cp_page_of(e[0].dst, &pg0, &w0) ||
+            !a6700_cp_page_of(e[1].dst, &pg1, &w1) ||
+            !a6700_cp_page_of(e[2].dst, &pg2, &w2)) {
+            goto refuse;
+        }
+        high = w0 >= A6700_CP_SLOTS;
+        win = high ? A6700_CP_SLOTS : 0;
+        slot = a6700_cp_slot_index(w0 - win);
+        why = "A4: dsts are not slot/tail/flag of one window";
+        if (pg1 != pg0 || pg2 != pg0 || w1 != win + A6700_CP_LOW_TAIL ||
+            w2 != win + A6700_CP_LOW_DONE || slot < 0) {
+            goto refuse;
+        }
+        why = "A4: bank A src outside AP DRAM";
+        if (!a6700_pciedma_in_ram(s, e[0].src, 0x20) ||
+            !a6700_pciedma_in_ram(s, e[1].src, 4) ||
+            !a6700_pciedma_in_ram(s, e[2].src, 4)) {
+            goto refuse;
+        }
+        /*
+         * Slot, tail and flag are buffered and flushed as one WRITE: the
+         * peer applies them in this order, so it never observes a descriptor
+         * without its tail/flag.
+         */
+        for (i = 0; i < 3; i++) {
+            uint8_t buf[0x20];
+            uint64_t pa = e[i].dst - A6700_LINK_CP_TO_AP_OFF;
+
+            address_space_rw(&address_space_memory, e[i].src,
+                             MEMTXATTRS_UNSPECIFIED, buf, e[i].len, false);
+            if (pa < 0x03F80000ULL || pa >= 0x04000000ULL ||
+                !link->ops->write(link->opaque, A6700_LINK_SPACE_CP_RING,
+                                  pa, e[i].len, buf)) {
+                why = "A4: link backend refused a buffered part";
+                goto refuse;
+            }
+        }
+        if (!link->ops->flush(link->opaque)) {
+            why = "A4: link backend refused the WRITE frame";
+            goto refuse;
+        }
+        error_printf("a6700-pciedma: link route bank A q=%u cmd=0x%x: A1 AP "
+                     "send -> CP ring %s window page %u slot %d\n", q, cmd,
+                     high ? "HIGH" : "LOW", pg0, slot);
+        if (!s->copy_logged) {
+            s->copy_logged = true;
+            error_printf("a6700-pciedma: first copy q=%u len=%u src=%" PRIx64
+                         " dst=%" PRIx64 " (link route)\n", q, e[0].len,
+                         e[0].src, e[0].dst);
+        }
+        return true;
+    } else if (bank == 0) {
+        why = "A3/A4: bank A single/other shape (sync write-back not modelled)";
+    } else if (n == 1 && e[0].kind == A6700_PCIEDMA_KIND_CONST) {
+        unsigned space, pg;
+        uint64_t pa;
+        uint32_t woff;
+
+        if (s->link_pull.used) {
+            why = "B2: a bank-B pull is already outstanding";
+            goto refuse;
+        }
+        if (e[0].src >= A6700_CP_POOL_BASE &&
+            e[0].src < A6700_CP_POOL_BASE + A6700_CP_NPAGES *
+                       A6700_CP_POOL_SLICE) {
+            space = A6700_LINK_SPACE_CP_POOL;
+            pa = e[0].src;
+        } else if (a6700_cp_page_of(e[0].src, &pg, &woff)) {
+            space = A6700_LINK_SPACE_CP_RING;
+            pa = e[0].src - A6700_LINK_CP_TO_AP_OFF;
+        } else {
+            why = "B2: bank B src is neither the CP pool nor a CP ring page";
+            goto refuse;
+        }
+        if (e[0].len == 0 || e[0].len > A6700_PCIEDMA_MAX_COPY) {
+            why = "B2: bank B len is outside 1..0x100000";
+            goto refuse;
+        }
+        if (!a6700_pciedma_in_ram(s, e[0].dst, e[0].len)) {
+            why = "B2: bank B dst outside AP DRAM";
+            goto refuse;
+        }
+        s->link_pull.used = true;
+        s->link_pull.id = ++s->link_read_id;
+        s->link_pull.q = q;
+        s->link_pull.dst = e[0].dst;
+        s->link_pull.len = e[0].len;
+        if (!link->ops->read_req(link->opaque, s->link_pull.id, space, pa,
+                                 e[0].len)) {
+            s->link_pull.used = false;
+            why = "B2: link backend refused the READ_REQ";
+            goto refuse;
+        }
+        error_printf("a6700-pciedma: link bank B pull id %u q=%u len 0x%x "
+                     "awaiting READ_RESP\n", s->link_pull.id, q, e[0].len);
+        return true;
+    } else {
+        why = "B2: bank B shape is not {9,6}";
+    }
+
+refuse:
+    a6700_pciedma_link_refuse(s, bank, q, cmd, why ? why : "unknown shape",
+                              e, n);
+    return false;
+}
+
+/*
+ * Completion of one bank-B pull.  The bytes are copied into AP DRAM first;
+ * only then is the transfer latched and the DMA IRQ raised, so the guest
+ * cannot observe a completion before its payload exists.  A READ_RESP that
+ * does not match the outstanding request (wrong id, non-zero status, wrong
+ * length) frees the pull and sets the error bit 16+q: the guest sees a
+ * failed transfer, never a fabricated success and never a silent drop
+ * (docs/A6700_CP_LINK_AP.md 3.4).  A READ_RESP with no pull outstanding is
+ * a late duplicate of an already-finished pull; nothing can be blamed for
+ * it, so it is logged and ignored.
+ */
+static void a6700_pciedma_link_read_resp(A6700Pciedma *s, uint32_t id,
+                                         uint16_t status, const uint8_t *data,
+                                         uint32_t len)
+{
+    unsigned q;
+
+    if (!s->link_pull.used) {
+        error_printf("a6700-pciedma: READ_RESP id %u with no pull "
+                     "outstanding; ignored\n", id);
+        return;
+    }
+    q = s->link_pull.q;
+    if (s->link_pull.id != id) {
+        error_printf("a6700-pciedma: READ_RESP id %u does not match the "
+                     "outstanding pull %u; error bit %u\n", id,
+                     s->link_pull.id, 16 + q);
+        goto refuse;
+    }
+    if (status != 0 || len != s->link_pull.len ||
+        !a6700_pciedma_in_ram(s, s->link_pull.dst, len)) {
+        error_printf("a6700-pciedma: READ_RESP id %u refused (status %u len "
+                     "%u, expected %u); error bit %u\n", id, status, len,
+                     s->link_pull.len, 16 + q);
+        goto refuse;
+    }
+    address_space_rw(&address_space_memory, s->link_pull.dst,
+                     MEMTXATTRS_UNSPECIFIED, (void *)data, len, true);
+    s->link_pull.used = false;
+    if (!s->link_resp_logged) {
+        char hex[3 * 16 + 1];
+        unsigned i, shown = MIN(len, 16U);
+
+        s->link_resp_logged = true;
+        for (i = 0; i < shown; i++) {
+            snprintf(hex + i * 3, 4, "%02x ", data[i]);
+        }
+        hex[shown * 3] = '\0';
+        error_printf("a6700-pciedma: READ_RESP id %u -> AP DRAM 0x%" PRIx64
+                     " len %u; bank B done bit %u; first %u bytes: %s\n",
+                     id, s->link_pull.dst, len, q, shown, hex);
+    } else {
+        error_printf("a6700-pciedma: READ_RESP id %u -> AP DRAM 0x%" PRIx64
+                     " len %u; bank B done bit %u\n", id, s->link_pull.dst,
+                     len, q);
+    }
+    s->status[1] |= BIT(q);
+    a6700_pciedma_update_irq(s);
+    return;
+
+refuse:
+    s->link_pull.used = false;
+    s->status[1] |= BIT(16 + q);
+    a6700_pciedma_update_irq(s);
+}
+
 static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
 {
     hwaddr base;
@@ -5960,6 +7127,8 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
     cmd = a6700_pciedma_word(s, base) & ~BIT(3);
     if (s->peer) {
         ok = a6700_pciedma_peer_issue(s, bank, q, base, cmd);
+    } else if (s->link) {
+        ok = a6700_pciedma_link_issue(s, bank, q, base, cmd);
     } else if (cmd == A6700_PCIEDMA_CMD_COPY) {
         uint32_t len = a6700_pciedma_word(s, base + 0x08);
         uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);
@@ -6382,6 +7551,22 @@ static void sony_a6700_set_pciedma(Object *obj, bool value, Error **errp)
     s->pciedma = value;
 }
 
+static char *sony_a6700_get_cp_link(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return g_strdup(s->cp_link ? s->cp_link : "");
+}
+
+static void sony_a6700_set_cp_link(Object *obj, const char *value,
+                                   Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    g_free(s->cp_link);
+    s->cp_link = g_strdup(value ? value : "");
+}
+
 static bool sony_a6700_get_cp_peer(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -6532,6 +7717,25 @@ static void sony_a6700_init(MachineState *machine)
                      "the peer transport is the stub's consumer and pciedma's "
                      "router, and pciedma needs the endpoint");
         exit(1);
+    }
+    if (ms->cp_link && *ms->cp_link) {
+        if (ms->cp_peer) {
+            error_report("cp-link and cp-peer are mutually exclusive: cp-peer "
+                         "is the in-process producer, cp-link is the typed "
+                         "frame transport (choose one)");
+            exit(1);
+        }
+        if (!ms->cp_stub) {
+            error_report("cp-link requires cp-stub=on: the P17.4 doorbell "
+                         "(INTID 92) and the AP-page allow-list belong to the "
+                         "GPIO-backed CP stub");
+            exit(1);
+        }
+        if (!ms->gpio_model) {
+            error_report("cp-link requires gpio-model=on: the doorbell is "
+                         "GPIO P17.4 (INTID 92)");
+            exit(1);
+        }
     }
     if (ms->cp_peer_stage && !ms->cp_peer) {
         error_report("cp-peer-stage is only accepted with cp-peer=on");
@@ -6722,6 +7926,23 @@ static void sony_a6700_init(MachineState *machine)
                      "P17.4 and INTID 92 is its GPIO interrupt");
         exit(1);
     }
+    if (ms->cp_link && *ms->cp_link) {
+        Error *blocker = NULL;
+
+        cp_state->ram_size = machine->ram_size;
+        cp_state->link_peer = true;
+        ms->cp_link_dev = a6700_link_chardev_create(ms->cp_link, cp_state);
+        error_setg(&blocker, "cp-link keeps the typed frame endpoint and the "
+                   "pending READ_REQ outside vmstate; snapshots are blocked");
+        migrate_add_blocker(&blocker, &error_fatal);
+        error_printf("a6700-cp-link: enabled (chardev '%s'): pciedma bank A "
+                     "publishes leave as one WRITE frame, bank B pulls await "
+                     "READ_RESP; snapshots blocked\n", ms->cp_link);
+        if (!ms->pciedma || !ms->pcie_ep) {
+            error_printf("a6700-cp-link: note: pciedma/pcie-ep are off, so no "
+                         "AP traffic is routed\n");
+        }
+    }
     a6700_create_gpe(sysmem, gic, 0, 0xF3090000, ms->gpe_execute,
                      ms->sfifo_complete, ms->gpe_draw, machine->ram_size);
     a6700_create_gpe(sysmem, gic, 1, 0xF3190000, ms->gpe_execute,
@@ -6748,6 +7969,17 @@ static void sony_a6700_init(MachineState *machine)
 
             if (ms->cp_peer) {
                 dma->peer = cp_state;
+                /*
+                 * The local backend implements the same typed-link interface
+                 * over the stub.  It is installed for reference; the peer
+                 * route below is checked first, so cp-peer receipts are
+                 * unchanged.
+                 */
+                dma->link = a6700_link_local_create(cp_state, dma);
+            }
+            if (ms->cp_link_dev) {
+                dma->link = &ms->cp_link_dev->link;
+                a6700_link_chardev_bind_dma(ms->cp_link_dev, dma);
             }
         }
     }
@@ -7024,6 +8256,20 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, void *data)
                                           "nothing acked; 2 acks allow-listed async upm "
                                           "requests; 3 also the cmd-4 reply (compiled, "
                                           "not exercised)");
+    object_class_property_add_str(oc, "cp-link",
+                                  sony_a6700_get_cp_link,
+                                  sony_a6700_set_cp_link);
+    object_class_property_set_description(oc, "cp-link",
+                                          "Chardev id of the typed AP<->CP link peer "
+                                          "(default: empty/off). Frames are HELLO, WRITE, "
+                                          "READ_REQ/READ_RESP, BELL and ERROR over a "
+                                          "16-byte-header little-endian stream; bank-A ring "
+                                          "publishes leave as one ordered WRITE frame, "
+                                          "bank-B pulls wait for READ_RESP before the "
+                                          "transfer is latched, inbound writes pass the "
+                                          "cp-peer AP-page allow-list (requires cp-stub=on "
+                                          "and gpio-model=on; mutually exclusive with "
+                                          "cp-peer=on; blocks snapshots)");
     object_class_property_add_bool(oc, "cp-peer",
                                    sony_a6700_get_cp_peer,
                                    sony_a6700_set_cp_peer);
