@@ -308,18 +308,21 @@ writes the same tiny 1920×1080 L4.2 stream for any request, so the clip size sa
 the bit rate. `CODEC_LIMITS=1` (device property `cxd90045-imola.codec-limits=on`, default off)
 makes the model follow what av-cam asks for in `ENC_START`:
 
-- access units sized `target bit rate / frame rate` (H.264 filler-data NAL padding), so the
-  clip size follows the requested bit rate;
+- access units padded to a nominal `target bit rate / frame rate` (H.264 filler-data NAL
+  units; rounded, capped at a quarter of the ES ring; an IDR can be larger than a small
+  target), so the clip size follows the requested bit rate;
 - an SPS with the requested size, profile, level and frame rate, and an IDR every `N` pictures;
 - one user-data SEI per IDR that records the parameters the model received.
 
 `CODEC_REPORT=PATH` appends one JSON object per event (`create_ch`, `enc_start`, `enc_stop`). Each
 `enc_start` lists the load and its headroom against reference values, each with a class:
-**A** proven in the firmware or on the camera, **B** an external standard (H.264 Annex A
-Table A-1, SD speed classes), **C** an estimate. B and C references are report-only: they never
-refuse, stop or alter a recording. `CODEC_REF_CARD_BPS` (default 30 MB/s, the UHS Speed
-Class 3 / V30 minimum) and `CODEC_REF_ENCODER_MBPS` (default 983,040, the Level 5.1 MaxMBPS)
-change two of them.
+**A** proven in the firmware or on the camera, **B** an external standard (a subset of H.264
+Annex A Table A-1, no Level 1b; SD speed classes), **C** an estimate. B and C references are
+report-only: they never refuse, stop or alter a recording. `CODEC_REF_CARD_BPS` (default
+30 MB/s, the UHS Speed Class 3 / V30 minimum) and `CODEC_REF_ENCODER_MBPS` (default 983,040
+macroblocks/s, the Level 5.1 MaxMBPS) change two of them; a changed value is reported as
+class `operator`. An AU that does not fit the ES ring is not published and is counted as
+`au_dropped`. The clip check reads only the `stsz` sample-size table.
 
 ```bash
 python -m tools.research.qemu_wbi_media_flows movie --codec-limits --out-dir OUT ...
@@ -327,8 +330,8 @@ python -m tools.research.qemu_codec_report OUT/codec-report.jsonl --clip OUT/exp
 ```
 
 Known limits: the model encodes no picture (zero-residual I slices, all-skip P slices, no
-B pictures); in the muxed clip only the IDR samples carry the model's bytes, the P samples
-are zero-filled (open, also with the layer off); the encoder is fed at ~29.97 pictures per
+B pictures); without the XDMAC descriptor-chain fix (E0804) the P samples of a muxed clip
+are mostly zero-filled (also with the layer off); the encoder is fed at ~29.97 pictures per
 virtual second whatever the declared frame rate; the SD card has no throughput model.
 
 ### USB baseline before streaming
