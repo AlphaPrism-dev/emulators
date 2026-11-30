@@ -91,6 +91,8 @@
 # HDMI_PLUGGED=0/1 (opt-in initial HDMI HPD cable state when HDMI_CEC=1 or PERIPHERALS=1).
 # IDT_CAM (opt-in original sabin/idt_cam.bin, captured boot profile only).
 # SD_IMAGE and SD_SHA256 (opt-in checked raw card; starts ejected).
+# SD_SLOT=empty (opt-in removable slot with no card and no block node, so savevm/loadvm keep
+#   working; attach the checked card later with `python -m tools.research.qemu_media sd-attach`).
 # SD_UHS_U3=1 (opt-in virtual UHS-I U3 / Class 10 / V30 speed-class advertising on mmc0/mmc2).
 # CODEC_LIMITS=1 (with MOVIE_CODEC_HLE=1: opt-in IMOLA codec-limits measurement layer; access
 # units follow the requested bit rate, SPS follows the start message, report-only headroom vs
@@ -274,6 +276,11 @@ if [ -n "${SD_IMAGE:-}${SD_SHA256:-}" ]; then
     SD_NODE=$(cd "$E/../.." && python3 -m tools.research.qemu_media sd-blockdev \
         --image "${SD_IMAGE:-}" --sha256 "${SD_SHA256:-}" --inputs "$D" --run-dir "$R")
     SD=(-drive if=none,id=a6400-sd -blockdev "$SD_NODE")
+elif [ "${SD_SLOT:-}" = empty ]; then
+    SD=(-drive if=none,id=a6400-sd)
+elif [ -n "${SD_SLOT:-}" ]; then
+    echo 'SD_SLOT accepts only "empty" (use SD_IMAGE and SD_SHA256 for a card).' >&2
+    exit 1
 fi
 mkdir -p "$R"
 
