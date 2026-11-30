@@ -6,6 +6,9 @@ SRC="$1"; HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$SRC/hw/arm/virt.c" ] || { echo "not a QEMU tree: $SRC" >&2; exit 2; }
 cp "$HERE/hw/arm/sony-a6700.c" "$SRC/hw/arm/sony-a6700.c"
 cp "$HERE/hw/arm/sony-a6700-cp.c" "$SRC/hw/arm/sony-a6700-cp.c"
+# CXD90045 DWC3 device model (E9283 M0). Derived from the a6400 overlay; built only into
+# the a6700 machine and created only with dwc3-gadget=on.
+cp "$HERE/hw/usb/cxd90045_dwc3.c" "$SRC/hw/usb/cxd90045_dwc3.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys
 path = sys.argv[1]
@@ -30,7 +33,8 @@ import sys
 path = sys.argv[1]
 text = open(path).read()
 new = ["arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))",
-       "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-cp.c'))"]
+       "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-cp.c'))",
+       "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../usb/cxd90045_dwc3.c'))"]
 for line in new:
   if line not in text:
     lines = text.splitlines()
