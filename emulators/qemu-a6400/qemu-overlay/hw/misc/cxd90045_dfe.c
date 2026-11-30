@@ -25,6 +25,28 @@
  *   - 0xFC0A8000..0xFC0A9FFF: DFE RDC & DFE AIF RdcW0 channel (0xFC0A9200)
  *   - 0xFC0E0000..0xFC0E1FFF: RdcW0 standalone Bayer RAW DMA writer (0xFC0E1100)
  *   - 0xFC0F0000..0xFC0F0FFF: Dual-port 8-lane SLVS-EC RX (+0x080 OCMA lock)
+ *
+ * Opt-in DfeTop path-end events (path-end-hle, machine dfe-path-end=on),
+ * evidence from ILCE-7M3 4.04 av-cam (VA = file offset + 0x635C6000):
+ *   - DFECore's interrupt handler reads its 64-bit pending factor word as
+ *     (0xFC0A002C << 32) | 0xFC0A0014 (0x637A61E0 -> 0x63CE5FA8/0x63CE5FB8)
+ *     and acks by writing the bits back to the same words.
+ *   - setComplexCallBack(cond, cb) (0x637A6594) maps cond bits 0..3 to
+ *     +0x14 bits 19/20/24/25 and bits 4..7 to +0x2C bits 12..15
+ *     (0x63CE5F22), clears them and ORs them into the enables +0x18 / +0x30
+ *     (0x63CE5FD2); judgeComplexCallBack (0x637A6418) runs the callback when
+ *     all registered bits are pending.  The power-off CaptureManager RAW
+ *     capture registers cond 0x12 and its callback ends WaitCallback(0x200)
+ *     (0x63918608, flag 0x16).  The ILCE-6000 3.21 still capture uses the
+ *     same "path end" status words (emulators/a6000 cxd90014_dfe.c).
+ *   Model: when the guest sets new path-end enable bits (+0x018 &
+ *   0x03180000, +0x030 & 0x0000F000) they latch after DFE_PATH_END_DELAY_NS
+ *   into separate path-end status words, read at +0x014 / +0x02C and
+ *   cleared by writing 1, and VIC channel 23 is raised.  The model's other
+ *   DfeTop sources (SGC0 VD0, SyncSeq, RdcW0) stay out of these words: av-cam
+ *   logs them as unclaimed factors.  [assumption] The hardware sets the bits
+ *   at the end of the one-shot read-out frame; no picture data is produced.
+ *   Off by default: those reads return 0.
  */
 
 #include "qemu/osdep.h"
@@ -103,6 +125,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045DfeState, CXD90045_DFE)
 #define DFE_VIC_CH_SGC0_VD0     23
 #define DFE_VIC_CH_SGC0_VD1     24
 #define DFE_VIC_CH_DFE_EVENT    26
+#define DFE_VIC_CH_IMG_INTC0    23
+
+#define DFE_PATH_END_LO_MASK    0x03180000u
+#define DFE_PATH_END_HI_MASK    0x0000F000u
+#define DFE_PATH_END_DELAY_NS   (5 * SCALE_MS)
 
 /* DFE Mailbox bits */
 #define DFE_DOORBELL_BIT        BIT(27)
@@ -135,6 +162,10 @@ struct Cxd90045DfeState {
 
     QEMUTimer *ext_trig_timer;
     QEMUTimer *sgc0_timer;
+    QEMUTimer *path_end_timer;
+    bool path_end_hle;
+    uint32_t path_st0;      /* +0x014 path-end status (opt-in) */
+    uint32_t path_st2;      /* +0x02C path-end status (opt-in) */
 
     /* Register backing arrays */
     uint32_t irq_vic_regs[DFE_IRQ_VIC_SIZE >> 2];
@@ -207,6 +238,8 @@ static void dfe_update_irq(Cxd90045DfeState *s)
                    ((s->irq_stat0 & s->irq_en0) != 0) ||
                    ((s->irq_stat1 & s->irq_en1) != 0) ||
                    ((s->irq_stat2 & s->irq_en2) != 0) ||
+                   ((s->path_st0 & s->irq_en0) != 0) ||
+                   ((s->path_st2 & s->irq_en2) != 0) ||
                    ((s->vic_raw & s->vic_en) != 0);
     qemu_set_irq(s->irq_main, pending ? 1 : 0);
 }
@@ -783,6 +816,30 @@ static void dfe_timer_write(void *opaque, hwaddr off, uint64_t val,
     s->timer_regs[off >> 2] = v;
 }
 
+/* Opt-in path-end events (see the header comment). */
+static void dfe_path_end_arm(Cxd90045DfeState *s)
+{
+    timer_mod(s->path_end_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DFE_PATH_END_DELAY_NS);
+}
+
+static void dfe_path_end_tick(void *opaque)
+{
+    Cxd90045DfeState *s = opaque;
+    uint32_t lo = s->irq_en0 & DFE_PATH_END_LO_MASK;
+    uint32_t hi = s->irq_en2 & DFE_PATH_END_HI_MASK;
+
+    if (!lo && !hi) {
+        return;
+    }
+    s->path_st0 |= lo;
+    s->path_st2 |= hi;
+    s->vic_raw |= BIT(DFE_VIC_CH_IMG_INTC0);
+    qemu_log_mask(LOG_UNIMP,
+                  "cxd90045.dfe: path-end lo=0x%08x hi=0x%08x\n", lo, hi);
+    dfe_update_irq(s);
+}
+
 static uint64_t dfe_top_read(void *opaque, hwaddr off, unsigned size)
 {
     Cxd90045DfeState *s = opaque;
@@ -790,10 +847,12 @@ static uint64_t dfe_top_read(void *opaque, hwaddr off, unsigned size)
     switch (off) {
     case 0x000:
         return s->core_en;
-    case 0x004:
     case 0x014:
-    case 0x020:
+        return s->path_end_hle ? s->path_st0 : 0;
     case 0x02C:
+        return s->path_end_hle ? s->path_st2 : 0;
+    case 0x004:
+    case 0x020:
     case 0x204:
         return 0;
     case 0x010:
@@ -836,9 +895,13 @@ static void dfe_top_write(void *opaque, hwaddr off, uint64_t val,
     case 0x014:
         s->irq_stat0 &= ~v;
         s->irq_stat &= ~v;
+        s->path_st0 &= ~v;
         dfe_update_irq(s);
         return;
     case 0x018:
+        if (s->path_end_hle && (v & ~s->irq_en0 & DFE_PATH_END_LO_MASK)) {
+            dfe_path_end_arm(s);
+        }
         s->irq_en0 = v;
         dfe_update_irq(s);
         return;
@@ -854,9 +917,13 @@ static void dfe_top_write(void *opaque, hwaddr off, uint64_t val,
     case 0x02C:
         s->irq_stat2 &= ~v;
         s->irq_stat &= ~v;
+        s->path_st2 &= ~v;
         dfe_update_irq(s);
         return;
     case 0x030:
+        if (s->path_end_hle && (v & ~s->irq_en2 & DFE_PATH_END_HI_MASK)) {
+            dfe_path_end_arm(s);
+        }
         s->irq_en2 = v;
         dfe_update_irq(s);
         return;
@@ -1058,6 +1125,9 @@ static void cxd90045_dfe_reset(DeviceState *dev)
 
     timer_del(s->ext_trig_timer);
     timer_del(s->sgc0_timer);
+    timer_del(s->path_end_timer);
+    s->path_st0 = 0;
+    s->path_st2 = 0;
 
     memset(s->irq_vic_regs, 0, sizeof(s->irq_vic_regs));
     memset(s->leo_regs, 0, sizeof(s->leo_regs));
@@ -1142,6 +1212,7 @@ static void cxd90045_dfe_init(Object *obj)
 
     s->ext_trig_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dfe_ext_trig_tick, s);
     s->sgc0_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dfe_sgc0_tick, s);
+    s->path_end_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dfe_path_end_tick, s);
 }
 
 static void cxd90045_dfe_realize(DeviceState *dev, Error **errp)
@@ -1199,6 +1270,24 @@ static void dfe_get_int_prop(Object *obj, Visitor *v, const char *name,
     visit_type_int64(v, name, &val, errp);
 }
 
+static bool dfe_path_end_needed(void *opaque)
+{
+    return ((Cxd90045DfeState *)opaque)->path_end_hle;
+}
+
+static const VMStateDescription vmstate_cxd90045_dfe_path_end = {
+    .name = "cxd90045-dfe/path-end",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dfe_path_end_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(path_end_timer, Cxd90045DfeState),
+        VMSTATE_UINT32(path_st0, Cxd90045DfeState),
+        VMSTATE_UINT32(path_st2, Cxd90045DfeState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxd90045_dfe = {
     .name = "cxd90045-dfe",
     .version_id = 1,
@@ -1240,6 +1329,10 @@ static const VMStateDescription vmstate_cxd90045_dfe = {
         VMSTATE_TIMER_PTR(ext_trig_timer, Cxd90045DfeState),
         VMSTATE_TIMER_PTR(sgc0_timer, Cxd90045DfeState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd90045_dfe_path_end,
+        NULL
     }
 };
 
@@ -1274,6 +1367,11 @@ static void cxd90045_dfe_register_types(void)
     type_register_static(&cxd90045_dfe_info);
 }
 type_init(cxd90045_dfe_register_types)
+
+void cxd90045_dfe_set_path_end_hle(DeviceState *dev, bool enabled)
+{
+    CXD90045_DFE(dev)->path_end_hle = enabled;
+}
 
 DeviceState *cxd90045_dfe_create(MachineState *machine,
                                  MemoryRegion *sysmem,
