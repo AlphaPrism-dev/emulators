@@ -485,6 +485,24 @@ wizard, take an HMP `savevm` on the shooting screen and resume with `SNAPSHOT_OV
 `Backup.bak` using backup.ko's own load rule
 ([E0797](../../docs/evidence/0797-ilce-7m3-settings-persistence-backup-bin-bak-and-snapshot-state.md)).
 
+For the ILCE-7RM4A 1.13 package pass `--body ilce_7rm4a`. A CRC scan of the body's own
+`nflasha5` puts its sub-micro frames at PA `0x034433A4`. That is the a6400 address, found by
+the scan on this image, not copied. The `sony-a7rm4a` boot needs four options, each confirmed
+in this body's own kernel and av-cam:
+
+```sh
+MACHINE_NAME=sony-a7rm4a A6400_PACKAGED_DATA_DIR=<inputs> RUN_DIR=<new> SUBMICRO_PAGE= ULOGIO= \
+CRCDC_MODEL=1 PCIE_LINKUP=1 DFE_DDR_READY=1 DFE_DDR_LP=1 bash run.sh
+```
+
+With these options it reaches `DMP_2D_Initialize` at about 0.8 s of guest time with no BUG
+(3/3). It does not need `FE_DMAC_POLL`, because this body reads Denali INT_STATUS directly.
+With the powered frames, also add `PCIE_ROOTPORT=1`: the firmware then draws its
+software-version notice for `ILCE-7RM4A`. Without it the boot BUG()s on the missing PCIe
+slot 2. `PCIE_CARD_READER=1` is not this body's contract: its `mmc_drv` does not bind the
+modelled endpoint
+([E0812](../../docs/evidence/0812-ilce-7rm4a-qemu-first-boot-dmp-and-submicro-ui.md)).
+
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.
 Without `ulogio.bin`, `osal_ulogio` fails and the rear LCD stays black. To get a serial-only
