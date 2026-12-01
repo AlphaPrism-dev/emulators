@@ -1790,7 +1790,8 @@ static void cxd90045_create_ldec(MemoryRegion *sysmem, hwaddr base, qemu_irq irq
  * Channel block (offsets from the channel base): +0x00 TBC = byte count - 1,
  * +0x04 SSA source, +0x08 DSA destination, +0x0C SAC / +0x10 DAC access
  * configuration, +0x14 descriptor link, +0x18 DES (non-zero starts the job),
- * +0x1C DPC, +0x20 DSD status (0x8 = normal end; writing 0 acknowledges).
+ * +0x1C DPC, +0x20 DSD status (0x8 = normal end; writing 0 acknowledges;
+ * XDMAC_DSD_ERROR below for a job that did not complete).
  * The block layout matches the Milbeaut XDMAC (Linux milbeaut-xdmac.c,
  * XDTBC..XDDSD, IS_NORMAL 0x8).  A job completes synchronously.
  *
@@ -1804,11 +1805,20 @@ static void cxd90045_create_ldec(MemoryRegion *sysmem, hwaddr base, qemu_irq irq
  * stock movie run the segments are contiguous in the destination and end
  * exactly at the next unit, so the chain is part of the job: copying only the
  * register segment left every access unit that starts inside a unit zero in
- * the clip.  A descriptor that cannot be read or a chain longer than
- * XDMAC_CHAIN_MAX stops the job there (logged under -d guest_errors).
+ * the clip.  A segment whose source cannot be read or whose destination
+ * cannot be written, a segment longer than XDMAC_SEG_MAX, a descriptor that
+ * cannot be read, or a chain longer than XDMAC_CHAIN_MAX stops the job there
+ * (logged under -d guest_errors) and ends it with DSD = XDMAC_DSD_ERROR
+ * instead of the normal end 0x8; the IRQ is raised either way, so the guest is
+ * never left waiting.  XDMAC_DSD_ERROR is the model's own value: Linux
+ * milbeaut-xdmac.c names only the normal end (0x8), and the camera's error
+ * codes and how av-cam reacts to one are not known.  0x8 is published only
+ * when every byte of every segment was copied.
  */
 #define XDMAC_CHAIN_MAX          4096u
 #define XDMAC_SEG_MAX            (16u * 1024u * 1024u)
+#define XDMAC_DSD_NORMAL         0x8u
+#define XDMAC_DSD_ERROR          0x1u
 
 typedef struct CxdXdmac {
     MemoryRegion mmio;
@@ -1836,37 +1846,62 @@ static uint64_t cxd90045_xdmac_read(void *opaque, hwaddr offset, unsigned size)
     return 0;
 }
 
-/* One segment: count bytes (TBC + 1) from ssa to dsa. */
-static void cxd90045_xdmac_segment(uint32_t ssa, uint32_t dsa, uint32_t count)
+/*
+ * One segment: count bytes (TBC + 1) from ssa to dsa.  Returns false, with
+ * nothing written past the failed chunk, when a read or write fails or the
+ * count is out of range.  The LDEC input window keeps its own path.
+ */
+static bool cxd90045_xdmac_segment(int ch, uint32_t ssa, uint32_t dsa,
+                                   uint32_t count)
 {
+    uint8_t buf[4096];
+    uint32_t rem = count;
+    uint32_t off = 0;
+
     if (dsa >= CXD90045_LDEC_IN_BASE &&
         dsa < CXD90045_LDEC_IN_BASE + CXD90045_LDEC_IN_SIZE) {
         cxd90045_ldec_feed((uint32_t)(dsa - CXD90045_LDEC_IN_BASE), ssa, count);
-    } else if (count > 0 && count <= XDMAC_SEG_MAX) {
-        uint8_t buf[4096];
-        uint32_t rem = count;
-        uint32_t off = 0;
-        while (rem > 0) {
-            uint32_t chunk = rem > sizeof(buf) ? sizeof(buf) : rem;
-            address_space_read(&address_space_memory, ssa + off,
-                               MEMTXATTRS_UNSPECIFIED, buf, chunk);
-            address_space_write(&address_space_memory, dsa + off,
-                                MEMTXATTRS_UNSPECIFIED, buf, chunk);
-            off += chunk;
-            rem -= chunk;
-        }
+        return true;
     }
+    if (count == 0 || count > XDMAC_SEG_MAX) {
+        qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d segment of %u bytes "
+                      "out of range, job stopped\n", ch, count);
+        return false;
+    }
+    while (rem > 0) {
+        uint32_t chunk = rem > sizeof(buf) ? sizeof(buf) : rem;
+        if (address_space_read(&address_space_memory, ssa + off,
+                               MEMTXATTRS_UNSPECIFIED, buf, chunk) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d source 0x%08x "
+                          "not readable, job stopped\n", ch, ssa + off);
+            return false;
+        }
+        if (address_space_write(&address_space_memory, dsa + off,
+                                MEMTXATTRS_UNSPECIFIED, buf, chunk) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d destination "
+                          "0x%08x not writable, job stopped\n", ch, dsa + off);
+            return false;
+        }
+        off += chunk;
+        rem -= chunk;
+    }
+    return true;
 }
 
-/* The register segment, then every descriptor linked from +0x14. */
-static void cxd90045_xdmac_run(CxdXdmac *s, int ch, hwaddr ch_base)
+/*
+ * The register segment, then every descriptor linked from +0x14.  Returns
+ * true only when the whole chain was copied.
+ */
+static bool cxd90045_xdmac_run(CxdXdmac *s, int ch, hwaddr ch_base)
 {
     uint32_t link = s->regs[(ch_base + 0x14) >> 2];
     unsigned n;
 
-    cxd90045_xdmac_segment(s->regs[(ch_base + 0x04) >> 2],
-                           s->regs[(ch_base + 0x08) >> 2],
-                           s->regs[(ch_base + 0x00) >> 2] + 1);
+    if (!cxd90045_xdmac_segment(ch, s->regs[(ch_base + 0x04) >> 2],
+                                s->regs[(ch_base + 0x08) >> 2],
+                                s->regs[(ch_base + 0x00) >> 2] + 1)) {
+        return false;
+    }
     for (n = 0; (link & 1u) && n < XDMAC_CHAIN_MAX; n++) {
         uint8_t d[32];
         hwaddr pa = link & ~0x1Fu;
@@ -1875,16 +1910,20 @@ static void cxd90045_xdmac_run(CxdXdmac *s, int ch, hwaddr ch_base)
             qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d descriptor at "
                           "0x%08" HWADDR_PRIx " not readable, chain stopped\n",
                           ch, pa);
-            return;
+            return false;
         }
-        cxd90045_xdmac_segment(ldl_le_p(d + 0x04), ldl_le_p(d + 0x08),
-                               ldl_le_p(d + 0x00) + 1);
+        if (!cxd90045_xdmac_segment(ch, ldl_le_p(d + 0x04), ldl_le_p(d + 0x08),
+                                    ldl_le_p(d + 0x00) + 1)) {
+            return false;
+        }
         link = ldl_le_p(d + 0x14);
     }
     if (link & 1u) {
         qemu_log_mask(LOG_GUEST_ERROR, "cxd90045.xdmac: ch%d chain longer than %u "
                       "descriptors, stopped\n", ch, XDMAC_CHAIN_MAX);
+        return false;
     }
+    return true;
 }
 
 static void cxd90045_xdmac_write(void *opaque, hwaddr offset, uint64_t value,
@@ -1900,8 +1939,8 @@ static void cxd90045_xdmac_write(void *opaque, hwaddr offset, uint64_t value,
         hwaddr ch_off = (offset - 0x10) % 0x30;
         hwaddr ch_base = 0x10 + (hwaddr)ch * 0x30;
         if (ch_off == 0x18 && value != 0) {
-            cxd90045_xdmac_run(s, ch, ch_base);
-            s->regs[(ch_base + 0x20) >> 2] = 0x8;
+            s->regs[(ch_base + 0x20) >> 2] = cxd90045_xdmac_run(s, ch, ch_base)
+                                             ? XDMAC_DSD_NORMAL : XDMAC_DSD_ERROR;
             qemu_irq_raise(s->irqs[ch]);
         } else if (ch_off == 0x20 && value == 0) {
             s->regs[(ch_base + 0x20) >> 2] = 0;

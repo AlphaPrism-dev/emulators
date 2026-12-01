@@ -19,7 +19,15 @@ Checks (no firmware boot; channel 1 programmed the way av-cam does it):
   X.unchained    link 0: only the register segment is copied (behaviour kept)
   X.end          the byte after the last segment of a chain is not written
   X.loop         a descriptor that links to itself stops at the chain bound; the job
-                 still completes (status 0x8, IRQ) and QEMU stays responsive
+                 ends with the model's error status (DSD 0x1), not 0x8, and QEMU stays
+                 responsive
+  X.readfail     a segment whose source is unassigned space: status 0x1, the
+                 destination keeps its old bytes and the chain stops there
+  X.writefail    a segment whose destination is unassigned space: status 0x1, the
+                 next descriptor's segment is not copied
+  X.baddesc      a link to an unreadable descriptor: the register segment is copied,
+                 status 0x1
+  X.normal       a complete job still ends with 0x8
 
 Run from the repository root:
   A6400_QEMU_DIR=~/sony-a6400-qemu-11.1.3 python3 -m unittest \\
@@ -41,6 +49,9 @@ TBC, SSA, DSA, SAC, DAC, DCC, DES, DPC, DSD = (CH1 + o for o in range(0, 0x24, 4
 AVCAM_SAC = 0x00030F00
 AVCAM_DES = 0x11108003
 AVCAM_DPC = 0x11
+DSD_NORMAL = 0x8
+DSD_ERROR = 0x1  # model-defined error end (sony_a6400.c XDMAC_DSD_ERROR)
+UNASSIGNED = 0x40000000  # no region between ram0 and ram1 on this machine
 
 
 class Qtest:
@@ -187,9 +198,49 @@ class XdmacChainTest(unittest.TestCase):
         q.write(src, pattern(11, 0x200))
         q.write(d0, desc(0x100, src + 0x100, dst + 0x100, d0 | 1))
         kick(q, 0x100, src, dst, d0 | 1)
-        self.assertEqual(q.readl(DSD), 0x8)
+        self.assertEqual(q.readl(DSD), DSD_ERROR, "chain cut at the bound reported as normal end")
         self.assertEqual(q.read(dst, 0x200), pattern(11, 0x200))
         q.readl(SSA)  # still responsive
+
+    def test_failed_payload_read_reports_error(self):
+        q = self.q
+        src, dst, d0 = 0x90000000, 0x91000000, 0x92000000
+        q.write(src, pattern(13, 0x1000))
+        q.fill(dst, 0x2000, 0xEE)
+        q.write(d0, desc(0x1000, src, dst + 0x1000, 0))
+        kick(q, 0x1000, UNASSIGNED, dst, d0 | 1)
+        self.assertEqual(q.readl(DSD), DSD_ERROR, "unreadable source reported as normal end")
+        self.assertEqual(q.read(dst, 0x2000), b"\xEE" * 0x2000,
+                         "destination written after a failed read, or chain not stopped")
+
+    def test_failed_payload_write_reports_error(self):
+        q = self.q
+        src, dst, d0 = 0x90000000, 0x91000000, 0x92000000
+        q.write(src, pattern(15, 0x2000))
+        q.fill(dst, 0x1000, 0xEE)
+        q.write(d0, desc(0x1000, src + 0x1000, dst, 0))
+        kick(q, 0x1000, src, UNASSIGNED, d0 | 1)
+        self.assertEqual(q.readl(DSD), DSD_ERROR, "unwritable destination reported as normal end")
+        self.assertEqual(q.read(dst, 0x1000), b"\xEE" * 0x1000, "chain not stopped after a failed write")
+
+    def test_unreadable_descriptor_reports_error(self):
+        q = self.q
+        src, dst = 0x90000000, 0x91000000
+        q.write(src, pattern(17, 0x1000))
+        q.fill(dst, 0x2000, 0xEE)
+        kick(q, 0x1000, src, dst, UNASSIGNED | 1)
+        self.assertEqual(q.readl(DSD), DSD_ERROR, "unreadable descriptor reported as normal end")
+        out = q.read(dst, 0x2000)
+        self.assertEqual(out[:0x1000], pattern(17, 0x1000), "register segment not copied")
+        self.assertEqual(out[0x1000:], b"\xEE" * 0x1000)
+
+    def test_complete_job_reports_normal_end(self):
+        q = self.q
+        src, dst = 0x90000000, 0x91000000
+        q.write(src, pattern(19, 0x100))
+        kick(q, 0x100, src, dst, 0)
+        self.assertEqual(q.readl(DSD), DSD_NORMAL)
+        self.assertEqual(q.read(dst, 0x100), pattern(19, 0x100))
 
 
 if __name__ == "__main__":
