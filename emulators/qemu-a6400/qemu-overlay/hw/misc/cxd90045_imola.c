@@ -1148,11 +1148,18 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
     bs.rbsp = rb;
     bs.cap = mbs + 4096u;
 
-    /* AUD: primary_pic_type 0 = I, 1 = I/P, 2 = I/P/B */
-    bs_init(&bs);
-    bs_put_bits(&bs, (pic.type == 'B') ? 2u : (pic.type == 'P') ? 1u : 0u, 3);
-    bs_rbsp_trailing(&bs);
-    pos = bs_emit_nal(buf, cap, pos, 0x09, &bs);
+    /*
+     * AUD (primary_pic_type 0 = I, 1 = I/P, 2 = I/P/B) on non-IDR pictures only:
+     * av-cam's muxer takes an IDR's NonVCL part as SPS then PPS (the layout of
+     * the default and codec-limits streams); with an AUD in front of the SPS
+     * the stock flow closes no clip (run g1).
+     */
+    if (pic.type != 'D') {
+        bs_init(&bs);
+        bs_put_bits(&bs, (pic.type == 'B') ? 2u : (pic.type == 'P') ? 1u : 0u, 3);
+        bs_rbsp_trailing(&bs);
+        pos = bs_emit_nal(buf, cap, pos, 0x09, &bs);
+    }
 
     if (is_idr) {
         bool hrd = s->fq_valid && s->fq_peak_w && s->fq_cpb_w &&
@@ -1475,11 +1482,16 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         g_autofree uint8_t *au = g_malloc(au_cap);
         size_t nonvcl_len = 0;
         size_t au_len;
+        int64_t fd_disp = -1; /* display index of this picture (gop-fidelity) */
+        uint32_t fd_m = 1;
         if (fd) {
             FdPic pic;
+            FdGop fg = fd_gop(s);
             au_len = fd_build_au(s, au, au_cap, s->enc_frame_idx, au_target,
                                  &nonvcl_len, &pic);
             is_idr = pic.type == 'D';
+            fd_disp = (int64_t)pic.period * fg.nd + pic.poc;
+            fd_m = fg.m;
         } else {
             au_len = cl ?
                 cl_build_au(s, au, au_cap, s->enc_frame_idx % gop, is_idr,
@@ -1532,6 +1544,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         size_t au_out = nonvcl_len + vcl_len;
 
         uint64_t pts90k = 90000ULL + (uint64_t)s->enc_frame_idx * 1501ULL;
+        uint64_t dts90k;
         if (cl) {
             pts90k = 90000ULL + (uint64_t)s->enc_frame_idx * 180000ULL *
                                 s->cl_nuit / s->cl_timescale;
@@ -1555,6 +1568,16 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
                 cl_report(s, js);
             }
         }
+        dts90k = pts90k;
+        if (fd) {
+            /*
+             * gop-fidelity: first timestamp pair = presentation time (display
+             * index + M, so it never precedes decoding), second pair = decoding
+             * time.  Which pair av-cam's muxer reads as which is C (run g3).
+             */
+            pts90k = 90000ULL + (uint64_t)(fd_disp + fd_m) * 180000ULL *
+                                s->cl_nuit / s->cl_timescale;
+        }
         bool first_idr = (s->enc_frame_idx == 0u);
         uint16_t nonvcl_flags = 0x0080u |
                                 (first_idr ? 0x0003u : (is_idr ? 0x0001u : 0x0000u));
@@ -1565,8 +1588,8 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         stl_le_p(aug_nonvcl + 0x04, (uint32_t)nonvcl_len);
         stl_le_p(aug_nonvcl + 0x08, (uint32_t)(pts90k >> 32));
         stl_le_p(aug_nonvcl + 0x0c, (uint32_t)pts90k);
-        stl_le_p(aug_nonvcl + 0x10, (uint32_t)(pts90k >> 32));
-        stl_le_p(aug_nonvcl + 0x14, (uint32_t)pts90k);
+        stl_le_p(aug_nonvcl + 0x10, (uint32_t)(dts90k >> 32));
+        stl_le_p(aug_nonvcl + 0x14, (uint32_t)dts90k);
         aug_nonvcl[0x28] = 0u;               /* sps_id = 0 */
         aug_nonvcl[0x29] = is_idr ? 1u : 0u; /* sps_count */
         aug_nonvcl[0x2c] = 0u;               /* pps_id = 0 */
@@ -1578,8 +1601,8 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         stl_le_p(aug_vcl + 0x04, (uint32_t)vcl_len);
         stl_le_p(aug_vcl + 0x08, (uint32_t)(pts90k >> 32));
         stl_le_p(aug_vcl + 0x0c, (uint32_t)pts90k);
-        stl_le_p(aug_vcl + 0x10, (uint32_t)(pts90k >> 32));
-        stl_le_p(aug_vcl + 0x14, (uint32_t)pts90k);
+        stl_le_p(aug_vcl + 0x10, (uint32_t)(dts90k >> 32));
+        stl_le_p(aug_vcl + 0x14, (uint32_t)dts90k);
         aug_vcl[0x28] = is_idr ? 0u : 1u;
         stw_le_p(aug_vcl + 0x30, vcl_flags);
 
