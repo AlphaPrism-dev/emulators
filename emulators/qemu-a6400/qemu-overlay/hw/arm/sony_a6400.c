@@ -341,6 +341,7 @@ typedef struct CxdPcieShell {
 static bool sony_a6400_pcie_linkup;
 static bool sony_a6400_pcie_rootport;
 static bool sony_a6400_pcie_card_reader;
+static bool sony_a6400_sd_uhs_u3;          /* sd-uhs-u3: also the PCIe reader */
 /*
  * PCI device id of the card reader endpoint.  0x8520 is the qemu-a7c /
  * ILCE-7M3 contract.  ILCE-7RM4A 1.13 mmc_drv.ko (2db1e4a8...) binds
@@ -359,11 +360,11 @@ static uint16_t sony_a6400_pcie_card_reader_ids[2] = { 0x8520, 0 };
  * Optional cards in the reader: drive "pcie-sd0" on function 0, "pcie-sd1"
  * on function 1.  ILCE-7RM4A card detect (E0813): mcmn_drv.ko (0b8d66b2...)
  * mcmnd_core_getmmccddata (.text+0x878) reads MODEREAD 0xF2915010 bit 24 for
- * MMC0/RM1 and bit 26 for MMC1/RM2 (active low).  A card in function 0 also
- * sets sub-micro slot A byte 2 bit 4: without it a hot-inserted card is never
- * powered up (E0813 runs).  The consumer is not identified: the link-mode-1
- * decoder 0x63AAD9F0 is idle on this body (config +0x14 reads mode 0 at run
- * time).  Function 1 sets bit 5 by symmetry [A]; slot 2 did not react.
+ * MMC0/RM1 and bit 26 for MMC1/RM2 (active low).  A card also sets its
+ * sub-micro slot A byte 2 bit (function 0: bit 4, function 1: bit 6); without
+ * it a hot-inserted card is never powered up (E0813/E0816 runs).  The
+ * consumer is not identified: the link-mode-1 decoder 0x63AAD9F0 is idle on
+ * this body (config +0x14 reads mode 0 at run time).
  */
 static SDBus *sony_a6400_pcie_sd_bus[2];
 
@@ -609,7 +610,13 @@ static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq
 
     /* BAR0: a standard SDHCI, empty slot */
     qdev_prop_set_uint8(sdhci, "sd-spec-version", 3);
-    qdev_prop_set_uint64(sdhci, "capareg", 0x05e830b0);
+    if (sony_a6400_sd_uhs_u3) {
+        /* sd-uhs-u3=on: UHS-I host (SDR50/SDR104/DDR50), as on mmc0. */
+        qdev_prop_set_uint8(sdhci, "uhs", UHS_I);
+        qdev_prop_set_uint64(sdhci, "capareg", 0x00000007056830b0ULL);
+    } else {
+        qdev_prop_set_uint64(sdhci, "capareg", 0x05e830b0);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci), &error_fatal);
     sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, irq);
     memory_region_init(&e->bar[0], NULL, "cxd90045.pcie1.card.bar0", 0x1000);
@@ -625,6 +632,10 @@ static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq
             SDBus *bus = &SYSBUS_SDHCI(sdhci)->sdbus;
 
             qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
+            if (sony_a6400_sd_uhs_u3) {
+                qdev_prop_set_uint8(card, "speed-class", 10);
+                qdev_prop_set_uint8(card, "uhs-speed-grade", 3);
+            }
             qdev_realize_and_unref(card, BUS(bus), &error_fatal);
             sony_a6400_pcie_sd_bus[fn] = bus;
         }
@@ -3171,7 +3182,6 @@ static bool sony_a6400_sm_loaded;
 static bool sony_a6400_sm_synthetic;
 static bool sony_a6400_sm_lens_power;
 static SDBus *sony_a6400_sd_bus;
-static bool sony_a6400_sd_uhs_u3;
 static bool sony_a6400_rear_controls;
 /*
  * Opt-in imager thermistor (imager-thermistor=on, default off).
@@ -7331,12 +7341,19 @@ static void sony_a6400_patch_slot_a(uint8_t slot[128])
             slot[2] |= BIT(4);
         }
     }
-    /* PCIe reader media presence (E0813): function 0 bit 4, function 1 bit 5 [A]. */
+    /*
+     * PCIe reader media presence (E0813, E0816): slot 1 (function 0) is
+     * slot A byte 2 bit 4, slot 2 (function 1) is bit 6.  Found by runs: a
+     * sweep of byte 2 bits 0-3 and 5-7 for slot 2 powered the reader only
+     * for bit 6.
+     */
     for (int fn = 0; fn < 2; fn++) {
         if (sony_a6400_pcie_sd_bus[fn]) {
-            slot[2] &= ~BIT(4 + fn);
+            unsigned bit = fn ? 6 : 4;
+
+            slot[2] &= ~BIT(bit);
             if (sdbus_get_inserted(sony_a6400_pcie_sd_bus[fn])) {
-                slot[2] |= BIT(4 + fn);
+                slot[2] |= BIT(bit);
             }
         }
     }

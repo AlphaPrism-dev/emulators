@@ -513,9 +513,16 @@ notice open the shooting screen, and `m` opens and closes the menu. The default
 (slot 1; `pcie-sd1` is slot 2). Start it empty with
 `QEMU_EXTRA="… -drive if=none,id=pcie-sd0"`, then insert the card at run time with QMP
 `blockdev-change-medium` (`device` `pcie-sd0`). The firmware powers the reader up, reads the
-card and shows the SLOT 1 icon. It does not yet write the image database. A card present at
-boot leaves the shooting screen black, and slot 2 is not detected
+card and shows the SLOT 1 icon
 ([E0813](../../docs/evidence/0813-ilce-7rm4a-rear-keys-menu-and-two-function-pcie-card-reader.md)).
+For the card to be used, add `IDT_CAM=<inputs>/idt_cam.bin` (this body's own file, which the
+gate pins for its av-cam/kernel pair), `LIVEVIEW_SOURCE=bars` and `EVSEL_LATE_US=500`. The firmware
+waits for the capture pipeline before it changes media, and these three are exactly the ones
+it needs. Then both slots work: hot-inserted cards in `pcie-sd0` and `pcie-sd1` get the stock
+`PRIVATE/M4ROOT`, `PRIVATE/AVCHD` and `AVF_INFO` tree. The shooting screen shows the bars chart
+and SLOT 1 with the remaining shots (177 for 4 GiB at `3:2 60M FINE`). A shutter press does not
+yet record
+([E0816](../../docs/evidence/0816-ilce-7rm4a-sd-slot-1-and-2-admitted-with-live-view-prerequisites.md)).
 
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.
