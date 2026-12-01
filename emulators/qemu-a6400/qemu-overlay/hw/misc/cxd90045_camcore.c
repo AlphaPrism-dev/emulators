@@ -641,6 +641,75 @@ static const CamCoreRule *camcore_rule(const CamCoreState *s, uint32_t off)
     return NULL;
 }
 
+static CamCoreState *camcore_f300;
+static CamCoreState *camcore_f301;
+
+static bool camcore_reg_u32(const CamCoreState *s, uint32_t off, uint32_t *out)
+{
+    gpointer vp;
+
+    if (!s || !s->regs) {
+        return false;
+    }
+    if (!g_hash_table_lookup_extended(s->regs, GUINT_TO_POINTER(off),
+                                      NULL, &vp)) {
+        return false;
+    }
+    *out = GPOINTER_TO_UINT(vp);
+    return true;
+}
+
+static bool camcore_is_tracked_rsz_reg(const CamCoreState *s, uint32_t w)
+{
+    if (s->base == 0xF3000000ULL && s->window == 0) {
+        return (w >= 0x0434u && w <= 0x0450u) ||
+               w == 0x0F08u ||
+               (w >= 0x0F20u && w <= 0x0F3Cu);
+    }
+    if (s->base == 0xF3010000ULL && s->window == 0) {
+        return w == 0x3014u || (w >= 0x50CCu && w <= 0x50D8u);
+    }
+    return false;
+}
+
+static void camcore_check_vstep_mismatch(void)
+{
+    uint32_t reg_vstep = 0, reg_in = 0, reg_out = 0;
+    uint32_t v_step_q14 = 0, in_h = 0, out_h = 0;
+
+    if (!camcore_reg_u32(camcore_f301, 0x50D8u, &reg_vstep)) {
+        return;
+    }
+    v_step_q14 = (reg_vstep >> 16) & 0xFFFFu;
+    if (v_step_q14 == 0 || v_step_q14 > 0x4000u) {
+        return;
+    }
+
+    if (camcore_reg_u32(camcore_f301, 0x50D0u, &reg_in)) {
+        in_h = (reg_in >> 16) & 0xFFFFu;
+    }
+    if (in_h == 0 && camcore_reg_u32(camcore_f300, 0x0438u, &reg_in)) {
+        in_h = (reg_in >> 16) & 0x3FFFu;
+    }
+
+    if (camcore_reg_u32(camcore_f300, 0x0F20u, &reg_out)) {
+        out_h = reg_out & 0xFFFFu;
+    }
+    if (out_h == 0 && camcore_reg_u32(camcore_f300, 0x043Cu, &reg_out)) {
+        out_h = (reg_out >> 16) & 0x3FFFu;
+    }
+    if (out_h == 0 && camcore_reg_u32(camcore_f301, 0x3014u, &reg_out)) {
+        out_h = reg_out & 0xFFFFu;
+    }
+
+    if (in_h > 0 && out_h > 0 && in_h > out_h) {
+        qemu_log_mask(LOG_GUEST_ERROR | LOG_UNIMP,
+                      "cxd90045.camcore: vertical geometry/wrap-around mismatch: "
+                      "in_h=%u > out_h=%u with unscaled v_step_q14=0x%04x (%u)\n",
+                      in_h, out_h, v_step_q14, v_step_q14);
+    }
+}
+
 static uint64_t camcore_read(void *opaque, hwaddr off, unsigned size)
 {
     CamCoreState *s = opaque;
@@ -691,6 +760,13 @@ static void camcore_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     }
     g_hash_table_insert(s->regs, GUINT_TO_POINTER((guint)w),
                         GUINT_TO_POINTER(nv));
+    if (camcore_is_tracked_rsz_reg(s, (uint32_t)w)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.camcore.rsz: %s off=0x%05x val=0x%08x\n",
+                      s->name ? s->name : "cxd90045-camcore",
+                      (unsigned)key, nv);
+        camcore_check_vstep_mismatch();
+    }
 }
 
 static const MemoryRegionOps camcore_ops = {
@@ -715,6 +791,9 @@ static void camcore_realize(DeviceState *dev, Error **errp)
     case 0xF3000000ULL:
         s->rules = camcore_rules_f300;
         s->nrules = ARRAY_SIZE(camcore_rules_f300);
+        if (s->window == 0) {
+            camcore_f300 = s;
+        }
         break;
     case 0xF3120000ULL:
         s->rules = camcore_rules_f312;
@@ -746,6 +825,9 @@ static void camcore_realize(DeviceState *dev, Error **errp)
         /* 0xF3010000 (the original L0027 instance) and any other base. */
         s->rules = camcore_rules_f301;
         s->nrules = ARRAY_SIZE(camcore_rules_f301);
+        if (s->base == 0xF3010000ULL && s->window == 0) {
+            camcore_f301 = s;
+        }
         break;
     }
 

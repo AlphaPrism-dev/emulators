@@ -560,8 +560,17 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
     s->cl_cpb = cl_rate(b2 + 0x2C, 4);
     s->cl_nuit = lduw_le_p(b2 + 0x36);
     s->cl_timescale = ldl_le_p(b2 + 0x38);
+    bool align_ok = (s->cl_w & 1u) == 0u && (s->cl_h & 1u) == 0u;
+    bool fmt_ok = (s->cl_chroma == 1u) && (s->cl_depth == 0u || s->cl_depth == 8u);
+    if (!align_ok || !fmt_ok) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "cxd90045.imola: hardware limit violation "
+                      "(w=%u h=%u chroma=%u depth=%u; requires 8-bit 4:2:0 even-aligned)\n",
+                      s->cl_w, s->cl_h, s->cl_chroma, s->cl_depth);
+    }
     s->cl_valid = s->cl_w >= 16u && s->cl_h >= 16u && s->cl_w <= 8192u &&
-                  s->cl_h <= 8192u && cl_fps(s) > 0.0 && s->cl_target != 0;
+                  s->cl_h <= 8192u && align_ok && fmt_ok &&
+                  cl_fps(s) > 0.0 && s->cl_target != 0;
     s->cl_frames = 0;
     s->cl_idr = 0;
     s->cl_wraps = 0;
@@ -575,7 +584,8 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
     double mbps = mbf * fps;
     g_autoptr(GString) g = g_string_new(NULL);
     g_string_append_printf(g,
-        "{\"ev\":\"enc_start\",\"valid\":%s,\"width\":%u,\"height\":%u,"
+        "{\"ev\":\"enc_start\",\"valid\":%s,\"hw_align_ok\":%s,\"hw_420_8bit_ok\":%s,"
+        "\"width\":%u,\"height\":%u,"
         "\"num_units_in_tick\":%u,\"time_scale\":%u,\"fps\":%.4f,"
         "\"M\":%u,\"N\":%u,\"Nd\":%u,\"slices\":%u,\"entropy\":%u,"
         "\"profile_idc\":%u,\"level_idc\":%u,\"chroma\":%u,\"depth\":%u,"
@@ -583,7 +593,8 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
         "\"mb_per_frame\":%u,\"mb_per_s\":%.0f,\"au_bytes\":%zu,"
         "\"es_base\":%u,\"es_size\":%u,\"max_w\":%u,\"max_h\":%u,"
         "\"w2_hex\":\"",
-        s->cl_valid ? "true" : "false", s->cl_w, s->cl_h, s->cl_nuit,
+        s->cl_valid ? "true" : "false", align_ok ? "true" : "false",
+        fmt_ok ? "true" : "false", s->cl_w, s->cl_h, s->cl_nuit,
         s->cl_timescale, fps, s->cl_m, s->cl_n, s->cl_nd, s->cl_slices,
         s->cl_entropy, s->cl_profile, s->cl_level, s->cl_chroma, s->cl_depth,
         s->cl_target, s->cl_peak, s->cl_cpb, mbf, mbps, cl_au_bytes(s),
