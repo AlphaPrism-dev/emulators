@@ -19,9 +19,11 @@
 #include "qemu/osdep.h"
 #include "system/address-spaces.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/misc/cxd90045_fe.h"
 #include "migration/vmstate.h"
+#include "qapi/visitor.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 
@@ -30,6 +32,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045FeState, CXD90045_FE)
 #define FE_DMAC_CHANS 5u
 #define FE_FOPD_CHANS 3u
 #define FE_SGC_COUNT  4u
+
+#define FE_P2S1_BASE            0xFC088000ULL
+#define FE_P2S_DATA_START       0x340u
+#define FE_P2S_DATA_WORDS       0x100u
+#define FE_SGC1_BASE            0xF3120000ULL
+#define FE_SGC1_CLOCK_HZ        36000000ULL
+#define FE_IMX284_WIN16_9_MAX_V 3445u
+#define FE_IMX284_FULLGATE_V    4000u
 
 static const unsigned fe_dmac_bits[FE_DMAC_CHANS] = { 4, 5, 6, 7, 14 };
 static const unsigned fe_bank_bits[2] = { 21, 22 };
@@ -100,6 +110,25 @@ struct Cxd90045FeState {
     FeChArg sgc_arg[FE_SGC_COUNT];
     uint32_t sgc_regs[FE_SGC_COUNT][0x100 >> 2];
     uint32_t sgc_kicks[FE_SGC_COUNT];
+
+    /* IMX284 P2S1 & Sgc1 timing / CAMOUT_V state */
+    uint8_t imx_reg0000;
+    uint8_t imx_reg0001;
+    uint8_t imx_reg00b3;
+    bool imx_reg0000_valid;
+    bool imx_reg0001_valid;
+    uint8_t imx_y_start_mask;
+    uint8_t imx_y_size_mask;
+    uint16_t imx_y_start;
+    uint16_t imx_y_size;
+    uint32_t p2s_frames;
+    uint32_t sgc1_hmax;
+    uint32_t sgc1_vmax;
+    uint32_t fe_v_lines;
+    uint32_t fe_hmax;
+    uint32_t fe_vmax;
+    bool lost_camout_v;
+    uint32_t lost_camout_v_count;
 };
 
 static void fe_intc_update(Cxd90045FeState *s)
@@ -120,11 +149,164 @@ static void fe_intc_set_bit(Cxd90045FeState *s, unsigned bit, int level)
     fe_intc_update(s);
 }
 
+static void fe_sync_p2s1_imx284(Cxd90045FeState *s)
+{
+    uint32_t words[FE_P2S_DATA_WORDS];
+    uint8_t raw[FE_P2S_DATA_WORDS];
+    unsigned pos = 0;
+    unsigned writes = 0;
+
+    if (address_space_read(&address_space_memory,
+                           FE_P2S1_BASE + FE_P2S_DATA_START,
+                           MEMTXATTRS_UNSPECIFIED,
+                           words, sizeof(words)) != MEMTX_OK) {
+        return;
+    }
+    for (unsigned i = 0; i < FE_P2S_DATA_WORDS; i++) {
+        raw[i] = (uint8_t)(words[i] & 0xffu);
+    }
+    if (raw[0] != 0x81u) {
+        return;
+    }
+    while (pos < FE_P2S_DATA_WORDS) {
+        uint8_t sync = raw[pos];
+        if (sync == 0x00u) {
+            break;
+        }
+        if (sync != 0x81u || pos + 2u > FE_P2S_DATA_WORDS) {
+            return;
+        }
+        uint8_t len = raw[pos + 1u];
+        if (len < 4u || pos + 2u + len > FE_P2S_DATA_WORDS) {
+            return;
+        }
+        uint8_t chip = raw[pos + 2u];
+        uint16_t reg = ((uint16_t)raw[pos + 3u] << 8) | raw[pos + 4u];
+        unsigned klen = len - 3u;
+        if (chip == 0x81u) {
+            for (unsigned k = 0; k < klen; k++) {
+                uint16_t r = reg + (uint16_t)k;
+                uint8_t val = raw[pos + 5u + k];
+                writes++;
+                switch (r) {
+                case 0x0000:
+                    s->imx_reg0000 = val;
+                    s->imx_reg0000_valid = true;
+                    break;
+                case 0x0001:
+                    s->imx_reg0001 = val;
+                    s->imx_reg0001_valid = true;
+                    break;
+                case 0x000A:
+                    s->imx_y_start = (s->imx_y_start & 0xFF00u) | val;
+                    s->imx_y_start_mask |= 1u;
+                    break;
+                case 0x000B:
+                    s->imx_y_start = (s->imx_y_start & 0x00FFu) |
+                                     ((uint16_t)val << 8);
+                    s->imx_y_start_mask |= 2u;
+                    break;
+                case 0x000C:
+                    s->imx_y_size = (s->imx_y_size & 0xFF00u) | val;
+                    s->imx_y_size_mask |= 1u;
+                    break;
+                case 0x000D:
+                    s->imx_y_size = (s->imx_y_size & 0x00FFu) |
+                                     ((uint16_t)val << 8);
+                    s->imx_y_size_mask |= 2u;
+                    break;
+                case 0x00B3:
+                    s->imx_reg00b3 = val;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        pos += 2u + len;
+    }
+    if (writes > 0) {
+        s->p2s_frames++;
+    }
+}
+
+static void fe_sync_sgc1_timing(Cxd90045FeState *s)
+{
+    uint32_t vh = 0;
+
+    if (address_space_read(&address_space_memory, FE_SGC1_BASE + 0x220u,
+                           MEMTXATTRS_UNSPECIFIED, &vh, sizeof(vh)) != MEMTX_OK) {
+        return;
+    }
+    if (vh != 0) {
+        s->sgc1_hmax = (vh & 0x3fffu) + 1u;
+        s->sgc1_vmax = ((vh >> 16) & 0x3fffu) + 1u;
+    } else {
+        s->sgc1_hmax = 0;
+        s->sgc1_vmax = 0;
+    }
+}
+
+static bool fe_check_camout_v(Cxd90045FeState *s)
+{
+    const char *mismatch = NULL;
+
+    fe_sync_sgc1_timing(s);
+
+    if (s->imx_reg0001_valid && s->fe_v_lines > 0) {
+        if (s->imx_reg0001 == 0x41u) {
+            if (s->fe_v_lines > FE_IMX284_WIN16_9_MAX_V) {
+                mismatch = "16:9 window (reg 0x0001=0x41) FE max V > 3445";
+            }
+        } else if (s->imx_reg0001 == 0x40u) {
+            if (s->fe_v_lines > FE_IMX284_WIN16_9_MAX_V &&
+                (s->imx_y_size_mask != 3u ||
+                 s->imx_y_size < FE_IMX284_FULLGATE_V ||
+                 s->fe_v_lines > s->imx_y_size)) {
+                mismatch = "full-gate 3:2 (reg 0x0001=0x40) Y_SIZE < FE V";
+            }
+        }
+    }
+
+    if (!mismatch && s->fe_hmax > 0 && s->fe_vmax > 0 &&
+        s->sgc1_hmax > 0 && s->sgc1_vmax > 0) {
+        uint64_t fe_ns = DIV_ROUND_UP((uint64_t)s->fe_hmax * s->fe_vmax *
+                                      NANOSECONDS_PER_SECOND,
+                                      FE_SGC1_CLOCK_HZ);
+        uint64_t sgc_ns = DIV_ROUND_UP((uint64_t)s->sgc1_hmax * s->sgc1_vmax *
+                                       NANOSECONDS_PER_SECOND,
+                                       FE_SGC1_CLOCK_HZ);
+        uint64_t diff = (fe_ns > sgc_ns) ? (fe_ns - sgc_ns) : (sgc_ns - fe_ns);
+        if (diff > fe_ns / 100u) {
+            mismatch = "frame-period mismatch";
+        }
+    }
+
+    if (mismatch) {
+        s->lost_camout_v = true;
+        s->lost_camout_v_count++;
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "cxd90045.fe: Lost CAMOUT_V (%s: reg0000=0x%02x "
+                      "reg0001=0x%02x y_start=%u y_size=%u fe_v=%u "
+                      "sgc1=(%u,%u) fe=(%u,%u))\n",
+                      mismatch, s->imx_reg0000, s->imx_reg0001,
+                      s->imx_y_start, s->imx_y_size, s->fe_v_lines,
+                      s->sgc1_hmax, s->sgc1_vmax, s->fe_hmax, s->fe_vmax);
+        return false;
+    }
+
+    s->lost_camout_v = false;
+    return true;
+}
+
 static void fe_on_p2s1_irq(void *opaque, int n, int level)
 {
     Cxd90045FeState *s = opaque;
 
     (void)n;
+    if (level) {
+        fe_sync_p2s1_imx284(s);
+    }
     qemu_log_mask(LOG_UNIMP, "cxd90045.fe-intc: p2s1_irq level=%d en=0x%08x\n",
                   level, s->int_en);
     fe_intc_set_bit(s, 18, level);
@@ -482,7 +664,12 @@ static void fe_img_intc_fire(Cxd90045FeState *s, const char *src)
 
 static void fe_img_intc_timer_cb(void *opaque)
 {
-    fe_img_intc_fire(opaque, "timer");
+    Cxd90045FeState *s = opaque;
+
+    if (!fe_check_camout_v(s)) {
+        return;
+    }
+    fe_img_intc_fire(s, "timer");
 }
 
 static uint64_t fe_img_intc_read(void *opaque, hwaddr offset, unsigned size)
@@ -781,6 +968,10 @@ void cxd90045_fe_kick_irq_banks(DeviceState *dev)
     }
     Cxd90045FeState *s = CXD90045_FE(dev);
 
+    if (!fe_check_camout_v(s)) {
+        return;
+    }
+
     for (unsigned b = 0; b < 2; b++) {
         if (s->bank_mask[b] != 0) {
             s->bank_status[b] |= s->bank_mask[b];
@@ -844,6 +1035,21 @@ static void cxd90045_fe_reset(DeviceState *dev)
         memset(s->sgc_regs[i], 0, sizeof(s->sgc_regs[i]));
         s->sgc_kicks[i] = 0;
     }
+
+    s->imx_reg0000 = 0;
+    s->imx_reg0001 = 0;
+    s->imx_reg00b3 = 0;
+    s->imx_reg0000_valid = false;
+    s->imx_reg0001_valid = false;
+    s->imx_y_start_mask = 0;
+    s->imx_y_size_mask = 0;
+    s->imx_y_start = 0;
+    s->imx_y_size = 0;
+    s->p2s_frames = 0;
+    s->sgc1_hmax = 0;
+    s->sgc1_vmax = 0;
+    s->lost_camout_v = false;
+    s->lost_camout_v_count = 0;
 }
 
 static void cxd90045_fe_realize(DeviceState *dev, Error **errp)
@@ -934,6 +1140,44 @@ static void cxd90045_fe_unrealize(DeviceState *dev)
     }
 }
 
+static bool fe_sensor_timing_needed(void *opaque)
+{
+    Cxd90045FeState *s = opaque;
+
+    return s->imx_reg0000_valid || s->imx_reg0001_valid ||
+           s->imx_y_start_mask != 0 || s->imx_y_size_mask != 0 ||
+           s->p2s_frames != 0 || s->sgc1_hmax != 0 || s->sgc1_vmax != 0 ||
+           s->fe_v_lines != 0 || s->fe_hmax != 0 || s->fe_vmax != 0 ||
+           s->lost_camout_v || s->lost_camout_v_count != 0;
+}
+
+static const VMStateDescription vmstate_cxd90045_fe_sensor_timing = {
+    .name = "cxd90045-fe/sensor-timing",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fe_sensor_timing_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(imx_reg0000, Cxd90045FeState),
+        VMSTATE_UINT8(imx_reg0001, Cxd90045FeState),
+        VMSTATE_UINT8(imx_reg00b3, Cxd90045FeState),
+        VMSTATE_BOOL(imx_reg0000_valid, Cxd90045FeState),
+        VMSTATE_BOOL(imx_reg0001_valid, Cxd90045FeState),
+        VMSTATE_UINT8(imx_y_start_mask, Cxd90045FeState),
+        VMSTATE_UINT8(imx_y_size_mask, Cxd90045FeState),
+        VMSTATE_UINT16(imx_y_start, Cxd90045FeState),
+        VMSTATE_UINT16(imx_y_size, Cxd90045FeState),
+        VMSTATE_UINT32(p2s_frames, Cxd90045FeState),
+        VMSTATE_UINT32(sgc1_hmax, Cxd90045FeState),
+        VMSTATE_UINT32(sgc1_vmax, Cxd90045FeState),
+        VMSTATE_UINT32(fe_v_lines, Cxd90045FeState),
+        VMSTATE_UINT32(fe_hmax, Cxd90045FeState),
+        VMSTATE_UINT32(fe_vmax, Cxd90045FeState),
+        VMSTATE_BOOL(lost_camout_v, Cxd90045FeState),
+        VMSTATE_UINT32(lost_camout_v_count, Cxd90045FeState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd90045_fe = {
     .name = "cxd90045-fe",
     .version_id = 1,
@@ -967,8 +1211,52 @@ static const VMStateDescription vmstate_cxd90045_fe = {
                                0x100 >> 2),
         VMSTATE_UINT32_ARRAY(sgc_kicks, Cxd90045FeState, FE_SGC_COUNT),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd90045_fe_sensor_timing,
+        NULL
     }
 };
+
+static const Property fe_props[] = {
+    DEFINE_PROP_UINT32("fe-v-lines", Cxd90045FeState, fe_v_lines, 0),
+    DEFINE_PROP_UINT32("fe-hmax", Cxd90045FeState, fe_hmax, 0),
+    DEFINE_PROP_UINT32("fe-vmax", Cxd90045FeState, fe_vmax, 0),
+};
+
+static void fe_get_sensor_int(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    Cxd90045FeState *s = CXD90045_FE(obj);
+    int64_t val = -1;
+
+    if (strcmp(name, "imx284-reg0000") == 0) {
+        val = s->imx_reg0000_valid ? s->imx_reg0000 : -1;
+    } else if (strcmp(name, "imx284-reg0001") == 0) {
+        val = s->imx_reg0001_valid ? s->imx_reg0001 : -1;
+    } else if (strcmp(name, "imx284-y-start") == 0) {
+        val = (s->imx_y_start_mask == 3u) ? s->imx_y_start : -1;
+    } else if (strcmp(name, "imx284-y-size") == 0) {
+        val = (s->imx_y_size_mask == 3u) ? s->imx_y_size : -1;
+    } else if (strcmp(name, "imx284-p2s-frames") == 0) {
+        val = s->p2s_frames;
+    } else if (strcmp(name, "sgc1-hmax") == 0) {
+        val = s->sgc1_hmax;
+    } else if (strcmp(name, "sgc1-vmax") == 0) {
+        val = s->sgc1_vmax;
+    } else if (strcmp(name, "lost-camout-v-count") == 0) {
+        val = s->lost_camout_v_count;
+    }
+    visit_type_int64(v, name, &val, errp);
+}
+
+static bool fe_get_lost_camout_v(Object *obj, Error **errp)
+{
+    Cxd90045FeState *s = CXD90045_FE(obj);
+
+    (void)errp;
+    return s->lost_camout_v;
+}
 
 static void cxd90045_fe_class_init(ObjectClass *oc, const void *data)
 {
@@ -979,6 +1267,25 @@ static void cxd90045_fe_class_init(ObjectClass *oc, const void *data)
     dc->unrealize = cxd90045_fe_unrealize;
     dc->vmsd = &vmstate_cxd90045_fe;
     device_class_set_legacy_reset(dc, cxd90045_fe_reset);
+    device_class_set_props(dc, fe_props);
+    object_class_property_add(oc, "imx284-reg0000", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "imx284-reg0001", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "imx284-y-start", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "imx284-y-size", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "imx284-p2s-frames", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "sgc1-hmax", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "sgc1-vmax", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add(oc, "lost-camout-v-count", "int",
+                              fe_get_sensor_int, NULL, NULL, NULL);
+    object_class_property_add_bool(oc, "lost-camout-v",
+                                   fe_get_lost_camout_v, NULL);
 }
 
 static const TypeInfo cxd90045_fe_info = {
