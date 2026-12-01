@@ -12,6 +12,7 @@ Checks (no firmware boot; the test plays av-cam's side of the mailbox in guest R
   G.order        3840x2160 M/N/Nd 3/15/30, 8 slices: picture types, frame_num and
                  pic_order_cnt_lsb of 62 pictures equal the real clip C0003, slice starts
                  0/3840/7920/.../28320, nal_ref_idc 0 only on B
+  G.stamps       AUG blocks: first pair = PTS (display index + M), second = DTS (coding order)
   G.hd_stock     captured stock HD block (M/N/Nd 3/30/60, SliceNum 4): IDR at 0 and 60,
                  non-IDR I at 30, 4 slices per picture
   G.deblock      deblocking source: none -> constant -6 (class C); tuning block found in
@@ -35,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_qemu_imola_codec_limits import (  # noqa: E402
-    QEMU, STOCK_W1, STOCK_W2, ES_BASE, Bits, Qtest, Vcd, rate_word, w1_block)
+    AUG_VCL, QEMU, STOCK_W1, STOCK_W2, ES_BASE, Bits, Qtest, Vcd, rate_word, w1_block)
 
 TUNE_PA = 0x03E2807C
 TUNE_SIZE = 0x118
@@ -132,6 +133,7 @@ class ImolaGopFidelity(unittest.TestCase):
             extra += ["-global", "cxd90045-imola.gop-fidelity=on"]
         q = Qtest(extra)
         aus = []
+        self.stamps = []
         try:
             vcd = Vcd(q)
             if tables:
@@ -142,6 +144,8 @@ class ImolaGopFidelity(unittest.TestCase):
             for i in range(pictures):
                 ack, nv_off, nv_len, v_off, v_len = vcd.picture(i)
                 self.assertEqual(ack & 0xFFFF, 0)
+                hi_p, lo_p, hi_d, lo_d = struct.unpack("<IIII", q.read(AUG_VCL + 8, 16))
+                self.stamps.append(((hi_p << 32) | lo_p, (hi_d << 32) | lo_d))
                 au = q.read(ES_BASE + nv_off, nv_len) if nv_len else b""
                 # VCL: read NAL by NAL and skip filler data (type 12) bodies
                 pos, end = ES_BASE + v_off, ES_BASE + v_off + v_len
@@ -191,6 +195,19 @@ class ImolaGopFidelity(unittest.TestCase):
             self.assertEqual(p[0]["ref_idc"] == 0, p[0]["st"] == 1)
             self.assertEqual([s["idc"] for s in p], [0, 0, 0, 0, 2, 0, 0, 0])
         self.assertEqual(sum(1 for p in pics if p[0]["type"] == 5), 3)
+
+    def test_timestamps_pts_dts(self):
+        # first AUG pair = presentation time, second = decoding time (run g3: av-cam's
+        # muxer then writes a composition offset per picture)
+        w2 = w2_full(3, 15, 30, 8, 51, 60_000_000, 99_999_744, 104_000_000,
+                     nuit=1001, ts=60000)
+        self.run_case(w1_block(3840, 2160), w2, 7)
+        tick = 180000 * 1001 // 60000
+        disp = [0, -2, -1, 3, 1, 2, 6]
+        for j, (pts, dts) in enumerate(self.stamps):
+            self.assertEqual(dts, 90000 + j * 180000 * 1001 // 60000)
+            self.assertEqual(pts, 90000 + (disp[j] + 3) * tick)
+            self.assertGreaterEqual(pts, dts)
 
     def test_hd_stock_block(self):
         w2 = w2_full(3, 30, 60, 4, 42, 50_000_000, 59_998_208, 64_000_000)
