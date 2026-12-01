@@ -41,6 +41,7 @@
 #include "hw/misc/cxd90014_sio.h"
 #include "hw/misc/cxd90014_adc.h"
 #include "qemu/cutils.h"
+#include "hw/core/or-irq.h"
 #include "hw/misc/cxd90045_cam.h"
 #include "hw/misc/cxd90045_dfe.h"
 #include "hw/misc/cxd90045_fe.h"
@@ -333,13 +334,38 @@ typedef struct CxdPcieShell {
     MemoryRegion mmio;
     MemoryRegion cfgwin;
     bool root_port;
-    CxdPcieEp *ep;
+    CxdPcieEp *ep[2];               /* function 0, function 1 */
     uint32_t regs[CXD90045_PCIE_STRIDE / 4];
 } CxdPcieShell;
 
 static bool sony_a6400_pcie_linkup;
 static bool sony_a6400_pcie_rootport;
 static bool sony_a6400_pcie_card_reader;
+/*
+ * PCI device id of the card reader endpoint.  0x8520 is the qemu-a7c /
+ * ILCE-7M3 contract.  ILCE-7RM4A 1.13 mmc_drv.ko (2db1e4a8...) binds
+ * 1217:8520/8750/8751 (mmc_pci_id_table, .data+0x2A0) but its slot table
+ * (.rodata+0xCE) maps only 1217:8750 to the first PCI-bus slot and 1217:8751
+ * to the second; mmc_pci_sd_probe (.text+0x8558) rejects 8520 with
+ * "Not found a corresponding slot" (E0813).  The slot table gives both
+ * entries PCIe channel 1 (byte +4), and the only RC1 link is one root port,
+ * so "0x8750+0x8751" models one two-function device: function 0 = 8750,
+ * function 1 = 8751, each an SDHCI, sharing INTA / GIC 240 (mmc_drv requests
+ * it with IRQF_SHARED, mmc_pci_regist_irq_handler .text+0x8DD8) [I: the
+ * device topology is inferred; no board schematic].
+ */
+static uint16_t sony_a6400_pcie_card_reader_ids[2] = { 0x8520, 0 };
+/*
+ * Optional cards in the reader: drive "pcie-sd0" on function 0, "pcie-sd1"
+ * on function 1.  ILCE-7RM4A card detect (E0813): mcmn_drv.ko (0b8d66b2...)
+ * mcmnd_core_getmmccddata (.text+0x878) reads MODEREAD 0xF2915010 bit 24 for
+ * MMC0/RM1 and bit 26 for MMC1/RM2 (active low).  A card in function 0 also
+ * sets sub-micro slot A byte 2 bit 4: without it a hot-inserted card is never
+ * powered up (E0813 runs).  The consumer is not identified: the link-mode-1
+ * decoder 0x63AAD9F0 is idle on this body (config +0x14 reads mode 0 at run
+ * time).  Function 1 sets bit 5 by symmetry [A]; slot 2 did not react.
+ */
+static SDBus *sony_a6400_pcie_sd_bus[2];
 
 static uint32_t cxd90045_pcie_merge(uint32_t old, hwaddr offset,
                                     uint64_t value, unsigned size)
@@ -490,15 +516,16 @@ static void cxd90045_pcie_ep_write(CxdPcieEp *e, hwaddr offset,
     }
 }
 
-/* The endpoint answers type-0 accesses to slot 0 function 0. */
+/* The endpoint answers type-0 accesses to device 0, functions 0 and 1. */
 static CxdPcieEp *cxd90045_pcie_target(CxdPcieShell *s)
 {
     uint32_t t = s->regs[CXD90045_PCIE_TARGET_OFF / 4];
+    unsigned fn = t & 7;
 
-    if (!s->ep || ((t >> 16) & 1) || (t & 0xFF) != 0) {
+    if (((t >> 16) & 1) || ((t >> 3) & 0x1F) != 0 || fn >= 2) {
         return NULL;
     }
-    return s->ep;
+    return s->ep[fn];
 }
 
 static uint64_t cxd90045_pcie_cfgwin_read(void *opaque, hwaddr offset,
@@ -561,15 +588,20 @@ static const MemoryRegionOps cxd90045_pcie_bar1_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq)
+static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq,
+                                              uint16_t device, bool multifunction)
 {
     CxdPcieEp *e = g_new0(CxdPcieEp, 1);
     DeviceState *sdhci = qdev_new(TYPE_SYSBUS_SDHCI);
+    uint32_t ids = ((uint32_t)device << 16) | 0x1217;
 
     e->sysmem = sysmem;
-    e->cfg[0x00 / 4] = 0x85201217;  /* O2 Micro 8520 (mmc_drv.ko id table) */
+    e->cfg[0x00 / 4] = ids;         /* O2 Micro (mmc_drv.ko id table) */
     e->cfg[0x08 / 4] = 0x08050101;  /* SD host controller, SDHCI w/ DMA */
-    e->cfg[0x2C / 4] = 0x85201217;  /* subsystem ids [?] */
+    e->cfg[0x2C / 4] = ids;         /* subsystem ids [?] */
+    if (multifunction) {
+        e->cfg[0x0C / 4] = 0x00800000;  /* header type 0, multi-function */
+    }
     e->cfg[0x3C / 4] = 0x00000100;  /* INTA */
     e->cfg[0xDC / 4] = 0x11000000;  /* byte 0xDF = 0x11 [?] */
     e->bar_mask[0] = ~(0x1000U - 1);
@@ -583,6 +615,20 @@ static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq
     memory_region_init(&e->bar[0], NULL, "cxd90045.pcie1.card.bar0", 0x1000);
     memory_region_add_subregion(&e->bar[0], 0,
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(sdhci), 0));
+    {
+        /* 1217:8751 serves the second slot in mmc_drv's table: drive pcie-sd1. */
+        unsigned fn = device == 0x8751;
+        BlockBackend *blk = blk_by_name(fn ? "pcie-sd1" : "pcie-sd0");
+
+        if (blk) {
+            DeviceState *card = qdev_new(TYPE_SD_CARD);
+            SDBus *bus = &SYSBUS_SDHCI(sdhci)->sdbus;
+
+            qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
+            qdev_realize_and_unref(card, BUS(bus), &error_fatal);
+            sony_a6400_pcie_sd_bus[fn] = bus;
+        }
+    }
     /* BAR1: O2-specific registers, plain storage [?] */
     memory_region_init_io(&e->bar[1], NULL, &cxd90045_pcie_bar1_ops, e,
                           "cxd90045.pcie1.card.bar1", 0x800);
@@ -620,8 +666,22 @@ static void cxd90045_create_pcie_shells(MemoryRegion *sysmem, qemu_irq *pic)
         memory_region_add_subregion_overlap(sysmem,
             CXD90045_PCIE0_DBI + ch * CXD90045_PCIE_STRIDE, &s->mmio, 0);
         if (s->root_port && sony_a6400_pcie_card_reader) {
-            s->ep = cxd90045_create_card_reader(sysmem,
-                                                pic[CXD90045_PCIE1_INTA_SPI]);
+            const uint16_t *ids = sony_a6400_pcie_card_reader_ids;
+
+            if (ids[1]) {
+                DeviceState *orgate = qdev_new(TYPE_OR_IRQ);
+
+                qdev_prop_set_uint16(orgate, "num-lines", 2);
+                qdev_realize_and_unref(orgate, NULL, &error_fatal);
+                qdev_connect_gpio_out(orgate, 0, pic[CXD90045_PCIE1_INTA_SPI]);
+                for (int fn = 0; fn < 2; fn++) {
+                    s->ep[fn] = cxd90045_create_card_reader(sysmem,
+                        qdev_get_gpio_in(orgate, fn), ids[fn], true);
+                }
+            } else {
+                s->ep[0] = cxd90045_create_card_reader(sysmem,
+                    pic[CXD90045_PCIE1_INTA_SPI], ids[0], false);
+            }
         }
         if (s->root_port) {
             memory_region_init_io(&s->cfgwin, NULL, &cxd90045_pcie_cfgwin_ops,
@@ -645,6 +705,38 @@ static void sony_set_pcie_card_reader(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_pcie_card_reader = enabled;
+}
+
+static char *sony_get_pcie_card_reader_device(Object *obj, Error **errp)
+{
+    const uint16_t *ids = sony_a6400_pcie_card_reader_ids;
+
+    return ids[1] ? g_strdup_printf("0x%04x+0x%04x", ids[0], ids[1])
+                  : g_strdup_printf("0x%04x", ids[0]);
+}
+
+static void sony_set_pcie_card_reader_device(Object *obj, const char *value,
+                                             Error **errp)
+{
+    uint64_t id;
+
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "pcie-card-reader-device is a startup option");
+        return;
+    }
+    if (!strcmp(value, "0x8750+0x8751")) {
+        sony_a6400_pcie_card_reader_ids[0] = 0x8750;
+        sony_a6400_pcie_card_reader_ids[1] = 0x8751;
+        return;
+    }
+    if (qemu_strtou64(value, NULL, 0, &id) < 0 ||
+        (id != 0x8520 && id != 0x8750 && id != 0x8751)) {
+        error_setg(errp, "pcie-card-reader-device must be 0x8520, 0x8750, "
+                   "0x8751 or 0x8750+0x8751 (O2 Micro ids in mmc_drv.ko)");
+        return;
+    }
+    sony_a6400_pcie_card_reader_ids[0] = id;
+    sony_a6400_pcie_card_reader_ids[1] = 0;
 }
 
 static bool sony_get_pcie_rootport(Object *obj, Error **errp)
@@ -3167,6 +3259,28 @@ static const MemoryRegionOps cxd90045_efuse_chipid_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/*
+ * PCIe reader card detect: bit 24 = function 0, bit 26 = function 1, low =
+ * card; write protect (mcmnd_core_getmmcwpdata .text+0x7D8/0x7E0): bit 25 =
+ * function 0, bit 27 = function 1, high = protected.
+ */
+static uint32_t cxd90045_pcie_sd_detect(uint32_t val)
+{
+    static const unsigned bit[2] = { 24, 26 };
+
+    for (int fn = 0; fn < 2; fn++) {
+        SDBus *bus = sony_a6400_pcie_sd_bus[fn];
+        unsigned cd = bit[fn], wp = bit[fn] + 1;
+
+        if (bus) {
+            val &= ~(BIT(cd) | BIT(wp));
+            val |= sdbus_get_inserted(bus) ? 0 : BIT(cd);
+            val |= sdbus_get_readonly(bus) ? BIT(wp) : 0;
+        }
+    }
+    return val;
+}
+
 static uint64_t cxd90045_miscreg_moderead(void *opaque, hwaddr offset,
                                           unsigned size)
 {
@@ -3176,8 +3290,34 @@ static uint64_t cxd90045_miscreg_moderead(void *opaque, hwaddr offset,
         ((sony_a6400_sd_bus && sdbus_get_readonly(sony_a6400_sd_bus)) ?
          BIT(25) : 0);
 
+    val = cxd90045_pcie_sd_detect(val);
     return ((uint64_t)val >> (offset * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
+
+static uint64_t cxd90045_pcie_sd_moderead(void *opaque, hwaddr offset,
+                                          unsigned size)
+{
+    /* No Memory Stick (bit 16, active low); both card-detect lines idle high. */
+    uint32_t val = cxd90045_pcie_sd_detect(BIT(16) | BIT(24) | BIT(26));
+
+    return ((uint64_t)val >> (offset * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void cxd90045_pcie_sd_modewrite(void *opaque, hwaddr offset,
+                                       uint64_t value, unsigned size)
+{
+    qemu_log_mask(LOG_GUEST_ERROR | LOG_UNIMP,
+                  "cxd90045: write to MODEREAD (0xF2915010+0x%" HWADDR_PRIx
+                  ") = 0x%" PRIx64 " ignored\n", offset, value);
+}
+
+static const MemoryRegionOps cxd90045_pcie_sd_mode_ops = {
+    .read = cxd90045_pcie_sd_moderead,
+    .write = cxd90045_pcie_sd_modewrite,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
 
 static void cxd90045_miscreg_modewrite(void *opaque, hwaddr offset,
                                        uint64_t value, unsigned size)
@@ -7172,6 +7312,7 @@ static void sony_a6400_patch_slot_a(uint8_t slot[128])
         return;
     }
     if (!sony_a6400_sd_bus && !sony_a6400_hdmi_cec_dev &&
+        !sony_a6400_pcie_sd_bus[0] && !sony_a6400_pcie_sd_bus[1] &&
         !sony_a6400_movie_codec_hle &&
         !(sony_a6400_rear_controls &&
           (sony_a6400_front_pressed || sony_a6400_power_off))) {
@@ -7188,6 +7329,15 @@ static void sony_a6400_patch_slot_a(uint8_t slot[128])
         slot[2] &= ~BIT(4);
         if (sdbus_get_inserted(sony_a6400_sd_bus)) {
             slot[2] |= BIT(4);
+        }
+    }
+    /* PCIe reader media presence (E0813): function 0 bit 4, function 1 bit 5 [A]. */
+    for (int fn = 0; fn < 2; fn++) {
+        if (sony_a6400_pcie_sd_bus[fn]) {
+            slot[2] &= ~BIT(4 + fn);
+            if (sdbus_get_inserted(sony_a6400_pcie_sd_bus[fn])) {
+                slot[2] |= BIT(4 + fn);
+            }
         }
     }
     /* Sub-micro Slot A byte 29 (CAkey2) bit 6 = HDMI cable HPD (0x63A64C7E). */
@@ -8069,6 +8219,7 @@ static void sony_a6400_init(MachineState *machine)
     int i;
 
     sony_a6400_sd_bus = NULL;
+    sony_a6400_pcie_sd_bus[0] = sony_a6400_pcie_sd_bus[1] = NULL;
     sony_a6400_hdmi_dev = NULL;
 
     for (unsigned c = 0; c < ncpu; c++) {
@@ -9347,8 +9498,19 @@ static void sony_a6400_init(MachineState *machine)
             qdev_realize_and_unref(card2, BUS(bus2), &error_fatal);
         }
     }
+    if (sony_a6400_pcie_sd_bus[0] && sony_a6400_sd_bus) {
+        error_report("drives a6400-sd and pcie-sd0 both claim MODEREAD bit 24");
+        exit(1);
+    }
     if (sony_a6400_miscreg) {
         cxd90045_create_miscreg(sysmem);
+    } else if (sony_a6400_pcie_sd_bus[0] || sony_a6400_pcie_sd_bus[1]) {
+        MemoryRegion *mode_read = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(mode_read, OBJECT(machine),
+                              &cxd90045_pcie_sd_mode_ops, NULL,
+                              "cxd90045.pcie-sd-moderead", 4);
+        memory_region_add_subregion(sysmem, CXD90045_SD_MODEREAD, mode_read);
     }
 
     sony_a6400_board_mig.sm_timer = sony_a6400_sm_timer;
@@ -9565,6 +9727,15 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "pcie-card-reader",
         "With pcie-rootport=on, put an O2 Micro 1217:8520 SDHCI card reader "
         "(empty slot) behind PCIe RC1 on GIC 240 (qemu-a7c contract)");
+    object_class_property_add_str(OBJECT_CLASS(mc), "pcie-card-reader-device",
+                                  sony_get_pcie_card_reader_device,
+                                  sony_set_pcie_card_reader_device);
+    object_class_property_set_description(OBJECT_CLASS(mc),
+        "pcie-card-reader-device",
+        "PCI device id of the pcie-card-reader endpoint: 0x8520 (default, "
+        "qemu-a7c / ILCE-7M3), 0x8750 / 0x8751 (the ids ILCE-7RM4A "
+        "mmc_drv.ko maps to its first / second PCI-bus slot), or "
+        "0x8750+0x8751 for one two-function device with both (E0813)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "pcie-rootport",
                                    sony_get_pcie_rootport, sony_set_pcie_rootport);
     object_class_property_set_description(OBJECT_CLASS(mc), "pcie-rootport",
