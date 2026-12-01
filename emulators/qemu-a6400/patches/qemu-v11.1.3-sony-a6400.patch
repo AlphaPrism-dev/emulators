@@ -15,7 +15,7 @@ diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 index 6f5b2ad..9e6577c 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -727,3 +727,15 @@ config ARMSSE
+@@ -727,3 +727,16 @@ config ARMSSE
      select UNIMP
      select SSE_COUNTER
      select SSE_TIMER
@@ -26,6 +26,7 @@ index 6f5b2ad..9e6577c 100644
 +    depends on TCG && ARM
 +    select A9MPCORE
 +    select ARM_MPTIMER
++    select OR_IRQ # two-function PCIe card reader INTA
 +    select PL011 # UART
 +    select PL310 # cache controller
 +    select SPLIT_IRQ

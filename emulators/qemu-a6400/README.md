@@ -499,9 +499,20 @@ With these options it reaches `DMP_2D_Initialize` at about 0.8 s of guest time w
 (3/3). It does not need `FE_DMAC_POLL`, because this body reads Denali INT_STATUS directly.
 With the powered frames, also add `PCIE_ROOTPORT=1`: the firmware then draws its
 software-version notice for `ILCE-7RM4A`. Without it the boot BUG()s on the missing PCIe
-slot 2. `PCIE_CARD_READER=1` is not this body's contract: its `mmc_drv` does not bind the
-modelled endpoint
-([E0812](../../docs/evidence/0812-ilce-7rm4a-qemu-first-boot-dmp-and-submicro-ui.md)).
+slot 2 ([E0812](../../docs/evidence/0812-ilce-7rm4a-qemu-first-boot-dmp-and-submicro-ui.md)).
+
+`REAR_CONTROLS=1` drives the stock UI. Use short holds, for example QMP `send-key` with
+`hold-time` 200: a 1 s host hold auto-repeats in the guest. `down`, `enter` on the version
+notice open the shooting screen, and `m` opens and closes the menu. The default
+`PCIE_CARD_READER=1` endpoint (1217:8520) is not this body's contract. Its `mmc_drv` maps only
+1217:8750 / 8751 to its two PCI-bus slots, so add `PCIE_CARD_READER_DEVICE=0x8750+0x8751`
+(one two-function device behind RC1). A card goes in the optional drive `pcie-sd0`
+(slot 1; `pcie-sd1` is slot 2). Start it empty with
+`QEMU_EXTRA="… -drive if=none,id=pcie-sd0"`, then insert the card at run time with QMP
+`blockdev-change-medium` (`device` `pcie-sd0`). The firmware powers the reader up, reads the
+card and shows the SLOT 1 icon. It does not yet write the image database. A card present at
+boot leaves the shooting screen black, and slot 2 is not detected
+([E0813](../../docs/evidence/0813-ilce-7rm4a-rear-keys-menu-and-two-function-pcie-card-reader.md)).
 
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.

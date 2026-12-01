@@ -56,6 +56,8 @@
 # empty config window at 0xBFE00000; no endpoint; qemu-a7c contract).
 # PCIE_CARD_READER=1 (with PCIE_ROOTPORT=1: O2 Micro 1217:8520 SDHCI card reader behind RC1 on
 # GIC 240, empty slot; qemu-a7c contract).
+# PCIE_CARD_READER_DEVICE=0x8750|0x8751|0x8750+0x8751 (with PCIE_CARD_READER=1: the reader's PCI device id;
+# ILCE-7RM4A mmc_drv maps only 1217:8750 / 8751 to its PCI-bus slots, E0813; default 0x8520).
 # FE_DMAC_POLL=1 (opt-in polled Front-End DMAC at 0xFC01D000, channels 0..5: FE-local copies
 # without IRQ mode complete at once with +0x14 status 5; ILCE-7M3 av-cam 0x637AB50C contract;
 # with STILL_CAPTURE / MOVIE_CODEC_HLE it covers channel 5 only, above the Front-End DMAC model).
@@ -537,6 +539,9 @@ if [ "${PCIE_ROOTPORT:-0}" = 1 ]; then
 fi
 if [ "${PCIE_CARD_READER:-0}" = 1 ]; then
     MACHINE="$MACHINE,pcie-card-reader=on"
+fi
+if [ -n "${PCIE_CARD_READER_DEVICE:-}" ]; then
+    MACHINE="$MACHINE,pcie-card-reader-device=$PCIE_CARD_READER_DEVICE"
 fi
 if [ "${FE_DMAC_POLL:-0}" = 1 ]; then
     MACHINE="$MACHINE,fe-dmac-poll=on"
