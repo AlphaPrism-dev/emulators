@@ -19,6 +19,7 @@ Checks (no firmware boot; the test plays av-cam's side of the mailbox in guest R
   G.report       the codec-limits report prints the quality fields of the start message
   G.needs_cl     gop-fidelity without codec-limits refuses to start
   G.off          codec-limits=on alone keeps the old I/P stream (no B, IDR every N)
+  S.run_sh       run.sh passes gop-fidelity=on only for GOP_FIDELITY=1 with CODEC_LIMITS=1
 
 IMOLA_GOP_DUMP=<dir> writes the G.order and G.hd_stock streams as Annex B .h264 files for
 an FFmpeg check (trace_headers, decode errors).
@@ -252,6 +253,13 @@ class ImolaGopFidelity(unittest.TestCase):
         types = [[n[0] & 31 for n in au if n[0] & 31 in (1, 5)] for au in aus]
         self.assertTrue(all(len(t) == 1 for t in types))   # one slice
         self.assertEqual([i for i, t in enumerate(types) if t == [5]], [0, 15])
+
+
+class RunShGopFidelity(unittest.TestCase):
+    def test_run_sh_option(self):
+        text = Path("emulators/qemu-a6400/run.sh").read_text()
+        self.assertIn("SA+=(-global cxd90045-imola.gop-fidelity=on)", text)
+        self.assertIn("GOP_FIDELITY=1 needs CODEC_LIMITS=1", text)
 
 
 if __name__ == "__main__":

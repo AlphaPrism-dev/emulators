@@ -98,6 +98,8 @@
 # units follow the requested bit rate, SPS follows the start message, report-only headroom vs
 # class B/C references). CODEC_REPORT=PATH appends its JSON report; CODEC_REF_CARD_BPS and
 # CODEC_REF_ENCODER_MBPS override the report-only references (B/s, macroblocks/s).
+# GOP_FIDELITY=1 (with CODEC_LIMITS=1: opt-in stream structure from the start message: I/P/B
+# GOP from M/N/Nd, IDR every Nd, SliceNum slices, flat-12 scaling lists, deblocking and VUI).
 # SNAPSHOT_OVERLAY (opt-in qcow2 with saved VM state) and LOADVM (opt-in snapshot tag
 # passed to QEMU -loadvm): resume an already-booted machine in < 1 s.
 # KERNEL and INITRD (Custom OS tests only): boot this kernel/initrd pair instead of the captured
@@ -641,6 +643,12 @@ if [ "${CODEC_LIMITS:-0}" = 1 ]; then
     if [ -n "${CODEC_REF_ENCODER_MBPS:-}" ]; then
         SA+=(-global "cxd90045-imola.ref-encoder-mbps=$CODEC_REF_ENCODER_MBPS")
     fi
+    if [ "${GOP_FIDELITY:-0}" = 1 ]; then
+        SA+=(-global cxd90045-imola.gop-fidelity=on)
+    fi
+elif [ "${GOP_FIDELITY:-0}" = 1 ]; then
+    echo "GOP_FIDELITY=1 needs CODEC_LIMITS=1" >&2
+    exit 2
 elif [ -n "${CODEC_REPORT:-}" ]; then
     echo "CODEC_REPORT needs CODEC_LIMITS=1" >&2
     exit 2
