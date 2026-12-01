@@ -251,9 +251,9 @@ class TestOpenGateSensorFeContracts(unittest.TestCase):
             "-DCONFIG_SOFTMMU"
         )
         cmd = (
-            f"cd {WSL_QEMU_DIR}/build && "
-            f"cc {cflags} -c {cam_wsl} -o /tmp/test_cxd90045_cam.o && "
-            f"cc {cflags} -c {fe_wsl} -o /tmp/test_cxd90045_fe.o"
+            f"cd '{WSL_QEMU_DIR}/build' && "
+            f"cc {cflags} -c '{cam_wsl}' -o /tmp/test_cxd90045_cam.o && "
+            f"cc {cflags} -c '{fe_wsl}' -o /tmp/test_cxd90045_fe.o"
         )
         if os.name == "nt":
             res = subprocess.run(
