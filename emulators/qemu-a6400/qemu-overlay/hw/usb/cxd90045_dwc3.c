@@ -153,6 +153,7 @@ struct CxdDwc3State {
     bool strict_ep0;
     bool strict_bulk;
     bool allow_setup_abort;
+    bool trace_epcmd;
     uint8_t control_stage; /* 0 SETUP, 1 DATA, 2 STATUS; host protocol bookkeeping */
     bool control_data_in;
     bool control_has_data;
@@ -333,6 +334,10 @@ static void dwc3_handle_ep_cmd(CxdDwc3State *s, uint32_t ep_idx, uint32_t val)
     if (!(val & DEPCMD_CMDACT)) {
         ep->cmd = val;
         return;
+    }
+    if (s->trace_epcmd) {
+        fprintf(stderr, "[DWC3 epcmd] phys=%u cmd=%u val=%08x par0=%08x par1=%08x par2=%08x\n",
+                ep_idx, cmd, val, ep->par0, ep->par1, ep->par2);
     }
 
     switch (cmd) {
@@ -1187,6 +1192,28 @@ static void strict_bulk_out(CxdDwc3State *s, uint32_t logical,
             phys = i;
         }
     }
+    if (!ep && logical < DWC3_MAX_EPS && (s->dalepena & (1U << logical))) {
+        /*
+         * DEPCFG parameter 1 bits 29:25 name the USB endpoint (number and
+         * direction, bit 25 = IN) that a physical endpoint resource serves,
+         * and DALEPENA is indexed by that USB endpoint, not by the resource.
+         * The original ILCE-6400 2.00 gadget core serves the still-image bulk
+         * OUT 0x02 (USB index 4) from physical resource 3 and writes DALEPENA
+         * 0x9B (USB indexes 0, 1, 3, 4, 7), which the even-resource scan
+         * above (the Linux dwc3 numbering) cannot see. Only an odd resource
+         * whose own DEPCFG names this OUT endpoint is accepted.
+         */
+        for (uint32_t i = 3; i < DWC3_MAX_EPS; i += 2) {
+            if (((s->eps[i].cfg1 >> 25) & 0x1FU) == logical) {
+                if (ep) {
+                    strict_reply(s, "ERROR ambiguous-bulk-out-endpoint\n");
+                    return;
+                }
+                ep = &s->eps[i];
+                phys = i;
+            }
+        }
+    }
     if (!ep && logical < DWC3_MAX_EPS && (s->dalepena & (1U << logical)) &&
         ((s->eps[logical].cfg1 >> 25) & 0x1FU) == 0) {
         ep = &s->eps[logical];
@@ -1520,6 +1547,7 @@ static const Property cxd_dwc3_props[] = {
     DEFINE_PROP_BOOL("strict-ep0", CxdDwc3State, strict_ep0, false),
     DEFINE_PROP_BOOL("strict-bulk", CxdDwc3State, strict_bulk, false),
     DEFINE_PROP_BOOL("allow-setup-abort", CxdDwc3State, allow_setup_abort, false),
+    DEFINE_PROP_BOOL("trace-epcmd", CxdDwc3State, trace_epcmd, false),
 };
 
 static const VMStateDescription vmstate_cxd_dwc3_ep = {
