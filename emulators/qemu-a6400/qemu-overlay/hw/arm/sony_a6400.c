@@ -6149,6 +6149,8 @@ typedef struct Cxd90045RcCore {
 
 static Cxd90045RcCore *sony_a6400_rc0_core;
 static DeviceState *sony_a6400_rc0_aif;
+static Cxd90045RcCore *sony_a6400_rc1_core;
+static DeviceState *sony_a6400_rc1_aif;
 
 static uint64_t cxd90045_rc_core_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -6218,6 +6220,10 @@ static void sony_a6400_on_fe_frame(void *opaque, int n, int level)
     if (level && sony_a6400_movie_codec_hle && sony_a6400_rc0_core &&
         sony_a6400_rc0_aif && (sony_a6400_rc0_core->regs[0x40 >> 2] & 0x2u)) {
         cxd90045_aif_trigger_pipe1(sony_a6400_rc0_aif);
+    }
+    if (level && sony_a6400_movie_codec_hle && sony_a6400_rc1_core &&
+        sony_a6400_rc1_aif && (sony_a6400_rc1_core->regs[0x40 >> 2] & 0x2u)) {
+        cxd90045_aif_trigger_pipe1(sony_a6400_rc1_aif);
     }
 }
 
@@ -6599,6 +6605,13 @@ static void sony_a6400_create_liveview_pipeline(MachineState *machine,
     memory_region_add_subregion_overlap(sysmem, 0xF3122000ULL, sif_mmio, -400);
     vmstate_register(NULL, 100, &vmstate_cxd_regblock400, sif_blk);
 
+    MemoryRegion *sif1_mmio = g_new(MemoryRegion, 1);
+    CxdRegBlock400 *sif1_blk = g_new0(CxdRegBlock400, 1);
+    memory_region_init_io(sif1_mmio, OBJECT(machine), &cxd90045_sif_ops,
+                          sif1_blk->regs, "cxd90045.sif1", 0x1000);
+    memory_region_add_subregion_overlap(sysmem, 0xF3123000ULL, sif1_mmio, -400);
+    vmstate_register(NULL, 200, &vmstate_cxd_regblock400, sif1_blk);
+
     for (int u = 0; u < 2; u++) {
         hwaddr fe_base = 0xF3000000ULL + (hwaddr)u * 0x100000ULL;
 
@@ -6645,6 +6658,16 @@ static void sony_a6400_create_liveview_pipeline(MachineState *machine,
         vmstate_register(NULL, VMSTATE_INSTANCE_ID_ANY,
                          &vmstate_cxd_rc_core, rc0_core);
         sony_a6400_rc0_core = rc0_core;
+
+        Cxd90045RcCore *rc1_core = g_new0(Cxd90045RcCore, 1);
+        memory_region_init_io(&rc1_core->mr, NULL, &cxd90045_rc_core_ops,
+                              rc1_core, "cxd90045.rc1-core-movie", 0x1000);
+        memory_region_add_subregion_overlap(sysmem, 0xF3980000ULL,
+                                            &rc1_core->mr, -350);
+        qemu_register_reset(cxd90045_rc_core_reset, rc1_core);
+        vmstate_register(NULL, VMSTATE_INSTANCE_ID_ANY,
+                         &vmstate_cxd_rc_core, rc1_core);
+        sony_a6400_rc1_core = rc1_core;
     }
 
     for (size_t k = 0; k < ARRAY_SIZE(aif_groups); k++) {
@@ -6688,6 +6711,9 @@ static void sony_a6400_create_liveview_pipeline(MachineState *machine,
                                 aif_groups[k].base, -300);
         if (aif_groups[k].base == 0xF3881000ULL) {
             sony_a6400_rc0_aif = aif;
+        }
+        if (aif_groups[k].base == 0xF3981000ULL) {
+            sony_a6400_rc1_aif = aif;
         }
         if (irq0) {
             sysbus_connect_irq(SYS_BUS_DEVICE(aif), 0, pic[irq0 - 32]);
@@ -7985,6 +8011,8 @@ static void sony_a6400_init(MachineState *machine)
     sony_a6400_gpdmac1 = NULL;
     sony_a6400_rc0_core = NULL;
     sony_a6400_rc0_aif = NULL;
+    sony_a6400_rc1_core = NULL;
+    sony_a6400_rc1_aif = NULL;
     sony_a6400_frames_split = NULL;
     sony_a6400_fe_dev = NULL;
     if (strcmp(body->target_id, "ilce_6400a") == 0) {
@@ -8303,6 +8331,15 @@ static void sony_a6400_init(MachineState *machine)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(rf), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(rf), 0, 0xF3880000ULL, -500);
     }
+    {
+        DeviceState *rf = qdev_new("cxd90014-regfile");
+
+        qdev_prop_set_string(rf, "name", "cxd90045.f398-cfg");
+        qdev_prop_set_uint64(rf, "size", 0x10000);
+        qdev_prop_set_uint64(rf, "base", 0xF3980000ULL);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(rf), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(rf), 0, 0xF3980000ULL, -500);
+    }
 
     /*
      * CamCore block at 0xF3010000 (64 KiB).  The av-cam core maps it 1:1
@@ -8599,6 +8636,13 @@ static void sony_a6400_init(MachineState *machine)
         memory_region_init_io(&rc0->mr, NULL, &cxd90045_pbl_ip_ops, rc0,
                               rc0->name, 0x10000);
         memory_region_add_subregion_overlap(sysmem, 0xF3880000ULL, &rc0->mr,
+                                            -450);
+
+        Cxd90045PblIp *rc1 = g_new0(Cxd90045PblIp, 1);
+        rc1->name = "cxd90045.rc1-pbl";
+        memory_region_init_io(&rc1->mr, NULL, &cxd90045_pbl_ip_ops, rc1,
+                              rc1->name, 0x10000);
+        memory_region_add_subregion_overlap(sysmem, 0xF3980000ULL, &rc1->mr,
                                             -450);
 
         DeviceState *sa4_dev = qdev_new("cxd90014-sa");

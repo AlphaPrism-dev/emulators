@@ -782,6 +782,24 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (!s->is_sg && w >= 0x15800 && w <= 0x15854) {
             s->ydet_dirty = true;
         }
+        if (!s->is_sg && w == 0x11210) {
+            uint32_t in_h = (s->regs[0x11204 >> 2] >> 16) & 0xFFFFu;
+            uint32_t out_h = (s->regs[0x1120C >> 2] >> 16) & 0xFFFFu;
+            uint32_t v_step_q12 = (v >> 16) & 0xFFFFu;
+            if (in_h > 0 && out_h > 0 && in_h > out_h) {
+                uint32_t expected_q12 =
+                    (uint32_t)(((uint64_t)in_h * 4096u) / out_h);
+                if (v_step_q12 == 0 || v_step_q12 <= 0x1000u ||
+                    (v_step_q12 + 128u < expected_q12)) {
+                    qemu_log_mask(LOG_GUEST_ERROR | LOG_UNIMP,
+                                  "cxd90045.campig: vertical geometry/"
+                                  "wrap-around mismatch: in_h=%u out_h=%u "
+                                  "v_step_q12=0x%04x (%u) expected~=%u\n",
+                                  in_h, out_h, v_step_q12, v_step_q12,
+                                  expected_q12);
+                }
+            }
+        }
         break;
     }
 }
