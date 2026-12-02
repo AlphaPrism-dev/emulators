@@ -1,0 +1,14 @@
+63cbc00c load_iif_stream r4 42
+63cbc014 iif_stream_caller sp 20
+6375a3f4 iif_process r1 34
+6375a456 iif_a_call r1 34
+6375a462 iif_b_call r1 34
+63762558 iif_a_word r1 1 0 0
+63762ac6 iif_b_word r1 1 0 0
+637913b4 rx_row - 0
+6377d8ac effective - 0
+63cd64b6 acquire_resource r1 1
+63d20078 frame_start - 0
+6377f1d0 native_start - 0
+639c838c encoder - 0
+WSTORE 641d6b24 641d6bac 635c6000 63dd0000
