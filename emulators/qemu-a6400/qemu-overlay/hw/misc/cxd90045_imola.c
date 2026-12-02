@@ -106,6 +106,26 @@ struct CxdImolaState {
     uint64_t cl_es_bytes;
     int64_t cl_t_first, cl_t_last;
     uint32_t cl_idr_count;
+
+    /*
+     * Encoder quality fields of the start message (codec-limits report) and
+     * the opt-in stream-structure layer (gop-fidelity=on, needs codec-limits).
+     * Offsets are relative to the w2 block (= start message + 0x88), named by
+     * Sony's [ENCHANDLER] ImolaEncStart logger (0x639B6E80..0x639B95C8).
+     */
+    bool gop_fidelity;
+    bool fq_valid;                    /* w2 block readable to +0x200 */
+    uint8_t fq_aspect, fq_vfmt, fq_vfull, fq_cdesc, fq_prim, fq_trans, fq_mtx;
+    uint8_t fq_init_cpb_len, fq_cpb_len, fq_dpb_len, fq_toff_len;
+    uint8_t fq_rc_mode, fq_pq_mode;
+    int8_t fq_tune_dbf_a, fq_tune_dbf_b; /* tuning block +0x50/+0x51 */
+    int8_t fq_tune_idx;                  /* -1 = no match in guest RAM */
+    uint32_t fq_extra;                   /* EnableExtraParamFlag */
+    uint8_t fq_max_qp[3], fq_min_qp[3];  /* I, P, B (signed bytes) */
+    uint8_t fq_dbf_mode, fq_qskip, fq_bskip;
+    int8_t fq_dbf_a, fq_dbf_b;
+    uint32_t fq_peak_w, fq_cpb_w;        /* raw rate words (value-1 << 8 | scale) */
+    int8_t fd_alpha, fd_beta;            /* deblocking offsets the layer writes */
 };
 
 /* H.264 (ITU-T Rec. H.264) Annex A, Table A-1 level limits. */
@@ -551,6 +571,103 @@ static void cl_ref(GString *g, bool *first, const char *name, const char *cls,
     *first = false;
 }
 
+/*
+ * Start-message quality fields (w2 = message + 0x88).  Names and offsets from
+ * Sony's ImolaEncStart logger (fable-ideas2 enc_fields.txt, F1):
+ *   AspectIdc +0x3E, VideoFormat +0x42, VFullRange +0x43, ColourDesc +0x44,
+ *   ColourPrim/TransChar/MatrixCoef +0x45..+0x47, InitCpbLen_1/CpbLen_1/
+ *   DpbLen_1/TimeOffsetLen +0x48..+0x4B, RCmode +0x50, PictureQualityMode
+ *   +0x53, tuning block +0x74 (0x118 bytes, memcpy of table 0x63E2807C +
+ *   0x118 x row[+0x60], builder 0x639C7F3C), extra-param block +0x1C0
+ *   (EnableExtraParamFlag +0, MaxQpPicI/P/B +0xC, MinQpPicI/P/B +0xF,
+ *   DbfMode +0x2C, DbfAlpha/Beta +0x2E/+0x2F, QualitySkipMode +0x30,
+ *   BufCtrlSkipMode +0x31).
+ */
+#define FQ_W2_SIZE       0x200u
+#define FQ_TUNE_OFS      0x74u
+#define FQ_TUNE_SIZE     0x118u
+#define FQ_EXTRA_OFS     0x1C0u
+#define FQ_TUNE_TABLE_PA 0x03E2807Cu /* av-cam VA 0x63E2807C */
+#define FQ_TUNE_TABLES   14u
+#define FQ_DBF_DEFAULT   (-6)        /* class C fallback: real XAVC S clips */
+
+static void fq_decode(CxdImolaState *s, uint32_t w2)
+{
+    g_autofree uint8_t *b = g_malloc0(FQ_W2_SIZE);
+    g_autofree uint8_t *t = g_malloc0(FQ_TUNE_SIZE);
+
+    s->fq_valid = imola_ram_ok(w2, FQ_W2_SIZE);
+    s->fq_tune_idx = -1;
+    if (!s->fq_valid) {
+        return;
+    }
+    address_space_read(&address_space_memory, w2, MEMTXATTRS_UNSPECIFIED, b, FQ_W2_SIZE);
+    s->fq_aspect = b[0x3E];
+    s->fq_vfmt = b[0x42];
+    s->fq_vfull = b[0x43];
+    s->fq_cdesc = b[0x44];
+    s->fq_prim = b[0x45];
+    s->fq_trans = b[0x46];
+    s->fq_mtx = b[0x47];
+    s->fq_init_cpb_len = b[0x48];
+    s->fq_cpb_len = b[0x49];
+    s->fq_dpb_len = b[0x4A];
+    s->fq_toff_len = b[0x4B];
+    s->fq_rc_mode = b[0x50];
+    s->fq_pq_mode = b[0x53];
+    s->fq_tune_dbf_a = (int8_t)b[FQ_TUNE_OFS + 0x50];
+    s->fq_tune_dbf_b = (int8_t)b[FQ_TUNE_OFS + 0x51];
+    s->fq_extra = ldl_le_p(b + FQ_EXTRA_OFS);
+    for (int i = 0; i < 3; i++) {
+        s->fq_max_qp[i] = b[FQ_EXTRA_OFS + 0x0C + i];
+        s->fq_min_qp[i] = b[FQ_EXTRA_OFS + 0x0F + i];
+    }
+    s->fq_dbf_mode = b[FQ_EXTRA_OFS + 0x2C];
+    s->fq_dbf_a = (int8_t)b[FQ_EXTRA_OFS + 0x2E];
+    s->fq_dbf_b = (int8_t)b[FQ_EXTRA_OFS + 0x2F];
+    s->fq_qskip = b[FQ_EXTRA_OFS + 0x30];
+    s->fq_bskip = b[FQ_EXTRA_OFS + 0x31];
+    s->fq_peak_w = ldl_le_p(b + 0x28);
+    s->fq_cpb_w = ldl_le_p(b + 0x2C);
+    /* which of av-cam's 14 tuning tables the builder copied (A: guest bytes) */
+    bool tune_empty = true;
+    for (unsigned i = 0; i < FQ_TUNE_SIZE; i++) {
+        tune_empty = tune_empty && b[FQ_TUNE_OFS + i] == 0u;
+    }
+    for (unsigned i = 0; i < FQ_TUNE_TABLES && !tune_empty; i++) {
+        address_space_read(&address_space_memory, FQ_TUNE_TABLE_PA + i * FQ_TUNE_SIZE,
+                           MEMTXATTRS_UNSPECIFIED, t, FQ_TUNE_SIZE);
+        if (!memcmp(t, b + FQ_TUNE_OFS, FQ_TUNE_SIZE)) {
+            s->fq_tune_idx = (int8_t)i;
+            break;
+        }
+    }
+}
+
+/* Deblocking offsets (_div2) the fidelity layer writes, and their source. */
+static const char *fq_deblock(CxdImolaState *s)
+{
+    bool ok_tune = s->fq_valid && s->fq_tune_idx >= 0 &&
+                   s->fq_tune_dbf_a >= -6 && s->fq_tune_dbf_a <= 6 &&
+                   s->fq_tune_dbf_b >= -6 && s->fq_tune_dbf_b <= 6;
+    bool ok_extra = s->fq_valid && s->fq_extra != 0 && s->fq_dbf_mode != 0 &&
+                    s->fq_dbf_a >= -6 && s->fq_dbf_a <= 6 &&
+                    s->fq_dbf_b >= -6 && s->fq_dbf_b <= 6;
+    if (ok_extra) {
+        s->fd_alpha = s->fq_dbf_a;
+        s->fd_beta = s->fq_dbf_b;
+        return "extra_param_dbf";
+    }
+    if (ok_tune) {
+        s->fd_alpha = s->fq_tune_dbf_a;
+        s->fd_beta = s->fq_tune_dbf_b;
+        return "tuning_block_0x50";
+    }
+    s->fd_alpha = FQ_DBF_DEFAULT;
+    s->fd_beta = FQ_DBF_DEFAULT;
+    return "constant_C";
+}
+
 static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 {
     uint32_t w1 = imola_to_pa(ldl_le_p(cmd + 12));
@@ -589,6 +706,8 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
     s->cl_valid = s->cl_w >= 16u && s->cl_h >= 16u && s->cl_w <= 8192u &&
                   s->cl_h <= 8192u && !(s->cl_w & 1u) && !(s->cl_h & 1u) &&
                   cl_fps(s) > 0.0 && s->cl_target != 0;
+    fq_decode(s, w2);
+    const char *dbf_src = fq_deblock(s);
     s->cl_frames = 0;
     s->cl_idr = 0;
     s->cl_wraps = 0;
@@ -619,7 +738,32 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
     for (size_t i = 0; i < sizeof(b2); i++) {
         g_string_append_printf(g, "%02x", b2[i]);
     }
-    g_string_append(g, "\",\"refs\":[");
+    g_string_append(g, "\",");
+    if (s->fq_valid) {
+        g_string_append_printf(g,
+            "\"quality\":{\"rc_mode\":%u,\"picture_quality_mode\":%u,"
+            "\"tuning_table\":%d,\"tuning_dbf\":[%d,%d],"
+            "\"extra_param\":%u,\"max_qp_ipb\":[%d,%d,%d],\"min_qp_ipb\":[%d,%d,%d],"
+            "\"dbf_mode\":%u,\"dbf_alpha_beta\":[%d,%d],"
+            "\"quality_skip\":%u,\"bufctrl_skip\":%u,"
+            "\"vui\":{\"aspect_idc\":%u,\"video_format\":%u,\"full_range\":%u,"
+            "\"colour_desc\":%u,\"primaries\":%u,\"transfer\":%u,\"matrix\":%u},"
+            "\"hrd_len\":[%u,%u,%u,%u]},",
+            s->fq_rc_mode, s->fq_pq_mode, s->fq_tune_idx, s->fq_tune_dbf_a,
+            s->fq_tune_dbf_b, s->fq_extra, (int8_t)s->fq_max_qp[0], (int8_t)s->fq_max_qp[1],
+            (int8_t)s->fq_max_qp[2], (int8_t)s->fq_min_qp[0], (int8_t)s->fq_min_qp[1],
+            (int8_t)s->fq_min_qp[2],
+            s->fq_dbf_mode, s->fq_dbf_a, s->fq_dbf_b, s->fq_qskip, s->fq_bskip,
+            s->fq_aspect, s->fq_vfmt, s->fq_vfull, s->fq_cdesc, s->fq_prim,
+            s->fq_trans, s->fq_mtx, s->fq_init_cpb_len, s->fq_cpb_len,
+            s->fq_dpb_len, s->fq_toff_len);
+    }
+    if (s->gop_fidelity) {
+        g_string_append_printf(g,
+            "\"gop_fidelity\":{\"deblock_div2\":[%d,%d],\"deblock_source\":\"%s\"},",
+            s->fd_alpha, s->fd_beta, dbf_src);
+    }
+    g_string_append(g, "\"refs\":[");
 
     bool first = true;
     const ImolaLevel *lv = imola_level_find(s->cl_level);
@@ -864,6 +1008,367 @@ static size_t cl_build_au(CxdImolaState *s, uint8_t *buf, size_t cap,
     return pos;
 }
 
+/* ---------------- stream-structure layer (opt-in, gop-fidelity=on) ---------------- */
+
+/*
+ * GOP the firmware asks for in ENC_START (w2 +0x0C M, +0x10 N, +0x12 Nd).
+ * Real XAVC S 4K clips (M/N/Nd 3/15/30, n = 3) code, per IDR period of Nd
+ * pictures, in decoding order:
+ *   IDR(POC 0) B(-2) B(-1) P(3) B(1) B(2) P(6) ... I(15) B(13) B(14) ... P(27) B(25) B(26)
+ * i.e. an I picture every N display pictures, an IDR every Nd, M-1 leading B
+ * pictures right after each IDR, POC = display index (pic_order_cnt_type 0),
+ * nal_ref_idc 0 for B.  A start block that does not fit this pattern falls
+ * back to M = 1 (I/P only) with Nd = N.
+ */
+typedef struct FdGop {
+    uint32_t m, n, nd;
+    uint32_t log2_fn, log2_poc;
+} FdGop;
+
+typedef struct FdPic {
+    char type;           /* 'D' IDR, 'I', 'P', 'B' */
+    int32_t poc;         /* display index relative to the period's IDR */
+    uint32_t frame_num;
+    uint32_t period;
+} FdPic;
+
+static uint32_t fd_log2_at_least(uint32_t v, uint32_t min)
+{
+    uint32_t k = min;
+    while ((1u << k) < v && k < 16u) {
+        k++;
+    }
+    return k;
+}
+
+static FdGop fd_gop(const CxdImolaState *s)
+{
+    FdGop g = { .m = s->cl_m, .n = s->cl_n, .nd = s->cl_nd };
+    if (g.n == 0u) {
+        g.n = 30u;
+    }
+    if (g.m < 1u || g.m > 8u || g.n % g.m) {
+        g.m = 1u;
+    }
+    if (g.nd < g.n || g.nd % g.n) {
+        g.nd = g.n;
+    }
+    /* frame_num counts reference pictures per period: 1 + (Nd - 1) / M */
+    g.log2_fn = fd_log2_at_least(2u + (g.nd - 1u) / g.m, 4u);
+    /* POC span per period: -(M-1) .. Nd-1 */
+    g.log2_poc = fd_log2_at_least(g.nd + g.m - 1u, 4u);
+    return g;
+}
+
+static FdPic fd_pic(const FdGop *g, uint32_t j)
+{
+    FdPic p = { .period = j / g->nd };
+    uint32_t q = j % g->nd;
+
+    if (q == 0u) {
+        p.type = 'D';
+        p.poc = 0;
+        p.frame_num = 0;
+        return p;
+    }
+    p.frame_num = 1u + (q - 1u) / g->m;
+    if (q < g->m) {
+        p.type = 'B';                       /* leading B of this period */
+        p.poc = (int32_t)q - (int32_t)g->m;
+        return p;
+    }
+    uint32_t grp = (q - g->m) / g->m, r = (q - g->m) % g->m;
+    uint32_t anchor = (grp + 1u) * g->m;
+    if (r == 0u) {
+        p.type = (anchor % g->n) ? 'P' : 'I';
+        p.poc = (int32_t)anchor;
+    } else {
+        p.type = 'B';
+        p.poc = (int32_t)(anchor - g->m + r);
+    }
+    return p;
+}
+
+/*
+ * Slice start rows: real 4K clips split 135 MB rows into 8 slices as
+ * 16 + 7 x 17 (first_mb_in_slice 0, 3840, 7920, ...): every slice but the
+ * first gets ceil(rows / S) rows.
+ */
+static uint32_t fd_slice_row(uint32_t hmb, uint32_t nsl, uint32_t i)
+{
+    uint32_t per = (hmb + nsl - 1u) / nsl;
+    if (i == 0u) {
+        return 0u;
+    }
+    if (hmb > (nsl - 1u) * per) {
+        return hmb - (nsl - i) * per;
+    }
+    return i * hmb / nsl;
+}
+
+static void fd_scaling_list_flat12(ImolaBs *bs)
+{
+    bs_put_se(bs, 4);   /* 8 + 4 = 12 */
+    bs_put_se(bs, -12); /* nextScale 0: the rest repeats 12 */
+}
+
+static void fd_hrd(ImolaBs *bs, const CxdImolaState *s)
+{
+    uint32_t brs = s->fq_peak_w & 0xFFu, cps = s->fq_cpb_w & 0xFFu;
+    bs_put_ue(bs, 0);                          /* cpb_cnt_minus1 */
+    bs_put_bits(bs, brs & 15u, 4);             /* bit_rate_scale */
+    bs_put_bits(bs, cps & 15u, 4);             /* cpb_size_scale */
+    bs_put_ue(bs, s->fq_peak_w >> 8);          /* bit_rate_value_minus1 */
+    bs_put_ue(bs, s->fq_cpb_w >> 8);           /* cpb_size_value_minus1 */
+    bs_put_bits(bs, 0, 1);                     /* cbr_flag (VBR) */
+    bs_put_bits(bs, MIN(s->fq_init_cpb_len, 31u), 5);
+    bs_put_bits(bs, MIN(s->fq_cpb_len, 31u), 5);
+    bs_put_bits(bs, MIN(s->fq_dpb_len, 31u), 5);
+    bs_put_bits(bs, MIN(s->fq_toff_len, 31u), 5);
+}
+
+static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j,
+                          size_t au_target, size_t *nonvcl_len_out, FdPic *pic_out)
+{
+    FdGop g = fd_gop(s);
+    FdPic pic = fd_pic(&g, j);
+    uint32_t wmb = (s->cl_w + 15u) / 16u, hmb = (s->cl_h + 15u) / 16u;
+    uint32_t mbs = wmb * hmb;
+    bool high = cl_high_syntax(s->cl_profile);
+    bool is_idr = pic.type == 'D';
+    uint32_t nsl = s->cl_slices;
+    ImolaBs bs = { 0 };
+    g_autofree uint8_t *rb = g_malloc(mbs + 4096u);
+    size_t pos = 0;
+
+    if (nsl < 1u || nsl > hmb) {
+        nsl = 1u;
+    }
+    *pic_out = pic;
+    bs.rbsp = rb;
+    bs.cap = mbs + 4096u;
+
+    /*
+     * AUD (primary_pic_type 0 = I, 1 = I/P, 2 = I/P/B) on non-IDR pictures only:
+     * av-cam's muxer takes an IDR's NonVCL part as SPS then PPS (the layout of
+     * the default and codec-limits streams); with an AUD in front of the SPS
+     * the stock flow closes no clip (run g1).
+     */
+    if (pic.type != 'D') {
+        bs_init(&bs);
+        bs_put_bits(&bs, (pic.type == 'B') ? 2u : (pic.type == 'P') ? 1u : 0u, 3);
+        bs_rbsp_trailing(&bs);
+        pos = bs_emit_nal(buf, cap, pos, 0x09, &bs);
+    }
+
+    if (is_idr) {
+        bool hrd = s->fq_valid && s->fq_peak_w && s->fq_cpb_w &&
+                   (s->fq_peak_w & 0xFFu) <= 15u && (s->fq_cpb_w & 0xFFu) <= 15u &&
+                   s->fq_init_cpb_len < 32u && s->fq_cpb_len < 32u &&
+                   s->fq_dpb_len < 32u && s->fq_toff_len < 32u;
+        bool sig = s->fq_valid && (s->fq_vfull || s->fq_cdesc || s->fq_vfmt);
+        bs_init(&bs);
+        bs_put_bits(&bs, s->cl_profile, 8);
+        bs_put_bits(&bs, 0, 8);
+        bs_put_bits(&bs, s->cl_level, 8);
+        bs_put_ue(&bs, 0);
+        if (high) {
+            bs_put_ue(&bs, 1);
+            bs_put_ue(&bs, 0);
+            bs_put_ue(&bs, 0);
+            bs_put_bits(&bs, 0, 1);
+            bs_put_bits(&bs, 0, 1);    /* seq_scaling_matrix_present_flag */
+        }
+        bs_put_ue(&bs, g.log2_fn - 4u);
+        bs_put_ue(&bs, 0);             /* pic_order_cnt_type 0 */
+        bs_put_ue(&bs, g.log2_poc - 4u);
+        bs_put_ue(&bs, g.m > 1u ? 2u : 1u); /* max_num_ref_frames */
+        bs_put_bits(&bs, 0, 1);
+        bs_put_ue(&bs, wmb - 1u);
+        bs_put_ue(&bs, hmb - 1u);
+        bs_put_bits(&bs, 1, 1);
+        bs_put_bits(&bs, 1, 1);
+        uint32_t cr = (wmb * 16u - s->cl_w) / 2u, cb = (hmb * 16u - s->cl_h) / 2u;
+        bs_put_bits(&bs, (cr || cb) ? 1u : 0u, 1);
+        if (cr || cb) {
+            bs_put_ue(&bs, 0);
+            bs_put_ue(&bs, cr);
+            bs_put_ue(&bs, 0);
+            bs_put_ue(&bs, cb);
+        }
+        bs_put_bits(&bs, 1, 1);        /* vui_parameters_present_flag */
+        bool ar = s->fq_valid && s->fq_aspect != 0u;
+        bs_put_bits(&bs, ar ? 1u : 0u, 1);
+        if (ar) {
+            bs_put_bits(&bs, s->fq_aspect, 8);
+            if (s->fq_aspect == 255u) {
+                bs_put_bits(&bs, 1, 16);
+                bs_put_bits(&bs, 1, 16);
+            }
+        }
+        bs_put_bits(&bs, 0, 1);        /* overscan_info_present_flag */
+        bs_put_bits(&bs, sig ? 1u : 0u, 1);
+        if (sig) {
+            bs_put_bits(&bs, s->fq_vfmt & 7u, 3);
+            bs_put_bits(&bs, s->fq_vfull ? 1u : 0u, 1);
+            bs_put_bits(&bs, s->fq_cdesc ? 1u : 0u, 1);
+            if (s->fq_cdesc) {
+                bs_put_bits(&bs, s->fq_prim, 8);
+                bs_put_bits(&bs, s->fq_trans, 8);
+                bs_put_bits(&bs, s->fq_mtx, 8);
+            }
+        }
+        bs_put_bits(&bs, 0, 1);        /* chroma_loc_info_present_flag */
+        bs_put_bits(&bs, 1, 1);
+        bs_put_bits(&bs, s->cl_nuit, 32);
+        bs_put_bits(&bs, s->cl_timescale, 32);
+        bs_put_bits(&bs, 1, 1);
+        bs_put_bits(&bs, hrd ? 1u : 0u, 1); /* nal_hrd_parameters_present_flag */
+        if (hrd) {
+            fd_hrd(&bs, s);
+        }
+        bs_put_bits(&bs, hrd ? 1u : 0u, 1); /* vcl_hrd_parameters_present_flag */
+        if (hrd) {
+            fd_hrd(&bs, s);
+            bs_put_bits(&bs, 0, 1);    /* low_delay_hrd_flag */
+        }
+        bs_put_bits(&bs, 0, 1);        /* pic_struct_present_flag */
+        bs_put_bits(&bs, 1, 1);        /* bitstream_restriction_flag */
+        bs_put_bits(&bs, 1, 1);        /* motion_vectors_over_pic_boundaries */
+        bs_put_ue(&bs, 0);
+        bs_put_ue(&bs, 0);
+        bs_put_ue(&bs, 16);
+        bs_put_ue(&bs, 16);
+        bs_put_ue(&bs, g.m > 1u ? 1u : 0u); /* max_num_reorder_frames */
+        bs_put_ue(&bs, 4);                  /* max_dec_frame_buffering (real: 4) */
+        bs_rbsp_trailing(&bs);
+        pos = bs_emit_nal(buf, cap, pos, 0x67, &bs);
+
+        bs_init(&bs);
+        bs_put_ue(&bs, 0);
+        bs_put_ue(&bs, 0);
+        bs_put_bits(&bs, 0, 1);        /* CAVLC (real clips: CABAC) */
+        bs_put_bits(&bs, 0, 1);
+        bs_put_ue(&bs, 0);
+        bs_put_ue(&bs, 0);
+        bs_put_ue(&bs, 0);
+        bs_put_bits(&bs, 0, 1);
+        bs_put_bits(&bs, 0, 2);
+        bs_put_se(&bs, 0);
+        bs_put_se(&bs, 0);
+        bs_put_se(&bs, 0);
+        bs_put_bits(&bs, 1, 1);        /* deblocking_filter_control_present_flag */
+        bs_put_bits(&bs, 0, 1);
+        bs_put_bits(&bs, 0, 1);
+        if (high) {
+            /* real PPS 0: 8x8 transform, flat-12 lists, [2] and [5] by fall-back */
+            static const uint8_t present[8] = { 1, 1, 0, 1, 1, 0, 1, 1 };
+            bs_put_bits(&bs, 1, 1);    /* transform_8x8_mode_flag */
+            bs_put_bits(&bs, 1, 1);    /* pic_scaling_matrix_present_flag */
+            for (int i = 0; i < 8; i++) {
+                bs_put_bits(&bs, present[i], 1);
+                if (present[i]) {
+                    fd_scaling_list_flat12(&bs);
+                }
+            }
+            bs_put_se(&bs, 0);
+        }
+        bs_rbsp_trailing(&bs);
+        pos = bs_emit_nal(buf, cap, pos, 0x68, &bs);
+    }
+    if (nonvcl_len_out) {
+        *nonvcl_len_out = pos;
+    }
+
+    if (is_idr) {
+        char txt[256];
+        int n = snprintf(txt, sizeof(txt),
+            "qemu-imola-hle gop-fidelity %ux%u ts=%u/%u M=%u N=%u Nd=%u "
+            "profile=%u level=%u slices=%u target=%u peak=%u cpb=%u",
+            s->cl_w, s->cl_h, s->cl_timescale, s->cl_nuit, s->cl_m, s->cl_n,
+            s->cl_nd, s->cl_profile, s->cl_level, s->cl_slices, s->cl_target,
+            s->cl_peak, s->cl_cpb);
+        static const uint8_t uuid[16] = {
+            0x51, 0x45, 0x4d, 0x55, 0x2d, 0x49, 0x4d, 0x4f,
+            0x4c, 0x41, 0x2d, 0x48, 0x4c, 0x45, 0x00, 0x01,
+        };
+        uint32_t psize = 16u + (uint32_t)n;
+        bs_init(&bs);
+        bs_put_bits(&bs, 5, 8);
+        while (psize >= 255u) {
+            bs_put_bits(&bs, 255, 8);
+            psize -= 255u;
+        }
+        bs_put_bits(&bs, psize, 8);
+        for (int i = 0; i < 16; i++) {
+            bs_put_bits(&bs, uuid[i], 8);
+        }
+        for (int i = 0; i < n; i++) {
+            bs_put_bits(&bs, (uint8_t)txt[i], 8);
+        }
+        bs_rbsp_trailing(&bs);
+        pos = bs_emit_nal(buf, cap, pos, 0x06, &bs);
+    }
+
+    uint32_t slice_type = pic.type == 'B' ? 6u : pic.type == 'P' ? 5u : 7u;
+    uint8_t nal = is_idr ? 0x25 : (pic.type == 'B' ? 0x01 : 0x21);
+    uint32_t poc_lsb = (uint32_t)pic.poc & ((1u << g.log2_poc) - 1u);
+    for (uint32_t sl = 0; sl < nsl; sl++) {
+        uint32_t r0 = fd_slice_row(hmb, nsl, sl);
+        uint32_t r1 = (sl + 1u < nsl) ? fd_slice_row(hmb, nsl, sl + 1u) : hmb;
+        uint32_t n_mb = (r1 - r0) * wmb;
+        bs_init(&bs);
+        bs_put_ue(&bs, r0 * wmb);              /* first_mb_in_slice */
+        bs_put_ue(&bs, slice_type);
+        bs_put_ue(&bs, 0);                     /* pps_id */
+        bs_put_bits(&bs, pic.frame_num & ((1u << g.log2_fn) - 1u), (int)g.log2_fn);
+        if (is_idr) {
+            bs_put_ue(&bs, s->cl_idr_count & 15u);
+        }
+        bs_put_bits(&bs, poc_lsb, (int)g.log2_poc);
+        if (pic.type == 'B') {
+            bs_put_bits(&bs, 1, 1);            /* direct_spatial_mv_pred_flag */
+        }
+        if (pic.type == 'B' || pic.type == 'P') {
+            bs_put_bits(&bs, 0, 1);            /* num_ref_idx_active_override_flag */
+            bs_put_bits(&bs, 0, 1);            /* ref_pic_list_modification_flag_l0 */
+            if (pic.type == 'B') {
+                bs_put_bits(&bs, 0, 1);        /* ref_pic_list_modification_flag_l1 */
+            }
+        }
+        if (is_idr) {
+            bs_put_bits(&bs, 0, 1);            /* no_output_of_prior_pics_flag */
+            bs_put_bits(&bs, 0, 1);            /* long_term_reference_flag */
+        } else if (pic.type != 'B') {
+            bs_put_bits(&bs, 0, 1);            /* adaptive_ref_pic_marking_mode_flag */
+        }
+        bs_put_se(&bs, 0);                     /* slice_qp_delta */
+        /* real clips: idc 2 on one slice in eight (the middle one), else 0 */
+        bs_put_ue(&bs, (nsl == 8u && sl == nsl / 2u) ? 2u : 0u);
+        bs_put_se(&bs, s->fd_alpha);
+        bs_put_se(&bs, s->fd_beta);
+        if (pic.type == 'B' || pic.type == 'P') {
+            bs_put_ue(&bs, n_mb);              /* mb_skip_run: all skipped */
+        } else {
+            for (uint32_t mb = 0; mb < n_mb; mb++) {
+                bs_put_bits(&bs, 0x27, 8);     /* I_16x16_2_0_0, zero residual */
+            }
+        }
+        bs_rbsp_trailing(&bs);
+        pos = bs_emit_nal(buf, cap, pos, nal, &bs);
+    }
+
+    if (au_target > pos + 6u && au_target <= cap) {
+        size_t k = au_target - pos - 6u;
+        stl_be_p(buf + pos, (uint32_t)(k + 2u));
+        buf[pos + 4] = 0x0C;
+        memset(buf + pos + 5, 0xFF, k);
+        buf[pos + 5 + k] = 0x80;
+        pos += k + 6u;
+    }
+    return pos;
+}
+
 static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
 {
     s->mbox_doorbell[core] = val;
@@ -965,6 +1470,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         bool is_final = (cmd[8] != 0u || cmd[9] != 0u);
         s->enc_seq_id = seq_id;
         bool cl = s->codec_limits && s->cl_valid;
+        bool fd = cl && s->gop_fidelity;
         uint32_t gop = (cl && s->cl_n) ? s->cl_n : 30u;
         bool is_idr = (s->enc_frame_idx % gop) == 0u;
         size_t au_cap = 16384, au_target = 0;
@@ -975,10 +1481,23 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         }
         g_autofree uint8_t *au = g_malloc(au_cap);
         size_t nonvcl_len = 0;
-        size_t au_len = cl ?
-            cl_build_au(s, au, au_cap, s->enc_frame_idx % gop, is_idr,
-                        au_target, &nonvcl_len) :
-            imola_build_h264_au(au, 16384, s->enc_frame_idx, is_idr, &nonvcl_len);
+        size_t au_len;
+        int64_t fd_disp = -1; /* display index of this picture (gop-fidelity) */
+        uint32_t fd_m = 1;
+        if (fd) {
+            FdPic pic;
+            FdGop fg = fd_gop(s);
+            au_len = fd_build_au(s, au, au_cap, s->enc_frame_idx, au_target,
+                                 &nonvcl_len, &pic);
+            is_idr = pic.type == 'D';
+            fd_disp = (int64_t)pic.period * fg.nd + pic.poc;
+            fd_m = fg.m;
+        } else {
+            au_len = cl ?
+                cl_build_au(s, au, au_cap, s->enc_frame_idx % gop, is_idr,
+                            au_target, &nonvcl_len) :
+                imola_build_h264_au(au, 16384, s->enc_frame_idx, is_idr, &nonvcl_len);
+        }
         size_t vcl_len = (au_len > nonvcl_len) ? (au_len - nonvcl_len) : 0;
         uint64_t need = MAX(32768ULL, (uint64_t)((nonvcl_len + 63u) & ~63u) +
                                       ((vcl_len + 63u) & ~63u));
@@ -1025,6 +1544,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         size_t au_out = nonvcl_len + vcl_len;
 
         uint64_t pts90k = 90000ULL + (uint64_t)s->enc_frame_idx * 1501ULL;
+        uint64_t dts90k;
         if (cl) {
             pts90k = 90000ULL + (uint64_t)s->enc_frame_idx * 180000ULL *
                                 s->cl_nuit / s->cl_timescale;
@@ -1048,6 +1568,16 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
                 cl_report(s, js);
             }
         }
+        dts90k = pts90k;
+        if (fd) {
+            /*
+             * gop-fidelity: first timestamp pair = presentation time (display
+             * index + M, so it never precedes decoding), second pair = decoding
+             * time.  Which pair av-cam's muxer reads as which is C (run g3).
+             */
+            pts90k = 90000ULL + (uint64_t)(fd_disp + fd_m) * 180000ULL *
+                                s->cl_nuit / s->cl_timescale;
+        }
         bool first_idr = (s->enc_frame_idx == 0u);
         uint16_t nonvcl_flags = 0x0080u |
                                 (first_idr ? 0x0003u : (is_idr ? 0x0001u : 0x0000u));
@@ -1058,8 +1588,8 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         stl_le_p(aug_nonvcl + 0x04, (uint32_t)nonvcl_len);
         stl_le_p(aug_nonvcl + 0x08, (uint32_t)(pts90k >> 32));
         stl_le_p(aug_nonvcl + 0x0c, (uint32_t)pts90k);
-        stl_le_p(aug_nonvcl + 0x10, (uint32_t)(pts90k >> 32));
-        stl_le_p(aug_nonvcl + 0x14, (uint32_t)pts90k);
+        stl_le_p(aug_nonvcl + 0x10, (uint32_t)(dts90k >> 32));
+        stl_le_p(aug_nonvcl + 0x14, (uint32_t)dts90k);
         aug_nonvcl[0x28] = 0u;               /* sps_id = 0 */
         aug_nonvcl[0x29] = is_idr ? 1u : 0u; /* sps_count */
         aug_nonvcl[0x2c] = 0u;               /* pps_id = 0 */
@@ -1071,8 +1601,8 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         stl_le_p(aug_vcl + 0x04, (uint32_t)vcl_len);
         stl_le_p(aug_vcl + 0x08, (uint32_t)(pts90k >> 32));
         stl_le_p(aug_vcl + 0x0c, (uint32_t)pts90k);
-        stl_le_p(aug_vcl + 0x10, (uint32_t)(pts90k >> 32));
-        stl_le_p(aug_vcl + 0x14, (uint32_t)pts90k);
+        stl_le_p(aug_vcl + 0x10, (uint32_t)(dts90k >> 32));
+        stl_le_p(aug_vcl + 0x14, (uint32_t)dts90k);
         aug_vcl[0x28] = is_idr ? 0u : 1u;
         stw_le_p(aug_vcl + 0x30, vcl_flags);
 
@@ -1303,6 +1833,10 @@ static void cxd90045_imola_realize(DeviceState *dev, Error **errp)
 {
     CxdImolaState *s = CXD90045_IMOLA(dev);
 
+    if (s->gop_fidelity && !s->codec_limits) {
+        error_setg(errp, "cxd90045-imola: gop-fidelity needs codec-limits=on");
+        return;
+    }
     if (s->report_path && *s->report_path) {
         if (!s->codec_limits) {
             error_setg(errp, "cxd90045-imola: codec-report needs codec-limits=on");
@@ -1407,6 +1941,51 @@ static const VMStateDescription vmstate_cxd90045_imola_cl = {
     }
 };
 
+static bool cxd90045_imola_fd_needed(void *opaque)
+{
+    CxdImolaState *s = opaque;
+    return s->codec_limits;
+}
+
+static const VMStateDescription vmstate_cxd90045_imola_fq = {
+    .name = "cxd90045-imola/quality-fields",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxd90045_imola_fd_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(fq_valid, CxdImolaState),
+        VMSTATE_UINT8(fq_aspect, CxdImolaState),
+        VMSTATE_UINT8(fq_vfmt, CxdImolaState),
+        VMSTATE_UINT8(fq_vfull, CxdImolaState),
+        VMSTATE_UINT8(fq_cdesc, CxdImolaState),
+        VMSTATE_UINT8(fq_prim, CxdImolaState),
+        VMSTATE_UINT8(fq_trans, CxdImolaState),
+        VMSTATE_UINT8(fq_mtx, CxdImolaState),
+        VMSTATE_UINT8(fq_init_cpb_len, CxdImolaState),
+        VMSTATE_UINT8(fq_cpb_len, CxdImolaState),
+        VMSTATE_UINT8(fq_dpb_len, CxdImolaState),
+        VMSTATE_UINT8(fq_toff_len, CxdImolaState),
+        VMSTATE_UINT8(fq_rc_mode, CxdImolaState),
+        VMSTATE_UINT8(fq_pq_mode, CxdImolaState),
+        VMSTATE_INT8(fq_tune_dbf_a, CxdImolaState),
+        VMSTATE_INT8(fq_tune_dbf_b, CxdImolaState),
+        VMSTATE_INT8(fq_tune_idx, CxdImolaState),
+        VMSTATE_UINT32(fq_extra, CxdImolaState),
+        VMSTATE_UINT8_ARRAY(fq_max_qp, CxdImolaState, 3),
+        VMSTATE_UINT8_ARRAY(fq_min_qp, CxdImolaState, 3),
+        VMSTATE_UINT8(fq_dbf_mode, CxdImolaState),
+        VMSTATE_UINT8(fq_qskip, CxdImolaState),
+        VMSTATE_UINT8(fq_bskip, CxdImolaState),
+        VMSTATE_INT8(fq_dbf_a, CxdImolaState),
+        VMSTATE_INT8(fq_dbf_b, CxdImolaState),
+        VMSTATE_UINT32(fq_peak_w, CxdImolaState),
+        VMSTATE_UINT32(fq_cpb_w, CxdImolaState),
+        VMSTATE_INT8(fd_alpha, CxdImolaState),
+        VMSTATE_INT8(fd_beta, CxdImolaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd90045_imola = {
     .name = "cxd90045-imola",
     .version_id = 1,
@@ -1447,12 +2026,15 @@ static const VMStateDescription vmstate_cxd90045_imola = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd90045_imola_cl,
+        &vmstate_cxd90045_imola_fq,
         NULL
     }
 };
 
 static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
+    /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
+    DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),
     DEFINE_PROP_STRING("codec-report", CxdImolaState, report_path),
     /* class B, report only: SD UHS Speed Class 3 / V30 minimum write (SD spec) */
     DEFINE_PROP_UINT64("ref-card-write-bps", CxdImolaState, ref_card_write_bps,
