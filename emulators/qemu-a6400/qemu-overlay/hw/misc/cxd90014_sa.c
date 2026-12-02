@@ -110,6 +110,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(CxdSaState, CXD_SA)
 #define SA_ZMA_ESTIMATE_CMD  0x00001B00
 #define SA_ZMA1_FILL_BYTES   0x180
 #define SA_ZMA_TANZ_SORT_BYTES 0x200
+/*
+ * Full-frame tanz_sort output bound.  ILCE-7RM4A stills are 9504x6336
+ * (198 tanzaku strips: 64 + 196 x 48 + 32 px), above the 8192 bound kept
+ * for single encode/decode ops; baseline JPEG allows up to 65535.
+ */
+#define SA_TANZ_SORT_MAX_DIM 16384u
 #define SA_ZMA1_STARTUP_CODE_BYTES 2692
 #define SA_ZMA0_STARTUP_CODE_SHA256 \
     "83a3e61b07c48dc5ea132352da8763a742fded71a60eceedc735f02b3c0986c9"
@@ -923,7 +929,8 @@ static bool sa_jpeg_tanz_sort(CxdSaState *s, uint32_t pa)
     if (sram_src) {
         if (t_height == 4000u) {
             out_w = 6000u;
-        } else if (t_total_width >= 16u && t_total_width <= 8192u) {
+        } else if (t_total_width >= 16u &&
+                   t_total_width <= SA_TANZ_SORT_MAX_DIM) {
             out_w = t_total_width & ~15u;
         } else {
             out_w = ((t_height * 3u) / 2u) & ~15u;
@@ -934,7 +941,8 @@ static bool sa_jpeg_tanz_sort(CxdSaState *s, uint32_t pa)
         out_pitch = out_w;
     }
 
-    if (!t_height || t_height > 8192u || !out_pitch || out_pitch > 8192u) {
+    if (!t_height || t_height > SA_TANZ_SORT_MAX_DIM || !out_pitch ||
+        out_pitch > SA_TANZ_SORT_MAX_DIM) {
         return false;
     }
     uint32_t src_stride = 2u * out_pitch;
