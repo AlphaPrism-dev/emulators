@@ -75,24 +75,6 @@ index 8c29059..ed7d309 100644
          /*
           * We accept any voltage.  10000 V is nothing.
           *
-@@ -2388,7 +2393,7 @@ static void sd_write_byte(SDState *sd, uint8_t value)
- {
-     int i;
- 
--    if (!sd->blk || !blk_is_inserted(sd->blk)) {
-+    if (!sd->blk || (sd->data_offset == 0 && !blk_is_inserted(sd->blk))) {
-         return;
-     }
- 
-@@ -2521,7 +2526,7 @@ static uint8_t sd_read_byte(SDState *sd)
-     uint8_t ret;
-     uint32_t io_len;
- 
--    if (!sd->blk || !blk_is_inserted(sd->blk)) {
-+    if (!sd->blk || (sd->data_offset == 0 && !blk_is_inserted(sd->blk))) {
-         return dummy_byte;
-     }
- 
 diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 index 3c897e5..edb05e7 100644
 --- a/hw/sd/sdhci.c
@@ -201,16 +183,3 @@ index 6178b00..212cba8 100644
      { RUN_STATE_INMIGRATE, RUN_STATE_INTERNAL_ERROR },
      { RUN_STATE_INMIGRATE, RUN_STATE_IO_ERROR },
      { RUN_STATE_INMIGRATE, RUN_STATE_PAUSED },
-diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
-index c3a505e..9aacc66 100644
---- a/accel/tcg/tb-jmp-cache.h
-+++ b/accel/tcg/tb-jmp-cache.h
-@@ -12,7 +12,7 @@
- #include "qemu/rcu.h"
- #include "exec/cpu-common.h"
- 
--#define TB_JMP_CACHE_BITS 12
-+#define TB_JMP_CACHE_BITS 14
- #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
- 
- /*

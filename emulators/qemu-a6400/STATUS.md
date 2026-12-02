@@ -268,7 +268,7 @@ guard's `trace_ram=1` adds RAM tracing. See
 
 `-M sony-a6400,work-dma=on` (`WORK_DMA=1`) performs the av-cam work DMA copies at
 `0xF0102000` (channel `+0x1C0`, config `0x1C491000 | words`, 0 = 4096); any other mode is
-refused and logged under `-d unimp`. Both 4 KiB channel banks are modelled (`0xF0102000` channels 0-7, `0xF0103000` channels 8-15, L0088/L0089); only a bank A start copies, every bank B start is refused and logged, and a start clears only `+0x1D0` bit 0 so firmware bits such as `0x40000` read back. A stock boot copies 52 chunks (847,460 B, an embedded ARM
+refused and logged under `-d unimp`. A stock boot copies 52 chunks (847,460 B, an embedded ARM
 program from `av-cam.bin`) to `0x045ACF00` with the same console output as without the model.
 See [E0641](../../docs/evidence/0641-qemu-work-dma-copy-model-opt-in.md).
 
