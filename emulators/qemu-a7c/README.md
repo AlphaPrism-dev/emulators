@@ -1,4 +1,4 @@
-# a7c-emulator v1.15 — Sony ILCE-7C (α7C) on QEMU (`sony-a7c` machine)
+# a7c-emulator v1.21 — Sony ILCE-7C (α7C) on QEMU (`sony-a7c` machine)
 
 Version: see `VERSION` and `CHANGES.md`.
 
@@ -91,8 +91,22 @@ Card with pictures (v1.20, experimental): `python3 tools/make_sdcard.py out/sdca
 one test picture or `--image my.jpg`); the camera reads it but does not reach its first screen yet.
 Web panel (v1.17): `start_a7c_panel.bat` starts everything and opens http://localhost:8642 with the
 camera screen and its buttons (a click is a short press; also `python3 tools/a7c_panel.py` in WSL; `--card none`, `--env A7C_MODE_DIAL=A`).
+
+3D camera: http://localhost:8642/3d draws a GLB model of the camera with the live screen on its rear
+LCD; MENU, Fn, AF-ON, the control wheel, ▶, 🗑, the shutter (press = half, hold = full) and the
+mode, exposure and rear dials (scroll) are clickable. The viewer is plain WebGL2 with no libraries.
+The model is not in the repository: put a GLB at `assets/a7c_camera.glb` or set `A7C_MODEL`.
+The page draws only when something changes, but a heavy model still competes with QEMU for the
+machine: `python3 tools/glb_lighten.py big.glb assets/a7c_camera.glb` makes a light copy
+(2.3 M -> 0.22 M triangles, 83 -> 8 MB for the Meshy model used here).
+Hotspot and screen positions are fitted to a 1.9-unit-wide model with +Y up, the lens on +Z and the
+back plate at z = -0.3465 (`HOT` and `LCD` in `tools/a7c_3d.html`).
 USB controller (v1.16, `A7C_DWC3`, on in `A7C_FULL`): the kernel's USB driver now starts; no PC connection yet.
-Next: card writes and the live image.
+Live view (v1.21, E9317): the CamCore sequence and ParamSet errors that ended in the "S-Ele Refresh"
+assert at ~68 s are gone (`F304` stop rule, IIF0 SGC3, VPH AIF busy time, 43.157 MHz SG clock;
+switches `A7C_SGC3=0`, `A7C_VPH_AIF_BUSY_US=0`, `A7C_SG_CLOCK_HZ=36000000` restore the old models).
+The shooting screen (P mode, battery, grid) now appears; a few seconds later «Camera Error» follows (cause open).
+Next: the Camera Error, the stock Drive Mode screen, card writes.
 On Windows: `rebuild_qemu_wsl.bat` builds (first time) or updates the WSL copy in `~/a7c-emulator`, and `run_emulator_wsl.bat` starts it. Details and next steps: `docs/A7C_BRINGUP.md` §7–8.
 
 Machine options: `submicro=FILE` (set by `run.sh`), `evsel=on` (frame events + timers; frame events

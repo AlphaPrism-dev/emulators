@@ -69,6 +69,9 @@ struct VphState {
     uint32_t arms[8];               /* arm writes per channel (debug) */
     bool arm_gate, stage_sticky, debug;
     QEMUTimer *tick, *lower, *vtick, *vlower;
+    QEMUTimer *aif_done[8];         /* per-channel end of transfer (busy bit0) */
+    int64_t aif_busy_ns;
+    uint32_t aif_busy_us;
     qemu_irq irq_sysv, irq_v101, irq_v102;
     qemu_irq vd_out;                /* -> evsel engine frame (source 29) */
     QemuConsole *con;
@@ -131,6 +134,33 @@ static void vph_lower(void *opaque)
     qemu_set_irq(s->irq_v101, 0);
     qemu_set_irq(s->irq_v102, 0);
 }
+
+/*
+ * AIF +0x00 bit0 (start/busy) drops when the channel's transfer ends.  The
+ * a5000/a6400 model cleared it only at the next vsync, so a channel armed
+ * right after vsync read busy for the whole 16.7 ms frame.  On the A7C,
+ * CamCore ParamSet reprograms "AIF59" = 0xF3441300 (ch53) through
+ * pbl_aif_set_func, which refuses a busy channel (0x639fa1a8 ->
+ * 0x639f8c68 reads +0x00 bit0): every ParamSet from live-view start on
+ * failed with 0x2206 ("CamCore ParamSetError"), each one requested an S-Ele
+ * refresh, and after 10 the forced exception at 0x6393c808 killed
+ * liro-kliro_101 (E9317).  The transfer time is not measured [?]: the
+ * default is 2 ms (prop aif-busy-us / env A7C_VPH_AIF_BUSY_US; 0 = clear at
+ * vsync only, the old behaviour).  Layer composition uses aif_started,
+ * which still latches every arm until vsync.
+ */
+static void vph_aif_done(VphState *s, unsigned k)
+{
+    R(AIF(k)) &= ~1u;
+}
+#define VPH_AIF_DONE_CB(k) \
+    static void vph_aif_done##k(void *o) { vph_aif_done(o, k); }
+VPH_AIF_DONE_CB(0) VPH_AIF_DONE_CB(1) VPH_AIF_DONE_CB(2) VPH_AIF_DONE_CB(3)
+VPH_AIF_DONE_CB(4) VPH_AIF_DONE_CB(5) VPH_AIF_DONE_CB(6) VPH_AIF_DONE_CB(7)
+static QEMUTimerCB *const vph_aif_done_cb[8] = {
+    vph_aif_done0, vph_aif_done1, vph_aif_done2, vph_aif_done3,
+    vph_aif_done4, vph_aif_done5, vph_aif_done6, vph_aif_done7,
+};
 
 static void vph_tick(void *opaque)
 {
@@ -383,6 +413,10 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         unsigned k = (unsigned)((off - AIF(0)) / 0x80);
         s->aif_started |= 1u << k;
         s->arms[k]++;
+        if (s->aif_busy_ns > 0) {
+            timer_mod(s->aif_done[k],
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->aif_busy_ns);
+        }
     }
     if (s->debug) {
         static unsigned n144, nbase;
@@ -499,6 +533,16 @@ static void vph_init(Object *obj)
     s->lower = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_lower, s);
     s->vtick = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_vtick, s);
     s->vlower = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_vlower, s);
+    for (int k = 0; k < 8; k++) {
+        s->aif_done[k] = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_aif_done_cb[k], s);
+    }
+    {
+        const char *e = getenv("A7C_VPH_AIF_BUSY_US");
+        if (e && *e) {
+            s->aif_busy_us = strtoul(e, NULL, 0);
+        }
+        s->aif_busy_ns = (int64_t)s->aif_busy_us * SCALE_US;
+    }
     qdev_init_gpio_out(DEVICE(obj), &s->vd_out, 1);
     qdev_init_gpio_in_named(DEVICE(obj), vph_hdmi_tmds, "hdmi-tmds", 1);
 }
@@ -508,6 +552,7 @@ static const Property vph_props[] = {
     DEFINE_PROP_BOOL("arm-gate", VphState, arm_gate, false),
     DEFINE_PROP_BOOL("stage-sticky", VphState, stage_sticky, false),
     DEFINE_PROP_BOOL("debug", VphState, debug, false),
+    DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 2000),
 };
 
 static void vph_class_init(ObjectClass *klass, const void *data)
