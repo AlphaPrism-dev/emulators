@@ -488,6 +488,42 @@ wizard, take an HMP `savevm` on the shooting screen and resume with `SNAPSHOT_OV
 `Backup.bak` using backup.ko's own load rule
 ([E0797](../../docs/evidence/0797-ilce-7m3-settings-persistence-backup-bin-bak-and-snapshot-state.md)).
 
+For the ILCE-7RM4A 1.13 package pass `--body ilce_7rm4a`. A CRC scan of the body's own
+`nflasha5` puts its sub-micro frames at PA `0x034433A4`. That is the a6400 address, found by
+the scan on this image, not copied. The `sony-a7rm4a` boot needs four options, each confirmed
+in this body's own kernel and av-cam:
+
+```sh
+MACHINE_NAME=sony-a7rm4a A6400_PACKAGED_DATA_DIR=<inputs> RUN_DIR=<new> SUBMICRO_PAGE= ULOGIO= \
+CRCDC_MODEL=1 PCIE_LINKUP=1 DFE_DDR_READY=1 DFE_DDR_LP=1 bash run.sh
+```
+
+With these options it reaches `DMP_2D_Initialize` at about 0.8 s of guest time with no BUG
+(3/3). It does not need `FE_DMAC_POLL`, because this body reads Denali INT_STATUS directly.
+With the powered frames, also add `PCIE_ROOTPORT=1`: the firmware then draws its
+software-version notice for `ILCE-7RM4A`. Without it the boot BUG()s on the missing PCIe
+slot 2 ([E0812](../../docs/evidence/0812-ilce-7rm4a-qemu-first-boot-dmp-and-submicro-ui.md)).
+
+`REAR_CONTROLS=1` drives the stock UI. Use short holds, for example QMP `send-key` with
+`hold-time` 200: a 1 s host hold auto-repeats in the guest. `down`, `enter` on the version
+notice open the shooting screen, and `m` opens and closes the menu. The default
+`PCIE_CARD_READER=1` endpoint (1217:8520) is not this body's contract. Its `mmc_drv` maps only
+1217:8750 / 8751 to its two PCI-bus slots, so add `PCIE_CARD_READER_DEVICE=0x8750+0x8751`
+(one two-function device behind RC1). A card goes in the optional drive `pcie-sd0`
+(slot 1; `pcie-sd1` is slot 2). Start it empty with
+`QEMU_EXTRA="… -drive if=none,id=pcie-sd0"`, then insert the card at run time with QMP
+`blockdev-change-medium` (`device` `pcie-sd0`). The firmware powers the reader up, reads the
+card and shows the SLOT 1 icon
+([E0813](../../docs/evidence/0813-ilce-7rm4a-rear-keys-menu-and-two-function-pcie-card-reader.md)).
+For the card to be used, add `IDT_CAM=<inputs>/idt_cam.bin` (this body's own file, which the
+gate pins for its av-cam/kernel pair), `LIVEVIEW_SOURCE=bars` and `EVSEL_LATE_US=500`. The firmware
+waits for the capture pipeline before it changes media, and these three are exactly the ones
+it needs. Then both slots work: hot-inserted cards in `pcie-sd0` and `pcie-sd1` get the stock
+`PRIVATE/M4ROOT`, `PRIVATE/AVCHD` and `AVF_INFO` tree. The shooting screen shows the bars chart
+and SLOT 1 with the remaining shots (177 for 4 GiB at `3:2 60M FINE`). A shutter press does not
+yet record
+([E0816](../../docs/evidence/0816-ilce-7rm4a-sd-slot-1-and-2-admitted-with-live-view-prerequisites.md)).
+
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.
 Without `ulogio.bin`, `osal_ulogio` fails and the rear LCD stays black. To get a serial-only
