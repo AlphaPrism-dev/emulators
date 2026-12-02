@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A7C – 3D camera</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #16181b; color: #ddd;
+    font: 14px system-ui, "Segoe UI", sans-serif; overflow: hidden; }
+  #gl, #hud { position: fixed; inset: 0; width: 100%; height: 100%; }
+  #hud { pointer-events: none; }
+  #bar { position: fixed; left: 12px; top: 10px; display: flex; gap: 8px; align-items: center; }
+  #bar a, #bar button { color: #ddd; background: #2a2d32; border: 1px solid #444; border-radius: 6px;
+    padding: 5px 10px; text-decoration: none; cursor: pointer; font: inherit; }
+  #bar button:hover, #bar a:hover { background: #363a40; }
+  #msg { color: #9cf; }
+  #load { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 10px; background: #16181b; }
+  #load .track { width: 320px; height: 6px; background: #333; border-radius: 3px; overflow: hidden; }
+  #load .fill { height: 100%; width: 0; background: #e05a2b; }
+  #help { position: fixed; right: 12px; bottom: 10px; max-width: 360px; color: #999; font-size: 12px;
+    line-height: 1.5; background: rgba(0,0,0,.35); padding: 8px 10px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="bar">
+  <a href="/">← Panel</a>
+  <button id="viewBack">Back</button>
+  <button id="viewTop">Top</button>
+  <button id="viewFront">Front</button>
+  <span id="msg"></span>
+</div>
+<div id="help">
+  Drag to turn the camera, scroll to zoom. Click the buttons: MENU, Fn, AF-ON (AEL), the control
+  wheel (▲▼◀▶ and centre), ▶ and 🗑. Shutter: press = half press, keep holding = full press.
+  Scroll over the mode dial, exposure dial or rear dial to turn them. The keyboard works as in the panel.
+</div>
+<div id="load"><div id="loadText">Loading the 3D model…</div><div class="track"><div class="fill" id="fill"></div></div></div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------------------
+// Hand-written WebGL2 viewer (no external libraries). Model space of the GLB:
+// +Y up, +Z = lens side, back plate (LCD) at z = -0.3465, grip on -X.
+// ---------------------------------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const LCD = { xl: 0.61, xr: -0.19, yt: 0.19, yb: -0.41, z: -0.3478 };   // seen from behind
+const BACK = [0, 0, -1], TOP = [0, 1, 0];
+// key: [x, y, z, radius, normal, label]
+const HOT = {
+  m:      [ 0.108,  0.380, -0.307, 0.05,  BACK, "MENU"],
+  a:      [-0.392,  0.202, -0.384, 0.04,  BACK, "AF-ON / AEL"],
+  f:      [-0.392,  0.039, -0.355, 0.04,  BACK, "Fn"],
+  up:     [-0.490, -0.084, -0.358, 0.035, BACK, "▲ DISP"],
+  down:   [-0.490, -0.264, -0.357, 0.035, BACK, "▼"],
+  left:   [-0.400, -0.174, -0.353, 0.035, BACK, "◀"],
+  right:  [-0.580, -0.174, -0.357, 0.035, BACK, "▶"],
+  ret:    [-0.490, -0.174, -0.353, 0.04,  BACK, "OK"],
+  p:      [-0.398, -0.392, -0.343, 0.04,  BACK, "▶ Playback"],
+  delete: [-0.565, -0.386, -0.342, 0.04,  BACK, "🗑"],
+  shutter:[-0.541,  0.455,  0.255, 0.07,  TOP,  "Shutter"],
+  r:      [-0.589,  0.455, -0.035, 0.045, TOP,  "● REC"],
+  dial:   [-0.304,  0.497, -0.031, 0.13,  TOP,  "Mode dial"],
+  rear:   [-0.432,  0.363, -0.329, 0.05,  BACK, "Rear dial"],
+  ev:     [-0.693,  0.474, -0.173, 0.09,  TOP,  "Exposure comp."],
+};
+const DIAL = [["AUTO","1"],["P","2"],["A","3"],["S","4"],["M","5"],
+              ["MR1","6"],["MR2","7"],["MR3","8"],["Film","9"],["S&Q","0"]];
+const KEYMAP = { ArrowUp:"up", ArrowDown:"down", ArrowLeft:"left", ArrowRight:"right",
+  Enter:"ret", m:"m", f:"f", p:"p", Delete:"delete", h:"h", " ":"spc", r:"r", c:"c", a:"a",
+  "[":"bracket_left", "]":"bracket_right", "-":"minus", "=":"equal", "+":"equal" };
+const TAP = new Set(["bracket_left","bracket_right","minus","equal","1","2","3","4","5","6","7","8","9","0"]);
+let dialIdx = 1, evSteps = 0;
+const SPIN = new Set(["dial", "rear", "ev"]);
+function stepEv(d) {
+  const n = Math.max(-9, Math.min(9, evSteps + d)); if (n === evSteps) return;
+  evSteps = n; tap(d > 0 ? "equal" : "minus");
+  flash("Exp. comp " + (n > 0 ? "+" : "") + (n / 3).toFixed(1));
+}
+
+function post(path) {
+  return fetch(path, { method: "POST", headers: { "X-A7C-Panel": "1" } })
+    .then(r => r.json()).catch(() => ({ error: "no contact with the panel" }));
+}
+function flash(t) { $("msg").textContent = t; setTimeout(() => { if ($("msg").textContent === t) $("msg").textContent = ""; }, 2500); }
+const held = new Set();
+function down(k) { if (TAP.has(k)) return tap(k); if (held.has(k)) return; held.add(k); post("/key/down/" + k); }
+function up(k)   { if (!held.has(k)) return; held.delete(k); post("/key/up/" + k); }
+function tap(k)  { post("/key/tap/" + k); }
+
+// --- math ------------------------------------------------------------------------------
+const V = {
+  sub: (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]],
+  dot: (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2],
+  cross: (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+  norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; },
+};
+function perspective(fovy, aspect, n, f) {
+  const t = 1 / Math.tan(fovy / 2), nf = 1 / (n - f);
+  return [t/aspect,0,0,0, 0,t,0,0, 0,0,(f+n)*nf,-1, 0,0,2*f*n*nf,0];
+}
+function lookAt(eye, c, upv) {
+  const z = V.norm(V.sub(eye, c)), x = V.norm(V.cross(upv, z)), y = V.cross(z, x);
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+          -V.dot(x,eye), -V.dot(y,eye), -V.dot(z,eye), 1];
+}
+function mul(a, b) {             // column-major 4x4: a*b
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+r] * b[c*4+k]; o[c*4+r] = s;
+  }
+  return o;
+}
+function xform(m, p) {
+  const x = m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12], y = m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],
+        w = m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];
+  return [x/w, y/w, w];
+}
+
+// --- camera ----------------------------------------------------------------------------
+const cam = { yaw: Math.PI, pitch: 0.12, dist: 2.6, target: [0, 0, 0] };
+const VIEWS = { back: [Math.PI, 0.12, 2.6], top: [Math.PI, 1.25, 2.4], front: [0, 0.12, 2.6] };
+let anim = null;
+function setView(n) { const [y, p, d] = VIEWS[n]; anim = { y, p, d }; redraw(); }
+function eye() {
+  const c = Math.cos(cam.pitch);
+  return [cam.target[0] + cam.dist*c*Math.sin(cam.yaw), cam.target[1] + cam.dist*Math.sin(cam.pitch),
+          cam.target[2] + cam.dist*c*Math.cos(cam.yaw)];
+}
+
+// --- GL setup --------------------------------------------------------------------------
+const cv = $("gl"), hud = $("hud"), hx = hud.getContext("2d");
+const gl = cv.getContext("webgl2", { antialias: true });
+if (!gl) { $("loadText").textContent = "This browser has no WebGL2."; throw new Error("no webgl2"); }
+
+const VS = `#version 300 es
+in vec3 aPos; in vec3 aNrm; in vec2 aUv;
+uniform mat4 uVP; out vec3 vPos; out vec3 vNrm; out vec2 vUv;
+void main(){ vPos=aPos; vNrm=aNrm; vUv=aUv; gl_Position=uVP*vec4(aPos,1.0); }`;
+const FS = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNrm; in vec2 vUv;
+uniform sampler2D uBase, uMR, uNorm, uLcd; uniform vec3 uEye; uniform int uMode; uniform float uLcdOn;
+out vec4 o;
+vec3 perturb(vec3 N, vec3 p, vec2 uv){
+  vec3 dp1=dFdx(p), dp2=dFdy(p); vec2 du1=dFdx(uv), du2=dFdy(uv);
+  vec3 dp2p=cross(dp2,N), dp1p=cross(N,dp1);
+  vec3 T=dp2p*du1.x+dp1p*du2.x, B=dp2p*du1.y+dp1p*du2.y;
+  float inv=inversesqrt(max(dot(T,T),dot(B,B))+1e-12);
+  vec3 t=texture(uNorm,uv).xyz*2.0-1.0;
+  return normalize(mat3(T*inv,B*inv,N)*t);
+}
+void main(){
+  if(uMode==1){                       // live LCD
+    vec3 c=texture(uLcd,vUv).rgb;
+    o=vec4(mix(vec3(0.02),c,uLcdOn),1.0); return;
+  }
+  vec3 V=normalize(uEye-vPos);
+  vec3 N=normalize(vNrm); if(!gl_FrontFacing) N=-N;
+  N=perturb(N,vPos,vUv);
+  vec3 base=pow(texture(uBase,vUv).rgb,vec3(2.2));
+  vec3 mr=texture(uMR,vUv).rgb; float rough=clamp(mr.g,0.08,1.0), metal=mr.b;
+  vec3 L1=normalize(vec3(-0.4,0.8,-0.6)), L2=normalize(vec3(0.7,0.3,0.8));
+  vec3 F0=mix(vec3(0.04),base,metal), diff=base*(1.0-metal);
+  float sh=2.0/(rough*rough*rough*rough+1e-3)-2.0;
+  vec3 col=diff*(0.55+0.3*N.y);
+  for(int i=0;i<2;i++){ vec3 L=i==0?L1:L2; float w=i==0?1.0:0.45;
+    float nl=max(dot(N,L),0.0); vec3 H=normalize(L+V);
+    float s=pow(max(dot(N,H),0.0),sh)*(sh+8.0)/25.0;
+    col+=w*1.3*(diff*nl+F0*s*nl); }
+  col+=F0*0.15;
+  o=vec4(pow(col/(1.0+col),vec3(1.0/2.2)),1.0);
+}`;
+function shader(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.bindAttribLocation(prog, 0, "aPos"); gl.bindAttribLocation(prog, 1, "aNrm"); gl.bindAttribLocation(prog, 2, "aUv");
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+const U = n => gl.getUniformLocation(prog, n);
+const uVP = U("uVP"), uEye = U("uEye"), uMode = U("uMode"), uLcdOn = U("uLcdOn");
+
+function texFrom(bitmap, unit) {
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const an = gl.getExtension("EXT_texture_filter_anisotropic");
+  if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+  return t;
+}
+
+// --- GLB loading -----------------------------------------------------------------------
+let model = null, lcdVao = null, lcdTex = null, lcdOn = 0;
+async function fetchProgress(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || ("HTTP " + r.status));
+  const total = +r.headers.get("Content-Length") || 0, rd = r.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await rd.read(); if (done) break;
+    parts.push(value); got += value.length;
+    if (total) { $("fill").style.width = (100 * got / total).toFixed(1) + "%";
+      $("loadText").textContent = `Loading the 3D model… ${(got/1e6).toFixed(0)} / ${(total/1e6).toFixed(0)} MB`; }
+  }
+  const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  return buf.buffer;
+}
+async function loadGlb(ab) {
+  const dv = new DataView(ab);
+  if (dv.getUint32(0, true) !== 0x46546C67) throw new Error("not a GLB file");
+  const jl = dv.getUint32(12, true);
+  const j = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 20, jl)));
+  const binOff = 20 + jl + 8;
+  const view = i => { const bv = j.bufferViews[i]; return [binOff + (bv.byteOffset || 0), bv.byteLength]; };
+  const CT = { 5126: Float32Array, 5125: Uint32Array, 5123: Uint16Array, 5121: Uint8Array };
+  const N = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+  const acc = i => { const a = j.accessors[i], [o] = view(a.bufferView);
+    return new CT[a.componentType](ab, o + (a.byteOffset || 0), a.count * N[a.type]); };
+  const prim = j.meshes[0].primitives[0], mat = j.materials[prim.material || 0];
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const attr = (loc, data, n) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 0, 0); };
+  attr(0, acc(prim.attributes.POSITION), 3);
+  attr(1, acc(prim.attributes.NORMAL), 3);
+  attr(2, acc(prim.attributes.TEXCOORD_0), 2);
+  const idx = acc(prim.indices), ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  const itype = idx instanceof Uint32Array ? gl.UNSIGNED_INT : idx instanceof Uint16Array ? gl.UNSIGNED_SHORT : gl.UNSIGNED_BYTE;
+  gl.bindVertexArray(null);
+  $("loadText").textContent = "Decoding textures…";
+  const img = async ti => { const im = j.images[j.textures[ti].source], [o, l] = view(im.bufferView);
+    return createImageBitmap(new Blob([new Uint8Array(ab, o, l)], { type: im.mimeType }),
+      { colorSpaceConversion: "none", premultiplyAlpha: "none" }); };
+  const pbr = mat.pbrMetallicRoughness || {};
+  const white = await createImageBitmap(new ImageData(new Uint8ClampedArray([255,255,255,255]), 1, 1));
+  const flat  = await createImageBitmap(new ImageData(new Uint8ClampedArray([128,128,255,255]), 1, 1));
+  texFrom(pbr.baseColorTexture ? await img(pbr.baseColorTexture.index) : white, 0);
+  texFrom(pbr.metallicRoughnessTexture ? await img(pbr.metallicRoughnessTexture.index) : white, 1);
+  texFrom(mat.normalTexture ? await img(mat.normalTexture.index) : flat, 2);
+  return { vao, count: idx.length, itype };
+}
+function makeLcd() {
+  const p = new Float32Array([LCD.xl,LCD.yt,LCD.z, LCD.xr,LCD.yt,LCD.z, LCD.xr,LCD.yb,LCD.z, LCD.xl,LCD.yb,LCD.z]);
+  const n = new Float32Array([0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1]);
+  const t = new Float32Array([0,0, 1,0, 1,1, 0,1]);
+  lcdVao = gl.createVertexArray(); gl.bindVertexArray(lcdVao);
+  for (const [loc, d, k] of [[0, p, 3], [1, n, 3], [2, t, 2]]) {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, k, gl.FLOAT, false, 0, 0);
+  }
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0,1,2, 0,2,3]), gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  lcdTex = gl.createTexture(); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, lcdTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0,0,0,255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
+// live LCD: poll the panel's /lcd.png
+let lcdBusy = false;
+async function pollLcd() {
+  if (lcdBusy || document.hidden) return; lcdBusy = true;
+  try {
+    const r = await fetch("/lcd.png", { cache: "no-store" });
+    if (r.ok) {
+      const bm = await createImageBitmap(await r.blob());
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, lcdTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm);
+      bm.close();
+      lcdOn = r.headers.get("X-A7C-Lcd") === "blank" ? 0.15 : 1;
+    } else lcdOn = 0;
+  } catch (e) { lcdOn = 0; }
+  redraw();
+  lcdBusy = false;
+}
+
+// --- render ----------------------------------------------------------------------------
+let VP = null, hover = null, pressed = null;
+function resize() {
+  const d = devicePixelRatio || 1, w = innerWidth, h = innerHeight;
+  for (const c of [cv, hud]) { c.width = Math.round(w*d); c.height = Math.round(h*d); }
+}
+// Draw only when something changed (camera, hover, a new LCD frame), not every
+// display refresh: the emulator on the same machine needs the CPU/GPU more.
+let rafPending = false;
+function redraw() { if (!rafPending) { rafPending = true; requestAnimationFrame(frame); } }
+addEventListener("resize", () => { resize(); redraw(); }); resize();
+function frame() {
+  rafPending = false;
+  if (anim) {
+    let dy = anim.y - cam.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+    cam.yaw += dy * 0.15; cam.pitch += (anim.p - cam.pitch) * 0.15; cam.dist += (anim.d - cam.dist) * 0.15;
+    if (Math.abs(dy) < 1e-3 && Math.abs(anim.p - cam.pitch) < 1e-3) anim = null;
+    else redraw();
+  }
+  const e = eye();
+  VP = mul(perspective(0.6, cv.width / cv.height, 0.05, 20), lookAt(e, cam.target, [0, 1, 0]));
+  gl.viewport(0, 0, cv.width, cv.height);
+  gl.clearColor(0.086, 0.094, 0.106, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.uniformMatrix4fv(uVP, false, VP); gl.uniform3fv(uEye, e);
+  for (const [n, u] of [["uBase", 0], ["uMR", 1], ["uNorm", 2], ["uLcd", 3]]) gl.uniform1i(U(n), u);
+  if (model) {
+    gl.uniform1i(uMode, 0); gl.bindVertexArray(model.vao);
+    gl.drawElements(gl.TRIANGLES, model.count, model.itype, 0);
+    gl.uniform1i(uMode, 1); gl.uniform1f(uLcdOn, lcdOn); gl.bindVertexArray(lcdVao);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+  }
+  drawHud(e);
+}
+function screenOf(p) {
+  const [x, y, w] = xform(VP, p);
+  return [(x * 0.5 + 0.5) * hud.width, (1 - (y * 0.5 + 0.5)) * hud.height, w];
+}
+function hotAt(px, py, e) {
+  let best = null, bd = 1e9;
+  for (const [k, h] of Object.entries(HOT)) {
+    const p = [h[0], h[1], h[2]];
+    if (V.dot(h[4], V.sub(e, p)) <= 0.02) continue;            // facing away
+    const [sx, sy, w] = screenOf(p); if (w <= 0) continue;
+    const edge = screenOf([p[0] + h[3], p[1], p[2]]), edge2 = screenOf([p[0], p[1], p[2] + h[3]]);
+    const r = Math.max(Math.hypot(edge[0]-sx, edge[1]-sy), h[4] === TOP ? Math.hypot(edge2[0]-sx, edge2[1]-sy) : 0, 8);
+    const d = Math.hypot(px - sx, py - sy);
+    if (d < r && d / r < bd) { bd = d / r; best = { k, sx, sy, r, label: h[5] }; }
+  }
+  return best;
+}
+const DEBUG = /debug/.test(location.search);
+function drawHud(e) {
+  hx.clearRect(0, 0, hud.width, hud.height);
+  if (DEBUG) for (const [k, h] of Object.entries(HOT)) {
+    if (V.dot(h[4], V.sub(e, [h[0], h[1], h[2]])) <= 0.02) continue;
+    const [sx, sy] = screenOf([h[0], h[1], h[2]]);
+    hx.strokeStyle = "#0f0"; hx.beginPath(); hx.arc(sx, sy, 6, 0, 7); hx.stroke(); hx.fillStyle = "#0f0"; hx.fillText(k, sx + 8, sy);
+  }
+  const h = pressed || hover; if (!h) return;
+  const g = hotAt(h.sx, h.sy, e); if (!g) return;
+  const d = devicePixelRatio || 1;
+  hx.lineWidth = 2 * d; hx.strokeStyle = pressed ? "#ff7a3d" : "rgba(120,190,255,.9)";
+  hx.beginPath(); hx.arc(g.sx, g.sy, g.r, 0, Math.PI * 2); hx.stroke();
+  let label = g.label; if (g.k === "dial") label += ": " + DIAL[dialIdx][0];
+  hx.font = `${13 * d}px system-ui`; hx.fillStyle = "#fff";
+  hx.fillText(label, g.sx + g.r + 6 * d, g.sy - g.r);
+}
+
+// --- input -----------------------------------------------------------------------------
+let drag = null, shutterTimer = null;
+function pt(ev) { const d = devicePixelRatio || 1; return [ev.clientX * d, ev.clientY * d]; }
+cv.addEventListener("pointerdown", ev => {
+  const [x, y] = pt(ev); cv.setPointerCapture(ev.pointerId);
+  const g = hotAt(x, y, eye());
+  if (g && ev.button === 0) {
+    pressed = { sx: g.sx, sy: g.sy, k: g.k }; redraw();
+    if (g.k === "shutter") {
+      down("h"); shutterTimer = setTimeout(() => { down("spc"); flash("Full press"); }, 300);
+    } else if (g.k === "dial") {
+      dialIdx = (dialIdx + 1) % DIAL.length; tap(DIAL[dialIdx][1]); flash("Mode: " + DIAL[dialIdx][0]);
+    } else if (g.k === "rear") {
+      tap("bracket_right");
+    } else if (g.k === "ev") {
+      stepEv(1);
+    } else down(g.k);
+    return;
+  }
+  drag = { x: ev.clientX, y: ev.clientY, yaw: cam.yaw, pitch: cam.pitch }; anim = null;
+});
+function release() {
+  if (pressed) {
+    const k = pressed.k;
+    if (k === "shutter") { clearTimeout(shutterTimer); up("spc"); up("h"); }
+    else if (!SPIN.has(k)) up(k);
+    pressed = null;
+  }
+  drag = null; redraw();
+}
+cv.addEventListener("pointerup", release);
+cv.addEventListener("pointercancel", release);
+cv.addEventListener("pointermove", ev => {
+  const [x, y] = pt(ev);
+  if (drag) {
+    cam.yaw = drag.yaw - (ev.clientX - drag.x) * 0.008;
+    cam.pitch = Math.max(-1.45, Math.min(1.45, drag.pitch + (ev.clientY - drag.y) * 0.008));
+    hover = null; redraw();
+  } else {
+    hover = { sx: x, sy: y };
+    cv.style.cursor = hotAt(x, y, eye()) ? "pointer" : "grab";
+    redraw();
+  }
+});
+cv.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const [x, y] = pt(ev), g = hotAt(x, y, eye());
+  if (g && SPIN.has(g.k)) {
+    const dir = ev.deltaY > 0 ? 1 : -1;
+    if (g.k === "rear") tap(dir > 0 ? "bracket_right" : "bracket_left");
+    else if (g.k === "ev") stepEv(-dir);
+    else { dialIdx = (dialIdx + dir + DIAL.length) % DIAL.length; tap(DIAL[dialIdx][1]); flash("Mode: " + DIAL[dialIdx][0]); }
+    return;
+  }
+  anim = null; cam.dist = Math.max(0.9, Math.min(6, cam.dist * Math.exp(ev.deltaY * 0.001))); redraw();
+}, { passive: false });
+cv.addEventListener("dblclick", () => setView("back"));
+$("viewBack").onclick = () => setView("back");
+$("viewTop").onclick = () => setView("top");
+$("viewFront").onclick = () => setView("front");
+
+const kbDown = new Set();
+function keyName(e) { if (/^[0-9]$/.test(e.key)) return e.key; return KEYMAP[e.key] || KEYMAP[e.key.toLowerCase()]; }
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const k = keyName(e); if (!k) return; e.preventDefault();
+  if (e.repeat || kbDown.has(k)) return; kbDown.add(k); down(k);
+});
+addEventListener("keyup", e => { const k = keyName(e); if (!k || !kbDown.has(k)) return; kbDown.delete(k); up(k); });
+addEventListener("blur", () => { kbDown.forEach(up); kbDown.clear(); release(); });
+
+// --- start -----------------------------------------------------------------------------
+(async () => {
+  try {
+    makeLcd();
+    model = await loadGlb(await fetchProgress("/model.glb"));
+    $("load").style.display = "none";
+    setInterval(pollLcd, 250); pollLcd(); redraw();
+  } catch (e) {
+    $("loadText").textContent = "Could not load the 3D model: " + e.message;
+  }
+})();
+redraw();
+</script>
+</body>
+</html>

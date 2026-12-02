@@ -14,6 +14,8 @@ it was missed at times and auto-repeated in the menus at others. Only listens on
 GET  /                 the page (tools/a7c_panel.html, re-read on every load)
 GET  /lcd.png          current screen (PNG, header X-A7C-Lcd: blank|visible)
 GET  /status           JSON: emulator state, uptime, last console line
+GET  /3d               3D camera (tools/a7c_3d.html): live LCD on a GLB model, clickable controls
+GET  /model.glb        the GLB from A7C_MODEL (default assets/a7c_camera.glb; kept local, not committed)
 POST /key/down/NAME, /key/up/NAME, /key/tap/NAME    NAME = QEMU qcode (up, ret, m, ...)
 POST /emu/pause, /emu/resume, /emu/restart, /emu/screenshot
 Every POST needs the header X-A7C-Panel: 1 (blocks other web pages from sending keys).
@@ -42,6 +44,8 @@ MAX_MOD = 4 << 20
 
 HERE = Path(__file__).resolve().parent.parent
 OUT = HERE / "out"
+# 3D camera model for /3d (a local GLB; not part of the repository).
+MODEL = Path(os.environ.get("A7C_MODEL") or HERE / "assets" / "a7c_camera.glb")
 
 # Keys the emulator's rear-control model understands (sony_a7c.c a7c_rear_key).
 # Held keys are levels the camera samples; tapped keys act on the press.
@@ -289,6 +293,7 @@ class Emulator:
 
 def make_handler(emu):
     page = Path(__file__).resolve().parent / "a7c_panel.html"
+    page3d = Path(__file__).resolve().parent / "a7c_3d.html"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
@@ -304,6 +309,18 @@ def make_handler(emu):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_file(self, path, ctype):
+            if not path.is_file():
+                return self._json({"error": f"3D model not found: {path} (set A7C_MODEL)"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(path.stat().st_size))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            with path.open("rb") as f:
+                while chunk := f.read(1 << 20):
+                    self.wfile.write(chunk)
+
         def _json(self, obj, code=200):
             self._send(code, json.dumps(obj).encode(), "application/json")
 
@@ -312,6 +329,10 @@ def make_handler(emu):
             try:
                 if path == "/":
                     self._send(200, page.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/3d":
+                    self._send(200, page3d.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/model.glb":
+                    self._send_file(MODEL, "model/gltf-binary")
                 elif path == "/lcd.png":
                     png, blank = emu.grab()
                     self._send(200, png, "image/png",
