@@ -1,5 +1,11 @@
 # QEMU `sony-a6400`: findings and next steps
 
+## PC Remote `0x9207` Controls and the Remote Keypad Mod (2026-12-02 / E0820)
+
+- **Stock `0x9207`:** on the E0818 session, 2 = press and 1 = release as a 2-byte UINT16; `ControlDevice` answers `0x2001` to every call. S1, S1+S2 (still in camera RAM, `DSC00001.JPG` 799,297 B), AEL, magnifier and movie ("No memory card") act; the remote arrows `0xD2CD`–`0xD2D0` act **only on value 1** and move only the magnifier frame. `qemu_pc_remote_ptp --control CODE:VALUE` sends them after the ladder.
+- **Remote Keypad (`mods/remote_keypad`, emulator only):** a RAM-only ptrace guard patches `libInfraRemote.so` (`CtrlCode2InputKey`, the `tbh` dispatch, the heap key table) so `0xD2F1`–`0xD2FA` press MENU, Fn, C1, Enter, Play and the body arrows. All keys acted; `remove`, a fresh boot and the VBUS-cycle re-arm were checked.
+- **Emulator limits:** a full press (`0xD2C2` alone or `0xD2C7`) blanks the LCD and stops the session; GetObject of the still fails at the model's 256 KiB transfer cap. See [E0820](../../docs/evidence/0820-qemu-pc-remote-0x9207-controls-and-remote-keypad.md).
+
 ## Stock PC Remote (PTP) Session over the Virtual USB Host on Packaged Inputs (2026-12-02 / E0818)
 
 - **Result:** with the packaged ILCE-6400 2.00 inputs, the body's own `sabin/idt_cam.bin` (`IDT_CAM`), `NFC_RFDET_IDLE=1` and USB Connection = PC Remote chosen in the stock menu (Network → Ctrl w/ Smartphone → Off first, then Setup4 → USB Connection → PC Remote), VBUS starts the original PC Remote gadget (`libInfraRemote.so` / `libInfraPtpControl.so` mapped at plug-in, UDC `configured`). A host on the strict `cxd90045-dwc3` socket enumerates `054C:0CAA` and completes GetDeviceInfo, OpenSession, SDIOConnect 1/2/3, `0x9202` (45 properties, 18 controls), `0x9209` (62 properties), SetControlDeviceA white balance AWB → Incandescent (read back, icon and «-PC-» on the LCD) and GetObject(`0xFFFFC002`) (a 36,468 B live-view JPEG). No firmware byte, setting or readiness flag is patched.
