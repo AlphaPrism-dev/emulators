@@ -344,14 +344,30 @@ gate on the **original Sony gadget** (MSC, or PTP `GetDeviceInfo` and a
 session/object read) before attempting UVC or PTP liveview. The QEMU USB
 fixture is not evidence that the Sony DWC3 device/OTG path enumerates.
 
-For the stock PC Remote gate, use `tools.research.qemu_usb_host_probe`
-with `--stock-attach before-first-view --stock-ptp-info` and the qualified
-inputs in [E0655](../../docs/evidence/0655-qemu-first-view-ptp-and-native-dwc3-reset.md).
-The probe requires native UDC configuration and a validated Sony
-`GetDeviceInfo` data/response pair. Stock firmware currently suppresses the
-USB input before gadget start, even after Play restores `ModelCamera`
-readiness. Do not count diagnostic HID enumeration or native bulk OUT
-fixtures as a Sony PTP transfer.
+For the stock PC Remote gate on the packaged ILCE-6400 2.00 inputs, use
+`tools.research.qemu_pc_remote_ptp` ([E0818](../../docs/evidence/0818-qemu-stock-pc-remote-ptp-session-on-packaged-inputs.md)).
+It needs the body's own `idt_cam.bin` in the data directory (without
+`IDT_CAM` VBUS starts no gadget), sets `NFC_RFDET_IDLE=1`, selects PC Remote
+through the stock menu with rear keys only (Network → Ctrl w/ Smartphone →
+Off, then Setup4 → USB Connection → PC Remote), plugs VBUS and runs a Sony
+PTP session on the strict DWC3 socket:
+
+```bash
+python3 -m tools.research.qemu_pc_remote_ptp --qemu-dir "$Q" --data-dir "$DATA" \
+    --ulogio "$ULOGIO" --report-dir artifacts/qemu-a6400/pc-remote-1
+```
+
+It passes only on guest bytes: `054C:0CAA` enumeration, GetDeviceInfo for an
+ILCE-6400, OpenSession, SDIOConnect 1/2/3, `0x9202`, `0x9209`, a white-balance
+SetControlDeviceA read back, and a live-view JPEG. Live view is the bars
+fixture, so the JPEG content is not a picture.
+
+The earlier captured-profile gate, `tools.research.qemu_usb_host_probe`
+with `--stock-attach before-first-view --stock-ptp-info` and the inputs in
+[E0655](../../docs/evidence/0655-qemu-first-view-ptp-and-native-dwc3-reset.md),
+runs without `IDT_CAM` and still stops before gadget start (USB input
+suppressed with reason `0x11`). Do not count diagnostic HID enumeration or
+native bulk OUT fixtures as a Sony PTP transfer.
 
 ## Milestone 2: Main firmware boot (E0521)
 
@@ -523,6 +539,13 @@ it needs. Then both slots work: hot-inserted cards in `pcie-sd0` and `pcie-sd1` 
 and SLOT 1 with the remaining shots (177 for 4 GiB at `3:2 60M FINE`). A shutter press does not
 yet record
 ([E0816](../../docs/evidence/0816-ilce-7rm4a-sd-slot-1-and-2-admitted-with-live-view-prerequisites.md)).
+A full shutter press then writes `DCIM/100MSDCF/DSC00001.JPG` (9504x6336 MPO with a 1616x1080
+preview and EXIF thumbnail; the pixels are the model's bars) with `STILL_CAPTURE=1
+FE_DMAC_POLL=1 ZMA1_STARTUP=1 ZMA1_JPEG_FILL=1 ZMA1_JPEG_DECODE=1 CLKRST_MODEL=1
+CAIF_CAPTURE_SYNC=1` and `QEMU_EXTRA_ADD="-global cxd90045-campig.iif1-model=on"`, about 6 min
+(wall) after the press, 12/12 runs. Check the card only after QEMU has exited
+([E0819](../../docs/evidence/0819-ilce-7rm4a-still-capture-chain-completes-write-not-issued.md),
+[E0820](../../docs/evidence/0820-ilce-7rm4a-shutter-press-writes-jpeg-to-card.md)).
 
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.

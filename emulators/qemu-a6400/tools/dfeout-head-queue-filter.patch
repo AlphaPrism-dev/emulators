@@ -1,0 +1,19 @@
+--- inject_trace.c
++++ head-queue.c
+@@ -103,6 +103,16 @@
+ static void hit(unsigned int vcpu, void *udata)
+ {
+     Watch *w = &watch[GPOINTER_TO_UINT(udata)];
++    if (g_str_has_prefix(w->label, "hpub_") || g_str_has_prefix(w->label, "hsnd_")
++        || g_str_has_prefix(w->label, "hrcv_")) {
++        int which = g_str_has_prefix(w->label, "hrcv_") ? 0 : 1;
++        uint32_t mem = rd(vcpu, which);
++        g_autoptr(GByteArray) bytes = g_byte_array_new();
++        if (!qemu_plugin_read_memory_vaddr(mem + 8, bytes, 4)
++            || bytes->len != 4 || GUINT32_FROM_LE(*(uint32_t*)bytes->data) != 0x63d3c3c7) {
++            return;
++        }
++    }
+     long hn = __atomic_add_fetch(&w->hits, 1, __ATOMIC_RELAXED);
+     if (!w->set && w->maxhits > 0 && hn > w->maxhits && (hn % 1000) != 0) {
+         return;   /* sample before the (costly) register reads */

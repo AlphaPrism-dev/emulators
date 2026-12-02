@@ -1,5 +1,23 @@
 # Changes
 
+## v1.21 (2026-12-02)
+
+* **Live view no longer ends in the S-Ele Refresh assert** (E9317). Every CamCore sequence or
+  ParamSet failed, each failure requested an "S-Ele Refresh", and after 10 av-cam forced an exception
+  (`liro-kliro_101` oops at ~68 s). Four hardware answers are now modelled:
+  * `0xF3040110`: a write of 0 to `0xF3040100` clears it (the ILCE-6400 rule, E0761).
+  * IIF0 SGC3 (`0xF3120410` bit 0): a start runs one raster (≤ 5 ms) and then clears, as in the
+    qemu-a6400 model (E0817). `A7C_SGC3=0` turns it off.
+  * VPH AIF `+0x00` bit 0 drops 2 ms after the channel is armed, not at the next vsync
+    (`A7C_VPH_AIF_BUSY_US`, 0 = old behaviour). It was busy when CamCore reprogrammed AIF59 (ch53).
+  * SG raster clock 43.157 MHz instead of 36 MHz, so the A7C's 400 × 3600 live-view raster takes one
+    engine frame (33,367 µs), the same inference as E0568. At 36 MHz the front-end AIF channels were
+    still busy at the next ParamSet. `A7C_SG_CLOCK_HZ` overrides; inferred, not measured.
+* **Still open:** the full shooting screen appears (P mode, battery, grid), and a few seconds later
+  (~80 s) the camera shows «Camera Error. Turn power off then on.»; cause unknown. The stock Drive Mode screen has not been reached yet.
+* **3D camera view** in the web panel (`/3d`, `tools/a7c_3d.html`) and `tools/glb_lighten.py`.
+* Mod Loader v2 on the A7C: core load and submenus fixed in `tools/native_camera/mlv2` (E9318).
+
 ## v1.20 (2026-11-19)
 
 * **`tools/make_sdcard.py`**: builds a ready-formatted memory card without root or mtools: MBR +

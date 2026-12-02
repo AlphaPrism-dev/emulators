@@ -626,6 +626,27 @@ Verified with a headless browser clicking the page: OK on the format question, M
   mount (block trace with `-dfilter` over libObj during 18..30 s guest time) to find the awaited
   event; compare with the empty-card boot.
 
+### 7.23 Session 19 (v1.21): live view without the S-Ele Refresh assert (E9317)
+After live view started, av-cam asserted at ~68 s (`liro-kliro_101`, store to 0 at `0x6393c808`)
+because the "S-Ele Refresh" counter `0x643fe0dc` exceeded 10. Each refresh was requested by flag
+`0x64547231` (`0x6393cb0c`), set on every CamCore error. gdb on the QEMU gdbstub, av-cam image at
+`0x635c6000`:
+
+| Address | What | Model now |
+| --- | --- | --- |
+| `0xF3040100` / `0xF3040110` | DRO/RCRAW stop / busy; av-cam writes 0 to `+0x100` (`0x63d36b38`) and spins at `0x6379B89A` until `+0x110` = 0 | write 0 to `+0x100` clears `+0x110` (E0761 rule) |
+| `0xF3120410` bit 0 | IIF0 SGC3 one-shot run; set at every CamCore sequence start (`0x6377b65b`), checked at stop (`0x63d1c15a` → `0x63d2398c`), else error `0x208` | one raster ≤ 5 ms, then cleared (`A7C_SGC3=0` off) |
+| `0xF3120418` / `0xF3120420` | SGC3 line latch / V-H size | latch `0x00800080` while running, `0x3FFF3FFF` idle |
+| `0xF3441300` (VPH ch53, av-cam "AIF59") | `+0x00` bit 0 busy; `pbl_aif_set_func` (`0x639fa1a8` → `0x639f8c68`) refuses busy channels → ParamSet `0x2206` | busy 2 ms after arm (`A7C_VPH_AIF_BUSY_US`) |
+| `0xF3002280/2400/2480` (front-end AIF1/4/5) | frame-synced; busy until the next CamPig frame | unchanged, but SG1 frame now = engine frame |
+| `0xF3120220` = `0x018f0e0f` | SG1 raster 400 × 3600 clocks | clock 43.157 MHz → 33,367 µs (`A7C_SG_CLOCK_HZ`) |
+| `0x63947120` / `0x63948a96` | callers of the refresh flag: «CamCore ParamSetError» / sequence error | — |
+
+Result: no CamCore error and no refresh request in gdb, no oops; live view shows the test bars,
+"NO CARD", the level gauge and then the full shooting screen (P mode, battery 81 %, grid, F--).
+A few seconds later (~80 s) «Camera Error. Turn power off then on.» replaces it (cause open). The stock Drive Mode screen (goal: BRK Focus in the A6700 position,
+E9204) is the next test.
+
 ## 8. Next steps (in order)
 1. **Make `A7C_FULL` the default** once the GUI settles (§7.14), and keep the plain boot as an option.
 2. **Memory card writes** (§7.18): formatting and FAT32 card use hang before the first write.

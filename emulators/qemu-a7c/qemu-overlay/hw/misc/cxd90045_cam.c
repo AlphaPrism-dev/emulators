@@ -216,6 +216,8 @@ struct Cxd90045CamPigState {
     MemoryRegion mr;
     QEMUTimer *timer;
     QEMUTimer *iif_timer;
+    QEMUTimer *sgc3_timer;
+    bool sgc3_on;
     qemu_irq irq;
     qemu_irq frame_done;
 
@@ -231,6 +233,7 @@ struct Cxd90045CamPigState {
 
     /* properties */
     bool is_sg;
+    uint64_t sg_clock_hz;   /* SG raster clock; 36 MHz inferred on the a6400 (E0568) */
     uint32_t mmio_size;
     const Cxd90045LiveViewSource *lv_src;
 };
@@ -298,12 +301,12 @@ static void sgc1_start_frame(Cxd90045CamPigState *s, int64_t now)
 
     s->regs[0x218 >> 2] = 0x00800080u;
     s->sg_end_ns = now + DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
-                                      SGC1_CLOCK_HZ);
+                                      s->sg_clock_hz);
     s->sg_cmp = cmp < lines;
     if (s->sg_cmp) {
         timer_mod(s->timer, now +
                   DIV_ROUND_UP(cmp * hclks * NANOSECONDS_PER_SECOND,
-                               SGC1_CLOCK_HZ));
+                               s->sg_clock_hz));
     } else {
         timer_mod(s->timer, s->sg_end_ns);
     }
@@ -318,6 +321,48 @@ static void iif_vd_tick(void *opaque)
     }
     timer_mod(s->iif_timer,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CAMPIG_FRAME_NS);
+}
+
+/*
+ * SGC3 (+0x400 block), ported from the ILCE-6400 model (qemu-a6400
+ * cxd90045_cam.c sgc3_start_frame/sgc3_tick): +0x410 bit0 = running,
+ * bit8 = continuous, +0x418 = line latch, +0x420 = V/H size.  A start runs
+ * one frame of min(V*H / 36 MHz, 5 ms) and then drops bit0.
+ *
+ * A7C: av-cam writes +0x410 = 1 at the start of every CamCore sequence
+ * (0x6377b65b) and the stop path (0x63d1c15a -> 0x63d2398c) fails the
+ * sequence with 0x208 while bit0 is still 1.  Cleared only at SG1 raster end,
+ * 1 in 4..5 sequences failed -> S-Ele refresh count > 10 -> forced exception
+ * at 0x6393c808 (E9317).  Status bits are not latched into st48/st4c here
+ * (the a6400 does that only for opt-in still capture).  A7C_SGC3=0 restores
+ * the plain read-back.
+ */
+static void sgc3_start_frame(Cxd90045CamPigState *s, int64_t now)
+{
+    uint32_t vh = s->regs[0x420 >> 2];
+    int64_t dur_ns = 5 * SCALE_MS;
+
+    if (vh) {
+        uint64_t lines = ((vh >> 16) & 0x3fff) + 1;
+        uint64_t hclks = (vh & 0x3fff) + 1;
+        int64_t calc = DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
+                                    s->sg_clock_hz);
+        dur_ns = MIN(calc, 5 * SCALE_MS);
+    }
+    s->regs[0x418 >> 2] = 0x00800080u;
+    timer_mod(s->sgc3_timer, now + dur_ns);
+}
+
+static void sgc3_tick(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+
+    if (s->regs[0x410 >> 2] & 0x100u) {
+        sgc3_start_frame(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    } else {
+        s->regs[0x410 >> 2] &= ~1u;
+        s->regs[0x418 >> 2] = 0x3fff3fffu;
+    }
 }
 
 static void sgc1_tick(void *opaque)
@@ -508,6 +553,28 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             s->regs[w >> 2] = v;
         }
         break;
+    case 0x400:
+        s->regs[w >> 2] = v;
+        if (s->is_sg && s->sgc3_on && !(v & 1u)) {
+            timer_del(s->sgc3_timer);
+            s->regs[0x410 >> 2] &= ~1u;
+            s->regs[0x418 >> 2] = 0x3fff3fffu;
+        }
+        break;
+    case 0x410:
+        if (s->is_sg && s->sgc3_on) {
+            bool was_running = (s->regs[w >> 2] & 1u) != 0;
+            s->regs[w >> 2] = v & 0x101u;
+            if (!(v & 1u)) {
+                timer_del(s->sgc3_timer);
+                s->regs[0x418 >> 2] = 0x3fff3fffu;
+            } else if (!was_running) {
+                sgc3_start_frame(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
+        } else {
+            s->regs[w >> 2] = v;
+        }
+        break;
     default:
         s->regs[w >> 2] = v;
         if (!s->is_sg && w >= 0x15800 && w <= 0x15854) {
@@ -532,6 +599,7 @@ static void campig_reset(DeviceState *dev)
     if (s->is_sg) {
         timer_del(s->timer);
         timer_del(s->iif_timer);
+        timer_del(s->sgc3_timer);
     }
     memset(s->regs, 0, sizeof(s->regs));
     s->st48 = 0;
@@ -544,6 +612,7 @@ static void campig_reset(DeviceState *dev)
     if (s->is_sg) {
         s->regs[0x218 >> 2] = 0x3fff3fffu;
         s->regs[0x318 >> 2] = 0x3fff3fffu;
+        s->regs[0x418 >> 2] = 0x3fff3fffu;
         timer_mod(s->iif_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CAMPIG_FRAME_NS);
     }
@@ -569,6 +638,11 @@ static void campig_realize(DeviceState *dev, Error **errp)
     if (s->is_sg) {
         s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgc1_tick, s);
         s->iif_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, iif_vd_tick, s);
+        s->sgc3_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgc3_tick, s);
+        {
+            const char *e = getenv("A7C_SGC3");
+            s->sgc3_on = !(e && e[0] == '0');
+        }
     } else {
         qdev_init_gpio_in_named(dev, campig_input_frame, "input-frame", 1);
     }
@@ -585,6 +659,8 @@ void cxd90045_campig_set_source(DeviceState *dev,
 static const Property campig_props[] = {
     DEFINE_PROP_BOOL("is-sg", Cxd90045CamPigState, is_sg, false),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045CamPigState, mmio_size, 0x20000),
+    DEFINE_PROP_UINT64("sg-clock-hz", Cxd90045CamPigState, sg_clock_hz,
+                       SGC1_CLOCK_HZ),
 };
 
 static void campig_class_init(ObjectClass *klass, const void *data)

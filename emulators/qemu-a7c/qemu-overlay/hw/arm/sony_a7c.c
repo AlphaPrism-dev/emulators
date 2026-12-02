@@ -896,6 +896,24 @@ static void a7c_create_liveview_pipeline(MachineState *machine,
     sg = qdev_new(TYPE_CXD90045_CAMPIG);
     qdev_prop_set_bit(sg, "is-sg", true);
     qdev_prop_set_uint32(sg, "mmio-size", 0x2000);
+    /*
+     * SG raster clock.  The a6400 value (36 MHz) was inferred so that its
+     * live-view geometry (1,201,200 clocks) gives the engine frame of
+     * 33,367 us (E0568).  The A7C programs +0x220 = 0x018f0e0f, i.e.
+     * 400 x 3600 = 1,440,000 clocks; at 36 MHz that is a 40 ms frame, slower
+     * than the engine frame, so the front-end AIF channels (0xF3002000,
+     * frame-synced) that CamCore ParamSet arms were still busy at the next
+     * ParamSet: pbl_aif_set_func refused AIF1/4/5, every ParamSet failed with
+     * 0x2206 and the S-Ele refresh limit forced the exception at 0x6393c808
+     * (E9317).  Same inference rule on the A7C geometry:
+     * 1,440,000 / 33,367 us = 43.157 MHz.  Inferred, not measured [?].
+     * A7C_SG_CLOCK_HZ overrides.
+     */
+    {
+        const char *e = getenv("A7C_SG_CLOCK_HZ");
+        qdev_prop_set_uint64(sg, "sg-clock-hz",
+                             e && *e ? strtoull(e, NULL, 0) : 43156837ULL);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sg), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sg), 0, 0xF3120000ULL, -400);
     sysbus_connect_irq(SYS_BUS_DEVICE(sg), 0, pic[35 - 32]);
@@ -2044,6 +2062,19 @@ static const hwaddr a7c_selfclear[] = {
     0xF3C081E0,
 };
 
+/*
+ * 0xF3040110 (block 0xF3040000, DRO / RCRAW path): av-cam writes 0 to
+ * 0xF3040100 (0x63d36b38 -> 0x6379BA60) and then spins in 0x6379B89A..B8A6
+ * until +0x110 reads 0 (getter 0x6379BA9C).  The only writer of +0x110 writes
+ * 1.  Unanswered, CPU2/3 stay at 100 % system time, the stock Drive Mode
+ * screen never draws and core.bin's per-CPU cache flush never returns from
+ * CPU2 (E9318).  Same stop-and-wait as the ILCE-6400 (E0761, declared
+ * assumption): a 4-byte write of 0 to +0x100 clears +0x110.  Other writes keep
+ * read-back.  No capture observes the hardware.
+ */
+#define A7C_F304_STOP   0xF3040100ULL
+#define A7C_F304_BUSY   0xF3040110ULL
+
 static uint64_t a7c_catchall_read(void *opaque, hwaddr off, unsigned size)
 {
     A7cCatchall *s = opaque;
@@ -2073,6 +2104,10 @@ static void a7c_catchall_write(void *opaque, hwaddr off, uint64_t value,
 
     w = (w & ~mask) | (((uint32_t)value << sh) & mask);
     g_hash_table_insert(s->regs, key, GUINT_TO_POINTER(w));
+    if (off == A7C_F304_STOP - A7C_IO_BASE && size == 4 && value == 0) {
+        g_hash_table_remove(s->regs, GUINT_TO_POINTER(
+                            (uint32_t)((A7C_F304_BUSY - A7C_IO_BASE) >> 2)));
+    }
     qemu_log_mask(LOG_UNIMP, "a7c.io: unimplemented device write "
                   "(size %u, offset 0x%07" HWADDR_PRIx ", value 0x%0*" PRIx64
                   ")\n", size, off, size * 2, value);
