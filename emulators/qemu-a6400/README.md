@@ -527,7 +527,7 @@ A full shutter press then writes `DCIM/100MSDCF/DSC00001.JPG` (9504x6336 MPO wit
 preview and EXIF thumbnail; the pixels are the model's bars) with `STILL_CAPTURE=1
 FE_DMAC_POLL=1 ZMA1_STARTUP=1 ZMA1_JPEG_FILL=1 ZMA1_JPEG_DECODE=1 CLKRST_MODEL=1
 CAIF_CAPTURE_SYNC=1` and `QEMU_EXTRA_ADD="-global cxd90045-campig.iif1-model=on"`, about 6 min
-(wall) after the press, 7/8 runs. Check the card only after QEMU has exited
+(wall) after the press, 12/12 runs. Check the card only after QEMU has exited
 ([E0819](../../docs/evidence/0819-ilce-7rm4a-still-capture-chain-completes-write-not-issued.md),
 [E0820](../../docs/evidence/0820-ilce-7rm4a-shutter-press-writes-jpeg-to-card.md)).
 
