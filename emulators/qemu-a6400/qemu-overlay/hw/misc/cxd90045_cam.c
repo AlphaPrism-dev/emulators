@@ -220,6 +220,7 @@ struct Cxd90045CamPigState {
     QEMUTimer *sgc3_timer;
     QEMUTimer *iif_timer;
     QEMUTimer *sub_sgc_timer;
+    QEMUTimer *iif1_timer[3];
     qemu_irq irq;
     qemu_irq frame_done;
 
@@ -236,6 +237,7 @@ struct Cxd90045CamPigState {
     /* properties */
     bool is_sg;
     bool still_capture;
+    bool iif1_model;
     uint32_t mmio_size;
     const Cxd90045LiveViewSource *lv_src;
 };
@@ -503,6 +505,34 @@ static void campig_input_frame(void *opaque, int n, int level)
     campig_update_irq(s);
 }
 
+/* IIF1 one-shot raster time from a +0x220-style VH word, capped like SGC3. */
+static int64_t iif1_raster_ns(uint32_t vh)
+{
+    int64_t dur_ns = 5 * SCALE_MS;
+
+    if (vh) {
+        uint64_t lines = ((vh >> 16) & 0x3fff) + 1;
+        uint64_t hclks = (vh & 0x3fff) + 1;
+        dur_ns = MIN((int64_t)DIV_ROUND_UP(lines * hclks *
+                                           NANOSECONDS_PER_SECOND,
+                                           SGC1_CLOCK_HZ),
+                     5 * SCALE_MS);
+    }
+    return dur_ns;
+}
+
+static void iif1_gen_done(Cxd90045CamPigState *s, unsigned g)
+{
+    hwaddr run = 0x1210 + (hwaddr)g * 0x100;
+
+    s->regs[run >> 2] &= ~1u;
+    s->regs[(run + 8) >> 2] = 0x3fff3fffu;
+}
+
+static void iif1_sgc1_tick(void *opaque) { iif1_gen_done(opaque, 0); }
+static void iif1_sgc2_tick(void *opaque) { iif1_gen_done(opaque, 1); }
+static void iif1_sgc3_tick(void *opaque) { iif1_gen_done(opaque, 2); }
+
 static uint64_t campig_read(void *opaque, hwaddr off, unsigned size)
 {
     Cxd90045CamPigState *s = opaque;
@@ -565,6 +595,40 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     v = (s->regs[w >> 2] & ~m) | (((uint32_t)val << sh) & m);
+
+    /*
+     * Opt-in IIF1 (0xF3121000, the second bank of this 0x2000 window): the
+     * same IIF register bank as IIF0 at +0x000 (av-cam drives both through
+     * the accessors 0x63cc2c34..0x63cc2fae).  4K and 120p use IIF1, and
+     * av-cam's CamCore start (vtable +0x14 -> 0x63cc2f64 -> 0x63cc2e60) fails
+     * with 0x208 while IIF1 +0x410 bit 0 (SGC3 run/busy) is still set.  As on
+     * IIF0 (sgc3_start_frame/sgc3_tick): a one-shot start (bit 0 without the
+     * repeat bit 0x100) runs for one raster, capped at 5 ms, then the run bit
+     * clears; clearing the enable (+0x200/+0x300/+0x400) or the run bit stops
+     * the generator at once.  No interrupts: av-cam does not enable any on
+     * IIF1.
+     */
+    if (s->is_sg && s->iif1_model && w >= 0x1000 && w < 0x2000) {
+        s->regs[w >> 2] = v;
+        if (w == 0x1210 || w == 0x1310 || w == 0x1410) {
+            unsigned g = (w - 0x1210) >> 8;
+
+            if ((v & 1u) && !(v & 0x100u)) {
+                s->regs[(w + 8) >> 2] = 0x00800080u;
+                timer_mod(s->iif1_timer[g],
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                          iif1_raster_ns(s->regs[(w + 0x10) >> 2]));
+            } else if (!(v & 1u)) {
+                timer_del(s->iif1_timer[g]);
+                s->regs[(w + 8) >> 2] = 0x3fff3fffu;
+            }
+        } else if ((w == 0x1200 || w == 0x1300 || w == 0x1400) && !(v & 1u)) {
+            timer_del(s->iif1_timer[(w - 0x1200) >> 8]);
+            s->regs[(w + 0x10) >> 2] &= ~1u;
+            s->regs[(w + 0x18) >> 2] = 0x3fff3fffu;
+        }
+        return;
+    }
 
     switch (w) {
     case 0x10:
@@ -775,6 +839,9 @@ static void campig_reset(DeviceState *dev)
     timer_del(s->sgc3_timer);
     timer_del(s->iif_timer);
     timer_del(s->sub_sgc_timer);
+    for (unsigned g = 0; g < 3; g++) {
+        timer_del(s->iif1_timer[g]);
+    }
     memset(s->regs, 0, sizeof(s->regs));
     s->st48 = 0;
     s->st4c = 0;
@@ -819,6 +886,9 @@ static void campig_realize(DeviceState *dev, Error **errp)
     s->sgc3_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgc3_tick, s);
     s->iif_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, iif_vd_tick, s);
     s->sub_sgc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, campig_sub_sgc_tick, s);
+    s->iif1_timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, iif1_sgc1_tick, s);
+    s->iif1_timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, iif1_sgc2_tick, s);
+    s->iif1_timer[2] = timer_new_ns(QEMU_CLOCK_VIRTUAL, iif1_sgc3_tick, s);
     if (!s->is_sg) {
         qdev_init_gpio_in_named(dev, campig_input_frame, "input-frame", 1);
     }
@@ -833,6 +903,9 @@ static void campig_unrealize(DeviceState *dev)
     timer_free(s->sgc3_timer);
     timer_free(s->iif_timer);
     timer_free(s->sub_sgc_timer);
+    for (unsigned g = 0; g < 3; g++) {
+        timer_free(s->iif1_timer[g]);
+    }
 }
 
 void cxd90045_campig_set_source(DeviceState *dev,
@@ -846,6 +919,7 @@ void cxd90045_campig_set_source(DeviceState *dev,
 static const Property campig_props[] = {
     DEFINE_PROP_BOOL("is-sg", Cxd90045CamPigState, is_sg, false),
     DEFINE_PROP_BOOL("still-capture", Cxd90045CamPigState, still_capture, false),
+    DEFINE_PROP_BOOL("iif1-model", Cxd90045CamPigState, iif1_model, false),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045CamPigState, mmio_size, 0x20000),
 };
 
@@ -864,6 +938,23 @@ static const VMStateDescription vmstate_cxd90045_campig_still = {
         VMSTATE_TIMER_PTR(sgc2_timer, Cxd90045CamPigState),
         VMSTATE_TIMER_PTR(sgc3_timer, Cxd90045CamPigState),
         VMSTATE_TIMER_PTR(sub_sgc_timer, Cxd90045CamPigState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool campig_iif1_needed(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    return s->iif1_model;
+}
+
+static const VMStateDescription vmstate_cxd90045_campig_iif1 = {
+    .name = "cxd90045-campig/iif1",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = campig_iif1_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR_ARRAY(iif1_timer, Cxd90045CamPigState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -888,6 +979,7 @@ static const VMStateDescription vmstate_cxd90045_campig = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd90045_campig_still,
+        &vmstate_cxd90045_campig_iif1,
         NULL
     }
 };
