@@ -3109,9 +3109,34 @@ static bool sony_a6400_sm_in_pulse;
 static bool sony_a6400_caif_rx_active;
 static bool sony_a6400_caif_tx_active;
 static bool sony_a6400_caif_is_busy(void);
+/*
+ * Opt-in (caif-capture-sync=on, E0820).  With the default timing about half
+ * of the ILCE-7RM4A 1.13 still captures lose one sub-micro capture frame and
+ * stall before CamCore start, at a different frame each time: either av-cam
+ * takes the 8-byte header and never reads the body (no further SIO ch3
+ * transfer), or it answers every CAIF strobe with a slot-A exchange and never
+ * takes the header.  This option:
+ *  - re-strobes every 1 ms after a header until the body read starts (the
+ *    body is normally read when the 50 us strobe IRQ re-enters [I]);
+ *  - drops SM_REQ for one strobe in eight while a header waits;
+ *  - sends the frame after (3, 5) CAP_DATA, i.e. (3, 12) EBC, after 500 us
+ *    instead of 2 ms;
+ *  - keeps the 50 ms heartbeat off the shared strobe and SM_REQ while the
+ *    CAIF link is busy, also when one of its 1 ms pulses was in flight.
+ * The last two alone did not remove the stalls; with all four no frame was
+ * lost in 8 runs.
+ */
+static bool sony_a6400_caif_capture_sync;
 
 static void sony_a6400_submicro_tick(void *opaque)
 {
+    if (sony_a6400_caif_capture_sync && sony_a6400_caif_is_busy()) {
+        /* CAIF owns the strobe and SM_REQ; drop any in-flight pulse. */
+        sony_a6400_sm_in_pulse = false;
+        timer_mod(sony_a6400_sm_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_MS);
+        return;
+    }
     if (!sony_a6400_sm_in_pulse && sony_a6400_caif_is_busy()) {
         timer_mod(sony_a6400_sm_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_MS);
@@ -6203,16 +6228,45 @@ static void caif_pulse_strobe(Cxd90045CaifState *c, int64_t delay_us)
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_us * SCALE_US);
 }
 
+/*
+ * caif-capture-sync bookkeeping (not migrated: a snapshot taken mid-frame
+ * restarts the watchdog from zero, which only delays a recovery edge).
+ */
+static unsigned sony_a6400_caif_hdr_wait_ticks;
+
 static void caif_strobe_tick(void *opaque)
 {
     Cxd90045CaifState *c = opaque;
+    bool req = true;
+
+    if (c && sony_a6400_caif_capture_sync && c->rx_active && c->rx_hdr_sent &&
+        c->rx_rem == c->cur_len) {
+        /*
+         * Header taken, body not started: av-cam reads the body when the
+         * strobe IRQ re-enters, which a 50 us pin pulse does not always
+         * cover.  Give it another edge every 1 ms until the body starts.
+         */
+        sony_a6400_sm_step ^= 1;
+        qemu_log_mask(LOG_UNIMP, "cxd90045.caif: body re-strobe step=%d\n",
+                      sony_a6400_sm_step);
+        qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, CXD90045_SM_STROBE_LINE),
+                     sony_a6400_sm_step);
+        caif_pulse_strobe(c, 1000);
+        return;
+    }
 
     if (!c || ((!c->rx_active || c->rx_hdr_sent) && !c->tx_active)) {
         return;
     }
 
     if (c->rx_active && !c->rx_hdr_sent) {
-        qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, CXD90045_SM_REQ_LINE), 1);
+        if (sony_a6400_caif_capture_sync &&
+            (++sony_a6400_caif_hdr_wait_ticks % 8) == 0) {
+            /* Header still not taken after 8 strobes: drop SM_REQ once. */
+            req = false;
+            qemu_log_mask(LOG_UNIMP, "cxd90045.caif: header wait, SM_REQ re-edge\n");
+        }
+        qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, CXD90045_SM_REQ_LINE), req);
     }
 
     /* Single-edge toggle on P0.8 (SM_STROBE, IRQ 129) */
@@ -7422,11 +7476,19 @@ static void sony_a6400_submicro_xfer(void *opaque, int ch, uint32_t mode,
                 };
                 memcpy(buf, hdr, 8);
                 c->rx_hdr_sent = true;
-                timer_del(c->strobe_timer);
+                sony_a6400_caif_hdr_wait_ticks = 0;
+                if (sony_a6400_caif_capture_sync) {
+                    caif_pulse_strobe(c, 1000);   /* body watchdog */
+                } else {
+                    timer_del(c->strobe_timer);
+                }
                 return;
             }
             if (c->rx_hdr_sent && (rx_only || !is_slot_tx)) {
                 uint16_t take = (uint16_t)MIN((uint32_t)len, (uint32_t)c->rx_rem);
+                if (sony_a6400_caif_capture_sync && c->rx_rem == c->cur_len) {
+                    timer_del(c->strobe_timer);   /* body started */
+                }
                 memset(buf, 0, len);
                 c->rx_rem -= take;
                 if (c->rx_rem == 0) {
@@ -7436,7 +7498,9 @@ static void sony_a6400_submicro_xfer(void *opaque, int ch, uint32_t mode,
                     timer_del(c->strobe_timer);
                     qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio,
                                                   CXD90045_SM_REQ_LINE), 0);
-                    caif_kick_next_rx(c, 2000);
+                    caif_kick_next_rx(c, (sony_a6400_caif_capture_sync &&
+                                          c->cur_cat == 3 &&
+                                          c->cur_sub == 5) ? 500 : 2000);
                 }
                 return;
             }
@@ -8016,6 +8080,21 @@ static void sony_set_remote_suspend_bypass(Object *obj, bool enabled,
                                            Error **errp)
 {
     sony_a6400_remote_suspend_bypass = enabled;
+}
+
+static bool sony_get_caif_capture_sync(Object *obj, Error **errp)
+{
+    return sony_a6400_caif_capture_sync;
+}
+
+static void sony_set_caif_capture_sync(Object *obj, bool enabled,
+                                       Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "caif-capture-sync is a startup option");
+        return;
+    }
+    sony_a6400_caif_capture_sync = enabled;
 }
 
 static bool sony_get_still_capture(Object *obj, Error **errp)
@@ -9860,6 +9939,14 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "still-capture",
         "Enable post-boot Sub-Micro CAIF shutter/exposure link, active "
         "0xF3030000 IDT/RCRAW cRAW2 codec (IRQ 88), and FE-AIF IRQs 70..72");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "caif-capture-sync",
+                                   sony_get_caif_capture_sync,
+                                   sony_set_caif_capture_sync);
+    object_class_property_set_description(OBJECT_CLASS(mc),
+        "caif-capture-sync",
+        "Sub-micro CAIF capture-frame recovery (ILCE-7RM4A still capture): "
+        "body re-strobe, SM_REQ re-edge, EBC after 500 us, no heartbeat "
+        "edge while CAIF is busy");
     object_class_property_add_bool(OBJECT_CLASS(mc), "movie-codec-hle",
                                    sony_get_movie_codec_hle,
                                    sony_set_movie_codec_hle);
