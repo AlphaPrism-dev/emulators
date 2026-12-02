@@ -1,0 +1,2254 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 9e6577c..f312d4a 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -739,3 +739,27 @@ config SONY_A6400
+     select SPLIT_IRQ
+     select UNIMP
+     select CXD4115_TIMER
++
++config SONY_A6000
++    bool
++    default y
++    depends on TCG && ARM
++    select A9MPCORE
++    select ARM_MPTIMER
++    select PL011 # UART
++    select PL310 # L2 cache controller
++    select UNIMP
++    select CXD4115_TIMER
++    select CXD90014_SYSCTL
++    select CXD90014_SA
++    select CXD90014_IDT
++    select A6K_NFC
++    select CXD90014_DDRC
++    select CXD90014_NAND
++    select CXD90014_DMAC
++    select CXD90014_USBHDC
++    select DMP_SMAPH
++    select CXD90014_HDMI
++    select SDHCI
++    select AR6003_SDIO
++    select SD
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 510fbb0..f56f9c8 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -114,3 +114,5 @@ arm_common_ss.add(files('boot.c'))
+ arm_common_ss.add(when: 'CONFIG_SONY_A6400', if_true: files('sony_a6400.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../display/cxd90045_hdmi_cec.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../misc/cxd90045_camcore.c', '../misc/cxd90045_i2c.c', '../misc/cxd90045_tpu.c', '../misc/cxd90045_touch.c', '../misc/cxd90045_bcm4339.c', '../misc/cxd90045_audio.c', '../misc/cxd90045_lens.c', '../usb/cxd90045_dwc3.c', '../misc/cxd90045_cam.c', '../misc/cxd90045_jpeg.c', '../misc/cxd90045_dfe.c', '../misc/cxd90045_imola.c', '../misc/cxd90045_fe.c'))
+ 
+ hw_common_arch += {'arm': arm_common_ss}
++# sony-a6000 (CXD90014) shares these device models with sony-a6400
++arm_common_ss.add(when: 'CONFIG_SONY_A6000', if_true: files('sony_a6000.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../audio/cxd90014_audio.c'))
+diff --git a/hw/block/Kconfig b/hw/block/Kconfig
+index 737dbcd..c28b38b 100644
+--- a/hw/block/Kconfig
++++ b/hw/block/Kconfig
+@@ -32,3 +32,6 @@ config VHOST_USER_BLK
+ 
+ config SWIM
+     bool
++
++config CXD90014_NAND
++    bool
+diff --git a/hw/block/meson.build b/hw/block/meson.build
+index d646323..34daba7 100644
+--- a/hw/block/meson.build
++++ b/hw/block/meson.build
+@@ -19,3 +19,4 @@ system_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('vhost-user-blk.c'))
+ system_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('virtio-blk-common.c'))
+ 
+ subdir('dataplane')
++system_ss.add(when: 'CONFIG_CXD90014_NAND', if_true: files('cxd90014_nand.c'))
+diff --git a/hw/block/trace-events b/hw/block/trace-events
+index dbaa5ca..4bc96e7 100644
+--- a/hw/block/trace-events
++++ b/hw/block/trace-events
+@@ -111,3 +111,7 @@ swim_iwmctrl_read(int reg, const char *name, unsigned size, uint64_t value) "reg
+ swim_iwmctrl_write(int reg, const char *name, unsigned size, uint64_t value) "reg=%d [%s] size=%u value=0x%"PRIx64
+ swim_switch_to_ism(void) "switch from IWM to ISM mode"
+ swim_switch_to_iwm(void) "switch from ISM to IWM mode"
++
++# cxd90014_nand.c
++cxd_nand_arm7_cmd(uint32_t cmd, uint32_t res, uint32_t out) "ARM7 cmd %u -> result %u out %u"
++cxd_nand_op(const char *op, uint32_t blk, uint32_t page, uint32_t n) "%s blk 0x%x page %u n %u"
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index b3593fe..bfa2abe 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -153,3 +153,9 @@ config MAC_PVG_PCI
+     bool
+     depends on MAC_PVG && PCI
+     default y if PCI_DEVICES
++
++config DMP_SMAPH
++    bool
++
++config CXD90014_HDMI
++    bool
+diff --git a/hw/display/dmp_shader.c b/hw/display/dmp_shader.c
+index b67fd6e..d8598ee 100644
+--- a/hw/display/dmp_shader.c
++++ b/hw/display/dmp_shader.c
+@@ -41,6 +41,12 @@
+  *      also visible in X (GLES1 fragment programs read it back)
+  *   X  general file, initialised from the constant file
+  *   Y  second view of the general file (src1 select bit 0, src2 file 1)
++ *   Z  accumulator bank, only with prog->accum_bank: written (besides
++ *      X/Y) by results with w1 bit 18, read instead of X/Y by src1 when w1
++ *      bit 5 is set.  Fitted to the ILCE-6000 Playback index thumbnail
++ *      programs (FS 68..76, VS 56..66 in the 3.21 UI): YUV->RGB keeps its
++ *      running sum in R1 (b18 writes, b5 reads) and each product in R1 too
++ *      (plain writes, src2 X1) [hypothesis]
+  *   U  constant file, read-only
+  *   ROM constant vector (0, 0.5, 1, 2)   hypothesis: y component unknown
+  */
+@@ -59,6 +65,7 @@
+ #include "hw/display/dmp_shader.h"
+ 
+ #define SH_NREG       DMP_SH_NUM_FUNIF
++#define SH_NW         16      /* writable registers */
+ #define SH_NV         16
+ #define SH_MAX_STEPS  20000
+ #define SH_STACK      8
+@@ -66,8 +73,16 @@
+ static const float sh_rom[4] = { 0.0f, 0.5f, 1.0f, 2.0f };
+ 
+ typedef struct ShCtx {
+-    DmpVec4 x[SH_NREG];
+-    DmpVec4 y[SH_NREG];
++    /*
++     * Only registers 0..15 can be written (dst index w1[11:8]); above that
++     * X and Y always hold the constant file, so the banks keep just the
++     * writable part and reads above it come from funif.  Copying all 256
++     * entries of both banks per invocation (8 KB per pixel) was most of
++     * the GPU model's time.
++     */
++    DmpVec4 x[SH_NW];
++    DmpVec4 y[SH_NW];
++    DmpVec4 z[SH_NW];           /* accumulator bank (w1 b18 / b5) */
+     DmpVec4 v[SH_NV];           /* inputs (attributes / varyings) */
+     DmpVec4 o[SH_NV];           /* outputs */
+     const DmpShaderProg *p;
+@@ -123,6 +138,12 @@ static const float *sh_src1(ShCtx *c, uint32_t w0, uint32_t w1)
+     if (w1 & 0x80) {
+         return c->p->funif[idx].v;
+     }
++    if (idx >= SH_NW) {
++        return c->p->funif[idx].v;
++    }
++    if ((w1 & 0x20) && c->p->accum_bank) {
++        return c->z[idx].v;
++    }
+     return (sel & 1) ? c->y[idx].v : c->x[idx].v;
+ }
+ 
+@@ -132,13 +153,13 @@ static const float *sh_src2(ShCtx *c, uint32_t w0)
+ 
+     switch ((w0 >> 21) & 7) {
+     case 1:
+-        return c->y[idx].v;
++        return idx < SH_NW ? c->y[idx].v : c->p->funif[idx].v;
+     case 2:
+         return c->v[idx & (SH_NV - 1)].v;
+     case 4:
+         return c->p->funif[idx].v;
+     default:
+-        return c->x[idx].v;
++        return idx < SH_NW ? c->x[idx].v : c->p->funif[idx].v;
+     }
+ }
+ 
+@@ -164,6 +185,9 @@ static void sh_write(ShCtx *c, uint32_t w1, unsigned mask, const float *res)
+         return;
+     }
+     sh_store(c->x[idx].v, mask, res);
++    if ((w1 & 0x40000u) && c->p->accum_bank) {
++        sh_store(c->z[idx].v, mask, res);
++    }
+     /*
+      * hypothesis (fitted to the libObj programs, doc §6.3): w1 bit 7, or
+      * w1 bit 28 without w1 bit 5, writes X only; other writes update Y too.
+@@ -223,6 +247,8 @@ bool dmp_shader_run(DmpShaderStage stage, const DmpShaderProg *prog,
+     memset(c.cond, 0, sizeof(c.cond));
+     memcpy(c.x, prog->funif, sizeof(c.x));
+     memcpy(c.y, prog->funif, sizeof(c.y));
++    memcpy(c.z, prog->funif, sizeof(c.z));
++    QEMU_BUILD_BUG_ON(SH_NV > SH_NW);   /* varyings live in the writable bank */
+     memset(c.v, 0, sizeof(c.v));
+     for (unsigned i = 0; i < nin && i < SH_NV; i++) {
+         c.v[i] = in[i];
+@@ -230,6 +256,7 @@ bool dmp_shader_run(DmpShaderStage stage, const DmpShaderProg *prog,
+         if (c.fs && i >= 1) {
+             c.x[i] = in[i];
+             c.y[i] = in[i];
++            c.z[i] = in[i];
+         }
+     }
+ 
+diff --git a/hw/display/dmp_smaph.c b/hw/display/dmp_smaph.c
+index bdcfd86..84db719 100644
+--- a/hw/display/dmp_smaph.c
++++ b/hw/display/dmp_smaph.c
+@@ -50,9 +50,12 @@
+ #include "hw/core/sysbus.h"
+ #include "hw/core/irq.h"
+ #include "migration/vmstate.h"
++#include "hw/core/qdev-properties.h"
+ #include "qemu/log.h"
+ #include "qemu/units.h"
+ #include "qemu/module.h"
++#include "qemu/thread.h"
++#include "qemu/main-loop.h"
+ #include "qom/object.h"
+ #include "system/address-spaces.h"
+ #include "system/memory.h"
+@@ -81,25 +84,78 @@ OBJECT_DECLARE_SIMPLE_TYPE(SmaphState, DMP_SMAPH)
+ 
+ #define P3D_NREG 0x1000
+ 
++/*
++ * With the "async" property, jobs run on a worker thread, in submission
++ * order, outside the BQL: a full-screen draw takes tens of milliseconds of
++ * host time, and run inside the guest's MMIO write it stalls every vCPU.
++ * The kick snapshots the registers the job reads; completion sets the
++ * status bit and the IRQ from a bottom half.  The P3D register file and
++ * shader memory are only touched by the worker (command lists).  Completion
++ * then follows host time, so runs are not reproducible under -icount; the
++ * default (off) runs each job inside the MMIO write as before.
++ */
++typedef struct SmaphJob {
++    unsigned kind;              /* 0 PSC fill, 1 PPF, 2 P3D list */
++    uint32_t done;              /* status bit set on completion */
++    uint32_t arg;               /* P3D list length */
++    uint32_t reg[0x1810 / 4];   /* snapshot of the MMIO registers */
++} SmaphJob;
++
+ struct SmaphState {
+     SysBusDevice parent_obj;
+     MemoryRegion mr;
+     uint32_t reg[0x4000 / 4];
+     uint32_t status;
+     qemu_irq irq;
++    /* opt-in properties; the defaults keep the ILCE-6400 behaviour */
++    bool long_sublists;         /* sub-list call length is hdr >> 3 */
++    uint32_t threads;           /* host threads shading one large draw */
++    bool async;                 /* run jobs on a worker thread */
++    bool tex_yuv422;            /* texture format 24 = packed U Y V Y */
++    bool accum_bank;            /* shader accumulator bank (dmp_shader.c) */
++    /* worker ("async") */
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond cond;              /* job queued / worker idle */
++    GQueue *jobs;
++    bool busy, quit;
++    uint32_t done_bits;         /* atomic: completions not yet in status */
++    QEMUBH *done_bh;
+     /* P3D */
+     uint32_t p3d[P3D_NREG];
+     DmpShaderProg *prog;        /* shared code / opdesc / uniform memory */
+     uint32_t code_idx, opd_idx, unif_idx;
+     uint64_t ndraw, npix;
+-    /* texture LOD: coordinate of fetch k at (x+1, y) / (x, y+1) */
+-    unsigned tex_rec;           /* 0 = normal run, 1/2 = recording dx/dy */
+-    unsigned tex_call;          /* fetch counter of the current run */
++    /*
++     * Kept for the migration stream only: the per-draw texture state they
++     * used to hold lives in P3dTex now and does not outlive a draw.
++     */
++    unsigned tex_rec;
++    unsigned tex_call;
+     bool tex_have_deriv;
+     float tex_coord[2][16][2];
+     uint32_t mig_funif[DMP_SH_NUM_FUNIF * 4];
+     uint32_t mig_tex_coord[2 * 16 * 2];
+ };
++
++/*
++ * Per-thread texture state of a draw (each band of a parallel draw has its
++ * own): LOD recording runs and the host mappings of the textures.
++ */
++typedef struct P3dTex {
++    /* texture LOD: coordinate of fetch k at (x+1, y) / (x, y+1) */
++    unsigned rec;               /* 0 = normal run, 1/2 = recording dx/dy */
++    unsigned call;              /* fetch counter of the current run */
++    bool have_deriv;
++    float coord[2][16][2];
++    /* host mapping of each unit's texture (p3d_tex_ptr) */
++    struct {
++        hwaddr base, len;
++        uint8_t *p;
++    } map[8];
++} P3dTex;
++
++static __thread P3dTex *p3d_tex;    /* state of the band being shaded */
+ #define P3D_TEX_REC 16
+ 
+ static void smaph_update(SmaphState *s)
+@@ -107,10 +163,10 @@ static void smaph_update(SmaphState *s)
+     qemu_set_irq(s->irq, s->status != 0);
+ }
+ 
+-static void psc_fill(SmaphState *s)
++static void psc_fill(SmaphState *s, const uint32_t *reg)
+ {
+-    hwaddr a = (hwaddr)s->reg[0x10 / 4] << 3, e = (hwaddr)s->reg[0x14 / 4] << 3;
+-    uint32_t v = s->reg[0x18 / 4], w = (s->reg[0x1C / 4] >> 8) & 3;
++    hwaddr a = (hwaddr)reg[0x10 / 4] << 3, e = (hwaddr)reg[0x14 / 4] << 3;
++    uint32_t v = reg[0x18 / 4], w = (reg[0x1C / 4] >> 8) & 3;
+     unsigned bpp = w == 2 ? 4 : w == 1 ? 3 : 2;
+     if (e <= a || e - a > 64 * MiB) {
+         return;
+@@ -168,14 +224,14 @@ static size_t tiled_index(unsigned x, unsigned y, unsigned w)
+     return ((size_t)(y / 8) * (w / 8) + x / 8) * 64 + m;
+ }
+ 
+-static void ppf_run(SmaphState *s)
++static void ppf_run(SmaphState *s, const uint32_t *reg)
+ {
+-    hwaddr src = (hwaddr)s->reg[0xC00 / 4] << 2, dst = (hwaddr)s->reg[0xC04 / 4] << 2;
+-    uint32_t flags = s->reg[0xC10 / 4];
++    hwaddr src = (hwaddr)reg[0xC00 / 4] << 2, dst = (hwaddr)reg[0xC04 / 4] << 2;
++    uint32_t flags = reg[0xC10 / 4];
+     AddressSpace *as = &address_space_memory;
+ 
+     if (flags & 8) {                    /* texture copy: plain byte copy */
+-        uint32_t size = s->reg[0xC20 / 4];
++        uint32_t size = reg[0xC20 / 4];
+         if (size && size < 64 * MiB) {
+             g_autofree uint8_t *b = g_malloc(size);
+             address_space_read(as, src, MEMTXATTRS_UNSPECIFIED, b, size);
+@@ -184,8 +240,8 @@ static void ppf_run(SmaphState *s)
+         trace_dmp_smaph_job("ppf-copy", dst, size);
+         return;
+     }
+-    unsigned iw = s->reg[0xC08 / 4] & 0xffff, ih = s->reg[0xC08 / 4] >> 16;
+-    unsigned ow = s->reg[0xC0C / 4] & 0xffff, oh = s->reg[0xC0C / 4] >> 16;
++    unsigned iw = reg[0xC08 / 4] & 0xffff, ih = reg[0xC08 / 4] >> 16;
++    unsigned ow = reg[0xC0C / 4] & 0xffff, oh = reg[0xC0C / 4] >> 16;
+     unsigned ifmt = (flags >> 8) & 7, ofmt = (flags >> 12) & 7;
+     bool to_tiled = flags & 2, flip = flags & 1;
+     unsigned w = MIN(iw, ow), h = MIN(ih, oh);
+@@ -280,8 +336,20 @@ static void p3d_run_list(SmaphState *s, hwaddr pa, uint32_t n, int depth)
+         uint32_t hdr = le32_to_cpu(w[2 * i]), val = le32_to_cpu(w[2 * i + 1]);
+         unsigned reg = (hdr >> 16) & 0xfff, mask = (hdr >> 12) & 0xf;
+         i++;
+-        if (hdr & 1) {                          /* call sub-list */
+-            p3d_run_list(s, val, (hdr >> 3) & 0x1ff, depth + 1);
++        if (hdr & 1) {
++            /*
++             * call sub-list: header = (8 * len) | 1.  The driver does not
++             * limit the length to 9 bits (ILCE-6000 3.21 libGLESv2_dmp.so
++             * __cnv_generate_command, clear_SW), and the GLES1 package
++             * upload is 913 entries (libGLESv1_CM_dmp.so
++             * _gl_gles11_initialize_shader): cut to 401, the fixed-function
++             * vertex program runs past its END into the fragment program
++             * and Android SurfaceView layers come out with alpha 0.
++             * "long-sublists" takes the whole field; the default keeps
++             * the 9-bit length.
++             */
++            p3d_run_list(s, val, s->long_sublists ? hdr >> 3 :
++                         (hdr >> 3) & 0x1ff, depth + 1);
+             continue;
+         }
+         if (hdr & 4) {                          /* burst (sub_5FC790) */
+@@ -415,6 +483,51 @@ static hwaddr p3d_tex_level(const uint32_t *t, unsigned level,
+     return base;
+ }
+ 
++/*
++ * Host pointer to len bytes of guest memory at base for unit, mapped once
++ * per draw (a guest-memory lookup per texel was a large part of the time
++ * of every textured draw).  NULL if it is not plain RAM; callers then read
++ * through the address space.
++ */
++static const uint8_t *p3d_tex_ptr(SmaphState *s, unsigned unit, hwaddr base,
++                                  hwaddr len)
++{
++    typeof(p3d_tex->map[0]) *m = &p3d_tex->map[unit & 7];
++
++    if (m->p && m->base == base && m->len >= len) {
++        return m->p;
++    }
++    if (m->p) {
++        address_space_unmap(&address_space_memory, m->p, m->len, false, 0);
++        m->p = NULL;
++    }
++    hwaddr got = len;
++    void *p = address_space_map(&address_space_memory, base, &got, false,
++                                MEMTXATTRS_UNSPECIFIED);
++    if (!p) {
++        return NULL;
++    }
++    if (got < len) {
++        address_space_unmap(&address_space_memory, p, got, false, 0);
++        return NULL;
++    }
++    m->p = p;
++    m->base = base;
++    m->len = len;
++    return p;
++}
++
++static void p3d_tex_unmap(P3dTex *x)
++{
++    for (unsigned u = 0; u < 8; u++) {
++        if (x->map[u].p) {
++            address_space_unmap(&address_space_memory, x->map[u].p,
++                                x->map[u].len, false, 0);
++            x->map[u].p = NULL;
++        }
++    }
++}
++
+ /*
+  * Texel (x, y) of a mip level of unit; x or y < 0 = border colour
+  * (0x585+11u = r << 24 | g << 16 | b << 8 | a, sub_5FD100).
+@@ -444,7 +557,12 @@ static void p3d_texel(SmaphState *s, unsigned unit, unsigned level, int x,
+     y = MIN(y, (int)ah - 1);
+     /* bit12: texture object +48 (sub_637740: "not tiled") [hypothesis] */
+     i = (t[10] & 0x1000) ? (size_t)y * aw + x : tiled_index(x, y, aw);
+-    if (bpp) {
++    bool yuv = fmt == 24 && s->tex_yuv422;
++    const uint8_t *hp = p3d_tex_ptr(s, unit, base,
++                                    (hwaddr)aw * ah * (yuv ? 2 : bpp));
++    if (bpp && hp) {
++        memcpy(p, hp + i * bpp, bpp);
++    } else if (bpp) {
+         address_space_read(&address_space_memory, base + i * bpp,
+                            MEMTXATTRS_UNSPECIFIED, p, bpp);
+     }
+@@ -483,6 +601,40 @@ static void p3d_texel(SmaphState *s, unsigned unit, unsigned level, int x,
+     case 8:
+         r = g = b = 0; a = p[0] / 255.0f;
+         break;
++    case 24: {
++        /*
++         * "tex-yuv422" only (else unimplemented, below).  YUV 4:2:2, two
++         * bytes per pixel, U Y V Y: the ILCE-6000 Playback index sheet,
++         * written by the resize unit (1280 x 1560, not tiled).  The unit
++         * returns the raw components as (Cr, Y, Cb, 1); the firmware's
++         * fragment program converts them (FS 68..76 of the 3.21 UI: R/G
++         * from .x with the Cr column, luma from .y, G/B from .z with the
++         * Cb column, after max(texel, 16/255)).
++         */
++        uint8_t q[4] = { 0 };
++        if (!yuv) {
++            qemu_log_mask(LOG_UNIMP, "dmp-smaph: texture format %u\n", fmt);
++            r = b = 1; g = 0;
++            break;
++        }
++        if (hp) {
++            memcpy(q, hp + (i & ~(size_t)1) * 2, 4);
++        } else {
++            address_space_read(&address_space_memory,
++                               base + (i & ~(size_t)1) * 2,
++                               MEMTXATTRS_UNSPECIFIED, q, 4);
++        }
++        r = q[2] / 255.0f;
++        g = q[1 + (i & 1) * 2] / 255.0f;
++        b = q[0] / 255.0f;
++        if (!(q[0] | q[1] | q[2] | q[3])) {
++            /* never written (the resize window is 134 x 118 of the
++             * 136 x 120 cell): black; all-zero YUV would convert to
++             * green.  hypothesis: the camera's sheet holds black there. */
++            r = b = 128 / 255.0f;
++        }
++        break;
++    }
+     default:
+         qemu_log_mask(LOG_UNIMP, "dmp-smaph: texture format %u\n", fmt);
+         r = b = 1; g = 0;
+@@ -567,7 +719,7 @@ static unsigned p3d_tex_maxlevel(SmaphState *s, unsigned unit)
+  *
+  * The level of detail needs screen-space derivatives.  For draws that
+  * have a unit with max level > 0 the rasteriser runs the fragment program
+- * once more at (x+1, y) and (x, y+1) with s->tex_rec set; those runs only
++ * once more at (x+1, y) and (x, y+1) with p3d_tex->rec set; those runs only
+  * record the coordinate of every fetch (call order k), and the real run
+  * then derives d(u,v)/dx and d(u,v)/dy per fetch (p3d_shade_pixel).
+  */
+@@ -575,7 +727,7 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
+                            float rgba[4])
+ {
+     SmaphState *s = opaque;
+-    unsigned k = s->tex_call++;
++    unsigned k = p3d_tex->call++;
+ 
+     if (unit >= 8) {
+         rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0;
+@@ -585,21 +737,21 @@ static void p3d_tex_sample(void *opaque, unsigned unit, const float coord[4],
+     uint32_t lod = s->p3d[0x588 + 11 * unit];
+     unsigned maxl = (lod >> 24) & 0xf, minl = MIN((lod >> 16) & 0xf, maxl);
+ 
+-    if (s->tex_rec && k < P3D_TEX_REC) {
+-        s->tex_coord[s->tex_rec - 1][k][0] = coord[0];
+-        s->tex_coord[s->tex_rec - 1][k][1] = coord[1];
++    if (p3d_tex->rec && k < P3D_TEX_REC) {
++        p3d_tex->coord[p3d_tex->rec - 1][k][0] = coord[0];
++        p3d_tex->coord[p3d_tex->rec - 1][k][1] = coord[1];
+     }
+-    if (s->tex_rec || !maxl || k >= P3D_TEX_REC || !s->tex_have_deriv) {
++    if (p3d_tex->rec || !maxl || k >= P3D_TEX_REC || !p3d_tex->have_deriv) {
+         /* no mip chain (or a recording pass): level 0, mag/min filter */
+         p3d_tex_filter(s, unit, minl, smp & (maxl ? 4 : 2), coord, rgba);
+         return;
+     }
+     const uint32_t *t = &s->p3d[0x585 + 11 * unit];
+     float w = t[2] >> 16, h = t[2] & 0xffff;
+-    float dux = (s->tex_coord[0][k][0] - coord[0]) * w;
+-    float dvx = (s->tex_coord[0][k][1] - coord[1]) * h;
+-    float duy = (s->tex_coord[1][k][0] - coord[0]) * w;
+-    float dvy = (s->tex_coord[1][k][1] - coord[1]) * h;
++    float dux = (p3d_tex->coord[0][k][0] - coord[0]) * w;
++    float dvx = (p3d_tex->coord[0][k][1] - coord[1]) * h;
++    float duy = (p3d_tex->coord[1][k][0] - coord[0]) * w;
++    float dvy = (p3d_tex->coord[1][k][1] - coord[1]) * h;
+     float rho = MAX(sqrtf(dux * dux + dvx * dvx),
+                     sqrtf(duy * duy + dvy * dvy));
+     int bias = (int)(lod & 0x1fff) - ((lod & 0x1000) ? 0x2000 : 0);
+@@ -952,6 +1104,8 @@ typedef struct P3dDraw {
+     uint32_t fs_entry;
+     unsigned cull;              /* reg 0x41 bits 0-1: 1 cull CCW, 2 cull CW */
+     bool lod;                   /* a bound unit has mip levels (LOD needed) */
++    uint64_t npix;              /* pixels shaded (per band) */
++    P3dTex tex;
+ } P3dDraw;
+ 
+ /*
+@@ -996,21 +1150,20 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
+     uint8_t src[4];
+     float z;
+ 
+-    s->prog->entry = d->fs_entry;
+-    s->tex_have_deriv = false;
++    p3d_tex->have_deriv = false;
+     if (ndx && ndy) {
+         for (unsigned r = 1; r <= 2; r++) {
+             memset(out, 0, sizeof(out));
+-            s->tex_rec = r;
+-            s->tex_call = 0;
++            p3d_tex->rec = r;
++            p3d_tex->call = 0;
+             dmp_shader_run(DMP_SH_FRAGMENT, s->prog, r == 1 ? ndx : ndy,
+                            P3D_NVARY, out, DMP_SH_NUM_OUTPUT);
+         }
+-        s->tex_rec = 0;
+-        s->tex_have_deriv = true;
++        p3d_tex->rec = 0;
++        p3d_tex->have_deriv = true;
+     }
+     memset(out, 0, sizeof(out));
+-    s->tex_call = 0;
++    p3d_tex->call = 0;
+     if (!dmp_shader_run(DMP_SH_FRAGMENT, s->prog, vary, P3D_NVARY,
+                         out, DMP_SH_NUM_OUTPUT)) {
+         return;
+@@ -1028,7 +1181,7 @@ static void p3d_shade_pixel(P3dDraw *d, int x, int y, const DmpVec4 *vary,
+      */
+     z = out[P3D_VS_OUT_POS].v[2] + (s->p3d[0x4A] & 0xffffff) / 16777000.0f;
+     p3d_fragment_ops(s, &d->t, src, tiled_index(x, y, d->t.w), z);
+-    s->npix++;
++    d->npix++;
+ }
+ 
+ static void p3d_triangle(P3dDraw *d, const P3dVtx *a, const P3dVtx *b,
+@@ -1179,6 +1332,134 @@ static void p3d_vertex(SmaphState *s, uint32_t idx, P3dVtx *v)
+     v->ok = true;
+ }
+ 
++/* rasterise the primitives of a draw (within d->t's scissor) */
++static void p3d_raster(P3dDraw *d, P3dVtx *vt, uint32_t count, unsigned prim,
++                       unsigned topo)
++{
++    if (prim == 0 || prim == 0x10 || prim == 0x802) {
++        static bool logged;
++        if (!logged) {
++            logged = true;
++            qemu_log_mask(LOG_UNIMP, "dmp-smaph: point/line primitive 0x%x "
++                          "rasterised without the geometry stage\n", prim);
++        }
++    }
++    if (prim == 0) {
++        for (uint32_t i = 0; i < count; i++) {
++            p3d_point(d, &vt[i]);
++        }
++        topo = 3;
++    } else if (prim == 0x10 || prim == 0x802) {
++        for (uint32_t i = 0; i + 1 < count; i += topo == 1 ? 1 : 2) {
++            p3d_line(d, &vt[i], &vt[i + 1], false);
++        }
++        topo = 3;
++    }
++    switch (topo) {
++    case 3:
++        break;
++    case 0:
++        for (uint32_t i = 0; i + 2 < count; i += 3) {
++            p3d_triangle(d, &vt[i], &vt[i + 1], &vt[i + 2]);
++        }
++        break;
++    case 1:
++        for (uint32_t i = 0; i + 2 < count; i++) {
++            if (i & 1) {
++                p3d_triangle(d, &vt[i + 1], &vt[i], &vt[i + 2]);
++            } else {
++                p3d_triangle(d, &vt[i], &vt[i + 1], &vt[i + 2]);
++            }
++        }
++        break;
++    case 2:
++        for (uint32_t i = 1; i + 1 < count; i++) {
++            p3d_triangle(d, &vt[0], &vt[i], &vt[i + 1]);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "dmp-smaph: topology %u\n", topo);
++        break;
++    }
++}
++
++typedef struct P3dBand {
++    P3dDraw d;
++    P3dVtx *vt;
++    uint32_t count;
++    unsigned prim, topo;
++    QemuThread th;
++} P3dBand;
++
++static void *p3d_band_run(void *opaque)
++{
++    P3dBand *b = opaque;
++
++    p3d_tex = &b->d.tex;
++    p3d_raster(&b->d, b->vt, b->count, b->prim, b->topo);
++    p3d_tex_unmap(&b->d.tex);
++    p3d_tex = NULL;
++    return NULL;
++}
++
++/*
++ * Large triangle draws are shaded by several host threads, each over its
++ * own band of rows: every band runs all primitives in order, so the result
++ * is the same as one pass (no pixel is touched by two threads).  Full-screen
++ * compositing (Android SurfaceFlinger: two 640x480 passes per frame) was
++ * the frame-rate limit with one thread.  The "threads" property (default 1 =
++ * off) sets the number of bands.
++ */
++#define P3D_MAX_BANDS 8
++static void p3d_raster_bands(P3dDraw *d, P3dVtx *vt, uint32_t count,
++                             unsigned prim, unsigned topo)
++{
++    int nth = MIN(MAX((int)d->s->threads, 1), P3D_MAX_BANDS);
++    float x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
++    for (uint32_t i = 0; i < count; i++) {
++        if (vt[i].ok) {
++            x0 = MIN(x0, vt[i].wx); x1 = MAX(x1, vt[i].wx);
++            y0 = MIN(y0, vt[i].wy); y1 = MAX(y1, vt[i].wy);
++        }
++    }
++    int by0 = MAX((int)floorf(y0), d->t.sy0), by1 = MIN((int)ceilf(y1), d->t.sy1);
++    int bx0 = MAX((int)floorf(x0), d->t.sx0), bx1 = MIN((int)ceilf(x1), d->t.sx1);
++    bool tri = prim == 0x3020 || prim == 0x20;
++    int n = (tri && by1 - by0 >= 2 * nth && x1 >= x0 &&
++             (int64_t)(bx1 - bx0) * (by1 - by0) >= 32768) ? nth : 1;
++
++    if (n == 1) {
++        p3d_raster(d, vt, count, prim, topo);
++        d->s->npix += d->npix;
++        return;
++    }
++    P3dBand b[P3D_MAX_BANDS];
++    for (int k = 0; k < n; k++) {
++        b[k].d = *d;
++        memset(&b[k].d.tex, 0, sizeof(b[k].d.tex));
++        b[k].d.t.sy0 = by0 + (by1 - by0) * k / n;
++        b[k].d.t.sy1 = by0 + (by1 - by0) * (k + 1) / n;
++        b[k].vt = vt;
++        b[k].count = count;
++        b[k].prim = prim;
++        b[k].topo = topo;
++    }
++    for (int k = 1; k < n; k++) {
++        qemu_thread_create(&b[k].th, "dmp-smaph-band", p3d_band_run, &b[k],
++                           QEMU_THREAD_JOINABLE);
++    }
++    p3d_band_run(&b[0]);
++    p3d_tex = &d->tex;
++    for (int k = 1; k < n; k++) {
++        qemu_thread_join(&b[k].th);
++    }
++    for (int k = 0; k < n; k++) {
++        d->s->npix += b[k].d.npix - d->npix;
++        d->t.dirty |= b[k].d.t.dirty;
++        d->t.zdirty |= b[k].d.t.zdirty;
++    }
++}
++
+ static void p3d_draw(SmaphState *s, uint32_t kick)
+ {
+     const uint32_t *r = s->p3d;
+@@ -1216,6 +1497,8 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
+         s->prog->extra[i] = r[0x440 + i];
+     }
+     s->prog->tex_sample = p3d_tex_sample;
++    /* the vertex stage can fetch textures too, so this covers both */
++    p3d_tex = &d.tex;
+     s->prog->tex_opaque = s;
+ 
+     g_autofree uint8_t *ib = NULL;
+@@ -1244,51 +1527,10 @@ static void p3d_draw(SmaphState *s, uint32_t kick)
+             p3d_vertex(s, idx, &vt[i]);
+         }
+     }
+-    if (prim == 0 || prim == 0x10 || prim == 0x802) {
+-        static bool logged;
+-        if (!logged) {
+-            logged = true;
+-            qemu_log_mask(LOG_UNIMP, "dmp-smaph: point/line primitive 0x%x "
+-                          "rasterised without the geometry stage\n", prim);
+-        }
+-    }
+-    if (prim == 0) {
+-        for (uint32_t i = 0; i < count; i++) {
+-            p3d_point(&d, &vt[i]);
+-        }
+-        topo = 3;
+-    } else if (prim == 0x10 || prim == 0x802) {
+-        for (uint32_t i = 0; i + 1 < count; i += topo == 1 ? 1 : 2) {
+-            p3d_line(&d, &vt[i], &vt[i + 1], false);
+-        }
+-        topo = 3;
+-    }
+-    switch (topo) {
+-    case 3:
+-        break;
+-    case 0:
+-        for (uint32_t i = 0; i + 2 < count; i += 3) {
+-            p3d_triangle(&d, &vt[i], &vt[i + 1], &vt[i + 2]);
+-        }
+-        break;
+-    case 1:
+-        for (uint32_t i = 0; i + 2 < count; i++) {
+-            if (i & 1) {
+-                p3d_triangle(&d, &vt[i + 1], &vt[i], &vt[i + 2]);
+-            } else {
+-                p3d_triangle(&d, &vt[i], &vt[i + 1], &vt[i + 2]);
+-            }
+-        }
+-        break;
+-    case 2:
+-        for (uint32_t i = 1; i + 1 < count; i++) {
+-            p3d_triangle(&d, &vt[0], &vt[i], &vt[i + 1]);
+-        }
+-        break;
+-    default:
+-        qemu_log_mask(LOG_UNIMP, "dmp-smaph: topology %u\n", topo);
+-        break;
+-    }
++    s->prog->entry = d.fs_entry;    /* every vertex has been run */
++    p3d_raster_bands(&d, vt, count, prim, topo);
++    p3d_tex_unmap(&d.tex);
++    p3d_tex = NULL;
+     trace_dmp_smaph_job("p3d-draw", d.t.pa, count);
+     p3d_target_close(&d.t);
+ }
+@@ -1356,6 +1598,92 @@ static uint64_t smaph_read(void *opaque, hwaddr off, unsigned size)
+     return s->reg[off / 4];
+ }
+ 
++static void smaph_run_job(SmaphState *s, unsigned kind, const uint32_t *reg,
++                          uint32_t arg)
++{
++    switch (kind) {
++    case 0:
++        psc_fill(s, reg);
++        break;
++    case 1:
++        ppf_run(s, reg);
++        break;
++    case 2:
++        trace_dmp_smaph_job("p3d-list", reg[0x1804 / 4], arg);
++        p3d_run_list(s, reg[0x1804 / 4], arg, 0);
++        break;
++    }
++}
++
++static void *smaph_worker(void *opaque)
++{
++    SmaphState *s = opaque;
++
++    qemu_mutex_lock(&s->lock);
++    for (;;) {
++        while (!s->quit && g_queue_is_empty(s->jobs)) {
++            qemu_cond_wait(&s->cond, &s->lock);
++        }
++        if (s->quit) {
++            break;
++        }
++        SmaphJob *j = g_queue_pop_head(s->jobs);
++        s->busy = true;
++        qemu_mutex_unlock(&s->lock);
++        smaph_run_job(s, j->kind, j->reg, j->arg);
++        qatomic_or(&s->done_bits, j->done);
++        qemu_bh_schedule(s->done_bh);
++        g_free(j);
++        qemu_mutex_lock(&s->lock);
++        s->busy = false;
++        qemu_cond_broadcast(&s->cond);
++    }
++    qemu_mutex_unlock(&s->lock);
++    return NULL;
++}
++
++static void smaph_done_bh(void *opaque)
++{
++    SmaphState *s = opaque;
++
++    s->status |= qatomic_xchg(&s->done_bits, 0);
++    smaph_update(s);
++}
++
++static void smaph_submit(SmaphState *s, unsigned kind, uint32_t done,
++                         uint32_t arg)
++{
++    SmaphJob *j;
++
++    if (!s->async) {
++        smaph_run_job(s, kind, s->reg, arg);
++        s->status |= done;
++        return;
++    }
++    j = g_new(SmaphJob, 1);
++    j->kind = kind;
++    j->done = done;
++    j->arg = arg;
++    memcpy(j->reg, s->reg, sizeof(j->reg));
++    qemu_mutex_lock(&s->lock);
++    g_queue_push_tail(s->jobs, j);
++    qemu_cond_broadcast(&s->cond);
++    qemu_mutex_unlock(&s->lock);
++}
++
++/* wait until every queued job has finished (reset, migration) */
++static void smaph_drain(SmaphState *s)
++{
++    if (!s->async) {
++        return;
++    }
++    qemu_mutex_lock(&s->lock);
++    while (s->busy || !g_queue_is_empty(s->jobs)) {
++        qemu_cond_wait(&s->cond, &s->lock);
++    }
++    qemu_mutex_unlock(&s->lock);
++}
++
+ static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+ {
+     SmaphState *s = opaque;
+@@ -1363,24 +1691,20 @@ static void smaph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+     switch (off) {
+     case 0x1C:
+         if (v & 1) {
+-            psc_fill(s);
+-            s->status |= ST_PSC0;
++            smaph_submit(s, 0, ST_PSC0, 0);
+         } else if (v == 0) {
+             s->status &= ~ST_PSC0;
+         }
+         break;
+     case 0xC18:
+         if (v) {
+-            ppf_run(s);
+-            s->status |= ST_PPF;
++            smaph_submit(s, 1, ST_PPF, 0);
+         } else {
+             s->status &= ~ST_PPF;
+         }
+         break;
+     case 0x1800:
+-        trace_dmp_smaph_job("p3d-list", s->reg[0x1804 / 4], v);
+-        p3d_run_list(s, s->reg[0x1804 / 4], v, 0);
+-        s->status |= ST_P3D;
++        smaph_submit(s, 2, ST_P3D, v);
+         break;
+     case 0x1000:
+         s->status &= ~ST_P3D;
+@@ -1402,9 +1726,15 @@ static const MemoryRegionOps smaph_ops = {
+ static void smaph_reset(DeviceState *dev)
+ {
+     SmaphState *s = DMP_SMAPH(dev);
++    smaph_drain(s);
++    qatomic_set(&s->done_bits, 0);
++    if (s->done_bh) {
++        qemu_bh_cancel(s->done_bh);
++    }
+     memset(s->reg, 0, sizeof(s->reg));
+     memset(s->p3d, 0, sizeof(s->p3d));
+     memset(s->prog, 0, sizeof(*s->prog));
++    s->prog->accum_bank = s->accum_bank;
+     s->code_idx = s->opd_idx = s->unif_idx = 0;
+     s->status = 0;
+ }
+@@ -1421,6 +1751,8 @@ static void smaph_init(Object *obj)
+ static int smaph_pre_save(void *opaque)
+ {
+     SmaphState *s = opaque;
++    smaph_drain(s);
++    s->status |= qatomic_xchg(&s->done_bits, 0);
+     memcpy(s->mig_funif, s->prog->funif, sizeof(s->mig_funif));
+     memcpy(s->mig_tex_coord, s->tex_coord, sizeof(s->mig_tex_coord));
+     return 0;
+@@ -1478,10 +1810,36 @@ static const VMStateDescription vmstate_dmp_smaph = {
+     }
+ };
+ 
++static void smaph_realize(DeviceState *dev, Error **errp)
++{
++    SmaphState *s = DMP_SMAPH(dev);
++
++    s->prog->accum_bank = s->accum_bank;
++    if (!s->async) {
++        return;
++    }
++    s->jobs = g_queue_new();
++    qemu_mutex_init(&s->lock);
++    qemu_cond_init(&s->cond);
++    s->done_bh = qemu_bh_new(smaph_done_bh, s);
++    qemu_thread_create(&s->thread, "dmp-smaph", smaph_worker, s,
++                       QEMU_THREAD_DETACHED);
++}
++
++static const Property smaph_props[] = {
++    DEFINE_PROP_BOOL("long-sublists", SmaphState, long_sublists, false),
++    DEFINE_PROP_UINT32("threads", SmaphState, threads, 1),
++    DEFINE_PROP_BOOL("async", SmaphState, async, false),
++    DEFINE_PROP_BOOL("tex-yuv422", SmaphState, tex_yuv422, false),
++    DEFINE_PROP_BOOL("shader-accum-bank", SmaphState, accum_bank, false),
++};
++
+ static void smaph_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     dc->vmsd = &vmstate_dmp_smaph;
++    dc->realize = smaph_realize;
++    device_class_set_props(dc, smaph_props);
+     device_class_set_legacy_reset(dc, smaph_reset);
+ }
+ 
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index ffecedb..a727228 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -143,3 +143,5 @@ endif
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
++system_ss.add(when: 'CONFIG_DMP_SMAPH', if_true: files('a6k_fbview.c'))
++system_ss.add(when: 'CONFIG_CXD90014_HDMI', if_true: files('cxd90014_hdmi.c'))
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index c5e7e42..2aec49d 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -227,3 +227,12 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
+ apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
+ apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
+ 
++
++# dmp_smaph.c
++dmp_smaph_job(const char *what, uint64_t addr, uint64_t len) "%s 0x%" PRIx64 " len 0x%" PRIx64
++
++# cxd90014_hdmi.c
++cxd90014_hdmi_write(uint64_t off, uint32_t v) "+0x%03" PRIx64 " = 0x%x"
++cxd90014_hdmi_hpd(int on) "hpd %d"
++cxd90014_hdmi_tmds(int on, unsigned vic) "tmds %d (AVI VIC %u)"
++cxd90014_hdmi_ddc_read(unsigned addr, unsigned segm, unsigned off, unsigned count, int nack) "DDC read addr 0x%02x segm %u offset 0x%02x count %u nack %d"
+diff --git a/hw/dma/Kconfig b/hw/dma/Kconfig
+index 98fbb1b..76e58f5 100644
+--- a/hw/dma/Kconfig
++++ b/hw/dma/Kconfig
+@@ -30,3 +30,6 @@ config SIFIVE_PDMA
+ config XLNX_CSU_DMA
+     bool
+     select REGISTER
++
++config CXD90014_DMAC
++    bool
+diff --git a/hw/dma/meson.build b/hw/dma/meson.build
+index cc7810b..50434c1 100644
+--- a/hw/dma/meson.build
++++ b/hw/dma/meson.build
+@@ -12,3 +12,6 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_dma.c', 'soc_dma.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_dma.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PDMA', if_true: files('sifive_pdma.c'))
+ system_ss.add(when: 'CONFIG_XLNX_CSU_DMA', if_true: files('xlnx_csu_dma.c'))
++system_ss.add(when: 'CONFIG_CXD90014_DMAC', if_true: files('cxd90014_dmac.c'))
++system_ss.add(when: 'CONFIG_CXD90014_DMAC', if_true: files('cxd90014_mdma.c'))
++system_ss.add(when: 'CONFIG_CXD90014_DMAC', if_true: files('cxd90014_aif.c'))
+diff --git a/hw/dma/trace-events b/hw/dma/trace-events
+index 4c09790..436d46c 100644
+--- a/hw/dma/trace-events
++++ b/hw/dma/trace-events
+@@ -47,3 +47,17 @@ pl330_iomem_read(uint32_t addr, uint32_t data) "addr: 0x%08"PRIx32" data: 0x%08"
+ 
+ # xilinx_axidma.c
+ xilinx_axidma_loading_desc_fail(uint32_t res) "error:%u"
++
++# cxd90014_dmac.c
++cxd_dmac_done(int ch, uint32_t n) "ch%d chain of %u done"
++cxd_mdma_copy(int ch, uint32_t src, uint32_t dst, uint64_t len) "ch%d 0x%08x -> 0x%08x len 0x%" PRIx64
++
++# cxd90014_aif.c
++cxd_aif_start(uint64_t base, int ch, uint32_t ctrl, uint32_t addr, uint32_t size) "group 0x%08" PRIx64 " ch%d start ctrl 0x%x addr 0x%08x size 0x%x"
++cxd_aif_done(uint64_t base, uint32_t mask) "group 0x%08" PRIx64 " channels 0x%x done"
++cxd_aif_status(uint64_t base, uint32_t v) "group 0x%08" PRIx64 " status read 0x%x"
++cxd_aif_inject(uint64_t base, int ch, uint32_t addr, uint32_t size, uint32_t lines) "group 0x%08" PRIx64 " ch%d live-view frame at bus 0x%08x, 0x%x B x %u lines"
++cxd_mdma_periph_tx(int ch, uint32_t src, uint64_t len) "ch%d 0x%08x -> fifo len %" PRIu64
++cxd_mdma_periph_done(int ch, int64_t us) "ch%d tx done t=%" PRId64
++cxd_mdma_periph_rx_arm(int ch, uint32_t dst, uint64_t len) "ch%d fifo -> 0x%08x armed len %" PRIu64
++cxd_mdma_periph_rx(int ch, uint32_t dst, uint64_t len) "ch%d fifo -> 0x%08x %" PRIu64 " bytes"
+diff --git a/hw/gpio/trace-events b/hw/gpio/trace-events
+index cea896b..f7a5229 100644
+--- a/hw/gpio/trace-events
++++ b/hw/gpio/trace-events
+@@ -46,3 +46,6 @@ stm32l4x5_gpio_read(char *gpio, uint64_t addr) "GPIO%s addr: 0x%" PRIx64 " "
+ stm32l4x5_gpio_write(char *gpio, uint64_t addr, uint64_t data) "GPIO%s addr: 0x%" PRIx64 " val: 0x%" PRIx64 ""
+ stm32l4x5_gpio_update_idr(char *gpio, uint32_t old_idr, uint32_t new_idr) "GPIO%s from: 0x%x to: 0x%x"
+ stm32l4x5_gpio_pins(char *gpio, uint16_t disconnected, uint16_t high) "GPIO%s disconnected pins: 0x%x levels: 0x%x"
++
++# cxd90014_gpio.c
++cxd90014_gpio_in(int port, uint32_t value) "P%d in 0x%08x"
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 1543ee6..d934b09 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -258,3 +258,18 @@ config XLNX_ZYNQ_DDRC
+     bool
+ 
+ source macio/Kconfig
++
++config CXD90014_SA
++    bool
++
++config CXD90014_IDT
++    bool
++
++config A6K_NFC
++    bool
++
++config CXD90014_DDRC
++    bool
++
++config CXD90014_SYSCTL
++    bool
+diff --git a/hw/misc/arm_l2x0.c b/hw/misc/arm_l2x0.c
+index 039f1b0..c206e8c 100644
+--- a/hw/misc/arm_l2x0.c
++++ b/hw/misc/arm_l2x0.c
+@@ -43,6 +43,7 @@ struct L2x0State {
+     uint32_t tag_ctrl;
+     uint32_t filter_start;
+     uint32_t filter_end;
++    uint32_t evreg[6];
+ };
+ 
+ static const VMStateDescription vmstate_l2x0 = {
+@@ -90,6 +91,12 @@ static uint64_t l2x0_priv_read(void *opaque, hwaddr offset,
+         return s->filter_start;
+     case 0xC04:
+         return s->filter_end;
++    case 0x200 ... 0x214:
++        /* event counter control/config/values, interrupt mask */
++        return s->evreg[(offset - 0x200) / 4];
++    case 0x218: /* MIS */
++    case 0x21C: /* RIS */
++        return 0;
+     case 0xF40:
+         return 0;
+     case 0xF60:
+@@ -132,6 +139,11 @@ static void l2x0_priv_write(void *opaque, hwaddr offset,
+     case 0xC04:
+         s->filter_end = value;
+         break;
++    case 0x200 ... 0x214:
++        s->evreg[(offset - 0x200) / 4] = value;
++        break;
++    case 0x220: /* INT_CLR */
++        break;
+     case 0xF40:
+         return;
+     case 0xF60:
+diff --git a/hw/misc/cxd90014_adc.c b/hw/misc/cxd90014_adc.c
+index 8616085..e65d2bf 100644
+--- a/hw/misc/cxd90014_adc.c
++++ b/hw/misc/cxd90014_adc.c
+@@ -8,6 +8,11 @@
+  * its input.ko ADC key ranges all end at or below 0x304, so 1023 reads
+  * as "released" there too (E0526).
+  *
++ * Per-channel idle levels (cxd90014_adc_set_idle / cxd90014_adc_idle,
++ * default 1023) come from voxivoid/a6000-qemu (commit 62cf3bc): the
++ * ILCE-6000 mode dial sits on ADC ladders whose rest level is a dial
++ * position, not "released".
++ *
+  * Original description (a5000):
+  * From av-cam.bin (docs/RE_AVCAM_IRQ_BOOT.md, 0x4391722c result reader):
+  *   +0x00 channel mask   +0x04 bit0 start   +0x08 mode (2 = continuous [?])
+@@ -36,6 +41,9 @@ struct AdcState {
+     SysBusDevice parent_obj;
+     MemoryRegion mr;
+     uint32_t reg[0x100 / 4];
+     uint16_t result[12];
++    /* sony-a6000: released level per channel (voxivoid/a6000-qemu) */
++    uint16_t idle[12];
++    bool idle_set;
+     QEMUTimer *t;
+     qemu_irq irq;
+@@ -101,15 +109,42 @@ void cxd90014_adc_set(DeviceState *dev, int ch, uint16_t level)
+     }
+ }
+ 
++/*
++ * Idle (released) level of a channel, kept across resets (sony-a6000, from
++ * voxivoid/a6000-qemu).  Default 1023; a position-type input such as the
++ * A6000 mode dial (two ladders, one of them inside a band at every dial
++ * position) sets it to the band it rests in.
++ */
++void cxd90014_adc_set_idle(DeviceState *dev, int ch, uint16_t level)
++{
++    AdcState *s = CXD_ADC(dev);
++    if (!s->idle_set) {
++        for (int i = 0; i < 12; i++) {
++            s->idle[i] = 1023;
++        }
++        s->idle_set = true;
++    }
++    if (ch >= 0 && ch < 12) {
++        s->idle[ch] = level & 0x3ff;
++        s->result[ch] = s->idle[ch];
++    }
++}
++
++uint16_t cxd90014_adc_idle(DeviceState *dev, int ch)
++{
++    AdcState *s = CXD_ADC(dev);
++    return s->idle_set && ch >= 0 && ch < 12 ? s->idle[ch] : 1023;
++}
++
+ static void adc_reset(DeviceState *dev)
+ {
+     AdcState *s = CXD_ADC(dev);
+     memset(s->reg, 0, sizeof(s->reg));
+     for (int i = 0; i < 12; i++) {
+-        s->result[i] = 1023;
++        s->result[i] = s->idle_set ? s->idle[i] : 1023;
+     }
+     if (s->fixed_channel >= 0 && s->fixed_channel < 12) {
+         s->result[s->fixed_channel] = s->fixed_level & 0x3ff;
+     }
+     timer_del(s->t);
+ }
+diff --git a/hw/misc/cxd90014_gpio.c b/hw/misc/cxd90014_gpio.c
+index d87d14c..4902eb4 100644
+--- a/hw/misc/cxd90014_gpio.c
++++ b/hw/misc/cxd90014_gpio.c
+@@ -6,7 +6,9 @@
+  * (GPL-2.0, Park SungHyun).  Changes for the a6400 (E0526): trace points
+  * removed; pin IRQ pulse 50 us instead of 1 ms; the a5000 board-specific reset levels (keys, shutter, lens
+  * detect) are replaced by the "reset-high" property ("port.pin,..."), set
+- * by the board from the a6400 key table.
++ * by the board from the a6400 key table.  The "pulse-us" property
++ * (default 50) lets sony-a6000 (voxivoid/a6000-qemu, commit 62cf3bc) keep
++ * the a5000 1 ms pulse.
+  *
+  * Register triples (value / set / clear), from the kernel hw_gpio_* code:
+  *   +0x00/04/08 direction (1 = output [?])   +0x10 pin input data
+@@ -48,14 +50,25 @@ struct GpioState {
+     QEMUTimer *drop[NIRQ];
+     DropArg drop_args[NIRQ];
+     char *reset_high;
++    uint32_t pulse_us;              /* pin IRQ pulse width */
+     uint32_t ext_reset[NPORT];
++    /* opt-in properties (ILCE-6000 still-capture), default empty / off */
++    char *latch_readback_s;         /* pins that read back their latch */
++    char *rising_only_s;            /* pins that interrupt on a rise only */
++    bool rearm_pulse;               /* drop the IRQ line before raising it */
++    uint32_t latch_readback[NPORT], rising_only[NPORT];
++    uint32_t in_reads[NPORT];       /* reads of +0x10, for board models */
+ };
+ 
+ static void drop_cb(void *opaque);
+ 
+ static uint32_t pin_in(GpioState *s, int p)
+ {
+-    return (s->out[p] & s->dir[p]) | (s->ext[p] & ~s->dir[p]);
++    /* "latch-readback" pins read their output latch although their +0x00
++     * direction bit is clear */
++    uint32_t drv = s->dir[p] | s->latch_readback[p];
++
++    return (s->out[p] & drv) | (s->ext[p] & ~drv);
+ }
+ 
+ static uint32_t *triple(GpioState *s, int p, hwaddr o)
+@@ -85,9 +98,14 @@ static void pulse(GpioState *s, int port, int pin)
+          * port holds 50 us [deviation, E0527: the real GPIO interrupt
+          * latch/ack is not modelled].
+          */
++        if (s->rearm_pulse) {
++            /* an edge-configured GIC input then latches every pin edge,
++             * also one that follows within the hold time */
++            qemu_set_irq(s->irq[n], 0);
++        }
+         qemu_set_irq(s->irq[n], 1);
+         timer_mod(s->drop[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+-                  50 * SCALE_US);
++                  (int64_t)s->pulse_us * SCALE_US);
+     }
+ }
+ 
+@@ -96,6 +114,9 @@ static void edges(GpioState *s, int p, uint32_t before)
+     uint32_t ch = before ^ pin_in(s, p);
+     for (int b = 0; ch; b++, ch >>= 1) {
+         if (ch & 1) {
++            if ((s->rising_only[p] >> b) & 1 && !((pin_in(s, p) >> b) & 1)) {
++                continue;           /* "rising-only" pin fell */
++            }
+             pulse(s, p, b);
+         }
+     }
+@@ -119,6 +140,7 @@ static uint64_t gpio_read(void *opaque, hwaddr off, unsigned size)
+     int p = off / 0x100;
+     hwaddr o = off % 0x100;
+     if (o == 0x10) {
++        s->in_reads[p]++;
+         return pin_in(s, p);
+     }
+     uint32_t *t = triple(s, p, o);
+@@ -180,29 +202,49 @@ static void gpio_reset(DeviceState *dev)
+     memcpy(s->ext, s->ext_reset, sizeof(s->ext));
+ }
+ 
+-static void gpio_realize(DeviceState *dev, Error **errp)
++static bool gpio_parse_pins(const char *name, const char *p, uint32_t *mask,
++                            Error **errp)
+ {
+-    GpioState *s = CXD_GPIO(dev);
+-    const char *p = s->reset_high;
+-
+-    memset(s->ext_reset, 0, sizeof(s->ext_reset));
++    memset(mask, 0, NPORT * sizeof(*mask));
+     while (p && *p) {
+         char *end;
+         long port = strtol(p, &end, 10);
+         long pin;
+ 
+         if (*end != '.') {
+-            error_setg(errp, "reset-high: expected port.pin at '%s'", p);
+-            return;
++            error_setg(errp, "%s: expected port.pin at '%s'", name, p);
++            return false;
+         }
+         pin = strtol(end + 1, &end, 10);
+         if (port < 0 || port >= NPORT || pin < 0 || pin > 31) {
+-            error_setg(errp, "reset-high: %ld.%ld out of range", port, pin);
+-            return;
++            error_setg(errp, "%s: %ld.%ld out of range", name, port, pin);
++            return false;
+         }
+-        s->ext_reset[port] |= 1u << pin;
++        mask[port] |= 1u << pin;
+         p = *end == ',' ? end + 1 : end;
+     }
++    return true;
++}
++
++static void gpio_realize(DeviceState *dev, Error **errp)
++{
++    GpioState *s = CXD_GPIO(dev);
++
++    if (!gpio_parse_pins("reset-high", s->reset_high, s->ext_reset, errp) ||
++        !gpio_parse_pins("latch-readback", s->latch_readback_s,
++                         s->latch_readback, errp) ||
++        !gpio_parse_pins("rising-only", s->rising_only_s, s->rising_only,
++                         errp)) {
++        return;
++    }
++}
++
++/* How often the guest has read a port's pin levels: lets a board model
++ * that plays an external chip wait until the firmware has looked. */
++uint32_t cxd90014_gpio_in_reads(DeviceState *dev, int port);
++uint32_t cxd90014_gpio_in_reads(DeviceState *dev, int port)
++{
++    return CXD_GPIO(dev)->in_reads[port];
+ }
+ 
+ static void gpio_init(Object *obj)
+@@ -238,6 +280,11 @@ static const VMStateDescription vmstate_cxd_gpio = {
+ 
+ static const Property gpio_props[] = {
+     DEFINE_PROP_STRING("reset-high", GpioState, reset_high),
++    /* default 50 us (a6400, E0527); sony-a6000 sets 1000 as in a5000 */
++    DEFINE_PROP_UINT32("pulse-us", GpioState, pulse_us, 50),
++    DEFINE_PROP_STRING("latch-readback", GpioState, latch_readback_s),
++    DEFINE_PROP_STRING("rising-only", GpioState, rising_only_s),
++    DEFINE_PROP_BOOL("rearm-pulse", GpioState, rearm_pulse, false),
+ };
+ 
+ static void gpio_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/misc/cxd90014_sa.c b/hw/misc/cxd90014_sa.c
+index 14641a8..d3e82c0 100644
+--- a/hw/misc/cxd90014_sa.c
++++ b/hw/misc/cxd90014_sa.c
+@@ -75,6 +75,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "hw/misc/cxd90045_jpeg.h"
++#include "hw/misc/cxd90014_sa.h"
+ #include "qapi/error.h"
+ #include "qemu/rcu.h"
+ #include "qemu/timer.h"
+@@ -173,6 +174,12 @@ struct CxdSaState {
+     uint16_t tanz_dri;
+     uint8_t tanz_q_luma[64];
+     uint8_t tanz_q_chroma[64];
++    /* command hook (cxd90014_sa_set_command_hle), not migrated */
++    CxdSaCommandFn cmd_hle;
++    void *cmd_opaque;
++    QEMUTimer *cmd_done;
++    uint32_t cmd_pending;           /* bit per source */
++    uint32_t cmd_op[SA_NSRC], cmd_desc[SA_NSRC];
+ 
+     /* properties */
+     uint32_t index;
+@@ -1447,7 +1454,17 @@ static void sa_done(void *opaque)
+             s->mbox_out_a[0] = 1;
+         }
+     }
+-    s->factor[0] |= s->completion_factor;
++    if (s->cmd_hle && s->mask[0] && !(s->mask[0] & 0x01)) {
++        /*
++         * ILCE-6000 still JPEG (SDF CCNR_ENCODE, ZMA0): the client arms
++         * only factor bit 7 (mask 0x80) for the program start, so
++         * "finished" alone raises no IRQ and the encode waits forever.
++         * hypothesis: the start reports through the factor bits armed.
++         */
++        s->factor[0] |= s->mask[0];
++    } else {
++        s->factor[0] |= s->completion_factor;
++    }
+     if (s->movie_codec_hle && (s->index == 2 || s->index == 3) &&
+         s->completion_factor == SA_ZMA1_BOOT_FACTOR &&
+         s->mask[2] == SA_ZMA1_BOOT_FACTOR) {
+@@ -1504,6 +1521,50 @@ static void sa_done_c(void *opaque)
+     }
+ }
+ 
++/* +0x00C send bits of sources A, B, C */
++static const uint32_t sa_send_bit[SA_NSRC] = {
++    0x00000001, 0x00010000, 0x00000002
++};
++
++static void sa_command(CxdSaState *s, int src)
++{
++    hwaddr mb = sa_src_base[src] + 0x10;
++
++    s->cmd_pending |= 1u << src;
++    s->cmd_op[src] = R(mb);
++    s->cmd_desc[src] = R(mb + 4);
++    if (!timer_pending(s->cmd_done)) {
++        timer_mod(s->cmd_done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  (int64_t)s->delay_us * SCALE_US);
++    }
++}
++
++static void sa_cmd_done(void *opaque)
++{
++    CxdSaState *s = opaque;
++
++    for (int src = 0; src < SA_NSRC; src++) {
++        if (!(s->cmd_pending & (1u << src))) {
++            continue;
++        }
++        s->cmd_pending &= ~(1u << src);
++        R(SA_SEND_A) &= ~sa_send_bit[src];
++        s->cmd_hle(s->cmd_opaque, s->index, src, s->cmd_op[src],
++                   s->cmd_desc[src]);
++        s->factor[src] |= 0x01;
++    }
++    sa_update(s);
++}
++
++void cxd90014_sa_set_command_hle(DeviceState *dev, CxdSaCommandFn fn,
++                                 void *opaque)
++{
++    CxdSaState *s = CXD_SA(dev);
++
++    s->cmd_hle = fn;
++    s->cmd_opaque = opaque;
++}
++
+ static uint8_t sa_start_factor(CxdSaState *s)
+ {
+     uint32_t entry = R(SA_ENTRY);
+@@ -1648,6 +1709,15 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
+         return;
+     case SA_SEND_A:
+         R(w) = (R(w) & ~m) | (v & m);
++        if (s->cmd_hle) {
++            for (int i = 0; i < SA_NSRC; i++) {
++                if ((m & v & sa_send_bit[i]) &&
++                    !(s->cmd_pending & (1u << i))) {
++                    sa_command(s, i);
++                }
++            }
++            return;
++        }
+         if ((m & 0xffu) == 0xffu && (v & 0x01u)) {
+             uint32_t command = R(SA_MBOX_A);
+             uint32_t op = command & 0x00ffffffu;
+@@ -1816,6 +1886,8 @@ static void sa_reset(DeviceState *dev)
+     CxdSaState *s = CXD_SA(dev);
+ 
+     timer_del(s->done);
++    timer_del(s->cmd_done);
++    s->cmd_pending = 0;
+     timer_del(s->done_b);
+     timer_del(s->done_c);
+     timer_del(s->aud_enc_timer);
+@@ -1896,6 +1968,7 @@ static void sa_init(Object *obj)
+         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+     }
+     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done, s);
++    s->cmd_done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_cmd_done, s);
+     s->done_b = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done_b, s);
+     s->done_c = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done_c, s);
+     s->aud_enc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_aud_enc_tick, s);
+diff --git a/hw/misc/cxd90014_sio.c b/hw/misc/cxd90014_sio.c
+index 2b1cff3..a9e6681 100644
+--- a/hw/misc/cxd90014_sio.c
++++ b/hw/misc/cxd90014_sio.c
+@@ -28,6 +28,8 @@
+ #include "hw/core/sysbus.h"
+ #include "hw/core/irq.h"
+ #include "migration/vmstate.h"
++#include "hw/core/qdev-properties.h"
++#include "qemu/timer.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qom/object.h"
+@@ -46,8 +48,25 @@ struct SioState {
+     CXDSioSlaveXfer slave[NCH];
+     CXDSioSlaveXferDir slave_dir[NCH];
+     void *slave_opaque[NCH];
++    /*
++     * Opt-in ("done-us" / "done-byte-us", both 0 = at once, the default):
++     * the completion interrupt comes done-us plus done-byte-us per byte
++     * after the start.  ILCE-6000 av-cam 3.21: raised inside the start
++     * write, the ISR ran before the driver had recorded the transfer and
++     * the sub-micro link lost the completion of a capture message.
++     */
++    uint32_t done_us, done_byte_us;
++    QEMUTimer *done[NCH];
+ };
+ 
++typedef struct { SioState *s; int ch; } SioDone;
++
++static void sio_done(void *opaque)
++{
++    SioDone *d = opaque;
++    qemu_set_irq(d->s->irq[d->ch], 1);
++}
++
+ void cxd90014_sio_attach(DeviceState *dev, int ch, CXDSioSlaveXfer fn,
+                          void *opaque)
+ {
+@@ -106,7 +125,15 @@ static void sio_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+                                          buf[i + 2] << 16 | buf[i + 3] << 24;
+                 }
+             }
+-            qemu_set_irq(s->irq[ch], 1);        /* start -> done at once */
++            if (s->done_us || s->done_byte_us) {
++                int xlen = (r[0x0C / 4] >> 24) + 1;
++                timer_mod(s->done[ch],
++                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                          (s->done_us + (int64_t)s->done_byte_us * xlen) *
++                          SCALE_US);
++            } else {
++                qemu_set_irq(s->irq[ch], 1);    /* start -> done at once */
++            }
+         }
+         return;
+     }
+@@ -133,8 +160,19 @@ static void sio_init(Object *obj)
+     for (int i = 0; i < NCH; i++) {
+         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+     }
++    for (int i = 0; i < NCH; i++) {
++        SioDone *d = g_new(SioDone, 1);
++        d->s = s;
++        d->ch = i;
++        s->done[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, sio_done, d);
++    }
+ }
+ 
++static const Property sio_props[] = {
++    DEFINE_PROP_UINT32("done-us", SioState, done_us, 0),
++    DEFINE_PROP_UINT32("done-byte-us", SioState, done_byte_us, 0),
++};
++
+ static const VMStateDescription vmstate_cxd_sio = {
+     .name = "cxd90014-sio",
+     .version_id = 1,
+@@ -149,6 +187,7 @@ static void sio_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     dc->vmsd = &vmstate_cxd_sio;
++    device_class_set_props(dc, sio_props);
+     device_class_set_legacy_reset(dc, sio_reset);
+ }
+ 
+diff --git a/hw/misc/cxd90014_vph.c b/hw/misc/cxd90014_vph.c
+index 8d81f3d..0f1870f 100644
+--- a/hw/misc/cxd90014_vph.c
++++ b/hw/misc/cxd90014_vph.c
+@@ -6,6 +6,9 @@
+  * (GPL-2.0, Park SungHyun), unchanged except this header.  The a6400
+  * av-cam references the same pages (SYSV 0xF3402000: 66 literals; VPH
+  * 0xF3440000/0xF3445000/0xF3446000) and registers liro-98/101/102 (E0529).
++ * The "scan-without-arm" property (default off) is for sony-a6000
++ * (voxivoid/a6000-qemu, commit 62cf3bc): it restores the a5000
++ * composition, which the ILCE-6000 firmware needs to keep its OSD on.
+  *
+  * Original description (a5000):
+  *
+@@ -68,6 +71,26 @@ struct VphState {
+     uint32_t aif_started;           /* bit k: AIF channel k was armed since the last vsync */
+     uint32_t osd_visible;           /* ch53 was armed in the frame that just ended */
+     uint32_t line_visible;          /* ch54 was armed in the frame that just ended */
++    /*
++     * "scan-without-arm" (default off, sony-a6000 sets it): compose as the
++     * original a5000 model of Oein/a5000-emulator does, whether or not the
++     * guest armed a channel in the frame, with +0x140 as plain storage.
++     * The per-frame arm and panel-stage rules below were measured on an
++     * ILCE-6400 and are not established for CXD90014.
++     */
++    bool scan_without_arm;
++    /*
++     * ILCE-6000 (opt-in, "uyvy-by-shape"): a YUV layer with more than 2.4
++     * bytes per line per line of height is packed 4:2:2 (U Y V Y) over its
++     * whole line.  Seen with av-cam 3.21: Playback 3328 bytes x 1080
++     * lines, the Playback histogram view 1280 x 480, movie-mode live view
++     * 1920 x 540; the live-view luma plane is 1024 x 570.  hypothesis: the
++     * format field of the layer is not decoded.  Never-written pixels
++     * (all four bytes 0) are shown black instead of the green that
++     * Y = U = V = 0 decodes to, and movie-mode live view (+0x144 bits
++     * 25:24 = 1) is shown black: the path that fills it is not modelled.
++     */
++    bool uyvy_by_shape;
+     QEMUTimer *tick, *lower, *vtick, *vlower, *sysv_1v_timer;
+     qemu_irq irq_sysv, irq_v101, irq_v102;
+     qemu_irq vd_out;                /* -> evsel engine frame (source 29) */
+@@ -181,7 +204,7 @@ static void vph_tick(void *opaque)
+     /* Compose the frame now, with this frame's arm state, exactly like the hardware scanout.
+      * Lazy composition on screendump would sample an arbitrary moment and could show a blank
+      * surface for a frame the guest did arm. */
+-    if (s->con) {
++    if (s->con && !s->scan_without_arm) {
+         vph_update(s);
+     }
+     s->aif_started = 0;
+@@ -267,6 +290,13 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
+             uint32_t eff_w = yuv_w >= 2 ? yuv_w : (lb >> 1);
+             uint32_t src_lines = (is_uyvy && yuv_h > 0 && yuv_h <= lines)
+                                  ? yuv_h : lines;
++            bool by_shape = s->uyvy_by_shape && lb * 5 > lines * 12;
++            bool blank = by_shape && ((R(0x144) >> 24) & 3) == 1;
++            if (by_shape) {
++                is_uyvy = true;
++                eff_w = lb >> 1;
++                src_lines = lines;
++            }
+             for (uint32_t y = 0; y < H; y++) {
+                 uint32_t sy = (uint64_t)y * src_lines / H;
+                 address_space_read(&address_space_memory,
+@@ -276,6 +306,10 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
+                     for (uint32_t x = 0; x < W; x++) {
+                         uint32_t sx = (uint64_t)x * eff_w / W;
+                         const uint8_t *p = &row[(sx & ~1u) * 2];
++                        if (by_shape && (blank || !(p[0] | p[1] | p[2] | p[3]))) {
++                            dst[y * W + x] = 0xff000000u;
++                            continue;
++                        }
+                         int cb = (int)p[0] - 128;
+                         int yv = (int)p[(sx & 1u) ? 3 : 1];
+                         int cr = (int)p[2] - 128;
+@@ -306,7 +340,8 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
+     }
+     /* Same per-frame contract as hardware: no composition unless the guest armed the channel for
+      * this frame (and left the enable bit set). */
+-    if (osd_armed && (R(AIF(ko)) & 2u) && base && lb && lb <= 16384 && lines < 4096) {
++    if ((s->scan_without_arm || (osd_armed && (R(AIF(ko)) & 2u))) &&
++        base && lb && lb <= 16384 && lines < 4096) {
+         g_autofree uint8_t *row = g_malloc(lb);
+         uint32_t ow = lb / bpp;
+         uint32_t oh = osd_scale ? H : MIN(lines, H);
+@@ -362,7 +397,8 @@ static bool vph_update(void *opaque)
+      * on the camera -- exactly the divergence this model exists to remove.
+      */
+     bool osd_on = (R(0x144) & 2u) != 0;
+-    bool yuv_on = (R(0x144) & 1u) != 0 || vph_panel_stage_running(s);
++    bool yuv_on = (R(0x144) & 1u) != 0 ||
++                  (!s->scan_without_arm && vph_panel_stage_running(s));
+     /*
+      * A channel armed between two vsyncs belongs to the frame being scanned, so
+      * the pending arm composes as well as the arm latched at the last vsync.
+@@ -376,7 +412,7 @@ static bool vph_update(void *opaque)
+         surf = qemu_console_surface(s->con);
+     }
+     vph_compose(s, surface_data(surf), W, H, yuv_on, 0, 2,
+-                (R(0x404) & 1) ? 4 : 2, false, osd_on && osd_armed);
++                (R(0x404) & 1) ? 4 : 2, false, s->scan_without_arm || (osd_on && osd_armed));
+     qemu_console_update_full(s->con);
+     return true;
+ }
+@@ -458,7 +494,7 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+      * VPH_140_PANEL_MODE.  A guest clear is accepted but does not take effect,
+      * because the physical panel stage keeps running and the guest's read-back
+      * is what its supervisor loop compares against. */
+-    if (off == 0x140) {
++    if (off == 0x140 && !s->scan_without_arm) {
+         uint32_t keep = R(0x140) & VPH_140_STICKY;
+         uint32_t next = keep | (uint32_t)v;
+         if (next != (uint32_t)v) {
+@@ -617,6 +653,8 @@ static const VMStateDescription vmstate_cxd_vph = {
+ 
+ static const Property vph_props[] = {
+     DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
++    DEFINE_PROP_BOOL("scan-without-arm", VphState, scan_without_arm, false),
++    DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),
+ };
+ 
+ static void vph_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..20e83d2 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -168,3 +168,15 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_sysctl.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_jog.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_dfe.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_pre.c', 'cxd90014_ppu.c', 'cxd90014_zma.c', 'cxd90014_jpeg.c', 'cxd90014_zima.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_campig.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_ldec.c'))
++system_ss.add(when: 'CONFIG_A6K_NFC', if_true: files('a6k_nfc.c'))
++system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_lens.c'))
++system_ss.add(when: 'CONFIG_CXD90014_IDT', if_true: files('cxd90014_idt.c'))
++system_ss.add(when: 'CONFIG_CXD90014_IDT', if_true: files('cxd90014_opd.c'))
++system_ss.add(when: 'CONFIG_CXD90014_DDRC', if_true: files('cxd90014_ddrc.c'))
++system_ss.add(when: 'CONFIG_CXD90014_HDMI', if_true: files('cxd90014_cec.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index c9a868b..04ada79 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -442,3 +442,64 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
+ iommu_testdev_dma_verify(uint32_t expected, uint32_t actual) "expected=0x%x actual=0x%x"
+ iommu_testdev_dma_result(uint32_t result) "DMA completed result=0x%x"
+ iommu_testdev_dma_armed(bool armed) "armed=%d"
++
++# cxd90014_sio.c
++cxd_sio_xfer(int ch, uint32_t len) "ch%d transfer (len-1 %u)"
++cxd_sio_data(int ch, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) "ch%d fifo %08x %08x %08x %08x"
++cxd_sio_wr(int ch, uint32_t off, uint64_t v) "ch%d wr +0x%03x = 0x%08" PRIx64
++cxd_sio_rd(int ch, uint32_t off, uint32_t v) "ch%d rd +0x%03x -> 0x%08x"
++
++# a6k_nfc.c
++a6k_nfc_power(int on) "SW P7.10 = %d"
++a6k_nfc_sel(int level) "SEL P7.14 = %d"
++a6k_nfc_rfdet(int level) "RFDET P0.8 = %d"
++a6k_nfc_setparam(const char *hex) "set parameter %s"
++a6k_nfc_unpowered_tx(const char *hex) "TX while SW = 0 ignored (first-comm frame): %s"
++a6k_nfc_cmd(int cmd, int n, int len, int powered) "reader command 0x%02x n=%d len=%d (chip powered %d)"
++a6k_nfc_xfer(const char *dir, int len, int off) "%s %d bytes (offset %d)"
++a6k_nfc_resp(int len, const char *hex) "reply %d bytes %s"
++a6k_nfc_timeout(int rx_off, int resp_len) "no reply (read %d, reply %d bytes)"
++
++# cxd90014_p2s.c
++cxd_p2s_start(uint32_t cnt, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) "start cnt 0x%02x payload %08x %08x %08x %08x"
++cxd_p2s_done(void) "transfer done, IRQ 38"
++
++# cxd90014_campig.c
++cxd_campig_frame(uint64_t base, uint32_t paths) "0x%08" PRIx64 " frame done, status |= 0x%08x"
++cxd_campig_sg_start(uint64_t base, uint32_t ctl, uint32_t v, uint32_t h, uint32_t line, int64_t us) "0x%08" PRIx64 " sgc1 frame ctl 0x%x V %u H %u A@line %u len %" PRId64 " us"
++cxd_campig_sg_event(uint64_t base, char ev) "0x%08" PRIx64 " sgc1 event %c"
++cxd_campig_sg_stop(uint64_t base) "0x%08" PRIx64 " sgc1 stopped"
++cxd_campig_iif_end(uint64_t base) "0x%08" PRIx64 " iif frame end, +0x410 bit0 cleared"
++
++# cxd90014_ddrc.c
++cxd_ddrc_rd(uint64_t off, uint32_t v) "rd +0x%03" PRIx64 " -> 0x%08x"
++cxd_ddrc_wr(uint64_t off, uint64_t v) "wr +0x%03" PRIx64 " = 0x%08" PRIx64
++
++# cxd90014_sa.c
++cxd_sa_start(uint32_t core, uint32_t n, uint32_t entry, uint32_t prog, uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3) "SA%u start #%u entry 0x%08x +0x008 0x%08x mbox %08x %08x %08x %08x"
++cxd_sa_done(uint32_t core, uint32_t factor, uint32_t mask) "SA%u done, factor A 0x%02x mask 0x%02x"
++
++# cxd90014_dfe.c
++cxd_dfe_source(int n, int level) "DFE source %d = %d"
++cxd_dfe_sgc_start(uint32_t key) "SGC start accepted key 0x%x"
++cxd_dfe_hdmac(int ch, int done, uint32_t v) "HDMAC ch%d done=%d 0x%08x"
++
++# cxd90014_idt.c
++cxd_idt_start(uint32_t n, uint32_t en, uint32_t geom, uint32_t mode) "frame #%u start, +0x444 0x%x +0xC0C 0x%08x +0x418 0x%x"
++cxd_idt_event(uint32_t n, int ev, uint32_t st, uint32_t en) "frame #%u event %d (3 = event 2 by fallback), status 0x%08x enable 0x%x"
++cxd_idt_wr(uint32_t pa, uint32_t v, uint32_t m) "wr 0x%08x = 0x%08x (mask 0x%08x)"
++
++# cxd90014_opd.c
++cxd_opd_start(uint32_t ctrl, uint32_t en0, uint32_t en1, uint32_t en2, uint32_t en3) "start, +0x00C 0x%x, unit enables 0x%02x 0x%02x 0x%02x 0x%02x"
++cxd_opd_done(uint32_t units) "done, status bit 0 set in units 0x%x"
++cxd_opd_wr(uint32_t pa, uint32_t v, uint32_t m) "wr 0x%08x = 0x%08x (mask 0x%08x)"
++# cxd90014_cec.c
++cxd90014_cec_tx(unsigned len, unsigned hdr, int op, unsigned result) "TX len %u hdr 0x%02x op %d -> status 0x%x"
++cxd90014_cec_tx_done(unsigned result) "TX done status 0x%x"
++cxd90014_cec_rx(unsigned len, unsigned hdr, int op) "RX len %u hdr 0x%02x op %d"
++# cxd90014_lens.c
++a6k_lens_state(int from, int to) "state %d -> %d (0 off, 1 handshake, 2 uart)"
++a6k_lens_frame(uint64_t len, int type, int b4, int id, int64_t us) "body frame len %" PRIu64 " type %d b4 0x%02x first block 0x%02x t=%" PRId64
++a6k_lens_block(int id, uint64_t a, uint64_t b) "request block 0x%02x (A %" PRIu64 ", reply B %" PRIu64 ")"
++a6k_lens_reply(uint64_t len, uint64_t pos, uint64_t taken, int id, int64_t us) "reply len %" PRIu64 " at %" PRIu64 " taken %" PRIu64 " first block 0x%02x t=%" PRId64
++a6k_lens_in(int n, int level, int64_t us) "in%d = %d t=%" PRId64
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 84f142d..fa1d529 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -70,3 +70,4 @@ stub_ss.add(files('rocker/rocker-stubs.c'))
+ system_ss.add(files('rocker/rocker-hmp-cmds.c'))
+ 
+ subdir('can')
++system_ss.add(when: 'CONFIG_AR6003_SDIO', if_true: files('ar6003_fw.c'))
+diff --git a/hw/net/trace-events b/hw/net/trace-events
+index 001a20b..36ae94e 100644
+--- a/hw/net/trace-events
++++ b/hw/net/trace-events
+@@ -528,3 +528,15 @@ xen_netdev_rx(int dev, int idx, int status, int flags) "vif%u idx %d status %d f
+ ethlite_pkt_lost(uint32_t rx_ctrl) "rx_ctrl:0x%" PRIx32
+ ethlite_pkt_size_too_big(uint64_t size) "size:0x%" PRIx64
+ ethlite_pkt_tx_size_too_big(uint64_t size) "size:0x%" PRIx64
++
++# ar6003_fw.c
++ar6003_diag(const char *op, uint32_t addr, uint32_t val) "diag %s 0x%06x = 0x%08x"
++ar6003_bmi(uint32_t cmd, uint32_t a, uint32_t b) "BMI cmd %u 0x%x 0x%x"
++ar6003_htc_tx(int eid, uint32_t len, uint32_t tlen) "HTC T->H ep %d len %u trailer %u"
++ar6003_htc_rx(int eid, uint8_t flags, uint32_t len) "HTC H->T ep %d flags 0x%x len %u"
++ar6003_htc_svc(uint16_t svc, int eid) "HTC connect service 0x%x -> ep %d"
++ar6003_wmi_cmd(int vif, uint16_t id, uint32_t len) "WMI cmd vif %d id 0x%04x len %u"
++ar6003_wmi_evt(int vif, uint16_t id, uint32_t len) "WMI evt vif %d id 0x%04x len %u"
++ar6003_air(const char *what, int vif, int idx) "air %s vif %d %d"
++ar6003_eapol(const char *what, int vif, int msg) "EAPOL %s vif %d msg %d"
++ar6003_net(const char *what, int vif, uint32_t len) "net %s vif %d len %u"
+diff --git a/hw/sd/Kconfig b/hw/sd/Kconfig
+index 633b9af..9f70cfd 100644
+--- a/hw/sd/Kconfig
++++ b/hw/sd/Kconfig
+@@ -23,3 +23,7 @@ config SDHCI_PCI
+ config CADENCE_SDHCI
+     bool
+     select SDHCI
++
++config AR6003_SDIO
++    bool
++    select SD
+diff --git a/hw/sd/core.c b/hw/sd/core.c
+index eaa186f..064ec8b 100644
+--- a/hw/sd/core.c
++++ b/hw/sd/core.c
+@@ -33,6 +33,14 @@ static inline const char *sdbus_name(SDBus *sdbus)
+     return sdbus->qbus.name;
+ }
+ 
++/*
++ * Any device on an sd-bus implements SDCardClass (class_size >=
++ * sizeof(SDCardClass)); SDIO cards that do not share SDState (e.g.
++ * ar6003-sdio) are not TYPE_SDMMC_COMMON, so look the class up directly.
++ */
++#define SDBUS_CARD_GET_CLASS(card) \
++    ((SDCardClass *)object_get_class(OBJECT(card)))
++
+ static SDState *get_card(SDBus *sdbus)
+ {
+     /* We only ever have one child on the bus so just return it */
+@@ -41,7 +49,7 @@ static SDState *get_card(SDBus *sdbus)
+     if (!kid) {
+         return NULL;
+     }
+-    return SDMMC_COMMON(kid->child);
++    return (SDState *)kid->child;
+ }
+ 
+ static void sdbus_write_dump(const char *bus_name, const void *buf, size_t len)
+@@ -70,7 +78,7 @@ uint8_t sdbus_get_dat_lines(SDBus *sdbus)
+     uint8_t dat_lines = 0b1111; /* 4 bit bus width */
+ 
+     if (slave) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(slave);
+ 
+         if (sc->get_dat_lines) {
+             dat_lines = sc->get_dat_lines(slave);
+@@ -87,7 +95,7 @@ bool sdbus_get_cmd_line(SDBus *sdbus)
+     bool cmd_line = true;
+ 
+     if (slave) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(slave);
+ 
+         if (sc->get_cmd_line) {
+             cmd_line = sc->get_cmd_line(slave);
+@@ -104,7 +112,7 @@ void sdbus_set_voltage(SDBus *sdbus, uint16_t millivolts)
+ 
+     trace_sdbus_set_voltage(sdbus_name(sdbus), millivolts);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         assert(sc->set_voltage);
+         sc->set_voltage(card, millivolts);
+@@ -118,7 +126,7 @@ size_t sdbus_do_command(SDBus *sdbus, SDRequest *req,
+ 
+     trace_sdbus_command(sdbus_name(sdbus), req->cmd, req->arg);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         return sc->do_command(card, req, resp, respsz);
+     }
+@@ -132,7 +140,7 @@ void sdbus_write_byte(SDBus *sdbus, uint8_t value)
+ 
+     sdbus_write_dump(sdbus_name(sdbus), &value, 1);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         sc->write_data(card, &value, 1);
+     }
+@@ -144,7 +152,7 @@ void sdbus_write_data(SDBus *sdbus, const void *buf, size_t length)
+ 
+     sdbus_write_dump(sdbus_name(sdbus), buf, length);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         while (length > 0) {
+             size_t written = sc->write_data(card, buf, length);
+@@ -163,7 +171,7 @@ uint8_t sdbus_read_byte(SDBus *sdbus)
+     uint8_t value = 0;
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         sc->read_data(card, &value, 1);
+     }
+@@ -177,7 +185,7 @@ void sdbus_read_data(SDBus *sdbus, void *buf, size_t length)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         while (length > 0) {
+             size_t read = sc->read_data(card, buf, length);
+@@ -196,7 +204,7 @@ bool sdbus_receive_ready(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         return sc->receive_ready(card);
+     }
+@@ -209,7 +217,7 @@ bool sdbus_data_ready(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         return sc->data_ready(card);
+     }
+@@ -222,7 +230,7 @@ bool sdbus_get_inserted(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         return sc->get_inserted(card);
+     }
+@@ -235,7 +243,7 @@ bool sdbus_get_readonly(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SDBUS_CARD_GET_CLASS(card);
+ 
+         return sc->get_readonly(card);
+     }
+@@ -263,6 +271,16 @@ void sdbus_set_readonly(SDBus *sdbus, bool readonly)
+     }
+ }
+ 
++void sdbus_set_card_irq(SDBus *sdbus, bool level)
++{
++    SDBusClass *sbc = SD_BUS_GET_CLASS(sdbus);
++    BusState *qbus = BUS(sdbus);
++
++    if (sbc->set_card_irq) {
++        sbc->set_card_irq(qbus->parent, level);
++    }
++}
++
+ void sdbus_reparent_card(SDBus *from, SDBus *to)
+ {
+     SDState *card = get_card(from);
+@@ -281,7 +299,7 @@ void sdbus_reparent_card(SDBus *from, SDBus *to)
+         return;
+     }
+ 
+-    sc = SDMMC_COMMON_GET_CLASS(card);
++    sc = SDBUS_CARD_GET_CLASS(card);
+     readonly = sc->get_readonly(card);
+ 
+     sdbus_set_inserted(from, false);
+diff --git a/hw/sd/meson.build b/hw/sd/meson.build
+index b43d45b..2ec1be3 100644
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -10,3 +10,4 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_sdhci.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-sdhost.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_sdhci.c'))
+ system_ss.add(when: 'CONFIG_CADENCE_SDHCI', if_true: files('cadence_sdhci.c'))
++system_ss.add(when: 'CONFIG_AR6003_SDIO', if_true: files('ar6003_sdio.c'))
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index c872b92..d77c1bb 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -217,10 +217,26 @@ static uint8_t sdhci_slotint(SDHCIState *s)
+          ((s->norintsts & SDHC_NIS_REMOVE) && (s->wakcon & SDHC_WKUP_ON_RMV));
+ }
+ 
++/*
++ * SDIO card interrupt: level-sensitive status bit, follows the card's line
++ * while enabled in NORINTSTSEN, cannot be cleared by a W1C write.
++ */
++static void sdhci_update_cardint(SDHCIState *s)
++{
++    if (s->card_irq && (s->norintstsen & SDHC_NISEN_CARDINT)) {
++        s->norintsts |= SDHC_NIS_CARDINT;
++    } else {
++        s->norintsts &= ~SDHC_NIS_CARDINT;
++    }
++}
++
+ /* Return true if IRQ was pending and delivered */
+ static bool sdhci_update_irq(SDHCIState *s)
+ {
+-    bool pending = sdhci_slotint(s);
++    bool pending;
++
++    sdhci_update_cardint(s);
++    pending = sdhci_slotint(s);
+ 
+     qemu_set_irq(s->irq, pending);
+ 
+@@ -270,6 +286,14 @@ static void sdhci_set_inserted(DeviceState *dev, bool level)
+     }
+ }
+ 
++static void sdhci_set_card_irq(DeviceState *dev, bool level)
++{
++    SDHCIState *s = (SDHCIState *)dev;
++
++    s->card_irq = level;
++    sdhci_update_irq(s);
++}
++
+ static void sdhci_set_readonly(DeviceState *dev, bool level)
+ {
+     SDHCIState *s = (SDHCIState *)dev;
+@@ -1618,6 +1642,7 @@ static void sdhci_bus_class_init(ObjectClass *klass, const void *data)
+     SDBusClass *sbc = SD_BUS_CLASS(klass);
+ 
+     sbc->set_inserted = sdhci_set_inserted;
++    sbc->set_card_irq = sdhci_set_card_irq;
+     sbc->set_readonly = sdhci_set_readonly;
+ }
+ 
+diff --git a/hw/sd/trace-events b/hw/sd/trace-events
+index c6811f3..a758ed1 100644
+--- a/hw/sd/trace-events
++++ b/hw/sd/trace-events
+@@ -75,3 +75,11 @@ pl181_data_engine_idle(void) "data engine idle"
+ # aspeed_sdhci.c
+ aspeed_sdhci_read(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
+ aspeed_sdhci_write(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
++
++# ar6003_sdio.c
++ar6003_power(int on) "power %d"
++ar6003_cmd(uint8_t cmd, uint32_t arg) "CMD%u arg 0x%08x"
++ar6003_cmd52(int wr, int fn, uint32_t addr, uint8_t data) "CMD52 wr %d fn %d addr 0x%05x data 0x%02x"
++ar6003_cmd53(int wr, int fn, uint32_t addr, uint32_t len, int blk, int inc) "CMD53 wr %d fn %d addr 0x%05x len %u blk %d inc %d"
++ar6003_irq(int level) "card irq %d"
++ar6003_cccr_res(void) "CCCR RES"
+diff --git a/hw/timer/trace-events b/hw/timer/trace-events
+index 634ba1d..81ad335 100644
+--- a/hw/timer/trace-events
++++ b/hw/timer/trace-events
+@@ -128,3 +128,7 @@ imx_epit_get_freq(uint32_t freq) "ptimer frequency is %u"
+ imx_epit_read(const char *name, uint32_t value) "(%s) = 0x%08x"
+ imx_epit_write(const char *name, uint64_t value) "(%s, value = 0x%08" PRIx64 ")"
+ imx_epit_cmp(uint32_t sr) "sr was %d"
++
++# cxd4115_timer.c
++cxd4115_write(uint32_t ch, uint32_t off, uint32_t val) "ch%u +0x%x = 0x%08x"
++cxd4115_fire(uint32_t ch, uint32_t ctrl) "ch%u match ctrl=0x%x"
+diff --git a/hw/usb/Kconfig b/hw/usb/Kconfig
+index de95686..c6668db 100644
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -146,3 +146,6 @@ config XLNX_USB_SUBSYS
+ config USB_CHIPIDEA
+     bool
+     select USB_EHCI_SYSBUS
++
++config CXD90014_USBHDC
++    bool
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index ba55c28..67f0647 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -91,3 +91,6 @@ endif
+ system_ss.add(when: ['CONFIG_USB', 'CONFIG_XEN_BUS', libusb], if_true: files('xen-usb.c'))
+ 
+ modules += { 'hw-usb': hw_usb_modules }
++
++# Sony A6000 (CXD90014) device controller + HDMAC + VBUS glue
++system_ss.add(when: 'CONFIG_CXD90014_USBHDC', if_true: files('cxd90014_usbhdc.c'))
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index 41897b4..7e300cc 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -379,3 +379,17 @@ canokey_handle_data_out(uint8_t ep_out, uint32_t out_len) "ep %d len %d"
+ canokey_handle_data_in(uint8_t ep_in, uint32_t in_len) "ep %d len %d"
+ canokey_realize(void)
+ canokey_unrealize(void)
++
++# cxd90014_usbhdc.c
++cxd_usbhdc_read(uint64_t off, uint32_t v) "hdc read 0x%"PRIx64" -> 0x%x"
++cxd_usbhdc_write(uint64_t off, uint32_t v) "hdc write 0x%"PRIx64" = 0x%x"
++cxd_usbhdc_epcmd(int n, uint32_t v, uint32_t ctrl) "EPCMD%d = 0x%x -> EPCTRL 0x%x"
++cxd_usbhdc_dmac(int k, uint32_t v, uint32_t tci) "DMAC%d = 0x%x DMATCI %u"
++cxd_usbhdc_dma_end(int k, uint32_t tc, uint32_t tci, uint32_t dmas) "DMA ch%d end TC %u/%u DMAS 0x%x"
++cxd_usbhdc_hdmac_write(uint64_t off, uint64_t v) "hdmac write 0x%"PRIx64" = 0x%"PRIx64
++cxd_usbhdc_cable(const char *what, uint32_t gen) "%s gen %u"
++cxd_usbhdc_setup(uint8_t type, uint8_t req, uint16_t value, uint16_t index, uint16_t len) "SETUP %02x %02x %04x %04x %u"
++cxd_usbhdc_pkt(const char *dir, int n, uint32_t total) "%s EP%d total %u"
++cxd_usbhdc_au_rx(uint8_t type, uint8_t ep, uint32_t id, uint32_t arg, uint32_t len) "A6KU rx type 0x%x ep 0x%x id %u arg 0x%x len %u"
++cxd_usbhdc_au_tx(uint8_t type, uint8_t ep, uint32_t id, uint32_t arg, uint32_t len) "A6KU tx type 0x%x ep 0x%x id %u arg 0x%x len %u"
++cxd_usbhdc_req_done(uint8_t type, uint8_t ep, uint32_t id, uint32_t status) "request type 0x%x ep 0x%x id %u status %u"
+diff --git a/include/hw/display/dmp_shader.h b/include/hw/display/dmp_shader.h
+index c915285..0c49b2b 100644
+--- a/include/hw/display/dmp_shader.h
++++ b/include/hw/display/dmp_shader.h
+@@ -49,6 +49,9 @@ typedef struct DmpShaderProg {
+     uint32_t in_map[DMP_SH_NUM_INPUT];   /* attribute -> input register */
+     uint32_t out_map[DMP_SH_NUM_OUTPUT]; /* output register -> semantic */
+     uint32_t extra[64];             /* unit-specific state, see the RE doc */
++    /* accumulator register bank (dmp_shader.c, bank Z); opt-in, set by
++     * the dmp-smaph-s30 property "shader-accum-bank" */
++    bool accum_bank;
+     /*
+      * Texture fetch, provided by the rasteriser (dmp_smaph.c).  unit is the
+      * texture unit / sampler number as encoded in the instruction, coord
+diff --git a/include/hw/misc/cxd90014_adc.h b/include/hw/misc/cxd90014_adc.h
+index e3839bc..73875d9 100644
+--- a/include/hw/misc/cxd90014_adc.h
++++ b/include/hw/misc/cxd90014_adc.h
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+-/* Adapted from Oein/a5000-emulator (GPL-2.0). */
++/* Adapted from Oein/a5000-emulator (GPL-2.0); idle levels from
++ * voxivoid/a6000-qemu (commit 62cf3bc). */
+ /* CXD90014 ADC unit — analog inputs driven by the board (key ladders). */
+ #ifndef HW_MISC_CXD90014_ADC_H
+ #define HW_MISC_CXD90014_ADC_H
+@@ -8,5 +9,8 @@
+ 
+ /* Set the 10-bit level of channel ch (0..11) as the next scans read it. */
+ void cxd90014_adc_set(DeviceState *dev, int ch, uint16_t level);
++/* Released level of channel ch, kept across resets (default 1023). */
++void cxd90014_adc_set_idle(DeviceState *dev, int ch, uint16_t level);
++uint16_t cxd90014_adc_idle(DeviceState *dev, int ch);
+ 
+ #endif
+diff --git a/include/hw/sd/sd.h b/include/hw/sd/sd.h
+index 2162fb5..5d8b098 100644
+--- a/include/hw/sd/sd.h
++++ b/include/hw/sd/sd.h
+@@ -162,6 +162,11 @@ struct SDBusClass {
+      */
+     void (*set_inserted)(DeviceState *dev, bool inserted);
+     void (*set_readonly)(DeviceState *dev, bool readonly);
++    /*
++     * SDIO: the card drives its interrupt line (DAT[1]) at @level; the
++     * controller reports it as the card interrupt (level semantics).
++     */
++    void (*set_card_irq)(DeviceState *dev, bool level);
+ };
+ 
+ /* Functions to be used by qdevified callers (working via
+@@ -234,5 +239,6 @@ void sdbus_reparent_card(SDBus *from, SDBus *to);
+ /* Functions to be used by SD devices to report back to qdevified controllers */
+ void sdbus_set_inserted(SDBus *sd, bool inserted);
+ void sdbus_set_readonly(SDBus *sd, bool inserted);
++void sdbus_set_card_irq(SDBus *sd, bool level);
+ 
+ #endif /* HW_SD_H */
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index a9da620..0c8713f 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -103,6 +103,9 @@ struct SDHCIState {
+      * to be protected. Set wp_inverted to invert the signal.
+      */
+     bool wp_inverted;
++
++    /* SDIO card interrupt line level (sdbus_set_card_irq), not reset */
++    bool card_irq;
+ };
+ typedef struct SDHCIState SDHCIState;
+ 
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 787e4dc..7b64628 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -1311,6 +1311,10 @@ static const Property arm_cpu_reset_cbar_property =
+ static const Property arm_cpu_reset_hivecs_property =
+             DEFINE_PROP_BOOL("reset-hivecs", ARMCPU, reset_hivecs, false);
+ 
++static const Property arm_cpu_sctlr_fetch_delay_property =
++            DEFINE_PROP_BOOL("sctlr-fetch-delay", ARMCPU, sctlr_fetch_delay,
++                             false);
++
+ static const Property arm_cpu_has_el2_property =
+             DEFINE_PROP_BOOL("has_el2", ARMCPU, has_el2, true);
+ 
+@@ -1569,6 +1573,8 @@ static void arm_cpu_post_init(Object *obj)
+ 
+     if (!arm_feature(&cpu->env, ARM_FEATURE_M)) {
+         qdev_property_add_static(DEVICE(obj), &arm_cpu_reset_hivecs_property);
++        qdev_property_add_static(DEVICE(obj),
++                                 &arm_cpu_sctlr_fetch_delay_property);
+     }
+ 
+     if (arm_feature(&cpu->env, ARM_FEATURE_V8)) {
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index c0492c8..f31377f 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1116,6 +1116,12 @@ struct ArchCPU {
+     uint64_t reset_cbar;
+     uint32_t reset_auxcr;
+     bool reset_hivecs;
++    /*
++     * An AArch32 SCTLR write that sets M (0 -> 1) does not end the TB: the
++     * MMU takes effect for instruction fetch at the next branch (see
++     * do_coproc_insn).  Board opt-in only (sony-a6000).
++     */
++    bool sctlr_fetch_delay;
+     uint8_t reset_l0gptsz;
+ 
+     /*
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 86c3c30..6c7c075 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -1726,6 +1726,7 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
+     TCGv_ptr tcg_ri = NULL;
+     bool need_exit_tb = false;
+     uint32_t syndrome;
++    TCGv_i64 sctlr_old = NULL;
+ 
+     /*
+      * Note that since we are an implementation which takes an
+@@ -1932,6 +1933,14 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
+             return;
+         }
+ 
++        if (s->sctlr_fetch_delay && cpnum == 15 && !is64 && opc1 == 0 &&
++            crn == 1 && crm == 0 && opc2 == 0 && ri->fieldoffset &&
++            !s->condjmp && !s->condexec_mask) {
++            /* SCTLR: keep the old value for the MMU-enable check below */
++            sctlr_old = tcg_temp_new_i64();
++            tcg_gen_ld_i64(sctlr_old, tcg_env, ri->fieldoffset);
++        }
++
+         if (is64) {
+             TCGv_i32 tmplo, tmphi;
+             TCGv_i64 tmp64 = tcg_temp_new_i64();
+@@ -1972,6 +1981,32 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
+          */
+         need_exit_tb = true;
+     }
++    if (need_exit_tb && sctlr_old && !(tb_cflags(s->base.tb) & CF_USE_ICOUNT)) {
++        /*
++         * Board opt-in (sony-a6000): an SCTLR write that turns the MMU on
++         * (M 0 -> 1) does not end the TB, so the straight-line instructions
++         * after it are still fetched with the MMU off until the next branch
++         * ends the TB; hflags were rebuilt above, and data accesses see the
++         * new state at once (the TLB is flushed by sctlr_write).  Cortex-A5
++         * does this from its prefetch: the CXD90014 kernel's resume path
++         * (cxd90014_cpu_resume -> resume_turn_on_mmu, PA 0x80052480) runs
++         * "mcr SCTLR; nop; mov pc, r1" from an XN identity section with no
++         * ISB (sony-a6000 docs/reference/RE_WARM_RESUME.md section 3.3).  Same idea
++         * as the XScale ARM_CP_SUPPRESS_TB_END case in helper.c, but only
++         * for this transition; every other SCTLR write ends the TB.
++         */
++        TCGv_i64 t = tcg_temp_new_i64();
++        TCGLabel *cont = gen_new_label();
++
++        tcg_gen_ld_i64(t, tcg_env, ri->fieldoffset);
++        tcg_gen_andc_i64(t, t, sctlr_old);
++        tcg_gen_andi_i64(t, t, SCTLR_M);
++        tcg_gen_brcondi_i64(TCG_COND_NE, t, 0, cont);
++        gen_pc_plus_diff(s, cpu_R[15], curr_insn_len(s));
++        tcg_gen_exit_tb(NULL, 0);
++        gen_set_label(cont);
++        need_exit_tb = false;
++    }
+     if (need_exit_tb) {
+         gen_lookup_tb(s);
+     }
+@@ -6383,6 +6418,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     dc->condjmp = 0;
+     dc->pc_save = dc->base.pc_first;
+     dc->aarch64 = false;
++    dc->sctlr_fetch_delay = cpu->sctlr_fetch_delay;
+     dc->thumb = EX_TBFLAG_AM32(tb_flags, THUMB);
+     dc->be_data = EX_TBFLAG_ANY(tb_flags, BE_DATA) ? MO_BE : MO_LE;
+     condexec = EX_TBFLAG_AM32(tb_flags, CONDEXEC);
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index a3d0315..5e403f2 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -148,6 +148,8 @@ typedef struct DisasContext {
+     bool bt;
+     /* True if any CP15 access is trapped by HSTR_EL2 */
+     bool hstr_active;
++    /* ARMCPU::sctlr_fetch_delay (AArch32 SCTLR.M 0->1, see translate.c) */
++    bool sctlr_fetch_delay;
+     /* True if memory operations require alignment */
+     bool align_mem;
+     /* True if PSTATE.IL is set */

@@ -1,0 +1,484 @@
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e..9aacc66 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,7 +12,7 @@
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++#define TB_JMP_CACHE_BITS 14
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /*
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6f5b2ad..9e6577c 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -727,3 +727,16 @@ config ARMSSE
+     select UNIMP
+     select SSE_COUNTER
+     select SSE_TIMER
++
++config SONY_A6400
++    bool
++    default y
++    depends on TCG && ARM
++    select A9MPCORE
++    select ARM_MPTIMER
++    select OR_IRQ # two-function PCIe card reader INTA
++    select PL011 # UART
++    select PL310 # cache controller
++    select SPLIT_IRQ
++    select UNIMP
++    select CXD4115_TIMER
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 4233a80..133a9ad 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -111,5 +111,6 @@ arm_common_ss.add(when: 'CONFIG_VERSATILE', if_true: files('versatilepb.c'))
+ arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
+ 
+ arm_common_ss.add(files('boot.c'))
++arm_common_ss.add(when: 'CONFIG_SONY_A6400', if_true: files('sony_a6400.c', '../misc/cxd90014_sio.c', '../misc/cxd90014_gpio.c', '../misc/cxd90014_adc.c', '../misc/cxd90014_evsel.c', '../misc/cxd90014_regfile.c', '../misc/cxd90014_vph.c', '../display/dmp_smaph.c', '../display/dmp_shader.c', '../display/cxd90045_hdmi_cec.c', '../misc/cxd90014_sa.c', '../misc/cxd90014_p2s.c', '../misc/cxd90045_camcore.c', '../misc/cxd90045_i2c.c', '../misc/cxd90045_tpu.c', '../misc/cxd90045_touch.c', '../misc/cxd90045_bcm4339.c', '../misc/cxd90045_audio.c', '../misc/cxd90045_lens.c', '../usb/cxd90045_dwc3.c', '../misc/cxd90045_cam.c', '../misc/cxd90045_jpeg.c', '../misc/cxd90045_dfe.c', '../misc/cxd90045_imola.c', '../misc/cxd90045_fe.c'))
+ 
+ hw_common_arch += {'arm': arm_common_ss}
+diff --git a/hw/cpu/a9mpcore.c b/hw/cpu/a9mpcore.c
+index 2127f95..6898ead 100644
+--- a/hw/cpu/a9mpcore.c
++++ b/hw/cpu/a9mpcore.c
+@@ -63,8 +63,9 @@ static void a9mp_priv_realize(DeviceState *dev, Error **errp)
+ 
+     cpu0 = qemu_get_cpu(0);
+     cpuobj = OBJECT(cpu0);
+-    if (strcmp(object_get_typename(cpuobj), ARM_CPU_TYPE_NAME("cortex-a9"))) {
+-        /* We might allow Cortex-A5 once we model it */
++    if (strcmp(object_get_typename(cpuobj), ARM_CPU_TYPE_NAME("cortex-a9")) &&
++        strcmp(object_get_typename(cpuobj), ARM_CPU_TYPE_NAME("cortex-a5"))) {
++        /* Allow Cortex-A5 MPCore with A9 MPCore private memory map */
+         error_setg(errp,
+                    "Cortex-A9MPCore peripheral can only use Cortex-A9 CPU");
+         return;
+diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
+index 5a8df39..f4b433e 100644
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -424,7 +424,7 @@ static inline uint8_t pl330_fifo_tag(PL330Fifo *s)
+ 
+ /* Returns non-zero if tag TAG is present in fifo or zero otherwise */
+ 
+-static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
++static int G_GNUC_UNUSED pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+ {
+     int i, n;
+ 
+@@ -443,9 +443,10 @@ static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+ static void pl330_fifo_tagged_remove(PL330Fifo *s, uint8_t tag)
+ {
+     int i, t, n;
++    int orig_num = s->num;
+ 
+     t = i = s->head;
+-    for (n = 0; n < s->num; n++) {
++    for (n = 0; n < orig_num; n++) {
+         if (s->tag[i] != tag) {
+             s->buf[t] = s->buf[i];
+             s->tag[t] = s->tag[i];
+@@ -646,9 +647,9 @@ static void pl330_dmaend(PL330Chan *ch, uint8_t opcode,
+     PL330State *s = ch->parent;
+ 
+     if (ch->state == pl330_chan_executing && !ch->is_manager) {
+-        /* Wait for all transfers to complete */
+-        if (pl330_fifo_has_tag(&s->fifo, ch->tag) ||
+-            pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
++        /* Wait for all queued transfers to complete; remaining MFIFO
++         * lookahead bytes are discarded below per ARM PL330 TRM DMAEND. */
++        if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
+             pl330_queue_find_insn(&s->write_queue, ch->tag, false) != NULL) {
+ 
+             ch->stall = 1;
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 780e9f6..85f89e6 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -164,6 +164,11 @@ struct SDState {
+     uint8_t spec_version;
+     uint64_t boot_part_size;
+     uint64_t rpmb_part_size;
++    bool sony_legacy_backend;
++    uint8_t speed_class;
++    uint8_t uhs_speed_grade;
++    bool switching_1v8;
++    bool uhs_activated;
+     BlockBackend *blk;
+     uint8_t boot_config;
+ 
+@@ -335,6 +340,17 @@ static void sd_set_voltage(SDState *sd, uint16_t millivolts)
+     trace_sdcard_set_voltage(millivolts);
+ 
+     switch (millivolts) {
++    case 1700 ... 1950: /* SD_VOLTAGE_1_8V */
++        if (sd->uhs_speed_grade > 0 && sd->size > SDSC_MAX_CAPACITY) {
++            if (sd->switching_1v8) {
++                sd->switching_1v8 = false;
++                sd->uhs_activated = true;
++                sd->dat_lines = 0x0f;
++            }
++            break;
++        }
++        qemu_log_mask(LOG_GUEST_ERROR, "SD card 1.8V switch not armed\n");
++        break;
+     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
+     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
+         break;
+@@ -440,11 +456,14 @@ static void sd_set_scr(SDState *sd)
+     sd->scr[0] |= 2;            /* Spec Version 2.00 or Version 3.0X */
+     sd->scr[1] = (2 << 4)       /* SDSC Card (Security Version 1.01) */
+                  | 0b0101;      /* 1-bit or 4-bit width bus modes */
++    if (sd->size > SDSC_MAX_CAPACITY) {
++        sd->scr[1] = (sd->scr[1] & 0x0f) | (3 << 4); /* SDHC Security Version 2.00 */
++    }
+     sd->scr[2] = 0x00;          /* Extended Security is not supported. */
+     if (sd->spec_version >= SD_PHY_SPECv3_01_VERS) {
+         sd->scr[2] |= 1 << 7;   /* Spec Version 3.0X */
+     }
+-    sd->scr[3] = 0x00;
++    sd->scr[3] = (sd->spec_version >= SD_PHY_SPECv3_01_VERS && sd->uhs_speed_grade > 0) ? 0x02 : 0x00; /* CMD23 support (SCR[33]) */
+     /* reserved for manufacturer usage */
+     sd->scr[4] = 0x00;
+     sd->scr[5] = 0x00;
+@@ -537,7 +556,7 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
+     sd->ext_csd[205] = 0x46; /* Min read perf for 4bit@26Mhz */
+     sd->ext_csd[EXT_CSD_CARD_TYPE] = 0b11;
+     sd->ext_csd[EXT_CSD_STRUCTURE] = 2;
+-    sd->ext_csd[EXT_CSD_REV] = 5;
++    sd->ext_csd[EXT_CSD_REV] = 7;
+     sd->ext_csd[EXT_CSD_RPMB_MULT] = sd->rpmb_part_size / (128 * KiB);
+     sd->ext_csd[EXT_CSD_PARTITION_SUPPORT] = 0b111;
+ 
+@@ -729,6 +748,33 @@ static void sd_set_cardstatus(SDState *sd)
+ static void sd_set_sdstatus(SDState *sd)
+ {
+     memset(sd->sd_status, 0, 64);
++    switch (sd->speed_class) {
++    case 2:
++        sd->sd_status[8] = 0x01;
++        break;
++    case 4:
++        sd->sd_status[8] = 0x02;
++        break;
++    case 6:
++        sd->sd_status[8] = 0x03;
++        break;
++    case 10:
++        sd->sd_status[8] = 0x04;
++        sd->sd_status[9] = 0x00;
++        sd->sd_status[10] = 0x90; /* AU_SIZE = 4 MiB */
++        sd->sd_status[11] = 0x00;
++        sd->sd_status[12] = 0x08;
++        sd->sd_status[13] = 0x04;
++        break;
++    default:
++        break;
++    }
++    if (sd->uhs_speed_grade == 1 || sd->uhs_speed_grade == 3) {
++        sd->sd_status[14] = (sd->uhs_speed_grade << 4) | 0x09;
++        if (sd->uhs_speed_grade == 3) {
++            sd->sd_status[15] = 0x1e; /* V30 (30 MB/s) */
++        }
++    }
+ }
+ 
+ static const uint8_t sd_tuning_block_pattern4[64] = {
+@@ -932,6 +978,9 @@ static void sd_reset(DeviceState *dev)
+     sect = sd_addr_to_wpnum(size) + 1;
+ 
+     sd->state = sd_idle_state;
++    sd->switching_1v8 = false;
++    sd->uhs_activated = false;
++    sd->dat_lines = 0x0f;
+ 
+     /* card registers */
+     sd->rca = sd_is_emmc(sd) ? 0x0001 : 0x0000;
+@@ -998,8 +1047,16 @@ static bool sd_ocr_vmstate_needed(void *opaque)
+ {
+     SDState *sd = opaque;
+ 
+-    /* Include the OCR state (and timer) if it is not yet powered up */
+-    return !FIELD_EX32(sd->ocr, OCR, CARD_POWER_UP);
++    /* Include the OCR state (and timer) if it is not yet powered up.
++     *
++     * The captured a6400 eMMC is smaller than 2 GiB, but its guest enables
++     * block addressing in CMD1, so sd_cmd_SEND_OP_COND() sets CARD_CAPACITY
++     * at run time.  sd_ocr_powerup() only restores that bit from the card
++     * size, so without saving OCR a loadvm of a powered-up eMMC would clear
++     * CARD_CAPACITY and the guest's sector addresses would be decoded as
++     * byte addresses (bogus block reads).  Always carry OCR for the eMMC.
++     */
++    return !FIELD_EX32(sd->ocr, OCR, CARD_POWER_UP) || sd_is_emmc(sd);
+ }
+ 
+ static const VMStateDescription sd_ocr_vmstate = {
+@@ -1464,7 +1521,7 @@ static void sd_function_switch(SDState *sd, uint32_t arg)
+     sd->data[10] = 0x80;    /* Supported group 2 functions */
+     sd->data[11] = 0x43;
+     sd->data[12] = 0x80;    /* Supported group 1 functions */
+-    sd->data[13] = 0x03;
++    sd->data[13] = sd->uhs_activated ? 0x1f : 0x03;
+ 
+     memset(&sd->data[14], 0, 3);
+     for (i = 0; i < 6; i ++) {
+@@ -1809,6 +1866,22 @@ static sd_rsp_type_t sd_cmd_DE_SELECT_CARD(SDState *sd, SDRequest req)
+     return sd_invalid_state_for_cmd(sd, req);
+ }
+ 
++/* CMD11 */
++static sd_rsp_type_t sd_cmd_VOLTAGE_SWITCH(SDState *sd, SDRequest req)
++{
++    if (sd->spec_version < SD_PHY_SPECv3_01_VERS || sd->uhs_speed_grade == 0) {
++        return sd_cmd_optional(sd, req);
++    }
++    if (sd->state != sd_ready_state || sd->uhs_activated ||
++        !FIELD_EX32(sd->ocr, OCR, ACCEPT_SWITCH_1V8)) {
++        return sd_invalid_state_for_cmd(sd, req);
++    }
++    sd->switching_1v8 = true;
++    sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8, 0);
++    sd->dat_lines = 0x00;
++    return sd_r1;
++}
++
+ /* CMD8 */
+ static sd_rsp_type_t sd_cmd_SEND_IF_COND(SDState *sd, SDRequest req)
+ {
+@@ -2272,6 +2345,11 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+ 
++    /* Preserve CMD1 sector addressing for the captured sub-2 GiB eMMC. */
++    if (sd_is_emmc(sd) && FIELD_EX32(req.arg, OCR, CARD_CAPACITY)) {
++        sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_CAPACITY, 1);
++    }
++
+     /*
+      * If it's the first ACMD41 since reset, we need to decide
+      * whether to power up. If this is not an enquiry ACMD41,
+@@ -2300,7 +2378,8 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+         sd->state = sd_ready_state;
+         return sd_r1;
+     } else {
+-        if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {
++        if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW) ||
++            (sd_is_emmc(sd) && (req.arg & 0x80))) {
+             /*
+              * We accept any voltage.  10000 V is nothing.
+              *
+@@ -2309,6 +2388,12 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+              */
+             sd->state = sd_ready_state;
+         }
++        if (!sd_is_emmc(sd) &&
++            sd->spec_version >= SD_PHY_SPECv3_01_VERS &&
++            sd->uhs_speed_grade > 0 && sd->size > SDSC_MAX_CAPACITY &&
++            !sd->uhs_activated && FIELD_EX32(req.arg, OCR, ACCEPT_SWITCH_1V8)) {
++            sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8, 1);
++        }
+         return sd_r3;
+     }
+ }
+@@ -2665,7 +2750,7 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
+     int i;
+     const uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->blk || (sd->data_offset == 0 && !blk_is_inserted(sd->blk))) {
+         return length;
+     }
+ 
+@@ -2813,7 +2898,7 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+     uint32_t io_len;
+     uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->blk || (sd->data_offset == 0 && !blk_is_inserted(sd->blk))) {
+         memset(buf, dummy_byte, length);
+         return length;
+     }
+@@ -2965,7 +3050,7 @@ static const SDProto sd_proto_sd = {
+         [8]  = {0,  sd_bcr,  "SEND_IF_COND", sd_cmd_SEND_IF_COND},
+         [9]  = {0,  sd_ac,   "SEND_CSD", sd_cmd_SEND_CSD},
+         [10] = {0,  sd_ac,   "SEND_CID", sd_cmd_SEND_CID},
+-        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_optional},
++        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_VOLTAGE_SWITCH},
+         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
+         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
+         [15] = {0,  sd_ac,   "GO_INACTIVE_STATE", sd_cmd_GO_INACTIVE_STATE},
+@@ -3117,9 +3202,14 @@ static void sd_realize(DeviceState *dev, Error **errp)
+             return;
+         }
+ 
+-        int64_t blk_size = blk_getlength(sd->blk);
++        int64_t backend_size = blk_getlength(sd->blk);
++        int64_t blk_size = backend_size;
+         if (blk_size >= 0) {
+             blk_size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
++            /* The retained Sony backend rounds the whole device, not user data. */
++            bool sony_legacy_size = sd_is_emmc(sd) && sd->sony_legacy_backend &&
++                !sd->rpmb_part_size && is_power_of_2(backend_size) &&
++                QEMU_IS_ALIGNED(blk_size, 512 * KiB);
+             if (blk_size > SDSC_MAX_CAPACITY) {
+                 if (sd_is_emmc(sd) &&
+                     !QEMU_IS_ALIGNED(blk_size, 1 << HWBLOCK_SHIFT)) {
+@@ -3135,7 +3225,8 @@ static void sd_realize(DeviceState *dev, Error **errp)
+                                       "multiples of 512K", errp);
+                     return;
+                 }
+-            } else if (blk_size > 0 && !is_power_of_2(blk_size)) {
++            } else if (blk_size > 0 && !is_power_of_2(blk_size) &&
++                       !sony_legacy_size) {
+                 sd_blk_size_error(sd, blk_size, pow2ceil(blk_size),
+                                   "a power of 2", errp);
+                 return;
+@@ -3210,9 +3301,12 @@ static const Property sdmmc_common_properties[] = {
+ static const Property sd_properties[] = {
+     DEFINE_PROP_UINT8("spec_version", SDState,
+                       spec_version, SD_PHY_SPECv3_01_VERS),
++    DEFINE_PROP_UINT8("speed-class", SDState, speed_class, 0),
++    DEFINE_PROP_UINT8("uhs-speed-grade", SDState, uhs_speed_grade, 0),
+ };
+ 
+ static const Property emmc_properties[] = {
++    DEFINE_PROP_BOOL("x-sony-legacy-backend", SDState, sony_legacy_backend, false),
+     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index a612e5c..c872b92 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -431,10 +431,7 @@ static void sdhci_read_block_from_card(SDHCIState *s)
+         return;
+     }
+ 
+-    if (!FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+-        /* Device is not in tuning */
+-        sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+-    }
++    sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+ 
+     if (FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+         /* Device is in tuning */
+@@ -442,6 +439,9 @@ static void sdhci_read_block_from_card(SDHCIState *s)
+         s->hostctl2 |= R_SDHC_HOSTCTL2_SAMPLING_CLKSEL_MASK;
+         s->prnsts &= ~(SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ |
+                        SDHC_DATA_INHIBIT);
++        if (s->norintstsen & SDHC_NISEN_RBUFRDY) {
++            s->norintsts |= SDHC_NIS_RBUFRDY;
++        }
+         goto read_done;
+     }
+ 
+@@ -994,7 +994,7 @@ static void sdhci_data_transfer(void *opaque)
+ 
+ static bool sdhci_can_issue_command(SDHCIState *s)
+ {
+-    if (!SDHC_CLOCK_IS_ON(s->clkcon) ||
++    if (!(s->clkcon & SDHC_CLOCK_SDCLK_EN) ||
+         (((s->prnsts & SDHC_DATA_INHIBIT) || s->stopped_state) &&
+         ((s->cmdreg & SDHC_CMD_DATA_PRESENT) ||
+         ((s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY &&
+diff --git a/hw/timer/Kconfig b/hw/timer/Kconfig
+index b3d823c..44c8809 100644
+--- a/hw/timer/Kconfig
++++ b/hw/timer/Kconfig
+@@ -65,3 +65,6 @@ config STELLARIS_GPTM
+ 
+ config AVR_TIMER16
+     bool
++
++config CXD4115_TIMER
++    bool
+diff --git a/hw/timer/meson.build b/hw/timer/meson.build
+index 201b5d8..12ba1ac 100644
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -34,3 +34,4 @@ specific_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_timer.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PWM', if_true: files('sifive_pwm.c'))
+ 
+ system_ss.add(when: 'CONFIG_AVR_TIMER16', if_true: files('avr_timer16.c'))
++system_ss.add(when: 'CONFIG_CXD4115_TIMER', if_true: files('cxd4115_timer.c'))
+diff --git a/system/runstate.c b/system/runstate.c
+index 3c8693c..dd48662 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -85,6 +85,8 @@ static const RunStateTransition runstate_transitions_def[] = {
+     { RUN_STATE_DEBUG, RUN_STATE_FINISH_MIGRATE },
+     { RUN_STATE_DEBUG, RUN_STATE_PRELAUNCH },
+ 
++    /* Restoring a VM stopped by a GDB breakpoint is a debug runstate. */
++    { RUN_STATE_INMIGRATE, RUN_STATE_DEBUG },
+     { RUN_STATE_INMIGRATE, RUN_STATE_INTERNAL_ERROR },
+     { RUN_STATE_INMIGRATE, RUN_STATE_IO_ERROR },
+     { RUN_STATE_INMIGRATE, RUN_STATE_PAUSED },
+diff --git a/target/arm/tcg/cpu32.c b/target/arm/tcg/cpu32.c
+index c49265e..fedb144 100644
+--- a/target/arm/tcg/cpu32.c
++++ b/target/arm/tcg/cpu32.c
+@@ -358,6 +358,49 @@ static void cortex_a9_initfn(Object *obj)
+     define_arm_cp_regs(cpu, cortexa9_cp_reginfo);
+ }
+ 
++/*
++ * Cortex-A5 MPCore with VFPv4-D16 (no NEON) for BIONZ X bring-up.
++ * Sony vfp_init requires D16 VFP identification.
++ */
++static void cortex_a5_initfn(Object *obj)
++{
++    ARMCPU *cpu = ARM_CPU(obj);
++    ARMISARegisters *isar = &cpu->isar;
++
++    cpu->dtb_compatible = "arm,cortex-a5";
++    set_feature(&cpu->env, ARM_FEATURE_V7);
++    set_feature(&cpu->env, ARM_FEATURE_THUMB2EE);
++    set_feature(&cpu->env, ARM_FEATURE_EL3);
++    set_feature(&cpu->env, ARM_FEATURE_PMU);
++    set_feature(&cpu->env, ARM_FEATURE_V7MP);
++    set_feature(&cpu->env, ARM_FEATURE_CBAR);
++    cpu->midr = 0x410fc051;          /* Cortex-A5 r0p1 */
++    cpu->reset_fpsid = 0x41023051;
++    cpu->isar.mvfr0 = 0x10110221;   /* VFPv4, 16 D-regs */
++    cpu->isar.mvfr1 = 0x01000011;   /* FPHP, no Advanced SIMD */
++    cpu->ctr = 0x80038003;
++    cpu->reset_sctlr = 0x00c50078;
++    SET_IDREG(isar, ID_PFR0, 0x1031);
++    SET_IDREG(isar, ID_PFR1, 0x11);
++    SET_IDREG(isar, ID_DFR0, 0x000);
++    SET_IDREG(isar, ID_AFR0, 0);
++    SET_IDREG(isar, ID_MMFR0, 0x00100103);
++    SET_IDREG(isar, ID_MMFR1, 0x40000000);
++    SET_IDREG(isar, ID_MMFR2, 0x01230000);
++    SET_IDREG(isar, ID_MMFR3, 0x00102111);
++    SET_IDREG(isar, ID_ISAR0, 0x00101111);
++    SET_IDREG(isar, ID_ISAR1, 0x13112111);
++    SET_IDREG(isar, ID_ISAR2, 0x21232041);
++    SET_IDREG(isar, ID_ISAR3, 0x11112131);
++    SET_IDREG(isar, ID_ISAR4, 0x00011142);
++    cpu->isar.dbgdidr = 0x1203f001;
++    SET_IDREG(isar, CLIDR, (1 << 27) | (1 << 24) | 3);
++    cpu->ccsidr[0] = 0xe01fe019; /* 32k L1 dcache. */
++    cpu->ccsidr[1] = 0x201fe019; /* 32k L1 icache. */
++    cpu->isar.reset_pmcr_el0 = 0x41051000;
++    define_arm_cp_regs(cpu, cortexa9_cp_reginfo);
++}
++
+ #ifndef CONFIG_USER_ONLY
+ static uint64_t a15_l2ctlr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+ {
+@@ -726,6 +769,7 @@ static const ARMCPUInfo arm_tcg_cpus[] = {
+     { .name = "arm11mpcore", .initfn = arm11mpcore_initfn },
+     { .name = "cortex-a7",   .initfn = cortex_a7_initfn },
+     { .name = "cortex-a8",   .initfn = cortex_a8_initfn },
++    { .name = "cortex-a5",   .initfn = cortex_a5_initfn },
+     { .name = "cortex-a9",   .initfn = cortex_a9_initfn },
+     { .name = "cortex-a15",  .initfn = cortex_a15_initfn },
+     { .name = "cortex-r5",   .initfn = cortex_r5_initfn },
