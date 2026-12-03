@@ -1,9 +1,39 @@
 #!/bin/sh
-# Build qemu-system-aarch64 10.0.0 with the sony-a6700 machine (Debian packages: build-essential
+# Build qemu-system-aarch64 with the sony-a6700 machine (Debian packages: build-essential
 # ninja-build pkg-config libglib2.0-dev libpixman-1-dev python3-venv flex bison zlib1g-dev libslirp-dev).
-# usage: build_qemu.sh /path/to/qemu-10.0.0    (tarball SHA-256 22c075601fdcf8c7b2671a839ebdcef1d4f2973eb6735254fd2e1bd0f30b3896)
+# usage: build_qemu.sh /path/to/qemu-<version> [PRIVATE_DIR]   (env PLUGIN_OUT overrides the plugin output dir)
+# Supported trees (install_machine.sh selects the anchors by the tree's VERSION file):
+#   10.0.0  current build; tarball SHA-256 22c075601fdcf8c7b2671a839ebdcef1d4f2973eb6735254fd2e1bd0f30b3896
+#   11.1.4  port (E9430);  tarball SHA-256 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+#
+# Without PRIVATE_DIR the machine sources are copied into the given tree and it is built in
+# <tree>/build (the shared build every default QBIN points at).
+#
+# With PRIVATE_DIR (for example ~/qemu-a6700-build/<agent-id>) the given tree is only read:
+# it is cloned once to PRIVATE_DIR/<tree name> (copy-on-write where the filesystem allows,
+# its build/ directory left out), the machine sources are installed into the clone and the
+# clone is built in its own build/. Parallel agents each use their own PRIVATE_DIR, so no
+# two ninja runs share a build directory and no agent's machine sources overwrite another's.
+# Run the result with QBIN=<printed path>.
 set -e
-SRC="$1"; HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="$1"; PRIVATE="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
+[ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || { echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2; exit 2; }
+if [ -n "$PRIVATE" ]; then
+  DEST="$PRIVATE/$(basename "$(cd "$SRC" && pwd)")"
+  if [ ! -f "$DEST/hw/arm/virt.c" ]; then
+    mkdir -p "$DEST"
+    for entry in "$SRC"/* "$SRC"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      [ "$(basename "$entry")" = build ] && continue
+      # APFS clone (macOS), then reflink (GNU cp), then a plain copy.
+      cp -c -R "$entry" "$DEST/" 2>/dev/null \
+        || cp -R --reflink=auto "$entry" "$DEST/" 2>/dev/null \
+        || cp -R "$entry" "$DEST/"
+    done
+    echo "cloned $SRC -> $DEST (without build/)"
+  fi
+  SRC="$DEST"
+fi
 sh "$HERE/install_machine.sh" "$SRC"
 mkdir -p "$SRC/build" && cd "$SRC/build"
 [ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg
@@ -13,3 +43,28 @@ else
   JOBS=$(sysctl -n hw.ncpu)
 fi
 ninja -j"$JOBS" qemu-system-aarch64
+# Plugins: every tools/*.c is built against this tree's include/qemu/qemu-plugin.h into
+# PLUGIN_OUT (default <repo>/artifacts/a6700-boot/plugins/<build-id>) as lib<name>.dylib (macOS) or lib<name>.so.
+# Plugin symbols resolve from the running QEMU (-undefined dynamic_lookup on macOS); one binary works
+# with patched and unpatched QEMU (pc_gate_trace detects qemu_plugin_runctl_event with dlsym).
+# A compile failure is reported but does not fail the QEMU build.
+# Per build: plugins/<build-id>/ where build-id is the PRIVATE_DIR name ("shared" without one), so a
+# private build never overwrites another build's plugin and the runners find the plugin next to QBIN.
+BUILD_ID="shared"; [ -n "$PRIVATE" ] && BUILD_ID="$(basename "$PRIVATE")"
+PLUGIN_OUT="${PLUGIN_OUT:-$HERE/../../artifacts/a6700-boot/plugins/$BUILD_ID}"
+mkdir -p "$PLUGIN_OUT"; PLUGIN_OUT="$(cd "$PLUGIN_OUT" && pwd)"
+if [ "$(uname -s)" = Darwin ]; then PEXT=dylib; PLDFLAGS="-undefined dynamic_lookup"; else PEXT=so; PLDFLAGS=""; fi
+GLIB_CFLAGS="$(pkg-config --cflags glib-2.0 2>/dev/null || true)"
+for csrc in "$HERE"/tools/*.c; do
+  [ -f "$csrc" ] || continue
+  pname="lib$(basename "$csrc" .c).$PEXT"
+  # shellcheck disable=SC2086
+  if cc -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -shared $PLDFLAGS $GLIB_CFLAGS \
+        -I"$SRC/include/plugins" -I"$SRC/include/qemu" "$csrc" -o "$PLUGIN_OUT/.$pname.tmp"; then
+    mv -f "$PLUGIN_OUT/.$pname.tmp" "$PLUGIN_OUT/$pname"
+    echo "PLUGIN=$PLUGIN_OUT/$pname sha256=$(shasum -a 256 "$PLUGIN_OUT/$pname" | cut -d' ' -f1)"
+  else
+    rm -f "$PLUGIN_OUT/.$pname.tmp"; echo "WARNING: plugin build failed: $csrc" >&2
+  fi
+done
+echo "QBIN=$SRC/build/qemu-system-aarch64"
