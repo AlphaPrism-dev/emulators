@@ -4560,6 +4560,7 @@ typedef struct SonyA6700MachineState {
     bool cp_adf016a_reply;
     bool cp_adf_async;
     bool cp_img_set_ack;
+    bool cp_img_set_dispres0;
     bool cp_adf_img401c;        /* E9307: the 0x90030001 pid 0x401c row */
     /* E9310: the five 0x90030001 PID sets behind the 0x401c row, one opt-in
      * each (cp-adf-img404e .. cp-adf-img409c; default off) */
@@ -4825,6 +4826,9 @@ typedef struct A6700CpStub {
     bool img_set_ack;
     bool seen_img_set;
     unsigned img_set_acks[4];   /* per-row acks (IMG-0..IMG-3, 0..8 each) */
+    /* cp-img-set-dispres0=on: IMG-4, 0x402a with w2 = 0 (own counter, 0..8) */
+    bool img_set_dispres0;
+    unsigned img_set_dispres0_acks;
     unsigned img_set_trips;     /* cp-img-set TRIPWIRE refusals */
     const char *img_set_why_seen[8]; /* first trip of each why-class */
     unsigned img_set_why_n;
@@ -6512,6 +6516,55 @@ static int a6700_cp_img_set_row(const A6700CpReq *r)
         }
     }
     return -1;
+}
+
+/*
+ * cp-img-set-dispres0=on (needs cp-img-set-ack=on; default off): IMG-4, the
+ * PID_SET_DISP_RESOLUTION set with w2 = 0.  IMG-2 above is exact for the E9270
+ * receipt (w2 = 1); the comment there asks that a boot with a different display
+ * configuration be allowed to trip before the row is widened.  A boot that
+ * loads the stored settings is such a boot:
+ *
+ *   [O] the body's w2 byte is written by set_disp_resolution_i (appFw ELF VA
+ *       0x34e29fc; its assertion string names the signature) from
+ *       (display_quality, usb_power_state, battery_inserted, power_supply_type,
+ *       display_output).  Every path writes 0 or 1, or asserts.
+ *   [O] With display_output != 2, power_supply_type != 1 and not (battery 0 and
+ *       USB power 1), display_quality 1 gives 0 and display_quality 0 gives 1.
+ *   [O] display_quality is read from the .bss global 0x8d3d990 (pointer getter
+ *       0x2f81bb8).  Its Backup id is BKID_APP_setting_display_quality = 0x47d,
+ *       key 0x02cf047d, the same module as BKID_APP_setting_file_format
+ *       0x1fe = key 0x02cf01fe.
+ *   [O] The value names are DISPLAY_QUALITY_HIGH, _STANDARD, _INVALID; the
+ *       owner's camera shows "Standard" and its Backup stores 1 at 0x02cf047d.
+ *   [I] A boot that skips the bulk settings read leaves the global at 0 (High)
+ *       and sends w2 = 1 (the E9270 body); one that loads them sends w2 = 0 for
+ *       a Standard camera.
+ *
+ * Same send-only contract as IMG-0..IMG-3: ring ack only, nothing published.
+ * Bound [A]: A6700_CP_IMG_SET_BOUND on its own counter.  With the property off,
+ * the request keeps the byte-identical "not one of the four decoded" refusal.
+ */
+#define A6700_CP_IMG_SET_DISPRES0_ROW A6700_CP_IMG_SET_NROWS /* img_set_row */
+
+static const A6700CpImgSetRow a6700_cp_img_set_dispres0_row = {
+    .name = "IMG-4",
+    .bound_why = "IMG-4 (0x402a w2=0): bounded at 8 acks, no more",
+    .pid = 0x402a,              /* PID_SET_DISP_RESOLUTION */
+    .w1 = 0x80000001U,
+    .w2 = 0x00000000U,
+};
+
+static bool a6700_cp_img_set_is_dispres0(const A6700CpReq *r)
+{
+    return r->dst == A6700_CP_IMG_SET_QID &&
+           r->len == A6700_CP_IMG_SET_LEN &&
+           r->rawlen >= A6700_CP_IMG_SET_LEN &&
+           r->src == A6700_CP_IMG_SET_SRC &&
+           (r->w[0] & 0xFFFFU) == A6700_CP_IMG_SET_TYPE &&
+           (r->w[0] >> 16) == a6700_cp_img_set_dispres0_row.pid &&
+           r->w[1] == a6700_cp_img_set_dispres0_row.w1 &&
+           r->w[2] == a6700_cp_img_set_dispres0_row.w2;
 }
 
 /*
@@ -9177,6 +9230,16 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
              * a generic mismatch.
              */
             row = a6700_cp_img_set_row(r);
+            if (row < 0 && s->img_set_dispres0 &&
+                a6700_cp_img_set_is_dispres0(r)) {
+                if (s->img_set_dispres0_acks >= A6700_CP_IMG_SET_BOUND) {
+                    r->img_set_tripwire = true;
+                    r->why = a6700_cp_img_set_dispres0_row.bound_why;
+                    break;
+                }
+                r->img_set_row = A6700_CP_IMG_SET_DISPRES0_ROW;
+                return A6700_CP_ACT_IMG_SET;
+            }
             if (row < 0) {
                 if (s->adf_img401c &&
                     (r->w[0] >> 16) == A6700_CP_IMG401C_PID) {
@@ -10699,7 +10762,17 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
             s->osd_acks++;
             s->seen_osd = true;
         }
-        if (act == A6700_CP_ACT_IMG_SET) {
+        if (act == A6700_CP_ACT_IMG_SET &&
+            r.img_set_row == A6700_CP_IMG_SET_DISPRES0_ROW) {
+            s->img_set_dispres0_acks++;
+            s->seen_img_set = true;
+            error_printf("a6700-cp: img-set ack %s (PID 0x%04x, w1=0x%08x "
+                         "w2=0x%08x): TYPE_PARAM_SET consumed, nothing "
+                         "published (row acks %u/%u)\n",
+                         a6700_cp_img_set_dispres0_row.name,
+                         a6700_cp_img_set_dispres0_row.pid, r.w[1], r.w[2],
+                         s->img_set_dispres0_acks, A6700_CP_IMG_SET_BOUND);
+        } else if (act == A6700_CP_ACT_IMG_SET) {
             s->img_set_acks[r.img_set_row]++;
             s->seen_img_set = true;
             error_printf("a6700-cp: img-set ack %s (PID 0x%04x, w1=0x%08x "
@@ -11506,6 +11579,12 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
             snprintf(imgset, sizeof(imgset), " img-set acks %u/%u/%u/%u trips "
                      "%u", s->img_set_acks[0], s->img_set_acks[1],
                      s->img_set_acks[2], s->img_set_acks[3], s->img_set_trips);
+            if (s->img_set_dispres0) {
+                size_t used = strlen(imgset);
+
+                snprintf(imgset + used, sizeof(imgset) - used,
+                         " img4 acks %u", s->img_set_dispres0_acks);
+            }
         }
         img401c[0] = '\0';
         if (s->adf_img401c) {
@@ -16090,6 +16169,21 @@ static void sony_a6700_set_cp_img_set_ack(Object *obj, bool value,
     s->cp_img_set_ack = value;
 }
 
+static bool sony_a6700_get_cp_img_set_dispres0(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_img_set_dispres0;
+}
+
+static void sony_a6700_set_cp_img_set_dispres0(Object *obj, bool value,
+                                               Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_img_set_dispres0 = value;
+}
+
 static bool sony_a6700_get_cp_adf_img401c(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -17165,6 +17259,11 @@ static void sony_a6700_init(MachineState *machine)
                      "producer path (descriptor, tail, flag, doorbell)");
         exit(1);
     }
+    if (ms->cp_img_set_dispres0 && !ms->cp_img_set_ack) {
+        error_report("cp-img-set-dispres0 requires cp-img-set-ack=on: IMG-4 "
+                     "is a row of the 0x90030001 send-only PID set table");
+        exit(1);
+    }
     if (ms->cp_img_set_ack && !ms->cp_peer) {
         error_report("cp-img-set-ack requires cp-peer=on: the 0x90030001 "
                      "send-only PID sets are acked through the peer "
@@ -17506,6 +17605,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf016a_reply = ms->cp_adf016a_reply;
                 cp->adf_async = ms->cp_adf_async;
                 cp->img_set_ack = ms->cp_img_set_ack;
+                cp->img_set_dispres0 = ms->cp_img_set_dispres0;
                 cp->adf_img401c = ms->cp_adf_img401c;
                 cp->adf_imgq[0] = ms->cp_adf_img404e;
                 cp->adf_imgq[1] = ms->cp_adf_img4043;
@@ -18682,6 +18782,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "a visible tripwire with no ack "
                                           "(requires cp-peer=on; stage 3 only; "
                                           "default: off)");
+    object_class_property_add_bool(oc, "cp-img-set-dispres0",
+                                   sony_a6700_get_cp_img_set_dispres0,
+                                   sony_a6700_set_cp_img_set_dispres0);
+    object_class_property_set_description(oc, "cp-img-set-dispres0",
+                                          "With cp-img-set-ack=on, also ack "
+                                          "IMG-4 0x402a/0x80000001/0 (PID_SET_"
+                                          "DISP_RESOLUTION with w2 = 0, the "
+                                          "body a boot sends when it loads a "
+                                          "stored Display Quality of Standard): "
+                                          "LOW send-ack only, nothing "
+                                          "published, bounded at 8 acks on its "
+                                          "own counter (default: off)");
     object_class_property_add_bool(oc, "cp-adf-status-reply",
                                    sony_a6700_get_cp_adf_status_reply,
                                    sony_a6700_set_cp_adf_status_reply);
