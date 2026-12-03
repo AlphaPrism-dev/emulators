@@ -2297,12 +2297,76 @@ struct Cxd90045CcnrState {
     uint32_t irq_st;
     uint32_t irq_en;
     uint64_t mmio_base;
+
+    /* Test-image output (liveview-source), see ccnr_fill_output() */
+    const Cxd90045LiveViewSource *lv_src;
+    uint8_t *lv_cache;
+    uint32_t lv_cache_w, lv_cache_h;
+    uint32_t kicks_logged;
 };
 
 static bool ccnr_is_idle_poll_reg(hwaddr w)
 {
     return w == 0x0700 || w == 0x07C8 || w == 0x07CC || w == 0x07D0 ||
            w == 0x07D4 || w == 0x07E8 || w == 0x07EC;
+}
+
+/*
+ * Output written by a kick, as av-cam programs it while a movie records on ILCE-7RM4A 1.13
+ * (QMP register dump, E0825): +0x24 width, +0x28 height, +0x2C pitch (1920, 1080, 1920) and
+ * +0x4A4 the luma plane, cycling over the frames the panel shows (VPH ch51) and, presumably,
+ * the encoder reads.  The engine's input (SRAM strips at +0x418/+0x428) and the two frames
+ * that alternate at +0x420/+0x42C/+0x450 (probably the NR reference) are not modelled.  With a
+ * liveview-source the kick writes the test image's luma into that plane, the way the AIF model
+ * fills the live-view buffer; without one the engine still writes nothing.  Still capture
+ * kicks the same engine with pitch 0 and an SRAM output (0xFF020020); the checks below leave
+ * that layout alone.
+ */
+#define CCNR_OUT_W     0x0024u
+#define CCNR_OUT_H     0x0028u
+#define CCNR_OUT_PITCH 0x002Cu
+#define CCNR_OUT_Y     0x04A4u
+
+static void ccnr_fill_output(Cxd90045CcnrState *s)
+{
+    uint32_t w = s->regs[CCNR_OUT_W >> 2], h = s->regs[CCNR_OUT_H >> 2];
+    uint32_t pitch = s->regs[CCNR_OUT_PITCH >> 2], base = s->regs[CCNR_OUT_Y >> 2];
+
+    if (s->kicks_logged < 16) {
+        s->kicks_logged++;
+        fprintf(stderr, "[CCNR] 0x%08" HWADDR_PRIx " kick out w=%u h=%u pitch=%u y=0x%08x\n",
+                s->mmio_base, w, h, pitch, base);
+    }
+    if (!s->lv_src || s->lv_src->kind == CXD90045_LV_NONE ||
+        w < 16 || w > 4096 || h < 16 || h > 4096 || pitch < w || pitch > 16384 ||
+        base < 0x04800000u || (uint64_t)base + (uint64_t)pitch * (h - 1) + w > 0x40000000ULL) {
+        return;
+    }
+    if (!s->lv_cache || s->lv_cache_w != w || s->lv_cache_h != h) {
+        g_free(s->lv_cache);
+        s->lv_cache = g_malloc((size_t)w * h);
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                s->lv_cache[(size_t)y * w + x] = cxd90045_liveview_sample(s->lv_src, x, y, w, h);
+            }
+        }
+        s->lv_cache_w = w;
+        s->lv_cache_h = h;
+    }
+    if (pitch == w) {
+        address_space_write(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED,
+                            s->lv_cache, (size_t)w * h);
+    } else {
+        for (uint32_t y = 0; y < h; y++) {
+            address_space_write(&address_space_memory, (hwaddr)base + (uint64_t)y * pitch,
+                                MEMTXATTRS_UNSPECIFIED, s->lv_cache + (size_t)y * w, w);
+        }
+    }
+}
+
+void cxd90045_ccnr_set_source(DeviceState *dev, const Cxd90045LiveViewSource *src)
+{
+    CXD90045_CCNR(dev)->lv_src = src;
 }
 
 static void ccnr_update_irq(Cxd90045CcnrState *s)
@@ -2378,6 +2442,7 @@ static void ccnr_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                       "cxd90045.ccnr[0x%08" HWADDR_PRIx
                       "]: kick val=0x%08x en=0x%08x\n",
                       s->mmio_base, v, s->irq_en);
+        ccnr_fill_output(s);
         timer_mod(s->done_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200 * SCALE_US);
     }
@@ -2419,6 +2484,8 @@ static void ccnr_unrealize(DeviceState *dev)
     Cxd90045CcnrState *s = CXD90045_CCNR(dev);
 
     timer_free(s->done_timer);
+    g_free(s->lv_cache);
+    s->lv_cache = NULL;
 }
 
 static const Property ccnr_props[] = {
