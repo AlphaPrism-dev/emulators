@@ -551,9 +551,9 @@ On both bodies the model sends the `(3,0)` and `(3,12)` capture frames as 24 B b
 (`caif-frame-pad`). With the earlier 20 B and 14 B, av-cam's CAIF receive overran an
 `osal_uipc` pool block. That corrupted the free list and led to capture stalls or guest kernel
 Oopses in `osal_uipc`: E0820 on the ILCE-7RM4A, and E0789's open Oopses on the ILCE-6400 F01.
-`CAIF_FRAME_PAD=0` reproduces the overrun. For F01 runs also set `NFC_RFDET_IDLE=1`. Without it
-the `nfc_rsrc_event_` BUG (E9278) stops the guest at about 33 s of guest time
-([E0821](../../docs/evidence/0821-ilce-6400-f01-osal-uipc-oops-from-caif-frame-lengths.md)).
+`CAIF_FRAME_PAD=0` reproduces the overrun. The F01 environment (`build_wbi_env`) also sets
+`NFC_RFDET_IDLE=1`. Without it the `nfc_rsrc_event_` BUG (E9278) stops the guest at about 33 s
+of guest time ([E0821](../../docs/evidence/0821-ilce-6400-f01-osal-uipc-oops-from-caif-frame-lengths.md)).
 The passive TCG plugin
 [`tools/osal_uipc_fbwatch.c`](tools/osal_uipc_fbwatch.c) (`body=a6400` or `body=a7rm4a`)
 reports the overrun, writes into free pool blocks and failed allocations.
