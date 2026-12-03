@@ -61,16 +61,22 @@ uint8_t *cxd90045_jpeg_encode_uyvy_ecs(const uint8_t *src_uyvy,
                                        size_t *out_len);
 
 /*
- * Pack one 16-pixel group of 14-bit unsigned Bayer values into a 16-byte
- * (128-bit) Sony ARW 2.3 (cRAW2, Compression=32767) compressed block.
+ * Pack 16 11-bit cRAW2 codes of one colour into a 16-byte Sony ARW 2.3
+ * (cRAW2, Compression=32767) block, and back.
  */
-void cxd90045_craw2_pack_block16(const uint16_t pixels14[16],
+void cxd90045_craw2_pack_block16(const uint16_t codes11[16],
                                  uint8_t out_block[16]);
+void cxd90045_craw2_unpack_block16(const uint8_t in_block[16],
+                                   uint16_t codes11[16]);
+
+/* Smallest cRAW2 code that decodes to at least level14 (0x7010 tone curve). */
+uint16_t cxd90045_craw2_code_for_level(uint16_t level14);
 
 /*
- * Unpack one 16-byte Sony ARW 2.3 (cRAW2) block back into 16 x 14-bit pixels.
+ * Columns 0..width_px-1 of cRAW2 row `row` (width_px bytes, a multiple of 32)
+ * of eight colour bars spread over full_width_px (0: width_px).
  */
-void cxd90045_craw2_unpack_block16(const uint8_t in_block[16],
-                                   uint16_t pixels14[16]);
+void cxd90045_craw2_encode_bars_row(uint8_t *out, uint32_t width_px,
+                                    uint32_t full_width_px, uint32_t row);
 
 #endif /* HW_MISC_CXD90045_JPEG_H */

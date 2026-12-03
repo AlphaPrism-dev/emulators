@@ -5648,27 +5648,17 @@ static void cxd90045_rcraw_idt_exec(Cxd90045RcrawIdtState *s)
             s->regs[0x13F0 >> 2] = 0;
             return;
         }
-        static const uint16_t bars[8][3] = {
-            { 14800, 14800, 14800 }, { 14800, 14800,  1024 },
-            {  1024, 14800, 14800 }, {  1024, 14800,  1024 },
-            { 14800,  1024, 14800 }, { 14800,  1024,  1024 },
-            {  1024,  1024, 14800 }, {  1024,  1024,  1024 },
-        };
-        g_autofree uint8_t *crow = g_malloc(w_px);
+        /*
+         * Neither the ILCE-6400 2.00 nor the ILCE-7RM4A 1.13 RAW+JPEG capture
+         * issues this command (E0822: their ARW strip is the FE AIF cRAW2
+         * buffer); kept for its qtest contract.  Rows are 6000 bytes; the
+         * last 16 bytes of a row (half of a 32-pixel block pair) stay zero.
+         */
+        g_autofree uint8_t *rows = g_malloc0(2 * (size_t)w_px);
+        cxd90045_craw2_encode_bars_row(rows, w_px & ~31u, w_px, 0);
+        cxd90045_craw2_encode_bars_row(rows + w_px, w_px & ~31u, w_px, 1);
         for (uint32_t y = 0; y < h_ln; y++) {
-            for (uint32_t x = 0; x < w_px; x += 16) {
-                uint16_t grp[16];
-                unsigned bar = ((x + 8) * 8) / w_px;
-                for (unsigned i = 0; i < 16; i++) {
-                    unsigned px = x + i;
-                    if ((y & 1) == 0) {
-                        grp[i] = (px & 1) ? bars[bar][1] : bars[bar][0];
-                    } else {
-                        grp[i] = (px & 1) ? bars[bar][2] : bars[bar][1];
-                    }
-                }
-                cxd90045_craw2_pack_block16(grp, crow + x);
-            }
+            const uint8_t *crow = rows + (y & 1) * (size_t)w_px;
             hwaddr row_pa = (hwaddr)dst_pa + (uint64_t)y * w_px;
             MemTxResult res = address_space_write(&address_space_memory,
                                                   row_pa,

@@ -558,6 +558,15 @@ The passive TCG plugin
 [`tools/osal_uipc_fbwatch.c`](tools/osal_uipc_fbwatch.c) (`body=a6400` or `body=a7rm4a`)
 reports the overrun, writes into free pool blocks and failed allocations.
 
+In a RAW+JPEG still capture (`still-capture=on`) the ARW strip is the FE AIF cRAW2 buffer, at
+1 byte per pixel with a row pitch equal to the RAW width: 6048 x 4024 at `0x96000000` on the
+ILCE-6400, 9600 x 6376 at `0x8EC00000` on the ILCE-7RM4A. The FE AIF model records that frame
+at each frame event and fills every still channel that starts inside it, by address, from one
+cRAW2 image of eight colour bars (RGGB, black 512, bar level 12116 through the tone curve the
+firmware writes in tag `0x7010`). The ARW then decodes (LibRaw) to the same bars as the JPG.
+Before this, the model wrote 16-bit Bayer values there and the ARW decoded to noise. RCRAW CompressRaw is not used by either body's capture
+([E0822](../../docs/evidence/0822-ilce-7rm4a-ilce-6400-arw-strip-is-fe-aif-craw2-buffer.md)).
+
 The builder needs `mkfs.fat` and `mcopy`. It records in `data/manifest.json` which bytes are
 packaged and which are constructed. Partitions the updater does not carry are zero-filled.
 Without `ulogio.bin`, `osal_ulogio` fails and the rear LCD stays black. To get a serial-only

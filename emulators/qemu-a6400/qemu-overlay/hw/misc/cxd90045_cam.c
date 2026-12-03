@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/cxd90045_cam.h"
+#include "hw/misc/cxd90045_jpeg.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -1095,6 +1096,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Cxd90045AifState, CXD90045_AIF)
 #define AIF_VFX1_DONE_NS     (20ULL * SCALE_US) /* VFX1 drain stage. */
 #define AIF_VFX_SRAM_DONE_NS (20ULL * SCALE_US) /* VFX-F380/F390 SRAM drain stage. */
 #define AIF_CH_BIT(ch)   (1u << (4 * (ch)))
+#define AIF_CRAW_FRAMES  4
 
 struct Cxd90045AifState {
     SysBusDevice parent_obj;
@@ -1107,6 +1109,14 @@ struct Cxd90045AifState {
     uint32_t armed;
     uint32_t pending;
     uint32_t writes_logged;
+    /*
+     * Still cRAW2 frames seen by the FE AIF: 1 MiB-aligned buffer base,
+     * row pitch (= RAW width in bytes, 1 B/px) and rows.
+     */
+    uint32_t craw_base[AIF_CRAW_FRAMES];
+    uint32_t craw_w[AIF_CRAW_FRAMES];
+    uint32_t craw_h[AIF_CRAW_FRAMES];
+    uint32_t craw_next;
 
     /* properties */
     uint32_t nch;
@@ -1336,8 +1346,165 @@ static void aif_copy_dram_to_dram(Cxd90045AifState *s, unsigned src_ch,
     }
 }
 
+/*
+ * Still capture through the FE AIF (E0822).  On ILCE-6400 2.00 and
+ * ILCE-7RM4A 1.13 the RAW frame the firmware stores as the ARW strip is a
+ * cRAW2 buffer (1 byte per pixel, row pitch = RAW width, 1 MiB-aligned
+ * base): ILCE-6400 6048 x 4024 at 0x96000000, ILCE-7RM4A 9600 x 6376 at
+ * 0x8EC00000.  The firmware arms several FE AIF channels on the same buffer
+ * (the whole frame or half of it, vertical stripes, every m-th row).  Every
+ * still channel that starts inside a recorded frame is filled from the same
+ * image, byte by byte by address (frame offset F: row F / width, column
+ * F % width), so the buffer holds eight cRAW2 colour bars whatever channels
+ * run and in whatever order.
+ *
+ * Before any channel of a frame event is filled, the frame of each 1 MiB-
+ * aligned buffer is (re)defined by the channels of the event that can define
+ * one (pitch a multiple of 32 within 2048..16384 bytes, 1000..8192 lines of
+ * at least 2048 bytes, each inside one pitch): the one with the most lines,
+ * then the smallest pitch.  That is the whole frame (or a half of it) rather
+ * than a channel that reads every m-th row.  A new frame drops older ones
+ * that overlap it; otherwise a recorded frame stays until its buffer is
+ * redefined or its slot is reused.
+ */
+static int aif_craw2_frame_at(Cxd90045AifState *s, uint32_t fb)
+{
+    for (unsigned i = 0; i < AIF_CRAW_FRAMES; i++) {
+        if (s->craw_w[i] && s->craw_base[i] == fb) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int aif_craw2_frame_containing(Cxd90045AifState *s, uint32_t base)
+{
+    for (unsigned i = 0; i < AIF_CRAW_FRAMES; i++) {
+        uint64_t size = (uint64_t)s->craw_w[i] * s->craw_h[i];
+
+        if (s->craw_w[i] && base >= s->craw_base[i] &&
+            (uint64_t)base < (uint64_t)s->craw_base[i] + size) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bool aif_craw2_can_define(uint32_t base, uint32_t lb, uint32_t skip,
+                                 uint32_t lines)
+{
+    uint64_t pitch = (uint64_t)lb + skip;
+
+    return !(pitch & 31u) && pitch >= 2048 && pitch <= 16384 &&
+           lines >= 1000 && lines <= 8192 && lb >= 2048 &&
+           (base & 0xFFFFFu) + (uint64_t)lb <= pitch;
+}
+
+static void aif_craw2_define_frames(Cxd90045AifState *s, uint32_t mask)
+{
+    for (unsigned ch = 0; ch < s->nch; ch++) {
+        hwaddr cb = 0x200 + 0x80 * ch;
+        uint32_t base = s->regs[(cb + 0x20) >> 2];
+        uint32_t lb = s->regs[(cb + 0x24) >> 2];
+        uint32_t skip = s->regs[(cb + 0x28) >> 2];
+        uint32_t lines = (s->regs[(cb + 0x2C) >> 2] & 0x3fffu) + 1u;
+        uint32_t fb = base & ~0xFFFFFu;
+        bool best = true;
+
+        if (!(mask & AIF_CH_BIT(ch)) || (s->regs[cb >> 2] & 0x800u) ||
+            base < 0x04800000u || !aif_craw2_can_define(base, lb, skip, lines)) {
+            continue;
+        }
+        /* Is another definer of this event on the same buffer better? */
+        for (unsigned o = 0; o < s->nch && best; o++) {
+            hwaddr ob = 0x200 + 0x80 * o;
+            uint32_t obase = s->regs[(ob + 0x20) >> 2];
+            uint32_t olb = s->regs[(ob + 0x24) >> 2];
+            uint32_t oskip = s->regs[(ob + 0x28) >> 2];
+            uint32_t olines = (s->regs[(ob + 0x2C) >> 2] & 0x3fffu) + 1u;
+
+            if (o == ch || !(mask & AIF_CH_BIT(o)) ||
+                (s->regs[ob >> 2] & 0x800u) || (obase & ~0xFFFFFu) != fb ||
+                !aif_craw2_can_define(obase, olb, oskip, olines)) {
+                continue;
+            }
+            if (olines > lines ||
+                (olines == lines && (uint64_t)olb + oskip < (uint64_t)lb + skip) ||
+                (olines == lines && (uint64_t)olb + oskip == (uint64_t)lb + skip &&
+                 o < ch)) {
+                best = false;
+            }
+        }
+        if (!best) {
+            continue;
+        }
+        int f = aif_craw2_frame_at(s, fb);
+        if (f < 0) {
+            f = (int)(s->craw_next++ % AIF_CRAW_FRAMES);
+        }
+        s->craw_base[f] = fb;
+        s->craw_w[f] = lb + skip;
+        s->craw_h[f] = lines;
+        /* Drop older frames that overlap this one. */
+        uint64_t end = (uint64_t)fb + (uint64_t)s->craw_w[f] * lines;
+        for (unsigned i = 0; i < AIF_CRAW_FRAMES; i++) {
+            uint64_t ib = s->craw_base[i];
+
+            if (i != (unsigned)f && s->craw_w[i] && ib < end &&
+                ib + (uint64_t)s->craw_w[i] * s->craw_h[i] > fb) {
+                s->craw_w[i] = 0;
+                s->craw_h[i] = 0;
+                s->craw_base[i] = 0;
+            }
+        }
+    }
+}
+
+static bool aif_fill_craw2_still(Cxd90045AifState *s, uint32_t base,
+                                 uint32_t lb, uint32_t skip, uint32_t lines)
+{
+    uint64_t pitch = (uint64_t)lb + skip;
+    int f = aif_craw2_frame_containing(s, base);
+
+    if (f < 0 || lb == 0 || lines == 0) {
+        return false;
+    }
+
+    uint32_t w = s->craw_w[f];
+    uint64_t frame_end = (uint64_t)w * s->craw_h[f];
+    uint64_t off = base - s->craw_base[f];
+    if (!aif_dram_range_ok(base, pitch * (lines - 1) + lb)) {
+        return false;
+    }
+    g_autofree uint8_t *rows = g_malloc(2 * (size_t)w);
+    cxd90045_craw2_encode_bars_row(rows, w, w, 0);
+    cxd90045_craw2_encode_bars_row(rows + w, w, w, 1);
+    g_autofree uint8_t *line = g_malloc(MIN((uint64_t)lb, frame_end - off));
+    for (uint32_t y = 0; y < lines; y++) {
+        uint64_t f0 = off + (uint64_t)y * pitch;
+        uint32_t n = 0;
+
+        while (n < lb && f0 + n < frame_end) {
+            uint64_t fo = f0 + n;
+            uint32_t col = (uint32_t)(fo % w);
+            uint32_t seg = MIN(lb - n, w - col);
+            seg = (uint32_t)MIN((uint64_t)seg, frame_end - fo);
+            memcpy(line + n, rows + ((fo / w) & 1) * w + col, seg);
+            n += seg;
+        }
+        if (n == 0) {
+            break;
+        }
+        address_space_write(&address_space_memory,
+                            (hwaddr)base + (uint64_t)y * pitch,
+                            MEMTXATTRS_UNSPECIFIED, line, n);
+    }
+    return true;
+}
+
 static void aif_fill_bayer_if_still(Cxd90045AifState *s, uint32_t mask)
 {
+    aif_craw2_define_frames(s, mask);
     for (unsigned ch = 0; ch < s->nch; ch++) {
         if (!(mask & AIF_CH_BIT(ch))) {
             continue;
@@ -1349,6 +1516,10 @@ static void aif_fill_bayer_if_still(Cxd90045AifState *s, uint32_t mask)
         uint32_t skip = s->regs[(cb + 0x28) >> 2];
         uint32_t lines = (s->regs[(cb + 0x2C) >> 2] & 0x3fffu) + 1u;
         uint64_t pitch = (uint64_t)lb + skip;
+        if (!(ctrl & 0x800u) && base >= 0x04800000u &&
+            aif_fill_craw2_still(s, base, lb, skip, lines)) {
+            continue;
+        }
         if ((ctrl & 0x800u) || base < 0x04800000u || lb < 2048 || lb > 16384 ||
             lines < 512 || lines > 6000 ||
             !aif_dram_range_ok(base, pitch * (lines - 1) + lb)) {
@@ -1824,6 +1995,10 @@ static void aif_reset(DeviceState *dev)
     s->armed = 0;
     s->pending = 0;
     s->writes_logged = 0;
+    memset(s->craw_base, 0, sizeof(s->craw_base));
+    memset(s->craw_w, 0, sizeof(s->craw_w));
+    memset(s->craw_h, 0, sizeof(s->craw_h));
+    s->craw_next = 0;
     aif_update_irq(s);
 }
 
@@ -1889,7 +2064,7 @@ static const Property aif_props[] = {
 
 static const VMStateDescription vmstate_cxd90045_aif = {
     .name = "cxd90045-aif",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Cxd90045AifState, AIF_MAX_MMIO_SZ / 4),
@@ -1898,6 +2073,10 @@ static const VMStateDescription vmstate_cxd90045_aif = {
         VMSTATE_UINT32(pending, Cxd90045AifState),
         VMSTATE_UINT32(writes_logged, Cxd90045AifState),
         VMSTATE_TIMER_PTR(done_timer, Cxd90045AifState),
+        VMSTATE_UINT32_ARRAY_V(craw_base, Cxd90045AifState, AIF_CRAW_FRAMES, 2),
+        VMSTATE_UINT32_ARRAY_V(craw_w, Cxd90045AifState, AIF_CRAW_FRAMES, 2),
+        VMSTATE_UINT32_ARRAY_V(craw_h, Cxd90045AifState, AIF_CRAW_FRAMES, 2),
+        VMSTATE_UINT32_V(craw_next, Cxd90045AifState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
