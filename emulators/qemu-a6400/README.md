@@ -558,9 +558,14 @@ With the same recipe:
 A MOVIE press and release writes `PRIVATE/M4ROOT/CLIP/C0001.MP4` (XAVC S HD 1080/59.94p; the
 pixels come from the codec model) when the recipe also has:
 - `MOVIE_CODEC_HLE=1 CODEC_LIMITS=1`;
-- the F01 set `AUDIO_IO=1 DFS_CONTROL=1 WORK_DMA=1 DDRB_CONTROL=1 PL330_DMA=1 SGC1_EVENT_A=1
-  CAMPIG_ENABLE_READBACK=1 PERIPHERALS=1 HDMI_PLUGGED=0 NFC_RFDET_IDLE=1`;
+- `PL330_DMA=1 AUDIO_IO=1` and a lens, `EMOUNT_LENS=fe50f18` (`PERIPHERALS=1` includes the
+  last two);
 - `-global sd-card.speed-class=10`.
+
+Without the PL330 the clip stays at 0 B; without audio I/O or a lens no clip is written. In
+those cases the screen stays without OSD after stop
+([E0827](../../docs/evidence/0827-ilce-7rm4a-movie-needs-pl330-audio-io-and-a-lens.md)).
+E0823's larger F01 set also works. Playback still needs `NFC_RFDET_IDLE=1`.
 
 With `LIVEVIEW_SOURCE` set the panel shows the test image while recording, and after stop
 the camera writes the thumbnail `PRIVATE/M4ROOT/THMBNL/C0001T01.JPG` (wrong colours) and
