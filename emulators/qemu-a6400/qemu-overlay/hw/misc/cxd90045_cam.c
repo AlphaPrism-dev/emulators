@@ -26,6 +26,7 @@
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/ctype.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -233,6 +234,9 @@ struct Cxd90045CamPigState {
     int64_t sg_end_ns;
     bool ydet_dirty;
     uint32_t frames;
+    uint32_t sgc1_hmax;
+    uint32_t sgc1_vmax;
+    uint64_t sgc1_frame_ns;
 
     /* properties */
     bool is_sg;
@@ -290,6 +294,23 @@ static void campig_refresh_ydet(Cxd90045CamPigState *s)
     }
 }
 
+static void sgc1_update_timing_cache(Cxd90045CamPigState *s)
+{
+    uint32_t vh = s->regs[0x220 >> 2];
+
+    if (!s->is_sg || !vh) {
+        s->sgc1_hmax = 0;
+        s->sgc1_vmax = 0;
+        s->sgc1_frame_ns = 0;
+        return;
+    }
+    s->sgc1_hmax = (vh & 0x3fffu) + 1u;
+    s->sgc1_vmax = ((vh >> 16) & 0x3fffu) + 1u;
+    s->sgc1_frame_ns = DIV_ROUND_UP((uint64_t)s->sgc1_vmax * s->sgc1_hmax *
+                                    NANOSECONDS_PER_SECOND,
+                                    SGC1_CLOCK_HZ);
+}
+
 static void sgc1_start_frame(Cxd90045CamPigState *s, int64_t now)
 {
     uint32_t vh = s->regs[0x220 >> 2];
@@ -297,6 +318,7 @@ static void sgc1_start_frame(Cxd90045CamPigState *s, int64_t now)
     uint64_t hclks = (vh & 0x3fff) + 1;
     uint64_t cmp = s->regs[0x224 >> 2] & 0x3fff;
 
+    sgc1_update_timing_cache(s);
     if (!vh) {
         s->regs[0x210 >> 2] &= ~1u;
         s->regs[0x218 >> 2] = 0x3fff3fffu;
@@ -706,6 +728,12 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             s->regs[w >> 2] = v;
         }
         break;
+    case 0x220:
+        s->regs[w >> 2] = v;
+        if (s->is_sg) {
+            sgc1_update_timing_cache(s);
+        }
+        break;
     case 0x300:
         s->regs[w >> 2] = v;
         if (s->is_sg && !(v & 1u)) {
@@ -818,6 +846,24 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (!s->is_sg && w >= 0x15800 && w <= 0x15854) {
             s->ydet_dirty = true;
         }
+        if (!s->is_sg && w == 0x11210) {
+            uint32_t in_h = (s->regs[0x11204 >> 2] >> 16) & 0xFFFFu;
+            uint32_t out_h = (s->regs[0x1120C >> 2] >> 16) & 0xFFFFu;
+            uint32_t v_step_q12 = (v >> 16) & 0xFFFFu;
+            if (in_h > 0 && out_h > 0 && in_h > out_h) {
+                uint32_t expected_q12 =
+                    (uint32_t)(((uint64_t)in_h * 4096u) / out_h);
+                if (v_step_q12 == 0 || v_step_q12 <= 0x1000u ||
+                    (v_step_q12 + 128u < expected_q12)) {
+                    qemu_log_mask(LOG_GUEST_ERROR | LOG_UNIMP,
+                                  "cxd90045.campig: vertical geometry/"
+                                  "wrap-around mismatch: in_h=%u out_h=%u "
+                                  "v_step_q12=0x%04x (%u) expected~=%u\n",
+                                  in_h, out_h, v_step_q12, v_step_q12,
+                                  expected_q12);
+                }
+            }
+        }
         break;
     }
 }
@@ -850,6 +896,9 @@ static void campig_reset(DeviceState *dev)
     s->sg_hold = false;
     s->ydet_dirty = true;
     s->frames = 0;
+    s->sgc1_hmax = 0;
+    s->sgc1_vmax = 0;
+    s->sgc1_frame_ns = 0;
     if (s->is_sg) {
         s->regs[0x218 >> 2] = 0x3fff3fffu;
         s->regs[0x318 >> 2] = 0x3fff3fffu;
@@ -959,10 +1008,20 @@ static const VMStateDescription vmstate_cxd90045_campig_iif1 = {
     }
 };
 
+static int campig_post_load(void *opaque, int version_id)
+{
+    Cxd90045CamPigState *s = opaque;
+
+    (void)version_id;
+    sgc1_update_timing_cache(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_cxd90045_campig = {
     .name = "cxd90045-campig",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = campig_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Cxd90045CamPigState, CAMPIG_MAX_WORDS),
         VMSTATE_UINT32(st48, Cxd90045CamPigState),
@@ -984,6 +1043,22 @@ static const VMStateDescription vmstate_cxd90045_campig = {
     }
 };
 
+static void campig_get_timing_int(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    Cxd90045CamPigState *s = CXD90045_CAMPIG(obj);
+    int64_t val = 0;
+
+    if (strcmp(name, "sgc1-hmax") == 0) {
+        val = s->sgc1_hmax;
+    } else if (strcmp(name, "sgc1-vmax") == 0) {
+        val = s->sgc1_vmax;
+    } else if (strcmp(name, "sgc1-frame-ns") == 0) {
+        val = (int64_t)s->sgc1_frame_ns;
+    }
+    visit_type_int64(v, name, &val, errp);
+}
+
 static void campig_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -993,6 +1068,12 @@ static void campig_class_init(ObjectClass *klass, const void *data)
     dc->vmsd = &vmstate_cxd90045_campig;
     device_class_set_legacy_reset(dc, campig_reset);
     device_class_set_props(dc, campig_props);
+    object_class_property_add(klass, "sgc1-hmax", "int",
+                              campig_get_timing_int, NULL, NULL, NULL);
+    object_class_property_add(klass, "sgc1-vmax", "int",
+                              campig_get_timing_int, NULL, NULL, NULL);
+    object_class_property_add(klass, "sgc1-frame-ns", "int",
+                              campig_get_timing_int, NULL, NULL, NULL);
 }
 
 static const TypeInfo campig_info = {

@@ -160,6 +160,8 @@ errors; with them it loads.
 
 ```sh
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0        # tarball SHA-256 22c07560...3896
+# parallel agents: clone and build a private tree, then run with the printed QBIN=...
+sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0 ~/qemu-a6700-build/<agent-id>
 sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
 # opt-in GPE command model (executes the C-FIFO register writes and the PE-unit sync)
 GPE_EXECUTE=1 EXTRA_QEMU="-device loader,file=/path/to/av-cam.bin,addr=0x401000000,force-raw=on" \

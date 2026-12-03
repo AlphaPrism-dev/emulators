@@ -1,14 +1,58 @@
 #!/bin/sh
-# Copy the sony-a6700 machine into a QEMU 10.0.0 source tree and register it (idempotent).
-# usage: install_machine.sh /path/to/qemu-10.0.0
+# Copy the sony-a6700 machine into a QEMU source tree and register it (idempotent).
+# Supported trees (by their VERSION file): 10.0.0 (current build) and 11.1.x (port, E9430).
+# usage: install_machine.sh /path/to/qemu-<version>
 set -e
 SRC="$1"; HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$SRC/hw/arm/virt.c" ] || { echo "not a QEMU tree: $SRC" >&2; exit 2; }
+QVER="$(python3 "$HERE/qemu_tree.py" "$SRC" | cut -d' ' -f2)"
+[ -n "$QVER" ] || exit 2
+echo "QEMU tree $(cat "$SRC/VERSION" 2>/dev/null) -> anchor set $QVER"
+if [ "$QVER" != "10.0" ]; then
+  # 11.x moved these headers (hw/* -> hw/core/*, exec/* -> system/*). Forwarding headers keep the
+  # machine sources' 10.0.0 include lines valid; created only where the old path is absent.
+  python3 - "$SRC" <<'PY'
+import os, sys
+root = sys.argv[1]
+moved = {"hw/boards.h": "hw/core/boards.h", "hw/irq.h": "hw/core/irq.h",
+         "hw/loader.h": "hw/core/loader.h", "hw/qdev-properties.h": "hw/core/qdev-properties.h",
+         "hw/qdev-properties-system.h": "hw/core/qdev-properties-system.h",
+         "hw/sysbus.h": "hw/core/sysbus.h", "exec/memory.h": "system/memory.h",
+         "exec/address-spaces.h": "system/address-spaces.h"}
+for old, new in moved.items():
+    oldp, newp = os.path.join(root, "include", old), os.path.join(root, "include", new)
+    if not os.path.isfile(newp):
+        sys.exit("compat header target missing: include/" + new)
+    body = ("/* a6700 compat (install_machine.sh): moved to %s in QEMU 11 */\n#include \"%s\"\n"
+            % (new, new))
+    if os.path.isfile(oldp):
+        if open(oldp).read() != body:
+            sys.exit("include/%s exists and is not the a6700 forwarding header" % old)
+        continue
+    with open(oldp, "w") as handle:
+        handle.write(body)
+    print("compat header include/" + old + " -> " + new)
+PY
+fi
 cp "$HERE/hw/arm/sony-a6700.c" "$SRC/hw/arm/sony-a6700.c"
 cp "$HERE/hw/arm/sony-a6700-cp.c" "$SRC/hw/arm/sony-a6700-cp.c"
+cp "$HERE/hw/arm/a6700-timebase.h" "$SRC/hw/arm/a6700-timebase.h"
+cp "$HERE/hw/arm/a6700-runctl.h" "$SRC/hw/arm/a6700-runctl.h"
+cp "$HERE/hw/arm/a6700-uart-tap.h" "$SRC/hw/arm/a6700-uart-tap.h"
+cp "$HERE/hw/arm/a6700-logrl.h" "$SRC/hw/arm/a6700-logrl.h"
+cp "$HERE/hw/arm/a6700-snap.h" "$SRC/hw/arm/a6700-snap.h"
+cp "$HERE/hw/arm/a6700-qemu-compat.h" "$SRC/hw/arm/a6700-qemu-compat.h"
 # CXD90045 DWC3 device model (E9283 M0). Derived from the a6400 overlay; built only into
 # the a6700 machine and created only with dwc3-gadget=on.
 cp "$HERE/hw/usb/cxd90045_dwc3.c" "$SRC/hw/usb/cxd90045_dwc3.c"
+# CXD90057 LDEC LZ77 device (E9421); created only with ldec=on.
+cp "$HERE/hw/misc/a6700-ldec.c" "$SRC/hw/misc/a6700-ldec.c"
+cp "$HERE/hw/misc/a6700-ldec-lz77.h" "$SRC/hw/misc/a6700-ldec-lz77.h"
+# CP hardware JPEG codec, decode path (E9470); created only with cp-jpeg=on on sony-a6700-cp.
+cp "$HERE/hw/misc/a6700-cpjpeg.c" "$SRC/hw/misc/a6700-cpjpeg.c"
+cp "$HERE/hw/misc/a6700-cpjpeg-dec.h" "$SRC/hw/misc/a6700-cpjpeg-dec.h"
+# CP GPE FIFO accounting (E9502); created only with cp-gpe=fifo on sony-a6700-cp.
+cp "$HERE/hw/misc/a6700-cpgpe.c" "$SRC/hw/misc/a6700-cpgpe.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys
 path = sys.argv[1]
@@ -28,17 +72,23 @@ config SONY_A6700
 """
 open(path, "w").write(text)
 PY
-python3 - "$SRC/hw/arm/meson.build" <<'PY'
+python3 - "$SRC/hw/arm/meson.build" "$QVER" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-new = ["arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))",
-       "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-cp.c'))",
-       "arm_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../usb/cxd90045_dwc3.c'))"]
+# 10.0: per-target arm_ss. 11.1: hw/arm is target-common (arm_common_ss, TARGET_* poisoned), so
+# the machine, which uses target/arm internals, goes into the per-target specific_ss.
+ss, anchor = (("arm_ss", "arm_ss.add(when: 'CONFIG_ARM_VIRT'") if sys.argv[2] == "10.0"
+              else ("specific_ss", "arm_common_ss.add(when: 'CONFIG_ARM_VIRT'"))
+new = [ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-cp.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../usb/cxd90045_dwc3.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ldec.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpjpeg.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))"]
 for line in new:
   if line not in text:
     lines = text.splitlines()
-    anchor = "arm_ss.add(when: 'CONFIG_ARM_VIRT'"
     for i, existing in enumerate(lines):
         if anchor in existing:
             lines.insert(i + 1, line)
@@ -51,7 +101,34 @@ PY
 # Settable EXT_CSD revision in QEMU's eMMC model (see patch_sd_emmc.py).
 python3 "$HERE/patch_sd_emmc.py" "$SRC"
 python3 "$HERE/patch_pl330_log.py" "$SRC"
+# Opt-in PL330 DMAEND MFIFO flush, TRM behaviour (see patch_pl330_dmaend.py, E9441).
+python3 "$HERE/patch_pl330_dmaend.py" "$SRC"
 python3 "$HERE/patch_sdhci_adma_log.py" "$SRC"
 # Opt-in producer-readiness gate for the crypt window (see patch_sdhci_crypt_wait.py).
 python3 "$HERE/patch_sdhci_crypt_wait.py" "$SRC"
+# Opt-in SD Host Controller v4 32-bit block count for the SD slot (see patch_sdhci_v4_blkcnt.py, E9453).
+python3 "$HERE/patch_sdhci_v4_blkcnt.py" "$SRC"
+# Plugin API event call for run control (see patch_plugin_runctl.py, RUN_TERMINATION_PLAN 3.2).
+python3 "$HERE/patch_plugin_runctl.py" "$SRC"
+# Round-robin TCG schedule survives pause/cont and -loadvm (see patch_rr_resume.py, E9396).
+python3 "$HERE/patch_rr_resume.py" "$SRC"
+# -icount sleep=off idle warp in the rr thread, no realtime deadlines in the slice limit: cold runs
+# independent of host time (see patch_icount_det.py, E9463). 11.1 trees only: 10.0 trees are frozen.
+if [ "$QVER" != "10.0" ]; then
+  python3 "$HERE/patch_icount_det.py" "$SRC"
+  # The RCU thread's force-quiescent kick no longer cuts round-robin slices at host-timed
+  # instruction counts (see patch_rr_rcu_det.py, E9498).
+  python3 "$HERE/patch_rr_rcu_det.py" "$SRC"
+  # Host-side speed: SD/eMMC media check once per block instead of per byte; no guest-visible change
+  # while the card stays inserted (see patch_sd_inserted_fast.py, E9490). Anchors are 11.1-only.
+  python3 "$HERE/patch_sd_inserted_fast.py" "$SRC"
+  # Plugin API icount fast-forward and slice query, inert unless a plugin calls them (spin_ff E9491,
+  # loop_watch action=ff E9505; see patch_plugin_icount_ff.py).
+  python3 "$HERE/patch_plugin_icount_ff.py" "$SRC"
+  # Read-only AArch32 register view (r0..r15, aa32_cpsr) for AArch64-capable CPUs in AArch32 state
+  # (the CP): plugins and gdb read live r-registers instead of stale xregs (see patch_gdb_aa32_view.py, E9517).
+  python3 "$HERE/patch_gdb_aa32_view.py" "$SRC"
+fi
+# GIC debug stderr prints opt-in via A6700_GICDBG=1, default off (see patch_gic_dbg.py, E9427).
+python3 "$HERE/patch_gic_dbg.py" "$SRC"
 echo installed

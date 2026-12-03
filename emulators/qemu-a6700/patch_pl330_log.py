@@ -40,14 +40,33 @@ EDITS = [
 ]
 
 
+# Second step (E9441, own marker so already patched trees get it too): the argument bytes of
+# every DMAMOV (0xbc: register id + 32-bit value, i.e. SAR/DAR/CCR) and DMALP (0x20/0x22:
+# loop count) as a separate line, so a DMA330 program's CCR words are visible in the log.
+MARK2 = "pl330-args:"
+EDITS2 = [
+    (
+        "    insn->exec(ch, buf[0], &buf[1], insn->size - 1);",
+        "    if ((buf[0] & 0xfd) == 0x20 || buf[0] == 0xbc) {\n"
+        '        qemu_log_mask(LOG_UNIMP, "pl330-args: pc 0x%x op 0x%02x size %d args'
+        ' %02x %02x %02x %02x %02x\\n",\n'
+        "                      (unsigned)ch->pc, (unsigned)buf[0], insn->size, buf[1], buf[2],\n"
+        "                      buf[3], buf[4], buf[5]);\n"
+        "    }\n"
+        "    insn->exec(ch, buf[0], &buf[1], insn->size - 1);",
+    ),
+]
+
+
 def main():
     path = sys.argv[1] + "/hw/dma/pl330.c"
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
-    if MARK in text:
+    if MARK in text and MARK2 in text:
         print(path + " already patched")
         return
-    for old, new in EDITS:
+    edits = ([] if MARK in text else EDITS) + ([] if MARK2 in text else EDITS2)
+    for old, new in edits:
         if text.count(old) != 1:
             sys.exit("unexpected layout, not patched: " + old.strip())
         text = text.replace(old, new, 1)

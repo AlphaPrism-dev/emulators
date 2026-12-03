@@ -26,6 +26,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "../arm/a6700-qemu-compat.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -1614,7 +1615,7 @@ static const VMStateDescription vmstate_cxd_dwc3 = {
     }
 };
 
-static void cxd_dwc3_class_init(ObjectClass *klass, void *data)
+static void cxd_dwc3_class_init(ObjectClass *klass, A6700_CLASS_DATA *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     dc->vmsd = &vmstate_cxd_dwc3;

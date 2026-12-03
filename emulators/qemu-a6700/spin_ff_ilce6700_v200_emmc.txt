@@ -1,0 +1,18 @@
+# spin_ff loop spec (E9490): ILCE-6700 firmware 2.00, kernel 4.9.337-scel+, AP boot with the h28 machine options.
+# Loop: the SD-clock wait of the eMMC driver emmc.ko (found in initrd.img; addresses are those of this boot).
+#   0xffffff8000558488  add x0,x29,#0x30 ; bl <get time> ; ldp/sub ; bl set_normalized_timespec ;
+#                       madd x0,sec,x20,nsec ; cmp x0,x19 ; b.lt 0xffffff8000558488
+#   <get time> 0xffffff800055e8f0 = jiffies_to_timespec64(*(u64 *)0xffffff8008686980)   (jiffies, HZ 100)
+# One iteration is 47 instructions (hotblocks run hot1: 2+8+15+5+6+4+1+2+4) while the elapsed time is 0.
+# The loop reads x19 (limit in ns), x20 (1e9), the start time at [x29+0x20] (16 bytes) and jiffies; it writes
+# only its own stack temporaries. The sig lines are SHA-256 values of guest code; no code bytes are stored here.
+loop emmc_clkwait ffffff8000558488 47
+sig ffffff8000558488 48 ed710f021c737437bf72f387dd56c923fce6e36be8dba82030754d162184882a
+sig ffffff800055e8f0 64 546c7e6074950ec8f370ed2dd89ee6caa95a4a1dd01493a9e1fc735098039f7b
+sig ffffff80080fa288 60 297dc4f9a73194e72531fa6d3859a44b0af1d99dddaee38b2284e16c36ac86c8
+sig ffffff80080fa188 72 c645b74d7d87e235f0cad1f756d64c77c226aae5df54ddfb6c8c4abf85f3ce96
+keyreg x19
+keyreg x20
+keyreg x29
+keymem x29 20 16
+keymem abs ffffff8008686980 8
