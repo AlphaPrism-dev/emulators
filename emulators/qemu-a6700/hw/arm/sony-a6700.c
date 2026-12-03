@@ -4576,6 +4576,7 @@ typedef struct SonyA6700MachineState {
     bool cp_adf_status_reply;
     /* E9292/E9298: per-row opt-ins behind cp-adf-status-reply (default off) */
     bool cp_adf_st5;            /* 0x0429 ACK-only row */
+    bool cp_adf_st5_freq10;     /* 0x0429 with raw[8] = 0x0a (E9555) */
     bool cp_adf_st6;            /* 0x0500 ACK-only row */
     bool cp_adf_st7;            /* 0x0147 ACK + 12-byte status-0 reply row */
     bool cp_adf_svc909c;        /* E9302: 0x909C015B cmd 0x0101 status row */
@@ -4861,6 +4862,9 @@ typedef struct A6700CpStub {
     bool adf_status_reply;
     /* E9298: the ST5..ST7 rows (0x0429, 0x0500, 0x0147), each its own opt-in */
     bool adf_st5;
+    /* cp-adf-st5-freq10=on: ST5b, 0x0429 with raw[8] = 0x0a (own counter, 0..8) */
+    bool adf_st5_freq10;
+    unsigned adf_st5_freq10_acks;
     bool adf_st6;
     bool adf_st7;
     /* E9302: the 0x909C015B cmd 0x0101 row (16-byte status reply), own opt-in */
@@ -7350,6 +7354,44 @@ static bool a6700_cp_adf_st567_family(const A6700CpStub *s,
 }
 
 /*
+ * cp-adf-st5-freq10=on (E9555; needs cp-adf-status-reply=on; default off):
+ * ST5b, the 0x0429 row with raw[8] = 0x0a.  ST5 above pins raw[8] == 0, the
+ * only value E9292 observed.  The byte is a stored setting:
+ *
+ *   [O] FUN_0358e564 (ELF 0x348e564) loads *(this+0x1d0), passes it through
+ *       FUN_031dc520 (ELF 0x30dc520) and hands the result to the 0x0429 sender
+ *       (E9292 section 3.4).  FUN_031dc520's assertion path names it
+ *       "model::vdf_frame_rate_t model::to_vdf_frame_rate(model::
+ *       last_recformat_freq_t)" (model_data_utility.cpp:2006).  It is a
+ *       14-entry switch that returns 0..5 and 10..13 unchanged and asserts on
+ *       6..9 and above 13.
+ *   [O] last_recformat_freq is Backup key 0x02cf1118 (BKID_APP_last_
+ *       recformat_freq = 0x1118).  The owner's original and constructed
+ *       Backups store 0x0a.  The camera is set to PAL with a 100p record rate.
+ *   [I] A boot that skips the bulk settings read sends the default 0 (the
+ *       E9292 body); one that loads the stored settings sends this camera's 0x0a.
+ *
+ * Same send-only contract as ST5 (sender FUN_035b70dc -> send_no_wait_i,
+ * E9292): LOW ack only, nothing published.  Exact body, no range: only raw[8] =
+ * 0x0a with raw[9] = 0.  Bound [A] 8 on its own counter.  With the property
+ * off, the request keeps the byte-identical ST5 family tripwire.
+ */
+#define A6700_CP_ADF_STATUS_ST5B_ROW A6700_CP_ADF_STATUS_NROWS /* adf_status_row */
+#define A6700_CP_ADF_STATUS_ST5B_BOUND_WHY \
+    "ADF status 0x0429 raw[8]=0x0a (ST5b): bounded at 8 acks, no more"
+
+static bool a6700_cp_adf_st5_is_freq10(const A6700CpReq *r)
+{
+    return r->dst == A6700_CP_ADF_QID &&
+           r->len == 10 &&
+           r->rawlen >= 10 &&
+           r->w[0] == 0x0429200DU &&
+           r->w[1] == 0x8001000AU &&
+           r->raw[8] == 0x0aU &&
+           r->raw[9] == 0x00U;
+}
+
+/*
  * True when the descriptor is a malformed variant of one of this property's
  * own three rows: the row's command word (and, for ST3, its length) with a
  * body the exact matcher rejected.  Anything else on 0x92840747 is NOT this
@@ -9163,6 +9205,15 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                            ? A6700_CP_ACT_ADF_STATUS
                            : A6700_CP_ACT_ADF_STATUS_ACK;
                 }
+                if (s->adf_st5_freq10 && a6700_cp_adf_st5_is_freq10(r)) {
+                    if (s->adf_st5_freq10_acks >= A6700_CP_ADF_STATUS_BOUND) {
+                        r->adf_status_tripwire = true;
+                        r->why = A6700_CP_ADF_STATUS_ST5B_BOUND_WHY;
+                        break;
+                    }
+                    r->adf_status_row = A6700_CP_ADF_STATUS_ST5B_ROW;
+                    return A6700_CP_ACT_ADF_STATUS_ACK;
+                }
                 /*
                  * A malformed body of one of the three rows is this property's
                  * named tripwire.  Every other 0x92840747 shape keeps the
@@ -10849,8 +10900,17 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                          r.src, s->svc909a_0127_acks,
                          A6700_CP_SVC909A_0127_BOUND);
         }
-        if (act == A6700_CP_ACT_ADF_STATUS ||
-            act == A6700_CP_ACT_ADF_STATUS_ACK) {
+        if (act == A6700_CP_ACT_ADF_STATUS_ACK &&
+            r.adf_status_row == A6700_CP_ADF_STATUS_ST5B_ROW) {
+            s->adf_st5_freq10_acks++;
+            s->seen_adf_status = true;
+            error_printf("a6700-cp: adf-status ack ST5b (cmd 0x0429, len %u, "
+                         "raw[8]=0x%02x): [A] CP-side effect not modelled; "
+                         "message dropped after ack (row acks %u/%u)\n",
+                         r.len, r.raw[8], s->adf_st5_freq10_acks,
+                         A6700_CP_ADF_STATUS_BOUND);
+        } else if (act == A6700_CP_ACT_ADF_STATUS ||
+                   act == A6700_CP_ACT_ADF_STATUS_ACK) {
             const A6700CpAdfStatusRow *st =
                 &a6700_cp_adf_status_rows[r.adf_status_row];
 
@@ -11607,6 +11667,12 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
                      s->adf_status_acks[4], s->adf_status_acks[5],
                      s->adf_status_acks[6],
                      s->adf_status_replies, s->adf_status_trips);
+            if (s->adf_st5_freq10) {
+                size_t used = strlen(adfstatus);
+
+                snprintf(adfstatus + used, sizeof(adfstatus) - used,
+                         " st5b acks %u", s->adf_st5_freq10_acks);
+            }
         }
         error_printf("a6700-cp: peer heartbeat virtual t=%.1f s: acks %u "
                      "msgs %u absorbed %u refused %u shadow head=%u tail=%u "
@@ -16365,6 +16431,21 @@ static void sony_a6700_set_cp_adf_status_reply(Object *obj, bool value,
 }
 
 /* E9298: the three per-row opt-ins (ST5 0x0429, ST6 0x0500, ST7 0x0147). */
+static bool sony_a6700_get_cp_adf_st5_freq10(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_st5_freq10;
+}
+
+static void sony_a6700_set_cp_adf_st5_freq10(Object *obj, bool value,
+                                             Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_st5_freq10 = value;
+}
+
 static bool sony_a6700_get_cp_adf_st5(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -17271,6 +17352,11 @@ static void sony_a6700_init(MachineState *machine)
                      "flag, doorbell)");
         exit(1);
     }
+    if (ms->cp_adf_st5_freq10 && !ms->cp_adf_status_reply) {
+        error_report("cp-adf-st5-freq10 requires cp-adf-status-reply=on: "
+                     "ST5b is a row inside that property's gate");
+        exit(1);
+    }
     if ((ms->cp_adf_st5 || ms->cp_adf_st6 || ms->cp_adf_st7) &&
         !ms->cp_adf_status_reply) {
         error_report("cp-adf-st5 / cp-adf-st6 / cp-adf-st7 require "
@@ -17619,6 +17705,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf_svc909a_0127 = ms->cp_adf_svc909a_0127;
                 cp->adf_status_reply = ms->cp_adf_status_reply;
                 cp->adf_st5 = ms->cp_adf_st5;
+                cp->adf_st5_freq10 = ms->cp_adf_st5_freq10;
                 cp->adf_st6 = ms->cp_adf_st6;
                 cp->adf_st7 = ms->cp_adf_st7;
                 cp->adf_svc909c = ms->cp_adf_svc909c;
@@ -18839,6 +18926,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "send-ack only; no reply. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
                                           "cp-peer=on; default: off)");
+    object_class_property_add_bool(oc, "cp-adf-st5-freq10",
+                                   sony_a6700_get_cp_adf_st5_freq10,
+                                   sony_a6700_set_cp_adf_st5_freq10);
+    object_class_property_set_description(oc, "cp-adf-st5-freq10",
+                                          "With cp-adf-status-reply=on, also "
+                                          "ack ST5b: the 0x92840747 cmd 0x0429 "
+                                          "len 10 body with raw[8] = 0x0a (the "
+                                          "stored last_recformat_freq of a PAL "
+                                          "100p camera, key 0x02cf1118) and "
+                                          "raw[9] = 0; LOW send-ack only, "
+                                          "nothing published, bounded at 8 acks "
+                                          "on its own counter (default: off)");
     object_class_property_add_bool(oc, "cp-adf-st6",
                                    sony_a6700_get_cp_adf_st6,
                                    sony_a6700_set_cp_adf_st6);
