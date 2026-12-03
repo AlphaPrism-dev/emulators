@@ -3124,10 +3124,15 @@ static bool sony_a6400_caif_is_busy(void);
  *  - keeps the 50 ms heartbeat off the shared strobe and SM_REQ while the
  *    CAIF link is busy, also when one of its 1 ms pulses was in flight.
  * The last two alone did not remove the stalls; with all four no frame was
- * lost in 8 runs.  It also sends (3, 0) and (3, 12) as 24 B instead of 20 B
- * and 14 B: see caif_capture_frame_len() (osal_uipc pool overrun).
+ * lost in 8 runs.
  */
 static bool sony_a6400_caif_capture_sync;
+/*
+ * Default on (caif-frame-pad, E0821): send the (3, 0) and (3, 12) capture
+ * frames as 24 B instead of 20 B and 14 B, see caif_capture_frame_len().
+ * Off reproduces the osal_uipc pool overrun of E0789/E0820.
+ */
+static bool sony_a6400_caif_frame_pad = true;
 
 static void sony_a6400_submicro_tick(void *opaque)
 {
@@ -6300,21 +6305,22 @@ static void caif_kick_next_rx(Cxd90045CaifState *c, int64_t delay_us)
 }
 
 /*
- * caif-capture-sync=on (E0820): ILCE-7RM4A 1.13 av-cam receives a CAIF body
+ * caif-frame-pad (default on; E0820, E0821): av-cam receives a CAIF body
  * into an osal_uipc message that it allocates with exactly the header length
- * but fills from message offset 8 (SIO read called at 0x63AA2776).
+ * but fills from message offset 8 (SIO read called at 0x63AA2776 in
+ * ILCE-7RM4A 1.13 and at 0x63A5C7EA in ILCE-6400 2.00; same code).
  * osal_uipc places the message at block + 12 of a 32-byte fblock
  * (length <= 20) or of a ((length + 0x2B) & ~0x1F)-byte vblock, so a length
  * with length % 32 in 13..20 overruns the block by length % 32 - 12 bytes
- * and overwrites the start (free-list link) of the next block.  The model's (3, 0) 20 B and (3, 12)
- * 14 B frames are in that window; send them as 24 B (zero body, as before).
- * The real frame lengths are not known.
+ * and overwrites the start (free-list link) of the next block.  The model's
+ * (3, 0) 20 B and (3, 12) 14 B frames are in that window; send them as 24 B
+ * (zero body, as before).  The real frame lengths are not known.
  */
 static uint16_t caif_capture_frame_len(uint16_t len)
 {
     unsigned r = len & 31u;
 
-    if (sony_a6400_caif_capture_sync && r >= 13 && r <= 20) {
+    if (sony_a6400_caif_frame_pad && r >= 13 && r <= 20) {
         return (uint16_t)((len & ~31u) + 24);
     }
     return len;
@@ -8119,6 +8125,20 @@ static void sony_set_caif_capture_sync(Object *obj, bool enabled,
         return;
     }
     sony_a6400_caif_capture_sync = enabled;
+}
+
+static bool sony_get_caif_frame_pad(Object *obj, Error **errp)
+{
+    return sony_a6400_caif_frame_pad;
+}
+
+static void sony_set_caif_frame_pad(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "caif-frame-pad is a startup option");
+        return;
+    }
+    sony_a6400_caif_frame_pad = enabled;
 }
 
 static bool sony_get_still_capture(Object *obj, Error **errp)
@@ -9970,8 +9990,14 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
         "caif-capture-sync",
         "Sub-micro CAIF capture-frame recovery (ILCE-7RM4A still capture): "
         "body re-strobe, SM_REQ re-edge, EBC after 500 us, no heartbeat "
-        "edge while CAIF is busy, frame lengths outside av-cam's 13..20 "
-        "(mod 32) receive overrun");
+        "edge while CAIF is busy");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "caif-frame-pad",
+                                   sony_get_caif_frame_pad,
+                                   sony_set_caif_frame_pad);
+    object_class_property_set_description(OBJECT_CLASS(mc), "caif-frame-pad",
+        "Send the (3,0) and (3,12) sub-micro capture frames as 24 B, outside "
+        "av-cam's osal_uipc receive overrun (length mod 32 in 13..20); "
+        "default on, off reproduces the pool corruption");
     object_class_property_add_bool(OBJECT_CLASS(mc), "movie-codec-hle",
                                    sony_get_movie_codec_hle,
                                    sony_set_movie_codec_hle);

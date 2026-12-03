@@ -60,8 +60,10 @@
 # ILCE-7RM4A mmc_drv maps only 1217:8750 / 8751 to its PCI-bus slots, E0813; default 0x8520).
 # CAIF_CAPTURE_SYNC=1 (opt-in, ILCE-7RM4A still capture, E0820: recovers lost sub-micro CAIF capture frames --
 #   body re-strobe every 1 ms, SM_REQ re-edge while a header waits, (3,12) EBC 500 us after CAP_DATA, and no
-#   50 ms heartbeat edge while CAIF is busy; (3,0) and (3,12) sent as 24 B, since 20 B / 14 B overrun av-cam's
-#   osal_uipc receive message and corrupt the pool).
+#   50 ms heartbeat edge while CAIF is busy).
+# CAIF_FRAME_PAD=0 (opt-out; default on, E0821: the (3,0) and (3,12) capture frames go out as 24 B, since the
+#   model's 20 B / 14 B overrun av-cam's osal_uipc receive message and corrupt the pool on ILCE-6400 2.00 and
+#   ILCE-7RM4A 1.13; 0 reproduces the overrun).
 # FE_DMAC_POLL=1 (opt-in polled Front-End DMAC at 0xFC01D000, channels 0..5: FE-local copies
 # without IRQ mode complete at once with +0x14 status 5; ILCE-7M3 av-cam 0x637AB50C contract;
 # with STILL_CAPTURE / MOVIE_CODEC_HLE it covers channel 5 only, above the Front-End DMAC model).
@@ -598,6 +600,9 @@ if [ "${CLKRST_MODEL:-0}" = 1 ]; then
 fi
 if [ "${CAIF_CAPTURE_SYNC:-0}" = 1 ]; then
     MACHINE="$MACHINE,caif-capture-sync=on"
+fi
+if [ "${CAIF_FRAME_PAD:-1}" = 0 ]; then
+    MACHINE="$MACHINE,caif-frame-pad=off"
 fi
 if [ "${PMIC_RESET:-0}" = 1 ]; then
     MACHINE="$MACHINE,pmic-reset=on"
