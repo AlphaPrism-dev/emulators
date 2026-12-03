@@ -546,6 +546,22 @@ CAIF_CAPTURE_SYNC=1` and `QEMU_EXTRA_ADD="-global cxd90045-campig.iif1-model=on"
 (wall) after the press, 12/12 runs. Check the card only after QEMU has exited
 ([E0819](../../docs/evidence/0819-ilce-7rm4a-still-capture-chain-completes-write-not-issued.md),
 [E0820](../../docs/evidence/0820-ilce-7rm4a-shutter-press-writes-jpeg-to-card.md)).
+With the same recipe:
+- a second press writes `DSC00002.JPG`;
+- a card attached to `pcie-sd0` at QEMU start works like a hot-inserted one;
+- with `NFC_RFDET_IDLE=1` added, playback browses the shots. Without it, `nfc.ko` hits its
+  `nfc_event.c:319` BUG in playback.
+
+A MOVIE press and release writes `PRIVATE/M4ROOT/CLIP/C0001.MP4` (XAVC S HD 1080/59.94p; the
+pixels come from the codec model) when the recipe also has:
+- `MOVIE_CODEC_HLE=1 CODEC_LIMITS=1`;
+- the F01 set `AUDIO_IO=1 DFS_CONTROL=1 WORK_DMA=1 DDRB_CONTROL=1 PL330_DMA=1 SGC1_EVENT_A=1
+  CAMPIG_ENABLE_READBACK=1 PERIPHERALS=1 HDMI_PLUGGED=0 NFC_RFDET_IDLE=1`;
+- `-global sd-card.speed-class=10`.
+
+Without the speed class the firmware asks for an SDXC Class10 card. In 1 of 15 double-press
+runs a guest Oops from IRQ 36 hit during the second capture
+([E0823](../../docs/evidence/0823-ilce-7rm4a-second-press-cold-card-playback-and-movie.md)).
 
 On both bodies the model sends the `(3,0)` and `(3,12)` capture frames as 24 B by default
 (`caif-frame-pad`). With the earlier 20 B and 14 B, av-cam's CAIF receive overran an
