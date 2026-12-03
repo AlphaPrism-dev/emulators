@@ -31,6 +31,9 @@
 # AVCAM_VTOTAL_BIAS=0x140 (declared stimulus, ILCE-7M3 4.04 only: the run-dir copy of
 #   the verified av-cam gets its four FUN_63b652d0 add.w #0x1000 immediates raised by this
 #   bias (tools.research.avcam_a7m3_vtotal_bias); the source file is never changed; not a fix).
+# AVCAM_MODE_VMAX=19=4064[,22=4064] (declared stimulus, ILCE-7M3 4.04 only: the run-dir copy of
+#   the verified av-cam gets these per-mode sensor VMAX words (0x63e20f58 + n*0x18 + 4) changed
+#   (tools.research.avcam_a7m3_vmax_patch); not with AVCAM_VTOTAL_BIAS; not a fix).
 # ENTRY_FORCE_PROBE=1 (declared stimulus cond. PROBE entry-force: while the
 # camera-control state is 240, force the first av-cam entry to r0 = 1; not a fix).
 # LIVEVIEW_SOURCE (opt-in bars, ramp, none, or pgm:PATH, E0591).
@@ -343,6 +346,20 @@ if [ -n "${AVCAM_VTOTAL_BIAS:-}" ]; then
     fi
     rm -f -- "$R/av-cam.orig.bin"
     echo "AVCAM_VTOTAL_BIAS=$AVCAM_VTOTAL_BIAS applied (receipt $R/vtotal-bias.json)" >&2
+fi
+if [ -n "${AVCAM_MODE_VMAX:-}" ]; then
+    if [ -n "${AVCAM_VTOTAL_BIAS:-}" ]; then
+        echo 'AVCAM_MODE_VMAX and AVCAM_VTOTAL_BIAS cannot be combined.' >&2
+        exit 1
+    fi
+    mv -- "$R/av-cam.bin" "$R/av-cam.orig.bin"
+    if ! (cd "$E/../.." && python3 -m tools.research.avcam_a7m3_vmax_patch \
+        "$R/av-cam.orig.bin" "$R/av-cam.bin" --set "$AVCAM_MODE_VMAX") > "$R/mode-vmax.json"; then
+        echo 'AVCAM_MODE_VMAX needs the verified ILCE-7M3 4.04 av-cam.' >&2
+        exit 1
+    fi
+    rm -f -- "$R/av-cam.orig.bin"
+    echo "AVCAM_MODE_VMAX=$AVCAM_MODE_VMAX applied (receipt $R/mode-vmax.json)" >&2
 fi
 BACKUP_PA=$(printf '0x%08X' "$(od -An -tu4 -N4 "$R/Backup.bin" | tr -d ' ')")
 if [ -n "${IDT_CAM:-}" ]; then
