@@ -8,11 +8,14 @@
 3. SDHCI command issue should need only the SD clock enable bit.
 Items 2 and 3 were found independently in this repository's a6400 QEMU patch
 (emulators/qemu-a6400/patches); they are re-implemented here against 10.0.0, not copied.
+QEMU 11.1.x (E9430) uses per-version anchors selected by the tree's VERSION file (qemu_tree.py).
 
 usage: patch_sd_emmc.py <qemu-source-root>
 The patched files stay under QEMU's GPL-2.0-or-later; only this patch script is in the repository.
 """
 import sys
+
+from qemu_tree import anchor_set
 
 NL = "\n"
 
@@ -38,20 +41,30 @@ def patch(path, edits):
 
 def main():
     root = sys.argv[1].rstrip("/")
+    version = anchor_set(root)
+    if version == "10.0":
+        # 10.0.0: EXT_CSD revision 3; CMD1/ACMD41 voltage check at function level.
+        rev_default = "3"
+        indent = "    "
+    else:
+        # 11.1.x: upstream raised the EXT_CSD revision to 5 and moved the voltage check into
+        # the non-SPI else branch (one level deeper). ext-csd-rev=0 keeps the upstream value.
+        rev_default = "5"
+        indent = "        "
     patch(root + "/hw/sd/sd.c", (
         ("    uint8_t boot_config;" + NL,
          "    uint8_t boot_config;" + NL + "    uint8_t ext_csd_rev;" + NL),
-        ("sd->ext_csd[EXT_CSD_REV] = 3;",
-         "sd->ext_csd[EXT_CSD_REV] = sd->ext_csd_rev ? sd->ext_csd_rev : 3;"),
+        ("sd->ext_csd[EXT_CSD_REV] = %s;" % rev_default,
+         "sd->ext_csd[EXT_CSD_REV] = sd->ext_csd_rev ? sd->ext_csd_rev : %s;" % rev_default),
         ('    DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),' + NL,
          '    DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),' + NL +
          '    DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 0),' + NL),
-        ("    if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {" + NL,
-         "    if (sd_is_emmc(sd) && FIELD_EX32(req.arg, OCR, CARD_CAPACITY)) {" + NL +
-         "        sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_CAPACITY, 1);" + NL +
-         "    }" + NL + NL +
-         "    if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW) ||" + NL +
-         "        (sd_is_emmc(sd) && (req.arg & 0x80))) {" + NL),
+        (indent + "if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {" + NL,
+         indent + "if (sd_is_emmc(sd) && FIELD_EX32(req.arg, OCR, CARD_CAPACITY)) {" + NL +
+         indent + "    sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_CAPACITY, 1);" + NL +
+         indent + "}" + NL + NL +
+         indent + "if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW) ||" + NL +
+         indent + "    (sd_is_emmc(sd) && (req.arg & 0x80))) {" + NL),
     ))
     patch(root + "/hw/sd/sdhci.c", (
         ("    if (!SDHC_CLOCK_IS_ON(s->clkcon) ||" + NL,
@@ -68,9 +81,12 @@ def main():
          '    DEFINE_PROP_BOOL("adma64-16byte", SDHCIState,' + NL +
          "                     adma64_16byte, false)," + NL),
     ))
+    # 11.1.x removed SDHCIState.vendor; the field goes after uhs_mode there.
+    field_anchor = ("    uint8_t vendor;        /* For vendor specific functionality */" + NL
+                    if version == "10.0" else "    uint8_t uhs_mode;" + NL)
     patch(root + "/include/hw/sd/sdhci.h", (
-        ("    uint8_t vendor;        /* For vendor specific functionality */" + NL,
-         "    uint8_t vendor;        /* For vendor specific functionality */" + NL +
+        (field_anchor,
+         field_anchor +
          "    bool adma64_16byte;    /* Sony CXD90057: 16-byte ADMA2-64 stride */" + NL),
     ))
 

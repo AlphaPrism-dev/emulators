@@ -26,6 +26,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "a6700-qemu-compat.h"
 #include <errno.h>
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -39,6 +40,8 @@
 #include "system/reset.h"
 #include "hw/qdev-properties.h"
 #include "system/system.h"
+#include "system/runstate.h"
+#include "qemu/host-utils.h"
 #include "migration/blocker.h"
 #include "exec/address-spaces.h"
 #include "hw/char/pl011.h"
@@ -47,6 +50,11 @@
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
+#include "a6700-timebase.h"
+#include "a6700-runctl.h"
+#include "a6700-uart-tap.h"
+#include "a6700-logrl.h"
+#include "a6700-snap.h"
 
 #define CP_ENTRY        0x00108000ULL
 /*
@@ -600,9 +608,34 @@ typedef struct SonyA6700CpState {
     uint32_t rdcl0_groups;
     bool dmac_model;
     bool mmio_stop;
+    bool mmio_trace;
+    bool ospi_model;
+    bool ospi_flash;
+    char *ospi_flash_image;
+    bool pc_sample;
+    bool cp_dram_ext;
+    char *pc_sample_probe;
+    char *pc_sample_window;
     char *cp_link;
     CpLinkChardev *cp_link_dev;
+    bool cp_link_bell_out;   /* M5c: CP P18.3/P18.2 level changes become link BELL frames */
+    bool cp_link_peer_pull;  /* M6a: bank-B pull of an AP request body over READ_REQ AP_DRAM */
+    bool cp_link_peer_pull_split; /* E9465: carry a 0xFF9..0x1000 pull as <= 0xFF8 READ_REQ chunks */
+    bool cp_link_snap;       /* E9413: pair snapshots of a quiescent link (no blocker) */
+    bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
+    bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
+    char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
+                              * E9503: "sync" = fifo + PE/SP sync completion, status, INTID 0x7B.. */
+    bool adam_stub;          /* E9428: E9423 section 5 Adam contract */
+    char *adam_stub_status;  /* E9428: declared [A] status script */
+    uint32_t adam_stub_rdy_ns;
+    uint32_t rr_slice_ns;    /* E9432: icount round-robin slice grid, 0 = off */
+    bool mtg_recv_tick;      /* E9551: MTG RECV tick -> INTID 0xFB (derived from 0xF5410A30) */
+    uint32_t mtg_recv_period_ns; /* E9551 PROBE [A]: fixed tick period, 0 = off */
     uint32_t cp_cores;
+    A6700Timebase tb;        /* M1 lockstep time base, off by default */
+    A6700Runctl rc;          /* run controller (plan P1), off by default */
+    A6700UartTap uart_tap;   /* runctl-uart-stop/-fail line tap (plan 3.3), off by default */
 } SonyA6700CpState;
 
 #define TYPE_SONY_A6700_CP_MACHINE MACHINE_TYPE_NAME("sony-a6700-cp")
@@ -634,11 +667,44 @@ static const struct { hwaddr base; uint64_t size; const char *name; } cp_loader_
     { 0xFE800000, 0x00500000, "cp.loader1" },
 };
 
+/* mmio-trace=on logs every catch-all access (not only the first 64); this cap bounds the file. */
+#define CP_MMIO_TRACE_MAX 4000000
+
 static struct {
     bool stop;
+    bool trace;
     unsigned logged;
+    uint64_t traced;
     hwaddr seen[CP_MAX_LOGGED];
 } cp_mmio;
+
+/* runctl refusal name; the OSPI refusal paths set "ospi-refuse" before calling cp_unmapped. */
+static const char *cp_refuse_name = "cp-unmapped";
+
+/*
+ * Exact refusal stop (RUN_TERMINATION_PLAN section 6, P3a).  With runctl on, cp_unmapped
+ * records the refusal and requests the stop under the BQL (cpu->stop + cpu_exit on every
+ * vCPU).  A plain return would let the faulting instruction complete.  MemoryRegionOps
+ * callbacks get no host return address, but a *_with_attrs callback may return
+ * MEMTX_ERROR: accel/tcg/cputlb.c then calls cpu_transaction_failed() with the access's
+ * retaddr, ARM restores the exact guest state at the faulting instruction (cpu_restore_state)
+ * and raises an external abort.  The stop request is already pending, so the vCPU loop
+ * leaves after taking the abort and no handler instruction runs.  The access neither
+ * returns data nor stores.  Guest-visible side effect: the vCPU is stopped in abort-mode
+ * entry (PC at the abort vector, LR_abt = faulting PC + 8 in AArch32); only the first
+ * refusal matters, the run ends there.  Only with runctl on; otherwise _exit(2) as before.
+ * Set and consumed under the BQL (MMIO dispatch), so a plain flag is enough.
+ */
+static bool cp_refuse_pending;
+
+static MemTxResult cp_take_refusal(void)
+{
+    if (cp_refuse_pending) {
+        cp_refuse_pending = false;
+        return MEMTX_ERROR;
+    }
+    return MEMTX_OK;
+}
 
 static void cp_unmapped(hwaddr addr, unsigned size, const char *what, uint64_t val)
 {
@@ -662,26 +728,90 @@ static void cp_unmapped(hwaddr addr, unsigned size, const char *what, uint64_t v
     }
     fflush(stderr);
     if (cp_mmio.stop) {
+        if (a6700_runctl_on()) {
+            /* runctl: a recorded refusal and an exact stop replace _exit(2) */
+            a6700_runctl_event_g(cp_refuse_name, A6700_RC_REFUSED);
+            cp_refuse_pending = current_cpu != NULL;  /* a device DMA has no insn to abort */
+            return;
+        }
+        a6700_logrl_flush();
         _exit(2);
     }
 }
 
 static bool cp_first_seen(hwaddr addr)
 {
-    for (unsigned i = 0; i < cp_mmio.logged; i++) {
-        if (cp_mmio.seen[i] == addr) {
-            return false;
-        }
-    }
+    /*
+     * O(1) for the hot cases (E9500): once the list is full no address can be new
+     * (every path below returns false), and a repeat of the last hit needs no scan.
+     * Same results and same list contents as the plain scan.
+     */
+    static hwaddr last_hit;
+    static bool have_last_hit;
+
     if (cp_mmio.logged == CP_MAX_LOGGED) {
         return false;
+    }
+    if (have_last_hit && last_hit == addr) {
+        return false;
+    }
+    for (unsigned i = 0; i < cp_mmio.logged; i++) {
+        if (cp_mmio.seen[i] == addr) {
+            last_hit = addr;
+            have_last_hit = true;
+            return false;
+        }
     }
     cp_mmio.seen[cp_mmio.logged++] = addr;
     return true;
 }
 
+/*
+ * [I] mmio-trace=on (default off): one stderr line per catch-all access, with QEMU's
+ * virtual clock, direction, address, size, the value the access returns or stores, and
+ * the guest PC. It only logs; the access then takes the unchanged path below.
+ */
+static void cp_trace_access(hwaddr addr, unsigned size, bool is_write, uint64_t val)
+{
+    ARMCPU *cpu = ARM_CPU(current_cpu);
+    CPUARMState *env = cpu ? &cpu->env : NULL;
+    uint64_t pc = env ? (is_a64(env) ? env->pc : env->regs[15]) : 0;
+    char line[160];
+
+    if (cp_mmio.traced == CP_MMIO_TRACE_MAX) {
+        cp_mmio.traced++;
+        fputs("a6700-cp: MMIO-TRACE cap reached; later accesses are not logged\n", stderr);
+        return;
+    }
+    if (cp_mmio.traced > CP_MMIO_TRACE_MAX) {
+        return;
+    }
+    /*
+     * log-level=summary: the first A6700_LOGRL_FIRST accesses per (op, addr, pc) are written,
+     * later ones are counted and summarised at exit (a6700-log: summary ...). log-level=full
+     * writes every line as before.
+     */
+    {
+        static A6700LogRL mmio_rl = { .name = "cp-mmio-trace" };
+
+        if (!a6700_logrl_allow(&mmio_rl, true, is_write, addr, pc)) {
+            return;
+        }
+    }
+    cp_mmio.traced++;
+    snprintf(line, sizeof(line),
+             "a6700-cp: MMIO-TRACE t_ns=%" PRId64 " op=%s addr=0x%08" HWADDR_PRIx
+             " size=%u val=0x%" PRIx64 " pc=0x%" PRIx64 "\n",
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), is_write ? "write" : "read",
+             addr, size, val, pc);
+    fputs(line, stderr);
+}
+
 static uint64_t cp_unmapped_read(void *opaque, hwaddr addr, unsigned size)
 {
+    if (cp_mmio.trace) {
+        cp_trace_access(addr, size, false, 0);
+    }
     if (cp_mmio.stop || cp_first_seen(addr)) {
         cp_unmapped(addr, size, "read", 0);
     }
@@ -690,16 +820,996 @@ static uint64_t cp_unmapped_read(void *opaque, hwaddr addr, unsigned size)
 
 static void cp_unmapped_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
+    if (cp_mmio.trace) {
+        cp_trace_access(addr, size, true, val);
+    }
     if (cp_mmio.stop || cp_first_seen(addr)) {
         cp_unmapped(addr, size, "write", val);
     }
 }
 
+static MemTxResult cp_unmapped_read_attrs(void *opaque, hwaddr addr, uint64_t *data,
+                                          unsigned size, MemTxAttrs attrs)
+{
+    *data = cp_unmapped_read(opaque, addr, size);
+    return cp_take_refusal();
+}
+
+static MemTxResult cp_unmapped_write_attrs(void *opaque, hwaddr addr, uint64_t val,
+                                           unsigned size, MemTxAttrs attrs)
+{
+    cp_unmapped_write(opaque, addr, val, size);
+    return cp_take_refusal();
+}
+
 static const MemoryRegionOps cp_unmapped_ops = {
-    .read = cp_unmapped_read,
-    .write = cp_unmapped_write,
+    .read_with_attrs = cp_unmapped_read_attrs,
+    .write_with_attrs = cp_unmapped_write_attrs,
     .endianness = DEVICE_NATIVE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+/*
+ * [I] cp-ospi-model=on (default off; E9351): the register block at 0xF1054000 as the
+ * CP driver uses it. The image's own strings name an OctalSPI controller ("[AOSPI]",
+ * config_reg, rd_data_capture_reg, dev_size_config_reg, CSPI_WaitForControlerReady).
+ * The CONFIG word at +0x00 (E9351; the read-back verified words are in cp_ospi_stored, E9353):
+ *   - bit 31 reads 1 (controller idle). CSPI_WaitForControlerReady (0x1608F8) polls it
+ *     through TimeoutWaitReg (0x62D520) with mask and expected 0x80000000 and
+ *     wait-for-set. No command engine is modelled, so no command is in flight and the
+ *     bit is not cleared by writes. [A] This is the state of the modelled controller.
+ *   - the other bits are stored as written.
+ * Every other offset is fail-closed: it takes the catch-all path (UNMAPPED line, read
+ * returns 0, write discarded), so a poll on an unmodelled bit keeps spinning. No data
+ * source (flash, DMA, indirect access) is modelled.
+ */
+#define CP_OSPI_BASE 0xF1054000ULL
+#define CP_OSPI_SIZE 0x1000
+#define CP_OSPI_CONFIG_IDLE BIT(31)
+
+static uint32_t cp_ospi_config;
+
+/*
+ * [A] (E9353, F25 static decode 2026-12-02) plain read-back storage for the words that the
+ * driver writes and then waits on with 0x62D584 (write, then poll until the same value reads
+ * back). Call sites in CSPI_SetConfig (0x160230) and the offset each one stores through:
+ * +0x04 (0x1603CC), +0x08 (0x160498, 0x160576), +0x10 (0x1602DE), +0x14 (0x1605DE, the
+ * device-size word), +0x20 (0x16033C), +0x38 (0x1606C0), +0x58 (0x1604DC). The write is
+ * stored as written; the readback then matches by construction. No side effect is attached.
+ * The status meaning of these words is not decoded [U]; they are not modelled as status.
+ */
+static uint32_t cp_ospi_words[CP_OSPI_SIZE / 4];
+
+/*
+ * [A] (E9356, F25 decode 2026-12-02) cp-ospi-flash=on (default off, needs cp-ospi-model=on):
+ * a flash device behind the controller. Decoded contract, STIG executor 0x161C8C (block
+ * 0x161D90..0x161E10, Cadence-style register layout [I]):
+ *   - a write to +0x90 with bit 0 set starts the command (0x161DC0). The driver waits for
+ *     bit 1 (in progress) to clear (0x161DCA). Bits 31:24 are the opcode, bit 23 read enable,
+ *     bits 22:20 the read bytes minus one ([r4+4], 0x161D80), bits 14:12 the write bytes minus
+ *     one (write path only, 0x161D30), bit 19 address enable, bits 17:16 the address bytes minus
+ *     one, +0x94 the address (0x161DA8), bits 11:7 dummy cycles (fixed 12 by the wrapper 0x161BC0).
+ *     The wrapper 0x161BC0 is called as (opcode, addr bytes, address, read bytes, read buffer)
+ *     from 0x15FDFE (RDID), 0x160882 (RDSR) and 0x160D26 (opcode 0x65 at address 0x200).
+ *   - the read result is +0xA0 (low word) and +0xA4 (high word), read after the wait (0x161DF6).
+ *   - PHY ready (+0xBC bit 15) is waited for set in CSPI_PHY_Init (0x15FCDC). The PHY enable is
+ *     +0xB4 bit 30, set at 0x15FCCA. [A] The model reports ready once that enable bit is set.
+ * The command completes at its write (no timing). Any opcode other than RDSR refuses
+ * (OSPI-REFUSE, exit 2): the flash ID, the reads and the rest are not decoded yet.
+ *   - 0x05 RDSR returns the status register. [A] 0x00 (WIP clear, no block protection) is the
+ *     device state assumed for an erased part; it is not a measured value.
+ * The constructed NOR image (cp-ospi-flash-image) is loaded but not yet read: no indirect or
+ * DMA read path is decoded.
+ */
+#define CP_OSPI_FLASH_OP_RDSR 0x05u
+#define CP_OSPI_FLASH_OP_RDID 0x9Fu
+#define CP_OSPI_FLASH_SR_RESET 0x00u  /* [A] */
+/*
+ * [A] (E9356) JEDEC ID C2 80 3A (LE word 0x003A80C2 in +0xA0). It is the value the RDID
+ * check at 0x15FE12 accepts (low 24 bits; the top byte is masked, 0x15FE0E..0x15FE12). The
+ * physical part's ID is not in any input. The check sits in a 256-step capture-delay sweep
+ * (0x15FD7A..0x15FE38) that writes the delay to +0xB4 bits 6:0; the model answers the same ID
+ * at every delay (no timing model), so the sweep's window is not a device result.
+ */
+#define CP_OSPI_FLASH_ID_LO 0x003A80C2u
+
+static bool cp_ospi_flash_on;
+static uint32_t cp_ospi_cmd;        /* +0x90 as last written, bit 0 cleared */
+static uint32_t cp_ospi_rd_lo;      /* +0xA0 */
+static uint32_t cp_ospi_rd_hi;      /* +0xA4 */
+static uint8_t *cp_ospi_flash_buf;  /* constructed NOR image, not yet read */
+static size_t cp_ospi_flash_len;
+
+static bool cp_ospi_stored(hwaddr word)
+{
+    switch (word) {
+    case 0x04: case 0x08: case 0x10: case 0x14: case 0x20: case 0x38: case 0x58:
+        return true;
+    case 0x94: case 0xA8: case 0xAC: case 0xB0: case 0xB4: case 0xB8: case 0xE0: case 0xE4:
+        /*
+         * [A] (E9356) command address, write data, PHY config, and the 0xE0/0xE4 pair. The
+         * 0xE0/0xE4 reads sit in CSPI_SetConfig (0x160414, read then write 0x16042C) and in the
+         * capture sweep (0x15FDBA, 0x15FDD0), and their values are passed as configuration
+         * (CSPI_SetConfig case 0x0B, 0x15FDE8). No status meaning is decoded, so they are plain
+         * read-back storage with reset value 0 [A]. They are not treated as device status.
+         */
+        return cp_ospi_flash_on;
+    default:
+        return false;
+    }
+}
+
+static void cp_ospi_flash_refuse(const char *why, uint32_t cmd, uint64_t val)
+{
+    fprintf(stderr, "a6700-cp: OSPI-REFUSE stig %s cmd=0x%08x (E9356: not decoded)\n",
+            why, cmd);
+    cp_mmio.stop = true;
+    cp_refuse_name = "ospi-refuse";
+    cp_unmapped(CP_OSPI_BASE + 0x90, 4, "write", val);  /* exits with status 2 */
+}
+
+/*
+ * [O] trace only (mmio-trace=on): the STIG executor's request struct at r4 (0x18 bytes, built by
+ * the wrapper at 0x161EC0) and the return address the executor saved at [sp+0x24] (its push
+ * {r4-r7,lr} at 0x161C8C, then sub 4 and sub 0x10). It reads guest memory without changing
+ * guest state, so the caller of each command can be named from the run.
+ */
+static void cp_ospi_flash_trace_request(void)
+{
+    ARMCPU *cpu = ARM_CPU(current_cpu);
+    uint8_t req[0x18];
+    uint8_t lr_word[4];
+    uint32_t saved_lr = 0;
+    int i;
+
+    if (!cpu || is_a64(&cpu->env)) {
+        return;
+    }
+    if (cpu_memory_rw_debug(CPU(cpu), cpu->env.regs[13] + 0x24, lr_word, 4, false) == 0) {
+        saved_lr = ldl_le_p(lr_word);
+    }
+    if (cpu_memory_rw_debug(CPU(cpu), cpu->env.regs[4], req, sizeof(req), false) != 0) {
+        fprintf(stderr, "a6700-cp: OSPI-REQ r4=0x%08x unreadable\n", cpu->env.regs[4]);
+        return;
+    }
+    fprintf(stderr, "a6700-cp: OSPI-REQ r4=0x%08x sp=0x%08x saved_lr=0x%08x req=",
+            cpu->env.regs[4], cpu->env.regs[13], saved_lr);
+    for (i = 0; i < (int)sizeof(req); i++) {
+        fprintf(stderr, "%02x", req[i]);
+    }
+    fprintf(stderr, "\n");
+}
+
+/*
+ * E9428 adam-stub=on (default off; needs cp-ospi-model, cp-ospi-flash and cp-dma330): the CP's
+ * view of the Adam unit as E9423 section 5 specifies it. Labels: [O] decoded CP code, [I]
+ * inference, [A] assumption. Fail-closed: anything outside the contract prints
+ *   adam-stub: REFUSE <what> pc=0x%08x adam=0x%08x val=0x%08x
+ * and stops through cp_unmapped (runctl reason adam-refuse, exit 2 without runctl).
+ *
+ * - GPIO [O pins from the Backup ids 0xF90B0C..15 map-B values, A behaviour]: P8.4 (out) 0->1
+ *   starts Adam INTROM; after adam-stub-rdy-ns of virtual time (default 1 ms [A]) P9.7
+ *   (BOOT_RDY) reads 1; P8.4 1->0 drops P9.7. P9.4 (BOOT_ERR, active low [I]) reads 1 from reset.
+ * - STIG [O 0x160E50 / 0x160C38; E9423 4.1]: 0x72 writes config register 0x100 (4 address
+ *   bytes, 4 data bytes; 1 arms and resets the CRC-32 accumulator, 0 disarms), 0x65 reads config
+ *   register 0x200 (returns ~acc, i.e. the zlib CRC-32 of the window bytes received since the
+ *   arm [I]). The Octal-DTR extension byte (+0xE0 bits 7:0, written by CSPI_SetConfig case 0xB
+ *   right before each command [O 0x160E80..0x160EB0]) must be the inverse opcode (8D / 9A).
+ * - Direct window CP 0xD4000000..0xDBFFFFFF [O translation 0x1600D8 / 0x161000]: Adam
+ *   0x0..0x033FFFFF at +0, 0x0FE00000.. at 0xD7E00000, 0x10000000 + bank*0x04000000 at
+ *   0xD8000000 with the bank register Adam 0x01010800 (0, 0x101, 0x202, 0x303). Writes only while
+ *   the controller's write opcode (+0x08 bits 7:0, CSPI_SetConfig case 0xD [O 0x16047E]) is 0x12.
+ *   Write regions: loader 0x0FEC0000 (0x1AB68 B, rounded to 16 [A]), app 0x0FE10000 (0x73BBC B,
+ *   rounded to 16 [A]), parameter blocks 0x0FE0A300..0x0FE0A6FF and trace block
+ *   0x0FE02080..0x0FE0217F (sizes undecoded: [A] bounds), NB 0x17800000 (0x2800000 B), the
+ *   register page 0x0101B000..0x0101B07F and the bank register. Reads: 0x0101B000..0x0101B007.
+ * - Register page [O E9423 section 3]: 0x0101B000 boot request (must be 0; boots 1 and 2),
+ *   0x0101B010 entry (0x0FEC0000 before boot 1, 0x0FE10000 before boot 2), 0x0101B070..7C the
+ *   four security words of G6a (exact), 0x0101B004 the status word: read only, answered only
+ *   from the declared [A] script adam-stub-status=<path> (lines "boot polls value", polls '-' =
+ *   forever). Adam's own status (DDR training, app start) is [U]; the stub never invents it.
+ * - Every boot request logs the SHA-256 of each region written since the previous one.
+ */
+#define CP_ADAM_WIN_BASE   0xD4000000ULL
+#define CP_ADAM_WIN_SIZE   0x08000000ULL
+#define CP_ADAM_FE_BASE    0x0FE00000u
+#define CP_ADAM_FE_SIZE    0x00200000u
+#define CP_ADAM_NB_BASE    0x17800000u
+#define CP_ADAM_NB_SIZE    0x02800000u
+#define CP_ADAM_BANK_REG   0x01010800u
+/*
+ * E9428 cycle 2 [O]: OctalSPI_Adam_hw_init (0x15F854) writes its second argument once through the
+ * CPU-write path (0x15FC04 -> 0x1600D8) to Adam 0x01010C50 after refusing any value >= 1<<22
+ * (`param_2 >> 0x16 != 0`); its error string is "[AOSPI] DRIVE Change error". Nothing reads it
+ * back. The stub accepts exactly that write shape and stores the value [A: pad-drive setting].
+ */
+#define CP_ADAM_DRIVE_REG  0x01010C50u
+/*
+ * E9428 cycle 6: RDID capture window. The CP's sweep (0x15FD7A..0x15FE38) writes the PHY capture
+ * delay to +0xB4[6:0] before each of 256 RDIDs and counts passes with `adds r6,#1` plus
+ * `add r6,r0` (2 per pass), then fails when the low byte is zero (`lsls r0,r6,#0x18; beq
+ * 0x15FF0C`, error 7 "CalibrateRx") [O]: an ID at every delay (512) reads as no pass at all. A real
+ * part passes only inside its capture window, whose position is [U]. The stub answers the ID only
+ * for delays 0x20..0x3F [A] and 0 outside; the CP then centres its delay itself.
+ */
+#define CP_ADAM_RDID_WIN_LO 0x20u
+#define CP_ADAM_RDID_WIN_HI 0x3Fu
+#define CP_ADAM_REG_BASE   0x0101B000u
+#define CP_ADAM_REG_SIZE   0x80u
+#define CP_ADAM_LOADER     0x0FEC0000u
+#define CP_ADAM_APP        0x0FE10000u
+#define CP_ADAM_WOP        0x12u      /* 4-byte page program, direct-window write opcode [O] */
+#define CP_ADAM_MAX_STATUS 32
+#define CP_ADAM_NREGION    6
+
+static const uint32_t cp_adam_security[4] = {   /* [O] G6a 0x628D7E */
+    0xD6BE72CF, 0x8D6EF302, 0x5DD19753, 0x609F1793,
+};
+
+static const struct {
+    const char *name;
+    uint32_t base, len;
+} cp_adam_regions[CP_ADAM_NREGION] = {
+    { "loader", CP_ADAM_LOADER, 0x1AB70 },     /* 0x1AB68 [O] rounded to 16 [A] */
+    { "app", CP_ADAM_APP, 0x73BC0 },           /* 0x73BBC [O] rounded to 16 [A] */
+    { "param", 0x0FE0A300, 0x400 },            /* 0x0FE0A300 / 0x0FE0A500 [O], size [A] */
+    { "trace", 0x0FE02080, 0x100 },            /* 0x0FE02080, time base 0x0FE02088 [O], size [A] */
+    { "nb", CP_ADAM_NB_BASE, CP_ADAM_NB_SIZE },
+    { "regs", CP_ADAM_REG_BASE, CP_ADAM_REG_SIZE },
+};
+
+/* Device state (pure data: snapshot blob "cp-adam"; buffers and the timer registered beside it). */
+typedef struct CpAdam {
+    uint32_t bank;          /* 0..3 */
+    uint32_t boots;         /* boot requests seen (0..2) */
+    uint32_t entry;         /* last 0x0101B010 write */
+    uint32_t bootreq;       /* last 0x0101B000 write */
+    uint32_t sec_ok;        /* bit i: security word i written with the expected value */
+    uint32_t polls;         /* status reads in the current boot */
+    uint32_t last_status;
+    uint32_t crc;           /* running CRC-32 state (pre-inversion) */
+    uint32_t crc_armed;
+    uint32_t p84;           /* last P8.4 level */
+    uint32_t region_lo[CP_ADAM_NREGION], region_hi[CP_ADAM_NREGION];  /* hi = 0: clean */
+    uint32_t stig_logged, win_logged, status_logged;
+    uint32_t drive;         /* last 0x01010C50 write (E9428 cycle 2) */
+} CpAdam;
+
+static bool cp_adam_on;
+static CpAdam cp_adam;
+static uint8_t *cp_adam_fe;          /* Adam 0x0FE00000..0x0FFFFFFF */
+static uint8_t *cp_adam_nb;          /* Adam 0x17800000..0x19FFFFFF */
+static QEMUTimer *cp_adam_rdy_timer;
+static qemu_irq cp_adam_p97;
+static uint32_t cp_adam_rdy_ns = 1000000;  /* [A] Adam INTROM time is [U] */
+static char *cp_adam_status_path;
+static unsigned cp_adam_nstatus;
+static struct { uint32_t boot; int64_t polls; uint32_t value; } cp_adam_status[CP_ADAM_MAX_STATUS];
+
+static uint32_t cp_adam_pc(void)
+{
+    ARMCPU *cpu = current_cpu ? ARM_CPU(current_cpu) : NULL;
+
+    if (!cpu) {
+        return 0;
+    }
+    return is_a64(&cpu->env) ? (uint32_t)cpu->env.pc : cpu->env.regs[15];
+}
+
+/* Fail-closed stop; returns MEMTX_ERROR for an exact stop (runctl) after the log line. */
+static MemTxResult cp_adam_refuse(const char *what, hwaddr cpaddr, uint32_t adam,
+                                  uint64_t val, bool is_write)
+{
+    fprintf(stderr, "adam-stub: REFUSE %s pc=0x%08x adam=0x%08x val=0x%08" PRIx64 "\n",
+            what, cp_adam_pc(), adam, val);
+    cp_mmio.stop = true;
+    cp_refuse_name = "adam-refuse";
+    cp_unmapped(cpaddr, 4, is_write ? "write" : "read", val);  /* exits 2 without runctl */
+    (void)cp_take_refusal();  /* consume the pending flag; this access is the refused one */
+    return MEMTX_ERROR;
+}
+
+static void cp_adam_crc_bytes(uint64_t val, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        cp_adam.crc ^= (uint8_t)(val >> (8 * i));
+        for (int k = 0; k < 8; k++) {
+            cp_adam.crc = (cp_adam.crc >> 1) ^ (0xEDB88320u & -(cp_adam.crc & 1));
+        }
+    }
+}
+
+static void cp_adam_log_regions(const char *when)
+{
+    for (unsigned r = 0; r < CP_ADAM_NREGION; r++) {
+        uint32_t base = cp_adam_regions[r].base;
+        const uint8_t *p;
+        g_autofree gchar *sha = NULL;
+
+        if (!cp_adam.region_hi[r] || r == 5) {
+            continue;
+        }
+        if (base >= CP_ADAM_NB_BASE) {
+            p = cp_adam_nb + (base - CP_ADAM_NB_BASE);
+        } else {
+            p = cp_adam_fe + (base - CP_ADAM_FE_BASE);
+        }
+        /* hash from the region base to the highest written byte */
+        sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, p, cp_adam.region_hi[r] - base);
+        fprintf(stderr, "adam-stub: region %s adam=0x%08x len=0x%x written=[0x%08x,0x%08x) "
+                "sha256=%s (%s)\n", cp_adam_regions[r].name, base,
+                cp_adam.region_hi[r] - base, cp_adam.region_lo[r], cp_adam.region_hi[r],
+                sha, when);
+        cp_adam.region_lo[r] = cp_adam.region_hi[r] = 0;
+    }
+}
+
+static int cp_adam_region(uint32_t adam, unsigned size)
+{
+    for (unsigned r = 0; r < CP_ADAM_NREGION; r++) {
+        uint32_t base = cp_adam_regions[r].base;
+
+        if (adam >= base && adam - base + size <= cp_adam_regions[r].len) {
+            return r;
+        }
+    }
+    return -1;
+}
+
+/* CP window offset -> Adam address (E9423 section 4.2); false = refused hole. */
+static bool cp_adam_xlate(hwaddr off, uint32_t *adam)
+{
+    if (off < 0x03400000) {
+        *adam = off;
+    } else if (off < 0x03E00000) {
+        return false;
+    } else if (off < 0x04000000) {
+        *adam = off - 0x03E00000 + CP_ADAM_FE_BASE;
+    } else {
+        *adam = 0x10000000u + cp_adam.bank * 0x04000000u + (uint32_t)(off - 0x04000000);
+    }
+    return true;
+}
+
+static void cp_adam_rdy_cb(void *opaque)
+{
+    qemu_set_irq(cp_adam_p97, 1);
+    fprintf(stderr, "adam-stub: P9.7 <- 1 (BOOT_RDY [A], %u ns after P8.4)\n", cp_adam_rdy_ns);
+}
+
+static void cp_adam_boot_req(void *opaque, int n, int level)
+{
+    level = !!level;
+    if ((uint32_t)level == cp_adam.p84) {
+        return;
+    }
+    cp_adam.p84 = level;
+    fprintf(stderr, "adam-stub: P8.4 %d -> boot_req pc=0x%08x\n", level, cp_adam_pc());
+    if (level) {
+        timer_mod(cp_adam_rdy_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + cp_adam_rdy_ns);
+    } else {
+        timer_del(cp_adam_rdy_timer);
+        qemu_set_irq(cp_adam_p97, 0);
+        fprintf(stderr, "adam-stub: P9.7 <- 0 (P8.4 low, reset [A])\n");
+    }
+}
+
+static bool cp_adam_status_value(uint32_t *value)
+{
+    int64_t seen = 0;
+
+    for (unsigned i = 0; i < cp_adam_nstatus; i++) {
+        if (cp_adam_status[i].boot != cp_adam.boots) {
+            continue;
+        }
+        if (cp_adam_status[i].polls < 0 || cp_adam.polls < seen + cp_adam_status[i].polls) {
+            *value = cp_adam_status[i].value;
+            return true;
+        }
+        seen += cp_adam_status[i].polls;
+    }
+    return false;
+}
+
+static void cp_adam_load_status(const char *path)
+{
+    g_autofree gchar *text = NULL;
+    g_auto(GStrv) lines = NULL;
+    GError *err = NULL;
+
+    if (!g_file_get_contents(path, &text, NULL, &err)) {
+        error_report("adam-stub-status: cannot read %s: %s", path, err->message);
+        exit(1);
+    }
+    lines = g_strsplit(text, "\n", -1);
+    for (unsigned i = 0; lines[i]; i++) {
+        char boot[16], polls[24], value[24], *end;
+        char *line = g_strstrip(lines[i]);
+
+        if (!*line || *line == '#') {
+            continue;
+        }
+        if (sscanf(line, "%15s %23s %23s", boot, polls, value) != 3 ||
+            cp_adam_nstatus == CP_ADAM_MAX_STATUS) {
+            error_report("adam-stub-status: %s line %u: '%s' is not 'boot polls value'",
+                         path, i + 1, line);
+            exit(1);
+        }
+        cp_adam_status[cp_adam_nstatus].boot = strtoul(boot, &end, 0);
+        if (*end || (cp_adam_status[cp_adam_nstatus].boot != 1 &&
+                     cp_adam_status[cp_adam_nstatus].boot != 2)) {
+            error_report("adam-stub-status: %s line %u: boot must be 1 or 2", path, i + 1);
+            exit(1);
+        }
+        if (!strcmp(polls, "-")) {
+            cp_adam_status[cp_adam_nstatus].polls = -1;
+        } else {
+            cp_adam_status[cp_adam_nstatus].polls = strtoll(polls, &end, 0);
+            if (*end || cp_adam_status[cp_adam_nstatus].polls <= 0) {
+                error_report("adam-stub-status: %s line %u: polls must be > 0 or '-'",
+                             path, i + 1);
+                exit(1);
+            }
+        }
+        cp_adam_status[cp_adam_nstatus].value = strtoul(value, &end, 0);
+        if (*end) {
+            error_report("adam-stub-status: %s line %u: bad value '%s'", path, i + 1, value);
+            exit(1);
+        }
+        fprintf(stderr, "adam-stub: status script [A] boot %u polls %s value 0x%08x\n",
+                cp_adam_status[cp_adam_nstatus].boot, polls,
+                cp_adam_status[cp_adam_nstatus].value);
+        cp_adam_nstatus++;
+    }
+}
+
+static MemTxResult cp_adam_reg_write(hwaddr cpaddr, uint32_t adam, uint32_t v)
+{
+    uint32_t off = adam - CP_ADAM_REG_BASE;
+
+    if (off == 0x00) {
+        uint32_t want = cp_adam.boots == 0 ? CP_ADAM_LOADER : CP_ADAM_APP;
+
+        if (v != 0) {
+            return cp_adam_refuse("boot request value", cpaddr, adam, v, true);
+        }
+        if (cp_adam.boots == 2) {
+            return cp_adam_refuse("third boot request", cpaddr, adam, v, true);
+        }
+        if (cp_adam.entry != want) {
+            return cp_adam_refuse("entry does not match the image", cpaddr, adam,
+                                  cp_adam.entry, true);
+        }
+        if (cp_adam.boots == 0 && cp_adam.sec_ok != 0xF) {
+            fprintf(stderr, "adam-stub: boot 1 with security words 0x%x of 0xf written\n",
+                    cp_adam.sec_ok);
+        }
+        cp_adam.bootreq = v;
+        cp_adam.boots++;
+        cp_adam.polls = 0;
+        fprintf(stderr, "adam-stub: boot %u entry=0x%08x pc=0x%08x\n", cp_adam.boots,
+                cp_adam.entry, cp_adam_pc());
+        cp_adam_log_regions(cp_adam.boots == 1 ? "at boot 1" : "at boot 2");
+        return MEMTX_OK;
+    }
+    if (off == 0x10) {
+        uint32_t want = cp_adam.boots == 0 ? CP_ADAM_LOADER : CP_ADAM_APP;
+
+        if (v != want) {
+            return cp_adam_refuse("entry", cpaddr, adam, v, true);
+        }
+        cp_adam.entry = v;
+        fprintf(stderr, "adam-stub: entry <- 0x%08x\n", v);
+        return MEMTX_OK;
+    }
+    if (off >= 0x70 && off < 0x80 && !(off & 3)) {
+        unsigned i = (off - 0x70) / 4;
+
+        if (v != cp_adam_security[i]) {
+            return cp_adam_refuse("security word", cpaddr, adam, v, true);
+        }
+        cp_adam.sec_ok |= 1u << i;
+        fprintf(stderr, "adam-stub: security[%u] = 0x%08x ok\n", i, v);
+        return MEMTX_OK;
+    }
+    return cp_adam_refuse("register write", cpaddr, adam, v, true);
+}
+
+static MemTxResult cp_adam_win_write(void *opaque, hwaddr off, uint64_t val, unsigned size,
+                                     MemTxAttrs attrs)
+{
+    hwaddr cpaddr = CP_ADAM_WIN_BASE + off;
+    uint32_t wop = cp_ospi_words[0x08 / 4] & 0xFF;
+    uint32_t adam;
+    int r;
+
+    if (!cp_adam_xlate(off, &adam)) {
+        return cp_adam_refuse("window hole", cpaddr, 0, val, true);
+    }
+    if (wop != CP_ADAM_WOP) {
+        return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
+    }
+    if (adam == CP_ADAM_BANK_REG) {
+        static const uint32_t banks[4] = { 0, 0x101, 0x202, 0x303 };
+        unsigned b;
+
+        for (b = 0; b < 4 && (size != 4 || banks[b] != val); b++) {
+        }
+        if (b == 4) {
+            return cp_adam_refuse("bank value", cpaddr, adam, val, true);
+        }
+        cp_adam.bank = b;
+        return MEMTX_OK;
+    }
+    if (adam == CP_ADAM_DRIVE_REG) {
+        if (size != 4 || val >= (1u << 22)) {
+            return cp_adam_refuse("drive register value", cpaddr, adam, val, true);
+        }
+        cp_adam.drive = val;
+        fprintf(stderr, "adam-stub: drive 0x01010C50 <- 0x%06" PRIx64 " pc=0x%08x\n", val,
+                cp_adam_pc());
+        return MEMTX_OK;
+    }
+    r = cp_adam_region(adam, size);
+    if (r < 0) {
+        return cp_adam_refuse("write address", cpaddr, adam, val, true);
+    }
+    if (r == 5) {
+        if (size != 4) {
+            return cp_adam_refuse("register write size", cpaddr, adam, val, true);
+        }
+        return cp_adam_reg_write(cpaddr, adam, val);
+    }
+    if (adam >= CP_ADAM_NB_BASE) {
+        stn_le_p(cp_adam_nb + (adam - CP_ADAM_NB_BASE), size, val);
+    } else {
+        stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
+    }
+    if (cp_adam.crc_armed) {
+        cp_adam_crc_bytes(val, size);
+    }
+    if (!cp_adam.region_hi[r] || adam < cp_adam.region_lo[r]) {
+        cp_adam.region_lo[r] = adam;
+    }
+    if (adam + size > cp_adam.region_hi[r]) {
+        cp_adam.region_hi[r] = adam + size;
+    }
+    if (cp_adam.win_logged < 16) {
+        cp_adam.win_logged++;
+        fprintf(stderr, "adam-stub: write %s adam=0x%08x size=%u val=0x%" PRIx64
+                " pc=0x%08x\n", cp_adam_regions[r].name, adam, size, val, cp_adam_pc());
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult cp_adam_win_read(void *opaque, hwaddr off, uint64_t *data, unsigned size,
+                                    MemTxAttrs attrs)
+{
+    hwaddr cpaddr = CP_ADAM_WIN_BASE + off;
+    uint32_t adam, v;
+
+    *data = 0;
+    if (!cp_adam_xlate(off, &adam)) {
+        return cp_adam_refuse("window hole", cpaddr, 0, 0, false);
+    }
+    if (size != 4 || (adam != CP_ADAM_REG_BASE && adam != CP_ADAM_REG_BASE + 4)) {
+        return cp_adam_refuse("read address", cpaddr, adam, size, false);
+    }
+    if (adam == CP_ADAM_REG_BASE) {
+        *data = cp_adam.bootreq;  /* [A] the boot request word as last written */
+        return MEMTX_OK;
+    }
+    if (!cp_adam_status_path) {
+        return cp_adam_refuse("status read without adam-stub-status", cpaddr, adam, 0, false);
+    }
+    if (cp_adam.boots == 0) {
+        return cp_adam_refuse("status read before a boot request", cpaddr, adam, 0, false);
+    }
+    if (!cp_adam_status_value(&v)) {
+        return cp_adam_refuse("status script has no value", cpaddr, adam, cp_adam.polls, false);
+    }
+    if (cp_adam.status_logged < 24 || v != cp_adam.last_status) {
+        cp_adam.status_logged++;
+        fprintf(stderr, "adam-stub: status[%u,%u] = 0x%08x [A script %s] pc=0x%08x\n",
+                cp_adam.boots, cp_adam.polls, v, cp_adam_status_path, cp_adam_pc());
+    }
+    cp_adam.last_status = v;
+    cp_adam.polls++;
+    *data = v;
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps cp_adam_win_ops = {
+    .read_with_attrs = cp_adam_win_read,
+    .write_with_attrs = cp_adam_win_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cp_adam_stig_refuse(const char *why, uint32_t cmd, uint64_t val)
+{
+    fprintf(stderr, "adam-stub: REFUSE stig %s pc=0x%08x adam=0x%08x val=0x%08x\n", why,
+            cp_adam_pc(), cp_ospi_words[0x94 / 4], cmd);
+    cp_mmio.stop = true;
+    cp_refuse_name = "adam-refuse";
+    cp_unmapped(CP_OSPI_BASE + 0x90, 4, "write", val);
+}
+
+/*
+ * STIG commands of the Adam slave beyond RDSR/RDID: CP_ADAM_STIG_NONE leaves the command to the
+ * cp-ospi-flash path, _DONE completed it (rd_lo set), _REFUSED stopped the run.
+ */
+enum { CP_ADAM_STIG_NONE, CP_ADAM_STIG_DONE, CP_ADAM_STIG_REFUSED };
+
+static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
+{
+    uint32_t op = cmd >> 24;
+    bool rden = (cmd >> 23) & 1, wren = (cmd >> 15) & 1, aen = (cmd >> 19) & 1;
+    uint32_t rdbytes = ((cmd >> 20) & 7) + 1, wrbytes = ((cmd >> 12) & 7) + 1;
+    uint32_t abytes = ((cmd >> 16) & 3) + 1;
+    uint32_t addr = cp_ospi_words[0x94 / 4], ext = cp_ospi_words[0xE0 / 4] & 0xFF;
+
+    if (op != 0x72 && op != 0x65) {
+        return CP_ADAM_STIG_NONE;
+    }
+    if (ext != (~op & 0xFF)) {
+        cp_adam_stig_refuse("extension byte is not the inverse opcode", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (op == 0x72) {
+        uint32_t v = cp_ospi_words[0xA8 / 4];
+
+        if (rden || !wren || wrbytes != 4 || !aen || abytes != 4 || addr != 0x100 || v > 1) {
+            cp_adam_stig_refuse("write config register shape", cmd, val);
+            return CP_ADAM_STIG_REFUSED;
+        }
+        cp_adam.crc_armed = v;
+        if (v) {
+            cp_adam.crc = 0xFFFFFFFFu;
+        }
+        *rd_lo = 0;
+        if (cp_adam.stig_logged < 64) {
+            cp_adam.stig_logged++;
+            fprintf(stderr, "adam-stub: STIG op=0x72 addr=0x100 <- 0x%x (crc %s)\n", v,
+                    v ? "armed" : "disarmed");
+        }
+        return CP_ADAM_STIG_DONE;
+    }
+    if (!rden || wren || rdbytes != 4 || !aen || abytes != 4 || addr != 0x200) {
+        cp_adam_stig_refuse("read config register shape", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    *rd_lo = ~cp_adam.crc;
+    if (cp_adam.stig_logged < 64) {
+        cp_adam.stig_logged++;
+        fprintf(stderr, "adam-stub: STIG op=0x65 addr=0x200 -> 0x%08x (crc read, %s)\n",
+                *rd_lo, cp_adam.crc_armed ? "armed" : "not armed");
+    }
+    return CP_ADAM_STIG_DONE;
+}
+
+static void cp_ospi_flash_start(uint32_t cmd, uint64_t val)
+{
+    uint32_t op = cmd >> 24;
+    bool rden = (cmd >> 23) & 1;
+    uint32_t rdbytes = ((cmd >> 20) & 7) + 1;  /* [r4+4] = read bytes (0x161DFC..0x161E06) */
+    uint32_t rd_lo;
+
+    if (cp_mmio.trace) {
+        cp_ospi_flash_trace_request();
+    }
+    cmd &= ~1u;  /* bit 0 is the start trigger, not stored */
+    if (cp_adam_on) {  /* E9428: config registers 0x100/0x200 of the Adam slave */
+        int r = cp_adam_stig(cmd, val, &rd_lo);
+
+        if (r == CP_ADAM_STIG_REFUSED) {
+            return;
+        }
+        if (r == CP_ADAM_STIG_DONE) {
+            goto done;
+        }
+    }
+    if (!rden) {
+        cp_ospi_flash_refuse("no read phase", cmd, val);
+        return;
+    }
+    switch (op) {
+    case CP_OSPI_FLASH_OP_RDSR:
+        if (rdbytes > 2) {  /* 1 or 2 bytes from the two call sites at 0x160870 and 0x160882 */
+            cp_ospi_flash_refuse("rdsr bytes", cmd, val);
+            return;
+        }
+        rd_lo = CP_OSPI_FLASH_SR_RESET;
+        break;
+    case CP_OSPI_FLASH_OP_RDID:
+        if (rdbytes != 4) {  /* the caller at 0x15FDF4 asks for 4 */
+            cp_ospi_flash_refuse("rdid bytes", cmd, val);
+            return;
+        }
+        rd_lo = CP_OSPI_FLASH_ID_LO;  /* [A], see the define above */
+        if (cp_adam_on) {
+            uint32_t delay = cp_ospi_words[0xB4 / 4] & 0x7F;
+
+            if (delay < CP_ADAM_RDID_WIN_LO || delay > CP_ADAM_RDID_WIN_HI) {
+                rd_lo = 0;  /* E9428 [A]: outside the capture window */
+            }
+        }
+        break;
+    default:
+        cp_ospi_flash_refuse("opcode", cmd, val);
+        return;
+    }
+    if (cp_adam_on && cp_adam.stig_logged < 64 &&
+        (op != CP_OSPI_FLASH_OP_RDID || (cp_ospi_words[0xB4 / 4] & 0x7F) % 0x20 == 0)) {
+        cp_adam.stig_logged++;  /* RDID sweep: only every 0x20th delay is logged */
+        fprintf(stderr, "adam-stub: STIG op=0x%02x addr=0x%x -> 0x%08x (ext 0x%02x, delay 0x%02x)\n",
+                op, cp_ospi_words[0x94 / 4], rd_lo, cp_ospi_words[0xE0 / 4] & 0xFF,
+                cp_ospi_words[0xB4 / 4] & 0x7F);
+    }
+done:
+    cp_ospi_cmd = cmd;  /* bit 1 clear: completed */
+    cp_ospi_rd_lo = rd_lo;
+    cp_ospi_rd_hi = 0;
+    if (cp_mmio.trace) {
+        fprintf(stderr, "a6700-cp: OSPI-STIG op=0x%02x cmd=0x%08x rd_lo=0x%08x\n",
+                op, cmd, cp_ospi_rd_lo);
+    }
+}
+
+/*
+ * [O/log] (E9358) cp-pc-sample=on (default off, log only): a QEMU virtual-clock timer, not a
+ * gdb stub and not HMP, samples each CPU every 0.5 s of guest time. It prints the PC, LR, SP
+ * and the 16 bytes at PC read from guest memory with cpu_memory_rw_debug (no state change).
+ * It exists to see which code runs at the 0x612980 store loop (E9350, E9357). Timer events can
+ * shift the guest schedule slightly, so a sample is evidence of the PC, not a stop claim.
+ */
+#define CP_PC_SAMPLE_PERIOD_NS (500 * 1000 * 1000LL)
+/*
+ * E9432 cp-rr-slice-ns (opt-in, default 0 = off): a no-op QEMU_CLOCK_VIRTUAL timer on the
+ * absolute grid k * N ns. Under -icount the round-robin TCG thread gives each vCPU
+ * (next virtual deadline) / ncpu instructions per turn (accel/tcg icount_percpu_budget), so
+ * with no other early deadline than the 100 ms rr kick timer core 0 runs 12.5 M instructions
+ * (shift=1, 4 cores) before cores 1..3 execute their first one. The loader then completes
+ * both mailbox releases (0xFE049480 and the hand-off 0xFE04EA7C..0xFE04EAB8) before the
+ * secondaries mark their ready byte 0xFF at 0xFE04947C, and they wait forever in the pen
+ * 0xFE0494CC [O adam-r1, I order]. The grid deadlines cut the slices to N / (2 ns * ncpu)
+ * instructions, so all cores start within one slice as on the real SoC [A]. The callback
+ * changes no guest state; the grid is absolute, so a loaded snapshot keeps the cold phase.
+ */
+static QEMUTimer *cp_rr_slice_timer;
+static int64_t cp_rr_slice_period;
+
+static void cp_rr_slice_cb(void *opaque)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    timer_mod(cp_rr_slice_timer, (now / cp_rr_slice_period + 1) * cp_rr_slice_period);
+}
+
+static void cp_rr_slice_start(uint32_t ns)
+{
+    cp_rr_slice_period = ns;
+    cp_rr_slice_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_rr_slice_cb, NULL);
+    timer_mod(cp_rr_slice_timer, cp_rr_slice_period);
+    error_printf("sony-a6700-cp: cp-rr-slice-ns=%u (E9432): virtual deadline grid bounds "
+                 "icount round-robin slices\n", ns);
+}
+
+static QEMUTimer *cp_pc_timer;
+static uint32_t cp_pc_samples;
+/* E9364 log-only: guest words printed at every sample (cp-pc-sample-probe=0xA;0xB;...). */
+static uint32_t cp_pc_probe_addr[16];
+/* E9364 log-only: after the first BELL the sampler runs every 1 ms of guest time for 2 s. */
+static bool cp_pc_sampler_on;
+static int64_t cp_pc_fast_until = -1;
+/* E9369 log-only: fixed guest-time window [start, end) ns sampled every 1 ms (cp-pc-sample-window). */
+static int64_t cp_pc_win_start = -1, cp_pc_win_end = -1;
+static unsigned cp_pc_probe_n;
+
+static CPUState *first_cpu_for_probe(void)
+{
+    return first_cpu;
+}
+
+static void cp_pc_sample_cb(void *opaque)
+{
+    CPUState *cs;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    CPU_FOREACH(cs) {
+        ARMCPU *cpu = ARM_CPU(cs);
+        CPUARMState *env = &cpu->env;
+        uint32_t pc = is_a64(env) ? (uint32_t)env->pc : env->regs[15];
+        uint8_t w[16];
+        int i;
+
+        if (cpu_memory_rw_debug(cs, pc, w, sizeof(w), false) != 0) {
+            memset(w, 0xee, sizeof(w));
+        }
+        uint8_t flag[4] = { 0xee, 0xee, 0xee, 0xee };
+        uint32_t r6 = is_a64(env) ? 0 : env->regs[6];
+
+        if (!is_a64(env)) {
+            (void)cpu_memory_rw_debug(cs, r6, flag, sizeof(flag), false);
+        }
+        fprintf(stderr, "a6700-cp: PC-SAMPLE n=%u t_ns=%" PRId64 " cpu=%d pc=0x%08x lr=0x%08x"
+                " sp=0x%08x r6=0x%08x [r6]=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x"
+                " bytes=", cp_pc_samples, now, cs->cpu_index, pc,
+                is_a64(env) ? (uint32_t)env->xregs[30] : env->regs[14],
+                is_a64(env) ? (uint32_t)env->xregs[31] : env->regs[13], r6,
+                ldl_le_p(flag),
+                is_a64(env) ? 0 : env->regs[0], is_a64(env) ? 0 : env->regs[1],
+                is_a64(env) ? 0 : env->regs[2], is_a64(env) ? 0 : env->regs[3]);
+        for (i = 0; i < (int)sizeof(w); i++) {
+            fprintf(stderr, "%02x", w[i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    for (unsigned k = 0; k < cp_pc_probe_n; k++) {
+        uint8_t pw[4] = { 0xee, 0xee, 0xee, 0xee };
+
+        (void)cpu_memory_rw_debug(first_cpu_for_probe(), cp_pc_probe_addr[k], pw, 4, false);
+        fprintf(stderr, "a6700-cp: PC-PROBE n=%u t_ns=%" PRId64 " addr=0x%08x word=0x%08x\n",
+                cp_pc_samples, now, cp_pc_probe_addr[k], ldl_le_p(pw));
+    }
+    cp_pc_samples++;
+    {
+        bool fast = (now < cp_pc_fast_until) ||
+                    (cp_pc_win_start >= 0 && now >= cp_pc_win_start && now < cp_pc_win_end);
+        timer_mod(cp_pc_timer, now + (fast ? 1000000LL : CP_PC_SAMPLE_PERIOD_NS));
+    }
+}
+
+static void cp_pc_sample_start(const char *probe, const char *window)
+{
+    cp_pc_sampler_on = true;
+    if (window && *window) {
+        char *end = NULL;
+
+        cp_pc_win_start = (int64_t)strtoll(window, &end, 0);
+        if (end && *end == ':') {
+            cp_pc_win_end = (int64_t)strtoll(end + 1, NULL, 0);
+        }
+    }
+    if (probe && *probe) {
+        char *dup = g_strdup(probe), *save = NULL, *tok;
+
+        for (tok = strtok_r(dup, ";", &save); tok && cp_pc_probe_n < 16;
+             tok = strtok_r(NULL, ";", &save)) {
+            cp_pc_probe_addr[cp_pc_probe_n++] = (uint32_t)strtoul(tok, NULL, 0);
+        }
+        g_free(dup);
+    }
+    cp_pc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_pc_sample_cb, NULL);
+    timer_mod(cp_pc_timer, CP_PC_SAMPLE_PERIOD_NS);
+}
+
+static void cp_ospi_flash_load(SonyA6700CpState *s)
+{
+    gchar *data = NULL;
+    gsize len = 0;
+    GError *err = NULL;
+
+    if (!s->ospi_flash_image || !*s->ospi_flash_image) {
+        error_report("sony-a6700-cp: cp-ospi-flash needs cp-ospi-flash-image=<path>");
+        exit(1);
+    }
+    if (!g_file_get_contents(s->ospi_flash_image, &data, &len, &err)) {
+        error_report("sony-a6700-cp: cannot read %s: %s", s->ospi_flash_image,
+                     err->message);
+        exit(1);
+    }
+    cp_ospi_flash_buf = (uint8_t *)data;
+    cp_ospi_flash_len = len;
+    fprintf(stderr, "a6700-cp: OSPI flash image %zu bytes loaded (E9356; read path "
+            "not decoded)\n", len);
+}
+
+/*
+ * [A] (E9353) polled status words with no decoded producer: +0x90 bit 1 (command in
+ * progress, waited for clear at 0x161DCA) and +0xBC bit 15 (PHY ready, waited for set at
+ * 0x15FCDC). The catch-all read returns 0, which the clear-wait takes as "complete" and the
+ * set-wait would spin on, so an undecoded read of these words refuses: the run ends (exit 2)
+ * instead of answering. Other undecoded offsets keep the catch-all path.
+ */
+static bool cp_ospi_polled_status(hwaddr word)
+{
+    return word == 0x90 || word == 0xBC;
+}
+
+static uint64_t cp_ospi_refuse_read(hwaddr off, unsigned size)
+{
+    if (cp_mmio.trace) {
+        cp_trace_access(CP_OSPI_BASE + off, size, false, 0);
+    }
+    fprintf(stderr, "a6700-cp: OSPI-REFUSE read +0x%x (polled status, no producer "
+            "decoded; E9353)\n", (unsigned)off);
+    cp_mmio.stop = true;
+    cp_refuse_name = "ospi-refuse";
+    cp_unmapped(CP_OSPI_BASE + off, size, "read", 0);  /* exits with status 2 */
+    return 0;
+}
+
+static uint64_t cp_ospi_read(void *opaque, hwaddr off, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    uint32_t v;
+    uint64_t ret;
+
+    if (word == 0) {
+        v = cp_ospi_config | CP_OSPI_CONFIG_IDLE;
+    } else if (cp_ospi_flash_on && word == 0x90) {
+        v = cp_ospi_cmd & ~2u;  /* completed: bit 1 (in progress) clear */
+    } else if (cp_ospi_flash_on && word == 0xA0) {
+        v = cp_ospi_rd_lo;
+    } else if (cp_ospi_flash_on && word == 0xA4) {
+        v = cp_ospi_rd_hi;
+    } else if (cp_ospi_flash_on && word == 0xBC) {
+        v = (cp_ospi_words[0xB4 / 4] & BIT(30)) ? 0x8000 : 0;  /* PHY ready [A] */
+    } else if (cp_ospi_stored(word)) {
+        v = cp_ospi_words[word / 4];
+    } else if (cp_ospi_polled_status(word)) {
+        return cp_ospi_refuse_read(off, size);
+    } else {
+        return cp_unmapped_read(opaque, CP_OSPI_BASE + off, size);
+    }
+    ret = (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+    if (cp_mmio.trace) {
+        cp_trace_access(CP_OSPI_BASE + off, size, false, ret);
+    }
+    return ret;
+}
+
+static void cp_ospi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = (uint32_t)(MAKE_64BIT_MASK(0, size * 8) << shift);
+    uint32_t v;
+
+    if (word == 0) {
+        v = (cp_ospi_config & ~mask) | (((uint32_t)val << shift) & mask);
+        cp_ospi_config = v & ~CP_OSPI_CONFIG_IDLE;
+    } else if (cp_ospi_flash_on && word == 0x90) {
+        v = (cp_ospi_cmd & ~mask) | (((uint32_t)val << shift) & mask);
+        if (v & 1) {
+            cp_ospi_flash_start(v, val);  /* start trigger: executes at the write */
+        } else {
+            cp_ospi_cmd = v;  /* argument stage, no start */
+        }
+    } else if (cp_ospi_stored(word)) {
+        v = (cp_ospi_words[word / 4] & ~mask) | (((uint32_t)val << shift) & mask);
+        cp_ospi_words[word / 4] = v;
+    } else {
+        cp_unmapped_write(opaque, CP_OSPI_BASE + off, val, size);
+        return;
+    }
+    if (cp_mmio.trace) {
+        cp_trace_access(CP_OSPI_BASE + off, size, true, val);
+    }
+}
+
+static MemTxResult cp_ospi_read_attrs(void *opaque, hwaddr off, uint64_t *data,
+                                      unsigned size, MemTxAttrs attrs)
+{
+    *data = cp_ospi_read(opaque, off, size);
+    return cp_take_refusal();  /* exact stop on an OSPI-REFUSE or catch-all refusal */
+}
+
+static MemTxResult cp_ospi_write_attrs(void *opaque, hwaddr off, uint64_t val,
+                                       unsigned size, MemTxAttrs attrs)
+{
+    cp_ospi_write(opaque, off, val, size);
+    return cp_take_refusal();
+}
+
+static const MemoryRegionOps cp_ospi_ops = {
+    .read_with_attrs = cp_ospi_read_attrs,
+    .write_with_attrs = cp_ospi_write_attrs,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 /*
@@ -716,6 +1826,213 @@ typedef struct CpRegs {
     hwaddr base;
     bool setclr;
 } CpRegs;
+
+/*
+ * E9551 cp-mtg-recv-tick=on (opt-in, default off): the MTG "RECV" sync tick, CP INTID 0xFB
+ * (251 = GIC input line 219), the source of the SYS_EVENT class-5 tick that both ADF
+ * readiness callbacks wait for (E9519, E9550).  Contract derived in E9550 section 6:
+ *   [I] source enable = bit 31 of 0xF5410A30 (MTG_REG_SYN_RECV_PERIOD, written by 0xB82856(1)),
+ *   [I] period = ((reg & 0x3FFFFF) + 1) clocks, re-read at every tick,
+ *   [A] clock = 27 MHz (exact match of the 10-row period table to 29.97 .. 11.988 Hz),
+ *   [I] frame counter 0xF54115BC[23:0] += 1 per tick (read back by the ISR 0x1E396C),
+ *   [I] one-shot pulse, no acknowledge register (the ISR writes none),
+ *   [A] edge trigger: the firmware never programs ICFGR for INTID 251 (E9550 2.3), the INTNO
+ *       table word 6 = 2 reads as "edge", so the model sets the GIC input to edge at run start;
+ *       the QEMU GIC default for SPIs is level, where a 1 ms pulse would be taken twice.
+ * The 0xF5410000/0xF5411000 pages stay plain storage (cp-pipe); only the 0xF5410A30 write is
+ * observed (a hook in cp_regs_write) and the counter word is incremented.  No other register,
+ * status bit or reply is created.  With the option off nothing here exists: the model pointer is
+ * NULL, the write hook is one pointer test, no timer, no vmstate section.
+ * Start rules: a guest write with bit 31 set starts the tick (first tick one period later);
+ * clearing bit 31 stops it.  When the VM starts running with bit 31 already set (a pair rung
+ * that was saved without this model, such as e9518-e28500) or with no pending tick timer, the
+ * timer is re-derived from the register: first tick one period after the resume instant.  The
+ * timer state is a snapshot blob ("cp-mtg-recv") that exists only with the option on, so
+ * every rung saved without it still loads, and a rung saved with it keeps the phase.
+ * cp-mtg-recv-period-ns (default 0 = off) is a PROBE stand-in [A]: a fixed period used from the
+ * first run instant even when the guest never writes the enable; it is a labelled assumption,
+ * not a device model, and any result obtained with it must be reported as such.
+ */
+#define CP_MTG_PIPE_BASE        0xF5410000ULL
+#define CP_MTG_PERIOD_OFF       0xA30       /* MTG_REG_SYN_RECV_PERIOD [I] */
+#define CP_MTG_COUNT_OFF        0x15BC      /* channel-7 frame counter [I] */
+#define CP_MTG_INTID            251
+#define CP_MTG_SPI              (CP_MTG_INTID - 32)
+#define CP_MTG_CLK_HZ           27000000ULL /* [A] */
+#define CP_MTG_HOLD_NS          1000000LL   /* [A] pulse width, bell precedent */
+
+typedef struct CpMtgRecv {
+    uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
+    qemu_irq irq;               /* GIC input line 219 (keep) */
+    GICState *gic;              /* the CP GIC, for the edge flag of INTID 251 (keep) */
+    QEMUTimer *tick_timer;      /* (keep) */
+    QEMUTimer *lower_timer;     /* (keep) */
+    uint32_t probe_period_ns;   /* PROBE [A], 0 = derive from the register */
+    uint32_t ticks;
+    uint32_t last_period_ns;
+    int64_t next_ns;            /* absolute deadline of the armed tick */
+} CpMtgRecv;
+
+static CpMtgRecv *cp_mtg;
+
+static uint32_t cp_mtg_period_ns(const CpMtgRecv *m)
+{
+    uint32_t reg;
+    uint64_t clocks;
+
+    if (m->probe_period_ns) {
+        return m->probe_period_ns;
+    }
+    reg = m->pipe_r[CP_MTG_PERIOD_OFF >> 2];
+    clocks = (uint64_t)(reg & 0x3FFFFF) + 1;
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_MTG_CLK_HZ);
+}
+
+static bool cp_mtg_enabled(const CpMtgRecv *m)
+{
+    return m->probe_period_ns || (m->pipe_r[CP_MTG_PERIOD_OFF >> 2] & BIT(31));
+}
+
+/* Read-only view of the GIC state of INTID 251 (log only). */
+static void cp_mtg_gic_view(const CpMtgRecv *m, char *buf, size_t n)
+{
+    const GICState *g = m->gic;
+    const gic_irq_state *st = &g->irq_state[CP_MTG_INTID];
+
+    snprintf(buf, n, "gic enabled=0x%x target=0x%x prio=0x%x pending=0x%x active=0x%x "
+             "level=0x%x edge=%d distctl=0x%x", st->enabled, g->irq_target[CP_MTG_INTID],
+             g->priority2[CP_MTG_INTID - 32], st->pending, st->active, st->level,
+             st->edge_trigger, g->ctlr);
+}
+
+static void cp_mtg_lower(void *opaque)
+{
+    CpMtgRecv *m = opaque;
+
+    qemu_set_irq(m->irq, 0);
+}
+
+static void cp_mtg_arm(CpMtgRecv *m, int64_t now)
+{
+    m->last_period_ns = cp_mtg_period_ns(m);
+    m->next_ns = now + m->last_period_ns;
+    timer_mod(m->tick_timer, m->next_ns);
+}
+
+static void cp_mtg_tick(void *opaque)
+{
+    CpMtgRecv *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t *cnt = &m->pipe_r[CP_MTG_COUNT_OFF >> 2];
+    int64_t hold = MIN(CP_MTG_HOLD_NS, (int64_t)cp_mtg_period_ns(m) / 2);
+
+    if (!cp_mtg_enabled(m)) {
+        return;                 /* disabled between arm and expiry: no tick, no re-arm */
+    }
+    *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+    m->ticks++;
+    qemu_set_irq(m->irq, 1);
+    timer_mod(m->lower_timer, now + hold);
+    if (m->ticks <= 8 || m->ticks % 100 == 0) {
+        char gv[160];
+
+        cp_mtg_gic_view(m, gv, sizeof(gv));
+        error_printf("a6700-cp-mtg-recv: tick %u at %" PRId64 " ns, period %u ns "
+                     "(reg 0x%08x%s), counter 0x%06x -> INTID %d (GIC input line %d); %s\n",
+                     m->ticks, now, m->last_period_ns,
+                     m->pipe_r[CP_MTG_PERIOD_OFF >> 2],
+                     m->probe_period_ns ? ", PROBE period [A]" : "",
+                     *cnt & 0xFFFFFFu, CP_MTG_INTID, CP_MTG_SPI, gv);
+    }
+    m->last_period_ns = cp_mtg_period_ns(m);   /* re-read at every tick */
+    m->next_ns += m->last_period_ns;
+    if (m->next_ns <= now) {
+        m->next_ns = now + m->last_period_ns;
+    }
+    timer_mod(m->tick_timer, m->next_ns);
+}
+
+/* Called from cp_regs_write after the store; only the cp-pipe period word matters. */
+static void cp_mtg_written(const CpRegs *r, hwaddr word)
+{
+    CpMtgRecv *m = cp_mtg;
+
+    if (!m || r->base != CP_MTG_PIPE_BASE || word != CP_MTG_PERIOD_OFF || m->probe_period_ns) {
+        return;
+    }
+    if (cp_mtg_enabled(m)) {
+        if (!timer_pending(m->tick_timer)) {
+            cp_mtg_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            error_printf("a6700-cp-mtg-recv: guest set bit 31 of 0xF5410A30 (reg 0x%08x): "
+                         "tick every %u ns from %" PRId64 " ns\n",
+                         m->pipe_r[CP_MTG_PERIOD_OFF >> 2], m->last_period_ns, m->next_ns);
+        }
+    } else if (timer_pending(m->tick_timer)) {
+        timer_del(m->tick_timer);
+        timer_del(m->lower_timer);
+        qemu_set_irq(m->irq, 0);
+        error_printf("a6700-cp-mtg-recv: guest cleared bit 31 of 0xF5410A30: tick stopped\n");
+    }
+}
+
+/*
+ * Run start (cold, rung load or resume): GIC input to edge, timer re-derived when not pending.
+ * The edge flag is set in the GIC state (the distributor MMIO needs current_cpu, which is NULL in
+ * this main-loop handler: the first attempt of E9551 crashed there); the GIC vmstate carries it.
+ */
+static void cp_mtg_vm_state(void *opaque, bool running, RunState state)
+{
+    CpMtgRecv *m = opaque;
+    char gv[160];
+
+    if (!running) {
+        return;
+    }
+    if (!m->gic->irq_state[CP_MTG_INTID].edge_trigger) {
+        m->gic->irq_state[CP_MTG_INTID].edge_trigger = true;
+        error_printf("a6700-cp-mtg-recv: [A] GIC INTID %d set to edge trigger (the firmware "
+                     "never programs ICFGR for it; QEMU default is level): %s\n", CP_MTG_INTID,
+                     m->gic->irq_state[CP_MTG_INTID].edge_trigger ? "edge" : "NOT SET");
+    }
+    if (!timer_pending(m->tick_timer) && cp_mtg_enabled(m)) {
+        cp_mtg_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        cp_mtg_gic_view(m, gv, sizeof(gv));
+        error_printf("a6700-cp-mtg-recv: run start, %s: tick every %u ns from %" PRId64
+                     " ns (reg 0x%08x); %s\n",
+                     m->probe_period_ns ? "PROBE period [A], enable not required"
+                                        : "enable (bit 31) found set, period from the register",
+                     m->last_period_ns, m->next_ns, m->pipe_r[CP_MTG_PERIOD_OFF >> 2], gv);
+    }
+}
+
+static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_period_ns)
+{
+    CpMtgRecv *m = g_new0(CpMtgRecv, 1);
+    A6700SnapBlob *b;
+
+    m->pipe_r = pipe->r;
+    m->irq = qdev_get_gpio_in(gic, CP_MTG_SPI);
+    m->gic = ARM_GIC_COMMON(gic);
+    m->probe_period_ns = probe_period_ns;
+    m->tick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_mtg_tick, m);
+    m->lower_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_mtg_lower, m);
+    b = a6700_snap_register("cp-mtg-recv", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRecv, pipe_r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRecv, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRecv, gic));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRecv, tick_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRecv, lower_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRecv, probe_period_ns));
+    a6700_snap_timer(b, m->tick_timer);
+    a6700_snap_timer(b, m->lower_timer);
+    cp_mtg = m;
+    qemu_add_vm_change_state_handler(cp_mtg_vm_state, m);
+    error_printf("sony-a6700-cp: cp-mtg-recv-tick=on (E9551): MTG RECV tick -> INTID %d (GIC "
+                 "input line %d), period from 0xF5410A30 (27 MHz [A]), counter 0xF54115BC%s\n",
+                 CP_MTG_INTID, CP_MTG_SPI,
+                 probe_period_ns ? "; PROBE fixed period (assumption [A], not a device model)"
+                                 : "");
+}
 
 /*
  * [O] SCU PLL0..PLL7 range. The CP code (0xb589b2..0xb58a9c) reads a word here,
@@ -755,6 +2072,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     if (!s->setclr || cp_is_scu_pll(s->base + word)) {
         s->r[word >> 2] = v;
+        cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         return;
     }
     switch (word & 0xC) {
@@ -790,7 +2108,96 @@ static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
     s->r = g_new0(uint32_t, size / 4);
     memory_region_init_io(&s->mr, NULL, &cp_regs_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+    {
+        /* E9413 snapshot state: the register words (one section per window base) */
+        A6700SnapBlob *b = a6700_snap_register("cp-regs", (int)(base >> 12), s, sizeof(*s));
+
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpRegs, mr));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpRegs, r));
+        a6700_snap_buf(b, s->r, size);
+    }
     return &s->mr;
+}
+
+/*
+ * E9428 cp-dma330=on (default off; replaces the cp-dma-window storage pages): QEMU's pl330 at
+ * 0xF1056000 / 0xF1057000, the AP machine's DMA330 pattern (sony-a6700.c a6700_create_pl330).
+ * Driver contract [O, cpapp-b.bin]: the CP driver touches only DSR +0x0 (init 0xBD9C38),
+ * INTEN +0x20 (read-modify-write, 0xBD9BD6/0xBD9394), DBGSTATUS +0xD00, DBGINST0/1 +0xD08/+0xD0C
+ * and DBGCMD +0xD04 (0xBD9C08..0xBD9C1A; DBGINST0 = ch<<24 | 0xA2<<16 | ch<<8, i.e. DMAGO with
+ * ns = 1), and in its ISR (0xBD98FC) INT_EVENT_RIS +0x24, INTCLR +0x2C and FSRC +0x34. No read of
+ * CR0..CR4/CRD (+0xE00..+0xE14) exists in 0xBD9000..0xBDB800 [O-neg], so the configuration
+ * properties only need 8 channels and 8 events. Interrupts [O image INTNO table, E9236]: channel
+ * ISR n (n = 0..7) tests INT_EVENT_RIS bit n, so event n -> INTIDs 0x138 + n (ctrl 0) /
+ * 0x159 + n (ctrl 1); the manager ISR reads FSRC, so the abort line -> INTID 0x158 / 0x179.
+ * [A] PNS/INS all non-secure and manager non-secure at reset (as on the AP: the DMAGO ns bit is
+ * set). The DMA master is the CP system address space (CP VA = PA for the code and data seen so
+ * far [A]). The per-channel config page 0xF1058000 + ctrl*0x1000 + ch*0x20 + 0x100..0x110
+ * (0xBDA084..0xBDA3BA write-then-read-back) is plain storage [A]: no meaning is attached.
+ */
+static void cp_create_dma330(MemoryRegion *sysmem, DeviceState *gic)
+{
+    static const struct { hwaddr base; unsigned chan_intid, mgr_intid; } c[2] = {
+        { CP_DMA0_BASE, 0x138, 0x158 },
+        { CP_DMA1_BASE, 0x159, 0x179 },
+    };
+
+    for (unsigned k = 0; k < 2; k++) {
+        DeviceState *dev = qdev_new("pl330");
+        SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+        qdev_prop_set_uint32(dev, "num_chnls", 8);
+        qdev_prop_set_uint8(dev, "num_periph_req", 32);
+        qdev_prop_set_uint8(dev, "num_events", 8);
+        qdev_prop_set_uint8(dev, "data_width", 64);
+        qdev_prop_set_uint32(dev, "PNS", 0xFFFFFFFF);
+        qdev_prop_set_uint32(dev, "INS", 0xFFFFFFFF);
+        qdev_prop_set_uint8(dev, "mgr_ns_at_rst", 1);
+        object_property_set_link(OBJECT(dev), "memory", OBJECT(sysmem), &error_abort);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map_overlap(sbd, 0, c[k].base, 1);  /* above the cp.unmapped catch-all */
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, c[k].mgr_intid - 32));
+        for (unsigned i = 0; i < 8; i++) {
+            sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, c[k].chan_intid + i - 32));
+        }
+    }
+    cp_create_regs(sysmem, "cp-dma330-chcfg", 0xF1058000, 0x2000, false);
+    error_printf("sony-a6700-cp: cp-dma330=on (E9428): pl330 x2 at 0x%llx/0x%llx, events -> "
+                 "INTID 312..319 / 345..352, abort -> 344 / 377; 0xF1058000 config pages as "
+                 "storage [A]\n", (unsigned long long)CP_DMA0_BASE,
+                 (unsigned long long)CP_DMA1_BASE);
+}
+
+/* E9428 adam-stub: window, buffers, GPIO wiring and snapshot state (contract at cp_adam_*). */
+static void cp_adam_create(SonyA6700CpState *s, MemoryRegion *sysmem, DeviceState *gpio)
+{
+    MemoryRegion *win = g_new0(MemoryRegion, 1);
+    A6700SnapBlob *b;
+
+    memset(&cp_adam, 0, sizeof(cp_adam));
+    cp_adam_on = true;
+    cp_adam_rdy_ns = s->adam_stub_rdy_ns;
+    cp_adam_fe = g_malloc0(CP_ADAM_FE_SIZE);
+    cp_adam_nb = g_malloc0(CP_ADAM_NB_SIZE);
+    if (s->adam_stub_status && *s->adam_stub_status) {
+        cp_adam_status_path = s->adam_stub_status;
+        cp_adam_load_status(cp_adam_status_path);
+    }
+    cp_adam_rdy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_adam_rdy_cb, NULL);
+    cp_adam_p97 = qdev_get_gpio_in(gpio, 9 * 32 + 7);
+    qdev_connect_gpio_out_named(gpio, "out", 8 * 32 + 4,
+                                qemu_allocate_irq(cp_adam_boot_req, NULL, 0));
+    memory_region_init_io(win, NULL, &cp_adam_win_ops, NULL, "cp-adam-window",
+                          CP_ADAM_WIN_SIZE);
+    memory_region_add_subregion_overlap(sysmem, CP_ADAM_WIN_BASE, win, 1);
+    b = a6700_snap_register("cp-adam", 0, &cp_adam, sizeof(cp_adam));
+    a6700_snap_buf(b, cp_adam_fe, CP_ADAM_FE_SIZE);
+    a6700_snap_buf(b, cp_adam_nb, CP_ADAM_NB_SIZE);
+    a6700_snap_timer(b, cp_adam_rdy_timer);
+    error_printf("sony-a6700-cp: adam-stub=on (E9428/E9423 s5): P8.4 -> P9.7 after %u ns [A], "
+                 "P9.4 = 1 [A]; STIG 0x65/0x72 config registers + CRC-32; window "
+                 "0xD4000000..0xDBFFFFFF over cp.memcfg4; status %s\n", cp_adam_rdy_ns,
+                 cp_adam_status_path ? cp_adam_status_path : "none (status reads refuse)");
 }
 
 /*
@@ -873,6 +2280,13 @@ static void cp_create_zpd(MemoryRegion *sysmem)
     memory_region_init_io(&s->mr, NULL, &cp_zpd_ops, s, "cp-zpd-window",
                           CP_ZPD_PAGE);
     memory_region_add_subregion_overlap(sysmem, CP_ZPD_BASE, &s->mr, 1);
+    {
+        A6700SnapBlob *b = a6700_snap_register("cp-zpd", 0, s, sizeof(*s));   /* E9413 */
+
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpZpdPage, mr));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpZpdPage, r));
+        a6700_snap_buf(b, s->r, CP_ZPD_PAGE);
+    }
 }
 
 /*
@@ -926,6 +2340,8 @@ static void cp_create_pcie_ep(MemoryRegion *sysmem)
     memory_region_init_alias(alias, NULL, "cp.pcie-ep-alias", &s->mr, 0,
                              CP_PCIE_EP_SIZE);
     memory_region_add_subregion_overlap(sysmem, CP_PCIE_EP_ALIAS, alias, 1);
+    a6700_snap_keep(a6700_snap_register("cp-pcie-ep", 0, s, sizeof(*s)),   /* E9413 */
+                    A6700_SNAP_FIELD(CpPcieEp, mr));
 }
 
 /* cp-link publish hooks, implemented with the link endpoint further below. */
@@ -1224,6 +2640,94 @@ static uint64_t cp_dmac_do_copies(CpDmac *s, unsigned bank,
     return total;
 }
 
+/*
+ * cp-link-peer-pull=on (M6a, E9422 section 4; default off).  The AP request
+ * slots the link applied into the CP ring (32-byte slot in a HIGH window,
+ * u64 payload address +0, u32 len +8, flag +20 == 1, [A] layout of E9395)
+ * are recorded here.  A bank-B list that the C10/C15 plan refuses is served
+ * only if it is one kind-9 entry whose (src, len) equals such a slot exactly:
+ * the CP then sends READ_REQ space AP_DRAM and withholds the done bit and
+ * INTID 403 until the READ_RESP.  One outstanding pull.  File-static (one CP
+ * machine per process) so CpDmac and its snapshot blob keep their layout.
+ */
+#define CP_PEER_PULL_NREQ 64
+typedef struct CpPeerPull {
+    bool on;
+    struct {
+        uint64_t addr;
+        uint32_t len;
+        uint32_t slot_pa;        /* CP ring PA of the slot part */
+        uint32_t write_no;       /* inbound WRITE that carried it */
+    } req[CP_PEER_PULL_NREQ];
+    unsigned nreq;               /* total recorded; the table is a ring */
+    bool busy;
+    uint32_t id, next_id;
+    unsigned q;
+    uint64_t src, dst;
+    uint32_t len;
+    unsigned issued, done, refused, nomatch;
+} CpPeerPull;
+static CpPeerPull cp_peer_pull;
+
+/*
+ * cp-link-peer-pull-split=on (E9465; default off, needs cp-link-peer-pull).
+ * One READ_RESP frame carries at most CP_LINK_MAX_PAYLOAD - 8 = 0xFF8 data
+ * bytes, but the guest send core admits bodies up to 0x1000 (cpapp-b.bin
+ * 0x5591AE, tools/research/a6700_link.py MAX_PAYLOAD) and libmpr
+ * mpr::capidtbl sends a 0x1000-byte op-1 body to 0x92850750 (libmpr.so
+ * 0x10e32c).  Without the flag such a slot is not recorded and its pull
+ * aborts (E9465: the AP then waits forever on 0x8285074F).  With the flag a
+ * slot of len 0xFF9..0x1000 is recorded and its single kind-9 pull is
+ * carried as consecutive READ_REQ sub-ranges of at most 0xFF8 bytes (still
+ * one outstanding READ_REQ); each chunk is written to CP DRAM on arrival and
+ * the done bit and INTID 403 are raised only after the last one.  A refused
+ * or short chunk aborts the whole pull as before.  Transport only: every
+ * byte comes from AP DRAM, no value is created.  Not in vmstate: the pull
+ * stays busy from the first READ_REQ to the last READ_RESP, which already
+ * blocks pair snapshots.
+ */
+#define CP_PEER_PULL_CHUNK     (0x1000U - 8U)   /* READ_RESP data bound */
+#define CP_PEER_PULL_SPLIT_MAX 0x1000U          /* guest send-core bound */
+static struct {
+    bool on;
+    uint32_t off;            /* bytes of the outstanding pull already copied */
+    unsigned splits, chunks;
+} cp_peer_pull_split;
+
+/* Record one inbound CP_RING slot part if it is an AP request slot. */
+static void cp_peer_pull_note(uint64_t pa, const uint8_t *slot,
+                              uint32_t write_no)
+{
+    uint32_t page_off = (uint32_t)((pa - 0x03F80000ULL) & 0x1FFFFU);
+    uint64_t addr = ldq_le_p(slot);
+    uint32_t len = ldl_le_p(slot + 8);
+    uint32_t max = cp_peer_pull_split.on ? CP_PEER_PULL_SPLIT_MAX : 0xFF8U;
+    unsigned i;
+
+    /* HIGH window slots 0x2020..0x3CDF of a ring page, flag +20 == 1 */
+    if (page_off < 0x2020U || page_off >= 0x3CE0U || slot[20] != 1) {
+        return;
+    }
+    if (len == 0 || len > max) {
+        error_printf("a6700-cp-peer-pull: slot CP PA 0x%" PRIx64 " (WRITE #%u) "
+                     "addr 0x%" PRIx64 " len 0x%x: length outside 1..0x%x, "
+                     "not recorded\n", pa, write_no, addr, len, max);
+        return;
+    }
+    i = cp_peer_pull.nreq++ % CP_PEER_PULL_NREQ;
+    cp_peer_pull.req[i].addr = addr;
+    cp_peer_pull.req[i].len = len;
+    cp_peer_pull.req[i].slot_pa = (uint32_t)pa;
+    cp_peer_pull.req[i].write_no = write_no;
+    error_printf("a6700-cp-peer-pull: AP request #%u recorded from WRITE #%u "
+                 "slot CP PA 0x%" PRIx64 ": addr 0x%" PRIx64 " len 0x%x dst "
+                 "0x%08x src 0x%08x\n", cp_peer_pull.nreq - 1, write_no, pa,
+                 addr, len, ldl_le_p(slot + 12), ldl_le_p(slot + 16));
+}
+
+static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
+                             const char *plan_reason);
+
 static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
 {
     CpDmacCopy copies[CP_DMAC_LIST_CAP];
@@ -1234,6 +2738,12 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
     if (q >= CP_DMAC_NQUEUE) {
         cp_dmac_log("refused issue bank %c q %u: q is outside 0..7 "
                     "(no state change)", bank ? 'B' : 'A', q);
+        return;
+    }
+    if (cp_peer_pull.on && bank == 1 && cp_peer_pull.busy) {
+        cp_dmac_log("refused issue bank B q %u: peer pull id %u (q %u) still "
+                    "waits for its READ_RESP (no queueing)", q,
+                    cp_peer_pull.id, cp_peer_pull.q);
         return;
     }
     /* C13: the guest serialises submits; a second issue while the queue's
@@ -1258,6 +2768,10 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
     llp = s->slot[bank][q][7] | (uint64_t)s->slot[bank][q][8] << 32;
     cp_dmac_log("issue bank %c q %u", bank ? 'B' : 'A', q);
     reason = cp_dmac_plan(s, bank, llp, copies, &ncopies);
+    if (reason && bank == 1 && cp_peer_pull.on &&
+        cp_peer_pull_try(s, q, llp, reason)) {
+        return;                         /* deferred: READ_RESP completes it */
+    }
     if (reason) {
         s->status[bank] |= 1u << (16 + q);
         cp_dmac_update_irq(s);
@@ -1410,6 +2924,16 @@ static CpDmac *cp_create_dmac_model(MemoryRegion *sysmem, qemu_irq irq)
     memory_region_init_io(&s->mr, NULL, &cp_dmac_ops, s,
                           "cp.pcie-dmac-model", CP_DMAC_WINDOW);
     memory_region_add_subregion_overlap(sysmem, CP_DMAC_BASE, &s->mr, 1);
+    {
+        /* E9413 snapshot state: status, kicks, slots, the peer shadow (heap) */
+        A6700SnapBlob *b = a6700_snap_register("cp-dmac", 0, s, sizeof(*s));
+
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpDmac, mr));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpDmac, peer));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpDmac, link));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpDmac, irq));
+        a6700_snap_buf(b, s->peer, CP_DMAC_PEER_SIZE);
+    }
     cp_dmac_log("model on 0xF6780000: measured set 0x1200 bytes (C1-C16, "
                 "fail-closed); peer shadow 0x80000 bytes separate from guest "
                 "DRAM; INTID 403 line wired");
@@ -1475,6 +2999,7 @@ static CpDmac *cp_create_dmac_model(MemoryRegion *sysmem, qemu_irq irq)
 #define CP_LINK_SPACE_CP_RING    0
 #define CP_LINK_SPACE_AP         1
 #define CP_LINK_SPACE_CP_POOL    2
+#define CP_LINK_SPACE_AP_DRAM    3           /* E9422 4: CP READ_REQ of an AP request body */
 
 #define CP_LINK_MAX_PARTS        4
 #define CP_LINK_PART_SIZE        16          /* {u64 pa, u32 len, u32 rsv} */
@@ -1536,6 +3061,14 @@ struct CpLinkChardev {
         struct CpLinkChardev *l;
         unsigned ch;
     } bell_ctx[2];
+    /*
+     * E9413 pair snapshots (cp-link-snap=on).  `resume` is set by the load of a snapshot: the
+     * next CHR_EVENT_OPENED reconnects the restored endpoint (sequence numbers kept, no HELLO)
+     * instead of starting a new connection.  `snap_marker` is the control section's checked word.
+     */
+    bool snap;
+    bool resume;
+    uint32_t snap_marker;
 };
 
 /* [O] E9240 section 5.4: the words the CP owns on its own ring page. */
@@ -1641,6 +3174,7 @@ static bool cp_link_send(CpLinkChardev *l, uint8_t type, const uint8_t *body,
         }
     }
     l->tx_seq++;
+    a6700_runctl_event_g("link-tx", A6700_RC_PROGRESS);
     if (l->txq_len) {
         cp_link_txq_drain(l);
     }
@@ -1794,6 +3328,9 @@ static bool cp_link_apply_write(CpLinkChardev *l, unsigned space,
             address_space_rw(&address_space_memory, pa[i],
                              MEMTXATTRS_UNSPECIFIED, (void *)data, len[i],
                              true);
+            if (cp_peer_pull.on && len[i] == 32) {
+                cp_peer_pull_note(pa[i], data, l->writes_in + 1);
+            }
         } else {
             memcpy(l->dmac->peer + (pa[i] - CP_LINK_AP_PAGE_BASE), data,
                    len[i]);
@@ -1886,6 +3423,233 @@ static void cp_link_serve_read(CpLinkChardev *l, const uint8_t *p,
                  l->reads_served);
 }
 
+/*
+ * cp-link-peer-pull (E9422 section 4): serve a bank-B list the plan refused
+ * by a READ_REQ in space AP_DRAM, only for an exact (src, len) of a recorded
+ * AP request slot.  Returns false (the caller aborts as before) otherwise.
+ */
+static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
+                             const char *plan_reason)
+{
+    CpLinkChardev *l = s->link;
+    uint8_t body[CP_LINK_READ_REQ_SIZE];
+    uint32_t entry[6], kind, len;
+    uint64_t src, dst;
+    unsigned i, n, k;
+    int match = -1;
+
+    if (llp >= CP_DMAC_LOCAL_SIZE || llp + 0x18ULL > CP_DMAC_LOCAL_SIZE) {
+        return false;
+    }
+    address_space_rw(&address_space_memory, llp, MEMTXATTRS_UNSPECIFIED,
+                     entry, 0x18, false);
+    kind = entry[0];
+    len = entry[1];
+    src = (uint64_t)entry[2] | (uint64_t)entry[3] << 32;
+    dst = (uint64_t)entry[4] | (uint64_t)entry[5] << 32;
+    if (kind != 9) {
+        error_printf("a6700-cp-peer-pull: REFUSE q %u: entry 0 kind %u is not "
+                     "a single kind-9 entry; old abort follows\n", q, kind);
+        cp_peer_pull.nomatch++;
+        return false;
+    }
+    n = MIN(cp_peer_pull.nreq, (unsigned)CP_PEER_PULL_NREQ);
+    for (i = 0; i < n; i++) {
+        if (cp_peer_pull.req[i].addr == src && cp_peer_pull.req[i].len == len) {
+            match = (int)i;
+            break;
+        }
+    }
+    if (match < 0) {
+        cp_peer_pull.nomatch++;
+        error_printf("a6700-cp-peer-pull: REFUSE q %u: src 0x%" PRIx64 " len "
+                     "0x%x is not an AP request slot (%u recorded); old abort "
+                     "follows (%s)\n", q, src, len, cp_peer_pull.nreq,
+                     plan_reason);
+        return false;
+    }
+    if (!cp_dmac_local_ok(dst, len)) {
+        cp_peer_pull.nomatch++;
+        error_printf("a6700-cp-peer-pull: REFUSE q %u: dst 0x%" PRIx64 " len "
+                     "0x%x is not CP DRAM; old abort follows\n", q, dst, len);
+        return false;
+    }
+    for (k = 0; k < ARRAY_SIZE(cp_dmac_protected); k++) {
+        if (cp_dmac_ranges_overlap(dst, len, cp_dmac_protected[k].start,
+                                   cp_dmac_protected[k].len)) {
+            cp_peer_pull.nomatch++;
+            error_printf("a6700-cp-peer-pull: REFUSE q %u: dst 0x%" PRIx64
+                         " overlaps the guest-owned %s; old abort follows\n",
+                         q, dst, cp_dmac_protected[k].name);
+            return false;
+        }
+    }
+    if (!l || !l->ready || l->failed) {
+        error_printf("a6700-cp-peer-pull: REFUSE q %u: the link is not ready; "
+                     "old abort follows\n", q);
+        return false;
+    }
+    cp_peer_pull.next_id++;
+    stl_le_p(body + 0, cp_peer_pull.next_id);
+    body[4] = CP_LINK_SPACE_AP_DRAM;
+    body[5] = body[6] = body[7] = 0;
+    stq_le_p(body + 8, src);
+    /* E9465 split: the first chunk only; cp_peer_pull_resp asks for the rest */
+    stl_le_p(body + 16, MIN(len, CP_PEER_PULL_CHUNK));
+    stl_le_p(body + 20, 0);
+    cp_peer_pull_split.off = 0;
+    if (len > CP_PEER_PULL_CHUNK) {
+        cp_peer_pull_split.splits++;
+        cp_peer_pull_split.chunks++;
+        error_printf("a6700-cp-peer-pull: SPLIT id %u q %u: len 0x%x > 0x%x; "
+                     "chunk 1 AP DRAM 0x%" PRIx64 " len 0x%x (split %u)\n",
+                     cp_peer_pull.next_id, q, len, CP_PEER_PULL_CHUNK, src,
+                     CP_PEER_PULL_CHUNK, cp_peer_pull_split.splits);
+    }
+    if (!cp_link_send(l, CP_LINK_F_READ_REQ, body, sizeof(body))) {
+        error_printf("a6700-cp-peer-pull: REFUSE q %u: READ_REQ id %u could "
+                     "not be sent; old abort follows\n", q,
+                     cp_peer_pull.next_id);
+        return false;
+    }
+    cp_peer_pull.busy = true;
+    cp_peer_pull.id = cp_peer_pull.next_id;
+    cp_peer_pull.q = q;
+    cp_peer_pull.src = src;
+    cp_peer_pull.dst = dst;
+    cp_peer_pull.len = len;
+    cp_peer_pull.issued++;
+    error_printf("a6700-cp-peer-pull: REQUEST id %u bank B q %u: AP DRAM 0x%"
+                 PRIx64 " len 0x%x -> CP 0x%" PRIx64 " (AP request #%u from "
+                 "WRITE #%u slot 0x%08x); done bit %u and INTID 403 withheld "
+                 "until READ_RESP (issued %u)\n", cp_peer_pull.id, q, src, len,
+                 dst, (unsigned)match, cp_peer_pull.req[match].write_no,
+                 cp_peer_pull.req[match].slot_pa, q, cp_peer_pull.issued);
+    return true;
+}
+
+/* The AP's answer to the outstanding peer pull: copy, then done or abort. */
+static void cp_peer_pull_resp(CpLinkChardev *l, const uint8_t *p,
+                              uint32_t plen)
+{
+    CpDmac *s = l->dmac;
+    uint32_t id, status, len;
+    unsigned q;
+    char *sha;
+
+    if (plen < CP_LINK_READ_RESP_HDR) {
+        cp_link_fail(l, "READ_RESP is shorter than 8 bytes");
+        return;
+    }
+    id = ldl_le_p(p);
+    status = lduw_le_p(p + 4);
+    len = lduw_le_p(p + 6);
+    if (len != plen - CP_LINK_READ_RESP_HDR) {
+        cp_link_fail(l, "READ_RESP length does not match its body");
+        return;
+    }
+    if (!s || !cp_peer_pull.busy || id != cp_peer_pull.id) {
+        cp_link_failf(l, "READ_RESP id %u matches no outstanding peer pull "
+                      "(outstanding %s id %u)", id,
+                      cp_peer_pull.busy ? "yes" : "no", cp_peer_pull.id);
+        return;
+    }
+    q = cp_peer_pull.q;
+    cp_peer_pull.busy = false;
+    sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, p + 8, len);
+    /* E9465 split: each chunk must carry exactly the requested sub-range */
+    if (status != 0 ||
+        len != MIN(cp_peer_pull.len - cp_peer_pull_split.off,
+                   CP_PEER_PULL_CHUNK)) {
+        cp_peer_pull.refused++;
+        s->status[1] |= 1u << (16 + q);
+        cp_dmac_update_irq(s);
+        error_printf("a6700-cp-peer-pull: REFUSED id %u q %u: status %u len "
+                     "%u (expected %u) sha256 %s; abort bit %u, status "
+                     "0x%08x, INTID %d line %d (refused %u)\n", id, q, status,
+                     len, cp_peer_pull.len, sha, 16 + q, s->status[1],
+                     CP_DMAC_INTID, s->status[0] != 0 || s->status[1] != 0,
+                     cp_peer_pull.refused);
+        g_free(sha);
+        return;
+    }
+    address_space_rw(&address_space_memory,
+                     cp_peer_pull.dst + cp_peer_pull_split.off,
+                     MEMTXATTRS_UNSPECIFIED, (void *)(p + 8), len, true);
+    if (cp_peer_pull.len > CP_PEER_PULL_CHUNK) {
+        uint8_t body[CP_LINK_READ_REQ_SIZE];
+        uint32_t next;
+
+        cp_peer_pull_split.off += len;
+        if (cp_peer_pull_split.off < cp_peer_pull.len) {
+            next = MIN(cp_peer_pull.len - cp_peer_pull_split.off,
+                       CP_PEER_PULL_CHUNK);
+            cp_peer_pull.next_id++;
+            stl_le_p(body + 0, cp_peer_pull.next_id);
+            body[4] = CP_LINK_SPACE_AP_DRAM;
+            body[5] = body[6] = body[7] = 0;
+            stq_le_p(body + 8, cp_peer_pull.src + cp_peer_pull_split.off);
+            stl_le_p(body + 16, next);
+            stl_le_p(body + 20, 0);
+            if (!cp_link_send(l, CP_LINK_F_READ_REQ, body, sizeof(body))) {
+                cp_peer_pull.refused++;
+                s->status[1] |= 1u << (16 + q);
+                cp_dmac_update_irq(s);
+                error_printf("a6700-cp-peer-pull: SPLIT id %u q %u: next "
+                             "READ_REQ could not be sent; abort bit %u\n",
+                             cp_peer_pull.next_id, q, 16 + q);
+                g_free(sha);
+                return;
+            }
+            cp_peer_pull.busy = true;
+            cp_peer_pull.id = cp_peer_pull.next_id;
+            cp_peer_pull_split.chunks++;
+            error_printf("a6700-cp-peer-pull: SPLIT id %u q %u: chunk sha256 "
+                         "%s len 0x%x copied; next id %u AP DRAM 0x%" PRIx64
+                         " len 0x%x (offset 0x%x of 0x%x)\n", id, q, sha, len,
+                         cp_peer_pull.id,
+                         cp_peer_pull.src + cp_peer_pull_split.off, next,
+                         cp_peer_pull_split.off, cp_peer_pull.len);
+            g_free(sha);
+            return;
+        }
+        /* last chunk: report the whole pulled body, read back from CP DRAM */
+        g_free(sha);
+        {
+            g_autofree uint8_t *all = g_malloc(cp_peer_pull.len);
+
+            address_space_rw(&address_space_memory, cp_peer_pull.dst,
+                             MEMTXATTRS_UNSPECIFIED, all, cp_peer_pull.len,
+                             false);
+            sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, all,
+                                              cp_peer_pull.len);
+        }
+        len = cp_peer_pull.len;
+    }
+    cp_peer_pull.done++;
+    s->status[1] |= 1u << q;
+    cp_dmac_update_irq(s);
+    {
+        char hex[3 * 16 + 1];
+        uint8_t first[16];
+        unsigned j, shown = MIN(len, 16U);
+
+        address_space_rw(&address_space_memory, cp_peer_pull.dst,
+                         MEMTXATTRS_UNSPECIFIED, first, shown, false);
+        for (j = 0; j < shown; j++) {
+            snprintf(hex + j * 3, 4, "%02x ", first[j]);
+        }
+        hex[shown * 3] = '\0';
+        error_printf("a6700-cp-peer-pull: DONE #%u id %u q %u: AP DRAM 0x%"
+                     PRIx64 " len 0x%x -> CP 0x%" PRIx64 " sha256 %s first "
+                     "%u bytes: %s; done bit %u, status 0x%08x, INTID %d line "
+                     "%d\n", cp_peer_pull.done, id, q, cp_peer_pull.src, len,
+                     cp_peer_pull.dst, sha, shown, hex, q, s->status[1],
+                     CP_DMAC_INTID, s->status[0] != 0 || s->status[1] != 0);
+    }
+    g_free(sha);
+}
+
 static void cp_link_bell_lower(void *opaque)
 {
     struct CpLinkBellCtx *ctx = opaque;
@@ -1896,6 +3660,13 @@ static void cp_link_bell_lower(void *opaque)
 static void cp_link_bell(CpLinkChardev *l, unsigned ch)
 {
     l->bell_count[ch]++;
+    if (cp_pc_sampler_on && cp_pc_fast_until < 0) {
+        /* E9364 log only: a 1 ms sampler window after the first bell. */
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        cp_pc_fast_until = now + 2000000000LL;
+        timer_mod(cp_pc_timer, now + 1000000LL);
+    }
     /*
      * One rising edge per BELL frame.  The line is held 1 ms of virtual time
      * so a level-configured input would also see it; the decoded contract is
@@ -1921,6 +3692,7 @@ static void cp_link_handle(CpLinkChardev *l, uint8_t type, uint16_t flags,
         return;
     }
     l->rx_seq++;
+    a6700_runctl_event_g("link-rx", A6700_RC_PROGRESS);
 
     if (type == CP_LINK_F_HELLO) {
         uint32_t role, max_payload;
@@ -1982,6 +3754,10 @@ static void cp_link_handle(CpLinkChardev *l, uint8_t type, uint16_t flags,
         cp_link_serve_read(l, p, plen);
         return;
     case CP_LINK_F_READ_RESP:
+        if (cp_peer_pull.on) {
+            cp_peer_pull_resp(l, p, plen);
+            return;
+        }
         cp_link_fail(l, "READ_RESP from the peer: this endpoint sends no "
                      "READ_REQ");
         return;
@@ -2097,6 +3873,15 @@ static void cp_link_event(void *opaque, QEMUChrEvent event)
     if (event == CHR_EVENT_OPENED) {
         uint8_t hello[8];
 
+        if (l->resume) {
+            /* E9413: the harness reconnects a pair loaded from a snapshot (link quiescent) */
+            l->resume = false;
+            l->opened = true;
+            error_printf("a6700-cp-link: chardev opened after a snapshot load: endpoint "
+                         "restored (ready %d, tx_seq %u, rx_seq %u); no HELLO\n",
+                         l->ready, l->tx_seq, l->rx_seq);
+            return;
+        }
         l->opened = true;
         l->failed = false;
         l->hello_sent = false;
@@ -2196,6 +3981,42 @@ static bool cp_link_publish_flush(CpLinkChardev *l)
     return ok;
 }
 
+/*
+ * M5c (cp-link-bell-out): the CP rings the AP through the P18.3 (channel 0) /
+ * P18.2 (channel 1) output latch, one read-and-invert toggle per call of
+ * 0xBD2380 (E9407 3.1; call sites 0x55E8EC, 0x55FC52, 0x560478).  Mirror of the
+ * AP's E9376 wire: every level change of the pin sends one link BELL frame
+ * {ch, kind 1, level 1}; the AP raises P17.4 / INTID 92 on receipt.  A change
+ * while the peer is not ready is counted and dropped, never queued.
+ */
+typedef struct CpLinkBellOutWire {
+    CpLinkChardev *l;
+    unsigned ch;
+    unsigned sent, dropped;
+    int last;
+} CpLinkBellOutWire;
+
+static void cp_link_bell_out_wire(void *opaque, int n, int level)
+{
+    CpLinkBellOutWire *w = opaque;
+    uint8_t body[CP_LINK_BELL_SIZE] = { w->ch, 1, 1, 0 };
+
+    if (!!level == w->last) {
+        return;
+    }
+    w->last = !!level;
+    if (!cp_link_send(w->l, CP_LINK_F_BELL, body, sizeof(body))) {
+        w->dropped++;
+        error_printf("a6700-cp-link: CP doorbell P18.%u -> %d with the peer "
+                     "not ready: no BELL (dropped %u)\n", w->ch ? 2 : 3,
+                     level, w->dropped);
+        return;
+    }
+    w->sent++;
+    error_printf("a6700-cp-link: CP doorbell P18.%u -> %d: BELL ch %u -> peer "
+                 "(sent %u)\n", w->ch ? 2 : 3, level, w->ch, w->sent);
+}
+
 static CpLinkChardev *cp_link_chardev_create(const char *id, CpDmac *dmac,
                                              qemu_irq bell0, qemu_irq bell1)
 {
@@ -2239,6 +4060,121 @@ static CpLinkChardev *cp_link_chardev_create(const char *id, CpDmac *dmac,
     error_printf("a6700-cp-link: typed link backend on chardev '%s' "
                  "(HELLO role CP, WRITE/READ_REQ/READ_RESP/BELL/ERROR)\n", id);
     return l;
+}
+
+/*
+ * E9413 pair snapshots (cp-link-snap=on).  The endpoint may be saved only while the link is
+ * quiescent: open and ready, not failed, no partial inbound frame, no outbound backlog and no
+ * half-built WRITE batch.  Anything else refuses the save (the migration blocker of the
+ * default configuration, applied per save instead of per machine).  The harness checks the
+ * frame-level side (sequence numbers equal on both ends, nothing held in the bridge, no READ_REQ
+ * outstanding) before it asks for the save.
+ */
+#define CP_LINK_SNAP_MARKER 0x43504c4bU   /* "CPLK" */
+
+static const char *cp_link_quiescent(CpLinkChardev *l)
+{
+    if (!l->opened || !l->ready || l->failed) {
+        return "the link is not open and ready";
+    }
+    if (l->rx_len) {
+        return "a partial inbound frame is buffered";
+    }
+    if (l->txq_len) {
+        return "the outbound backlog is not empty";
+    }
+    if (l->nparts || l->tx_len) {
+        return "a WRITE batch is half built";
+    }
+    if (cp_peer_pull.on && cp_peer_pull.busy) {
+        return "a peer pull waits for its READ_RESP";
+    }
+    return NULL;
+}
+
+static int cp_link_snap_pre_save(void *opaque)
+{
+    CpLinkChardev *l = opaque;
+    const char *why = cp_link_quiescent(l);
+
+    if (why) {
+        error_report("a6700-cp-link: refusing the snapshot: %s (tx_seq %u rx_seq %u "
+                     "rx_len %zu txq_len %zu nparts %u)", why, l->tx_seq, l->rx_seq,
+                     l->rx_len, l->txq_len, l->nparts);
+        return -EINVAL;
+    }
+    l->snap_marker = CP_LINK_SNAP_MARKER;
+    return 0;
+}
+
+static int cp_link_snap_post_load(void *opaque, int version_id)
+{
+    CpLinkChardev *l = opaque;
+
+    if (l->snap_marker != CP_LINK_SNAP_MARKER) {
+        error_report("a6700-cp-link: snapshot control word 0x%08x is not 0x%08x; refusing "
+                     "the load", l->snap_marker, CP_LINK_SNAP_MARKER);
+        return -EINVAL;
+    }
+    l->resume = true;    /* the next CHR_EVENT_OPENED reconnects, no HELLO */
+    return 0;
+}
+
+static const VMStateDescription vmstate_cp_link_ctl = {
+    .name = "cp-link-ctl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = cp_link_snap_pre_save,
+    .post_load = cp_link_snap_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(snap_marker, CpLinkChardev),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void cp_link_snap_register(CpLinkChardev *l)
+{
+    /* the control section first: its pre_save refuses before any link byte is written */
+    A6700SnapBlob *b;
+
+    vmstate_register(NULL, 0, &vmstate_cp_link_ctl, l);
+    b = a6700_snap_register("cp-link", 0, l, sizeof(*l));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, chr));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, dmac));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, bell));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, tx_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, bell_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, bell_ctx));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, opened));   /* the live connection */
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, snap));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, resume));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpLinkChardev, snap_marker));
+    a6700_snap_timer(b, l->tx_timer);
+    a6700_snap_timer(b, l->bell_timer[0]);
+    a6700_snap_timer(b, l->bell_timer[1]);
+    l->snap = true;
+}
+
+/* Read-only machine property cp-link-status (QMP qom-get): one JSON object for the harness. */
+static char *cp_link_status_json(CpLinkChardev *l)
+{
+    const char *why;
+
+    if (!l) {
+        return g_strdup("{\"link\":false}");
+    }
+    why = cp_link_quiescent(l);
+    return g_strdup_printf("{\"link\":true,\"snap\":%s,\"opened\":%s,\"ready\":%s,"
+                           "\"failed\":%s,\"tx_seq\":%u,\"rx_seq\":%u,\"rx_len\":%zu,"
+                           "\"txq_len\":%zu,\"nparts\":%u,\"resume\":%s,\"writes_in\":%u,"
+                           "\"writes_out\":%u,\"reads_served\":%u,\"bells_in\":%u,"
+                           "\"quiescent\":%s,\"why\":\"%s\"}",
+                           l->snap ? "true" : "false", l->opened ? "true" : "false",
+                           l->ready ? "true" : "false", l->failed ? "true" : "false",
+                           l->tx_seq, l->rx_seq, l->rx_len, l->txq_len, l->nparts,
+                           l->resume ? "true" : "false", l->writes_in, l->writes_out,
+                           l->reads_served, l->bells_in, why ? "false" : "true",
+                           why ? why : "");
 }
 
 /*
@@ -2513,6 +4449,7 @@ static void sony_a6700_cp_init(MachineState *machine)
     }
 
     cp_mmio.stop = s->mmio_stop;
+    cp_mmio.trace = s->mmio_trace;
     memory_region_init_io(catchall, NULL, &cp_unmapped_ops, NULL, "cp.unmapped",
                           4 * GiB);
     memory_region_add_subregion_overlap(sysmem, 0, catchall, -1000);
@@ -2526,6 +4463,21 @@ static void sony_a6700_cp_init(MachineState *machine)
         if (i == 0) {
             low_dram = mr;
         }
+    }
+    if (s->cp_dram_ext) {
+        /*
+         * [A] (E9358, log-decoded) cp-dram-window=on: the window table row 1 (image VA 0xCD0980,
+         * src 0x8_00000000, dst 0, len 0x80000000) backs PA [0, 0x80000000) as RAM, but the
+         * model backs only cp.dram [0, 0x10000000). The CP's clear (memset at 0x612934 called
+         * from 0x46DB50) runs past 0x10000000 to 0x10FFFFFC and its writes fall into the
+         * catch-all. This adds the [0x10000000, 0x80000000) span as RAM at overlap priority -1,
+         * so the existing regions keep their attributes and the catch-all is overridden only in
+         * the gap (cp.memcfg2 at 0x1B800000 is kept).
+         */
+        MemoryRegion *ext = g_new0(MemoryRegion, 1);
+
+        memory_region_init_ram(ext, NULL, "cp.dram-window", 0x70000000ULL, &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, 0x10000000ULL, ext, -1);
     }
     if (s->loader_exec) {
         /*
@@ -2570,7 +4522,17 @@ static void sony_a6700_cp_init(MachineState *machine)
      * selector at +0x1000 is written with 2/3 by 0xb7f32a). Plain storage is [A]:
      * no pipeline runs and no status bit is produced here.
      */
-    cp_create_regs(sysmem, "cp-pipe", 0xF5410000, 0x2000, false);
+    {
+        MemoryRegion *pipe_mr = cp_create_regs(sysmem, "cp-pipe", CP_MTG_PIPE_BASE, 0x2000, false);
+
+        if (s->mtg_recv_period_ns && !s->mtg_recv_tick) {
+            error_report("sony-a6700-cp: cp-mtg-recv-period-ns needs cp-mtg-recv-tick=on");
+            exit(1);
+        }
+        if (s->mtg_recv_tick) {
+            cp_mtg_recv_create(container_of(pipe_mr, CpRegs, mr), gic, s->mtg_recv_period_ns);
+        }
+    }
     /*
      * [A] Watchdog at 0xF1052000 (ctrl +0x0, timeout +0x4, counter +0x8, key +0xC,
      * status +0x10; decoded from 0x626EE0..0x626FE8): plain stored values, size
@@ -2597,6 +4559,49 @@ static void sony_a6700_cp_init(MachineState *machine)
     } else {
         cp_create_regs(sysmem, "cp-pcie-dmac", 0xF6780000, 0x1000, false);
     }
+    if (s->pc_sample) {
+        cp_pc_sample_start(s->pc_sample_probe, s->pc_sample_window);
+    }
+    if (s->rr_slice_ns) {
+        cp_rr_slice_start(s->rr_slice_ns);
+    }
+    a6700_timebase_start(&s->tb, "sony-a6700-cp");
+    a6700_runctl_start(&s->rc, "sony-a6700-cp");
+    if (s->ospi_flash && !s->ospi_model) {
+        error_report("sony-a6700-cp: cp-ospi-flash=on needs cp-ospi-model=on");
+        exit(1);
+    }
+    if (s->ospi_model) {
+        MemoryRegion *ospi = g_new0(MemoryRegion, 1);
+
+        cp_ospi_config = 0;
+        memset(cp_ospi_words, 0, sizeof(cp_ospi_words));
+        cp_ospi_flash_on = s->ospi_flash;
+        cp_ospi_cmd = 0;
+        cp_ospi_rd_lo = 0;
+        cp_ospi_rd_hi = 0;
+        if (cp_ospi_flash_on) {
+            cp_ospi_flash_load(s);
+        }
+
+        memory_region_init_io(ospi, NULL, &cp_ospi_ops, NULL, "cp-ospi", CP_OSPI_SIZE);
+        memory_region_add_subregion_overlap(sysmem, CP_OSPI_BASE, ospi, 1);
+        /* E9413 snapshot state of the controller (globals); the flash image is an input */
+        a6700_snap_register("cp-ospi", 0, &cp_ospi_config, sizeof(cp_ospi_config));
+        a6700_snap_register("cp-ospi", 1, cp_ospi_words, sizeof(cp_ospi_words));
+        a6700_snap_register("cp-ospi", 2, &cp_ospi_cmd, sizeof(cp_ospi_cmd));
+        a6700_snap_register("cp-ospi", 3, &cp_ospi_rd_lo, sizeof(cp_ospi_rd_lo));
+        a6700_snap_register("cp-ospi", 4, &cp_ospi_rd_hi, sizeof(cp_ospi_rd_hi));
+    }
+    /* E9413: catch-all log bookkeeping (first-seen addresses) and the PC sampler's timer */
+    a6700_snap_register("cp-mmio", 0, &cp_mmio, sizeof(cp_mmio));
+    if (s->pc_sample) {
+        A6700SnapBlob *b = a6700_snap_register("cp-pc-sample", 0, &cp_pc_samples,
+                                               sizeof(cp_pc_samples));
+
+        a6700_snap_timer(b, cp_pc_timer);
+        a6700_snap_register("cp-pc-sample", 1, &cp_pc_fast_until, sizeof(cp_pc_fast_until));
+    }
     if (s->cp_link && *s->cp_link) {
         Error *blocker = NULL;
 
@@ -2615,15 +4620,57 @@ static void sony_a6700_cp_init(MachineState *machine)
             s->cp_link, dmac,
             qdev_get_gpio_in(gic, CP_LINK_SPI_CH0),
             qdev_get_gpio_in(gic, CP_LINK_SPI_CH1));
-        error_setg(&blocker, "cp-link keeps the typed frame endpoint, the "
-                   "outbound backlog and the peer-shadow writes outside "
-                   "vmstate; snapshots are blocked");
-        migrate_add_blocker(&blocker, &error_fatal);
+        if (s->cp_link_snap) {
+            /* E9413: endpoint in vmstate; each save is refused unless the link is quiescent */
+            cp_link_snap_register(s->cp_link_dev);
+        } else {
+            error_setg(&blocker, "cp-link keeps the typed frame endpoint, the "
+                       "outbound backlog and the peer-shadow writes outside "
+                       "vmstate; snapshots are blocked");
+            migrate_add_blocker(&blocker, &error_fatal);
+        }
         error_printf("sony-a6700-cp: cp-link enabled (chardev '%s'): HELLO "
                      "role CP, WRITE into CP_RING or the AP peer shadow, "
                      "READ_REQ/READ_RESP from CP DRAM, BELL on INTID %d "
-                     "(ch 0) / %d (ch 1); snapshots blocked\n", s->cp_link,
-                     CP_LINK_INTID_CH0, CP_LINK_INTID_CH1);
+                     "(ch 0) / %d (ch 1); %s\n", s->cp_link,
+                     CP_LINK_INTID_CH0, CP_LINK_INTID_CH1,
+                     s->cp_link_snap ? "cp-link-snap=on: pair snapshots of a "
+                     "quiescent link only (E9413)" : "snapshots blocked");
+    } else if (s->cp_link_snap) {
+        error_report("sony-a6700-cp: cp-link-snap=on needs cp-link");
+        exit(1);
+    }
+    if (s->cp_link_peer_pull) {
+        if (!s->cp_link_dev || !dmac) {
+            error_report("sony-a6700-cp: cp-link-peer-pull=on needs cp-link "
+                         "and cp-dmac-model=on");
+            exit(1);
+        }
+        cp_peer_pull.on = true;
+        if (s->cp_link_snap) {
+            /* E9413: the slot table and the outstanding pull travel with a rung */
+            a6700_snap_register("cp-peer-pull", 0, &cp_peer_pull,
+                                sizeof(cp_peer_pull));
+        }
+        error_printf("sony-a6700-cp: cp-link-peer-pull=on (E9422 4): a bank-B "
+                     "list whose kind-9 (src, len) equals an AP request slot "
+                     "(HIGH window, flag +20 == 1) is served by READ_REQ space "
+                     "AP_DRAM (%u); done bit and INTID 403 wait for the "
+                     "READ_RESP; anything else keeps the abort\n",
+                     CP_LINK_SPACE_AP_DRAM);
+    }
+    if (s->cp_link_peer_pull_split) {
+        if (!s->cp_link_peer_pull) {
+            error_report("sony-a6700-cp: cp-link-peer-pull-split=on needs "
+                         "cp-link-peer-pull=on");
+            exit(1);
+        }
+        cp_peer_pull_split.on = true;
+        error_printf("sony-a6700-cp: cp-link-peer-pull-split=on (E9465): an AP "
+                     "request slot of len 0x%x..0x%x is recorded and pulled as "
+                     "READ_REQ chunks of at most 0x%x bytes; done bit and "
+                     "INTID 403 after the last chunk\n", CP_PEER_PULL_CHUNK + 1,
+                     CP_PEER_PULL_SPLIT_MAX, CP_PEER_PULL_CHUNK);
     }
 
     /*
@@ -2639,7 +4686,8 @@ static void sony_a6700_cp_init(MachineState *machine)
      * (0x1000 stride), same IP assumed on the CP LSI; serial 0 goes to the
      * -serial backend, IRQ unwired.
      */
-    pl011_create(0xF1000000ULL, NULL, serial_hd(0));
+    pl011_create(0xF1000000ULL, NULL,
+                 a6700_uart_tap_chardev(&s->uart_tap, 0, serial_hd(0)));
 
     /*
      * [A] Five DesignWare-I2C-like controllers i2c0..i2c4 at 0xF1012000 + n*0x1000
@@ -2677,7 +4725,66 @@ static void sony_a6700_cp_init(MachineState *machine)
     cp_create_regs(sysmem, "cp-dev-f493", 0xF4930000, 0x1000, false);
     /* [A] The same stream-link accessor library continues at +0x4200..+0x4500. */
     cp_create_regs(sysmem, "cp-hs", 0xF4800000, 0x10000, false);
-    if (s->dma_window) {
+    if (s->cp_jpeg) {
+        /*
+         * E9470 cp-jpeg=on (default off): the five codec units 0xF55A0000 + n * 0x10000
+         * (INTID 0x8E + n, image INTNO table 0x00E8BD04) and the AIF port enable page
+         * 0xF300B000; DMA master = CP system memory. Contract: hw/misc/a6700-cpjpeg.c.
+         */
+        DeviceState *jdev = qdev_new("a6700-cpjpeg");
+        SysBusDevice *jsb = SYS_BUS_DEVICE(jdev);
+
+        object_property_add_child(OBJECT(s), "cp-jpeg-dev", OBJECT(jdev));  /* qtest path */
+        object_property_set_link(OBJECT(jdev), "dma", OBJECT(sysmem), &error_abort);
+        sysbus_realize_and_unref(jsb, &error_fatal);
+        for (unsigned n = 0; n < 5; n++) {
+            sysbus_mmio_map_overlap(jsb, n, 0xF55A0000ULL + n * 0x10000ULL, 1);
+            sysbus_connect_irq(jsb, n, qdev_get_gpio_in(gic, 0x8E + n - 32));
+        }
+        sysbus_mmio_map_overlap(jsb, 5, 0xF300B000ULL, 1);
+        error_printf("sony-a6700-cp: cp-jpeg=on (E9470): JPEG units 0xF55A0000..0xF55EFFFF "
+                     "(INTID 142..146), AIF enable page 0xF300B000, decode only\n");
+    }
+    if (s->cp_gpe) {
+        /*
+         * E9502 cp-gpe=fifo (default off): CP GPE units 0xF5500000 / 0xF5510000, 4 KiB each,
+         * E9206 FIFO accounting only (E9495); no command execution, no status, no IRQ.
+         * Contract: hw/misc/a6700-cpgpe.c.
+         */
+        DeviceState *gdev = qdev_new("a6700-cpgpe");
+        SysBusDevice *gsb = SYS_BUS_DEVICE(gdev);
+
+        bool gsync = !strcmp(s->cp_gpe, "sync");
+
+        object_property_add_child(OBJECT(s), "cp-gpe-dev", OBJECT(gdev));  /* qtest path */
+        if (gsync) {
+            object_property_set_bool(OBJECT(gdev), "sync", true, &error_abort);
+        }
+        sysbus_realize_and_unref(gsb, &error_fatal);
+        sysbus_mmio_map_overlap(gsb, 0, 0xF5500000ULL, 1);
+        sysbus_mmio_map_overlap(gsb, 1, 0xF5510000ULL, 1);
+        if (gsync) {
+            /* E9503: unit u bank c -> INTID 0x7B + 2u + c (INTNO 0x00E8C298..), line INTID - 32 */
+            for (unsigned i = 0; i < 4; i++) {
+                sysbus_connect_irq(gsb, i, qdev_get_gpio_in(gic, 0x7B + i - 32));
+            }
+            error_printf("sony-a6700-cp: cp-gpe=sync (E9503): GPE units 0xF5500000/0xF5510000, "
+                         "FIFO accounting depth 64, drain 1000 ns [A]; only the PE-unit sync "
+                         "(PE[0] <- 1) and SP sync (0xD000) complete: status +0x14/+0x108, "
+                         "W1C +0x10/+0x104, INTID 0x7B..0x7E level; other commands NOT "
+                         "executed\n");
+        } else {
+            error_printf("sony-a6700-cp: cp-gpe=fifo (E9502): GPE units 0xF5500000/0xF5510000, "
+                         "FIFO accounting depth 64, drain 1000 ns [A], commands NOT executed\n");
+        }
+    }
+    if (s->dma330) {
+        /* E9428: an executing PL330 pair replaces the cp-dma-window storage pages */
+        if (s->dma_window) {
+            error_printf("sony-a6700-cp: cp-dma330=on replaces cp-dma-window\n");
+        }
+        cp_create_dma330(sysmem, gic);
+    } else if (s->dma_window) {
         /*
          * [A] cp-dma-window: the two PL330/DMA330 controller pages the entry-0x96
          * initialiser (0xBD9C38) resets and probes at +0x0 (CP_DMA0_BASE above).
@@ -2835,8 +4942,53 @@ static void sony_a6700_cp_init(MachineState *machine)
     }
 
     gpio = qdev_new("a6700-gpio");
+    if (s->cp_link_bell_out && s->cp_link_dev) {
+        /* [A] M5c: the latch is read back (RDATA = driven level) for P18.3/2. */
+        qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
+        qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
+    }
+    if (s->adam_stub) {
+        /* E9428 [A]: Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset: no error */
+        qdev_prop_set_string(gpio, "reset-high", "9.4");
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
+    if (s->adam_stub) {
+        if (!s->ospi_model || !s->ospi_flash || !s->dma330) {
+            error_report("sony-a6700-cp: adam-stub=on needs cp-ospi-model=on, "
+                         "cp-ospi-flash=on and cp-dma330=on (E9423 section 5)");
+            exit(1);
+        }
+        cp_adam_create(s, sysmem, gpio);
+    } else if (s->adam_stub_status) {
+        error_report("sony-a6700-cp: adam-stub-status needs adam-stub=on");
+        exit(1);
+    }
+    if (s->cp_link_bell_out) {
+        unsigned ch;
+
+        if (!s->cp_link_dev) {
+            error_printf("sony-a6700-cp: cp-link-bell-out is on but cp-link "
+                         "is off: no BELL leaves\n");
+        }
+        for (ch = 0; s->cp_link_dev && ch < 2; ch++) {
+            CpLinkBellOutWire *w = g_new0(CpLinkBellOutWire, 1);
+
+            w->l = s->cp_link_dev;
+            w->ch = ch;
+            if (s->cp_link_snap) {
+                /* E9413: the last level decides whether the next change is a toggle */
+                a6700_snap_keep(a6700_snap_register("cp-link-bell-out", ch, w, sizeof(*w)),
+                                A6700_SNAP_FIELD(CpLinkBellOutWire, l));
+            }
+            /* port 18, pin 3 (ch 0) / pin 2 (ch 1); 32 pins per port */
+            qdev_connect_gpio_out_named(gpio, "out", 18 * 32 + (ch ? 2 : 3),
+                                        qemu_allocate_irq(
+                                            cp_link_bell_out_wire, w, 0));
+        }
+        error_printf("sony-a6700-cp: cp-link-bell-out=on: every P18.3 (ch 0) "
+                     "and P18.2 (ch 1) level change sends one BELL frame\n");
+    }
 
     if (!s->cp_image) {
         error_report("sony-a6700-cp: cp-image=<path> is required");
@@ -3029,6 +5181,28 @@ static void cp_set_mmio_stop(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->mmio_stop = value;
 }
 
+static char *cp_get_log_level(Object *obj, Error **errp)
+{
+    return g_strdup(a6700_logrl_full ? "full" : "summary");
+}
+
+static void cp_set_log_level(Object *obj, const char *value, Error **errp)
+{
+    if (!a6700_logrl_parse(value, &a6700_logrl_full)) {
+        error_setg(errp, "log-level must be full or summary, got '%s'", value);
+    }
+}
+
+static bool cp_get_mmio_trace(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->mmio_trace;
+}
+
+static void cp_set_mmio_trace(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->mmio_trace = value;
+}
+
 static bool cp_get_timer_irq(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->timer_irq;
@@ -3197,6 +5371,91 @@ static void cp_set_dmac_model(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->dmac_model = value;
 }
 
+static bool cp_get_ospi_model(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->ospi_model;
+}
+
+static void cp_set_ospi_model(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->ospi_model = value;
+}
+
+static bool cp_get_ospi_flash(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->ospi_flash;
+}
+
+static void cp_set_ospi_flash(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->ospi_flash = value;
+}
+
+static char *cp_get_pc_sample_window(Object *obj, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    return g_strdup(s->pc_sample_window ? s->pc_sample_window : "");
+}
+
+static void cp_set_pc_sample_window(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    g_free(s->pc_sample_window);
+    s->pc_sample_window = g_strdup(value);
+}
+
+static char *cp_get_pc_sample_probe(Object *obj, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    return g_strdup(s->pc_sample_probe ? s->pc_sample_probe : "");
+}
+
+static void cp_set_pc_sample_probe(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    g_free(s->pc_sample_probe);
+    s->pc_sample_probe = g_strdup(value);
+}
+
+static bool cp_get_dram_ext(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_dram_ext;
+}
+
+static void cp_set_dram_ext(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = value;
+}
+
+static bool cp_get_pc_sample(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->pc_sample;
+}
+
+static void cp_set_pc_sample(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->pc_sample = value;
+}
+
+static char *cp_get_ospi_flash_image(Object *obj, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    return g_strdup(s->ospi_flash_image ? s->ospi_flash_image : "");
+}
+
+static void cp_set_ospi_flash_image(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    g_free(s->ospi_flash_image);
+    s->ospi_flash_image = g_strdup(value);
+}
+
 static char *cp_get_link(Object *obj, Error **errp)
 {
     SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
@@ -3210,6 +5469,51 @@ static void cp_set_link(Object *obj, const char *value, Error **errp)
 
     g_free(s->cp_link);
     s->cp_link = g_strdup(value ? value : "");
+}
+
+static bool cp_get_link_bell_out(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out;
+}
+
+static void cp_set_link_bell_out(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = value;
+}
+
+static bool cp_get_link_peer_pull(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull;
+}
+
+static void cp_set_link_peer_pull(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = value;
+}
+
+static bool cp_get_link_peer_pull_split(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull_split;
+}
+
+static void cp_set_link_peer_pull_split(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull_split = value;
+}
+
+static bool cp_get_link_snap(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_link_snap;
+}
+
+static void cp_set_link_snap(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_link_snap = value;
+}
+
+static char *cp_get_link_status(Object *obj, Error **errp)
+{
+    return cp_link_status_json(SONY_A6700_CP_MACHINE(obj)->cp_link_dev);
 }
 
 static void cp_get_cores(Object *obj, Visitor *v, const char *name, void *opaque,
@@ -3234,9 +5538,152 @@ static void cp_set_cores(Object *obj, Visitor *v, const char *name, void *opaque
     s->cp_cores = n;
 }
 
+/* E9428 cp-dma330 / adam-stub / adam-stub-status / adam-stub-rdy-ns */
+static bool cp_get_dma330(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->dma330;
+}
+
+static void cp_set_dma330(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->dma330 = value;
+}
+
+/* E9470 cp-jpeg */
+static bool cp_get_jpeg(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_jpeg;
+}
+
+static void cp_set_jpeg(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_jpeg = value;
+}
+
+/* E9502/E9503 cp-gpe: "off" (default), "fifo" or "sync"; any other value is refused */
+static char *cp_get_gpe(Object *obj, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    return g_strdup(s->cp_gpe ? s->cp_gpe : "off");
+}
+
+static void cp_set_gpe(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    if (strcmp(value, "off") && strcmp(value, "fifo") && strcmp(value, "sync")) {
+        error_setg(errp, "cp-gpe: '%s' is not one of off, fifo, sync", value);
+        return;
+    }
+    g_free(s->cp_gpe);
+    s->cp_gpe = strcmp(value, "off") ? g_strdup(value) : NULL;
+}
+
+static bool cp_get_adam_stub(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->adam_stub;
+}
+
+static void cp_set_adam_stub(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->adam_stub = value;
+}
+
+static char *cp_get_adam_stub_status(Object *obj, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    return g_strdup(s->adam_stub_status ? s->adam_stub_status : "");
+}
+
+static void cp_set_adam_stub_status(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    g_free(s->adam_stub_status);
+    s->adam_stub_status = g_strdup(value);
+}
+
+static void cp_get_adam_rdy_ns(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->adam_stub_rdy_ns, errp);
+}
+
+static void cp_set_adam_rdy_ns(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    uint32_t n;
+
+    if (!visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n == 0) {
+        error_setg(errp, "adam-stub-rdy-ns must be > 0");
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->adam_stub_rdy_ns = n;
+}
+
+/* E9551 cp-mtg-recv-tick / cp-mtg-recv-period-ns */
+static bool cp_get_mtg_recv_tick(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick;
+}
+
+static void cp_set_mtg_recv_tick(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = value;
+}
+
+static void cp_get_mtg_recv_period_ns(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->mtg_recv_period_ns, errp);
+}
+
+static void cp_set_mtg_recv_period_ns(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
+    uint32_t n;
+
+    if (!visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n != 0 && n < 100000) {
+        error_setg(errp, "cp-mtg-recv-period-ns must be 0 (off) or >= 100000");
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->mtg_recv_period_ns = n;
+}
+
+/* E9432 cp-rr-slice-ns */
+static void cp_get_rr_slice_ns(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->rr_slice_ns, errp);
+}
+
+static void cp_set_rr_slice_ns(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    uint32_t n;
+
+    if (!visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n != 0 && n < 10000) {
+        error_setg(errp, "cp-rr-slice-ns must be 0 (off) or >= 10000");
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->rr_slice_ns = n;
+}
+
 static void sony_a6700_cp_instance_init(Object *obj)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_cores = CP_MAX_CORES;
+    SONY_A6700_CP_MACHINE(obj)->adam_stub_rdy_ns = 1000000;  /* E9428 [A] 1 ms */
     SONY_A6700_CP_MACHINE(obj)->loader = false;
     SONY_A6700_CP_MACHINE(obj)->loader_exec = false;
     SONY_A6700_CP_MACHINE(obj)->pcie_ep = false;
@@ -3252,11 +5699,24 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->camtdl_ports = 0;
     SONY_A6700_CP_MACHINE(obj)->rdcl0_groups = 0;
     SONY_A6700_CP_MACHINE(obj)->dmac_model = false;
+    a6700_runctl_init_defaults(&SONY_A6700_CP_MACHINE(obj)->rc);
     SONY_A6700_CP_MACHINE(obj)->cp_link = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->mmio_stop = true;
+    SONY_A6700_CP_MACHINE(obj)->mmio_trace = false;
+    SONY_A6700_CP_MACHINE(obj)->ospi_model = false;
+    SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
+    SONY_A6700_CP_MACHINE(obj)->pc_sample = false;
+    SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = false;
+    SONY_A6700_CP_MACHINE(obj)->pc_sample_probe = g_strdup("");
+    SONY_A6700_CP_MACHINE(obj)->pc_sample_window = g_strdup("");
+    SONY_A6700_CP_MACHINE(obj)->ospi_flash_image = g_strdup("");
 }
 
-static void sony_a6700_cp_class_init(ObjectClass *oc, void *data)
+A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
+A6700_RUNCTL_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
+A6700_UART_TAP_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
+
+static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
 
@@ -3313,6 +5773,18 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, void *data)
                                           "Exit 2 on the first unmapped access (default: on); "
                                           "off logs the first 64 distinct addresses and "
                                           "returns 0 (diagnostic only)");
+    object_class_property_add_str(oc, "log-level", cp_get_log_level, cp_set_log_level);
+    object_class_property_set_description(oc, "log-level",
+                                          "summary (default): high-frequency diagnostic lines "
+                                          "(MMIO-TRACE) are written for the first 64 per "
+                                          "(op, addr, pc), later ones are counted and summarised "
+                                          "at exit; full: every line, as before");
+    object_class_property_add_bool(oc, "mmio-trace", cp_get_mmio_trace,
+                                   cp_set_mmio_trace);
+    object_class_property_set_description(oc, "mmio-trace",
+                                          "Log every catch-all access to stderr as an "
+                                          "MMIO-TRACE line (default: off); logging only, the "
+                                          "access result is unchanged");
     object_class_property_add_bool(oc, "cp-timer-irq", cp_get_timer_irq,
                                    cp_set_timer_irq);
     object_class_property_set_description(oc, "cp-timer-irq",
@@ -3440,6 +5912,99 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, void *data)
                                           "effect; B+0x1000 (the AIF port page) "
                                           "is never mapped by this property "
                                           "(default: 0/none)");
+    object_class_property_add_bool(oc, "cp-ospi-model", cp_get_ospi_model,
+                                   cp_set_ospi_model);
+    object_class_property_set_description(oc, "cp-ospi-model",
+                                          "Model the OctalSPI controller at 0xF1054000: "
+                                          "CONFIG bit 31 idle reads 1, the read-back "
+                                          "verified words are plain storage, other offsets "
+                                          "stay fail-closed; default: off)");
+    object_class_property_add_bool(oc, "cp-dma330", cp_get_dma330, cp_set_dma330);
+    object_class_property_set_description(oc, "cp-dma330",
+                                          "E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
+                                          "with the image's INTIDs (replaces cp-dma-window); "
+                                          "default: off");
+    object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
+    object_class_property_set_description(oc, "cp-jpeg",
+                                          "E9470: CP hardware JPEG codec, decode path (units "
+                                          "0xF55A0000 + n*0x10000, INTID 0x8E + n, enable page "
+                                          "0xF300B000); fail-closed; default: off");
+    object_class_property_add_str(oc, "cp-gpe", cp_get_gpe, cp_set_gpe);
+    object_class_property_set_description(oc, "cp-gpe",
+                                          "E9502: CP GPE units 0xF5500000/0xF5510000: fifo = "
+                                          "E9206 FIFO accounting (free counts +0x0/+0x60, "
+                                          "commands NOT executed, no status/IRQ); E9503: sync "
+                                          "= fifo + PE-unit/SP sync completion, status "
+                                          "+0x14/+0x108, W1C +0x10/+0x104, INTID 0x7B..0x7E; "
+                                          "default: off");
+    object_class_property_add_bool(oc, "adam-stub", cp_get_adam_stub, cp_set_adam_stub);
+    object_class_property_set_description(oc, "adam-stub",
+                                          "E9428/E9423 s5: fail-closed Adam contract (GPIO "
+                                          "P8.4/P9.7/P9.4, STIG config registers, direct "
+                                          "window); needs cp-ospi-model, cp-ospi-flash, "
+                                          "cp-dma330; default: off");
+    object_class_property_add_str(oc, "adam-stub-status", cp_get_adam_stub_status,
+                                  cp_set_adam_stub_status);
+    object_class_property_set_description(oc, "adam-stub-status",
+                                          "E9428: declared [A] status script for Adam "
+                                          "0x0101B004 (lines 'boot polls value'); without it "
+                                          "a status read refuses");
+    object_class_property_add(oc, "adam-stub-rdy-ns", "uint32", cp_get_adam_rdy_ns,
+                              cp_set_adam_rdy_ns, NULL, NULL);
+    object_class_property_set_description(oc, "adam-stub-rdy-ns",
+                                          "E9428 [A]: virtual ns from P8.4 rise to P9.7 "
+                                          "(default 1000000)");
+    object_class_property_add_bool(oc, "cp-mtg-recv-tick", cp_get_mtg_recv_tick,
+                                   cp_set_mtg_recv_tick);
+    object_class_property_set_description(oc, "cp-mtg-recv-tick",
+                                          "E9551: MTG RECV sync tick on CP INTID 0xFB (GIC "
+                                          "input line 219): while bit 31 of 0xF5410A30 is set, "
+                                          "one edge pulse per ((reg & 0x3FFFFF) + 1) clocks of "
+                                          "27 MHz [A] and 0xF54115BC[23:0] += 1 per tick; the "
+                                          "GIC input is set to edge [A]; no other register or "
+                                          "reply (default: off)");
+    object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
+                              cp_set_mtg_recv_period_ns, NULL, NULL);
+    object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
+                                          "E9551 PROBE stand-in [A], not a device model: fixed "
+                                          "tick period in ns from the first run instant even if "
+                                          "the guest never sets bit 31 of 0xF5410A30; needs "
+                                          "cp-mtg-recv-tick=on (0 = derive from the register, "
+                                          "default)");
+    object_class_property_add(oc, "cp-rr-slice-ns", "uint32", cp_get_rr_slice_ns,
+                              cp_set_rr_slice_ns, NULL, NULL);
+    object_class_property_set_description(oc, "cp-rr-slice-ns",
+                                          "E9432: no-op virtual timer grid that bounds "
+                                          "-icount round-robin slices so all cores start "
+                                          "together (0 = off, default)");
+    object_class_property_add_bool(oc, "cp-ospi-flash", cp_get_ospi_flash,
+                                   cp_set_ospi_flash);
+    object_class_property_set_description(oc, "cp-ospi-flash",
+                                          "E9356: opt-in flash device behind the "
+                                          "OctalSPI model (needs cp-ospi-model=on and "
+                                          "cp-ospi-flash-image): STIG command engine at "
+                                          "+0x90, RDSR result, PHY-ready at +0xBC; default: off");
+    object_class_property_add_str(oc, "cp-pc-sample-window", cp_get_pc_sample_window,
+                                  cp_set_pc_sample_window);
+    object_class_property_set_description(oc, "cp-pc-sample-window",
+                                          "E9369 log only: START:END guest ns sampled every 1 ms");
+    object_class_property_add_str(oc, "cp-pc-sample-probe", cp_get_pc_sample_probe,
+                                  cp_set_pc_sample_probe);
+    object_class_property_set_description(oc, "cp-pc-sample-probe",
+                                          "E9364 log only: semicolon list of guest addresses whose words are printed at each cp-pc-sample tick");
+    object_class_property_add_bool(oc, "cp-dram-window", cp_get_dram_ext, cp_set_dram_ext);
+    object_class_property_set_description(oc, "cp-dram-window",
+                                          "E9358 opt-in: back PA [0x10000000, 0x80000000) as RAM "
+                                          "(window table row 1); default: off");
+    object_class_property_add_bool(oc, "cp-pc-sample", cp_get_pc_sample, cp_set_pc_sample);
+    object_class_property_set_description(oc, "cp-pc-sample",
+                                          "E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
+                                          "of each CPU every 0.5 s of guest time; default: off");
+    object_class_property_add_str(oc, "cp-ospi-flash-image", cp_get_ospi_flash_image,
+                                  cp_set_ospi_flash_image);
+    object_class_property_set_description(oc, "cp-ospi-flash-image",
+                                          "path to the constructed NOR image "
+                                          "(tools/research/a6700_nor_image.py)");
     object_class_property_add_bool(oc, "cp-dmac-model", cp_get_dmac_model,
                                    cp_set_dmac_model);
     object_class_property_set_description(oc, "cp-dmac-model",
@@ -3453,6 +6018,44 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, void *data)
                                           "unmodelled words logged once and "
                                           "fail-closed (default: off, plain "
                                           "storage)");
+    object_class_property_add_bool(oc, "cp-link-bell-out",
+                                   cp_get_link_bell_out, cp_set_link_bell_out);
+    object_class_property_set_description(oc, "cp-link-bell-out",
+                                          "M5c: every level change of the CP "
+                                          "doorbell latch P18.3 (ch 0) / P18.2 "
+                                          "(ch 1) sends one BELL frame to the AP; "
+                                          "needs cp-link (default: off)");
+    object_class_property_add_bool(oc, "cp-link-peer-pull",
+                                   cp_get_link_peer_pull, cp_set_link_peer_pull);
+    object_class_property_set_description(oc, "cp-link-peer-pull",
+                                          "M6a (E9422 4): a bank-B list whose "
+                                          "kind-9 (src, len) equals an AP request "
+                                          "slot the link applied into the CP ring "
+                                          "is served by READ_REQ space AP_DRAM; "
+                                          "done bit and INTID 403 wait for the "
+                                          "READ_RESP; needs cp-link and "
+                                          "cp-dmac-model (default: off)");
+    object_class_property_add_bool(oc, "cp-link-peer-pull-split",
+                                   cp_get_link_peer_pull_split,
+                                   cp_set_link_peer_pull_split);
+    object_class_property_set_description(oc, "cp-link-peer-pull-split",
+                                          "E9465: with cp-link-peer-pull, an AP "
+                                          "request slot of len 0xFF9..0x1000 (the "
+                                          "guest send-core bound) is recorded and "
+                                          "pulled as READ_REQ chunks of at most "
+                                          "0xFF8 bytes (the READ_RESP frame "
+                                          "bound); done bit and INTID 403 after "
+                                          "the last chunk (default: off)");
+    object_class_property_add_bool(oc, "cp-link-snap", cp_get_link_snap, cp_set_link_snap);
+    object_class_property_set_description(oc, "cp-link-snap",
+                                          "E9413: with cp-link, the link endpoint is in "
+                                          "vmstate and a snapshot is allowed only while the "
+                                          "link is quiescent (each save checks; default: off, "
+                                          "cp-link blocks snapshots)");
+    object_class_property_add_str(oc, "cp-link-status", cp_get_link_status, NULL);
+    object_class_property_set_description(oc, "cp-link-status",
+                                          "Read-only JSON: link endpoint state (sequence "
+                                          "numbers, buffers, quiescence) for the harness");
     object_class_property_add_str(oc, "cp-link", cp_get_link, cp_set_link);
     object_class_property_set_description(oc, "cp-link",
                                           "Chardev id of the typed CP<->AP link "
@@ -3471,6 +6074,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, void *data)
                                           "outbound frames never block the vCPU "
                                           "(bounded backlog, 1 ms drain timer); "
                                           "blocks snapshots");
+    sony_a6700_cp_tb_class_props(oc);
+    sony_a6700_cp_rc_class_props(oc);
+    sony_a6700_cp_uart_tap_class_props(oc);
 }
 
 static const TypeInfo sony_a6700_cp_machine_type = {
@@ -3479,6 +6085,7 @@ static const TypeInfo sony_a6700_cp_machine_type = {
     .instance_size = sizeof(SonyA6700CpState),
     .instance_init = sony_a6700_cp_instance_init,
     .class_init = sony_a6700_cp_class_init,
+    .interfaces = A6700_MACHINE_INTERFACES,
 };
 
 static void sony_a6700_cp_machine_register(void)
