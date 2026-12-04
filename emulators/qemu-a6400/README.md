@@ -562,6 +562,10 @@ pixels come from the codec model) when the recipe also has:
 Without the speed class the firmware asks for an SDXC Class10 card. In 1 of 15 double-press
 runs a guest Oops from IRQ 36 hit during the second capture
 ([E0823](../../docs/evidence/0823-ilce-7rm4a-second-press-cold-card-playback-and-movie.md)).
+It fits a race in av-cam: the IRQ 36 dispatcher calls a delegate after its object was torn down
+on the other vCPU. `-icount` round-robin scheduling can widen that window
+([E0824](../../docs/evidence/0824-ilce-7rm4a-irq36-delegate-called-after-teardown.md), not
+reproduced; `tools/avcam_irq36_delegate_watch.c` traces it).
 
 On both bodies the model sends the `(3,0)` and `(3,12)` capture frames as 24 B by default
 (`caif-frame-pad`). With the earlier 20 B and 14 B, av-cam's CAIF receive overran an
