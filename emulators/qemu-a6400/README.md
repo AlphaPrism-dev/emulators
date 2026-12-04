@@ -163,7 +163,10 @@ the photo. See the [playback evidence](../../docs/evidence/0650-qemu-virtual-med
 
 `ZMA1_STARTUP=1` enables the captured startup-program interrupt on
 that accelerator. With it, `ZMA1_JPEG_FILL=1` also models the stock
-firmware's neutral playback-buffer fill and its accelerator result.
+firmware's DGI fill (the neutral playback buffer here, the black frame of
+the ILCE-7RM4A movie thumbnail in
+[E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md))
+in the colour its descriptor gives, and its accelerator result.
 The native fill now returns, but the stock LCD still says **Unable
 to display**. Neither operation decodes the JPEG.
 
@@ -559,6 +562,11 @@ pixels come from the codec model) when the recipe also has:
   CAMPIG_ENABLE_READBACK=1 PERIPHERALS=1 HDMI_PLUGGED=0 NFC_RFDET_IDLE=1`;
 - `-global sd-card.speed-class=10`.
 
+With `LIVEVIEW_SOURCE` set the panel shows the test image while recording, and after stop
+the camera writes the thumbnail `PRIVATE/M4ROOT/THMBNL/C0001T01.JPG` (wrong colours) and
+returns to the shooting screen
+([E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md)).
+
 Without the speed class the firmware asks for an SDXC Class10 card. In 1 of 15 double-press
 runs a guest Oops from IRQ 36 hit during the second capture
 ([E0823](../../docs/evidence/0823-ilce-7rm4a-second-press-cold-card-playback-and-movie.md)).
@@ -679,6 +687,12 @@ uses a binary P5 grayscale image with an 8-bit maxval. `none` supplies a
 black scene with the models enabled. Leave `LIVEVIEW_SOURCE` unset to keep
 the default machine. The two diagnostic switches above are not required
 when the live-view model is enabled.
+
+The same test image's luma also goes to the movie frames: when av-cam
+kicks the CCNR engine (`0xF3850000`) with a DRAM output plane, the model
+writes it there, so the panel shows the image while a movie records
+([E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md)).
+The CCNR model writes luma only.
 
 The CamPig/AIF overlay retains the a5000 model attribution and is licensed
 under GPL-2.0-or-later; see [COPYING](COPYING).

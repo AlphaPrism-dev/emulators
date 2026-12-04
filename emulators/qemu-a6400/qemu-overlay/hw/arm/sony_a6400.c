@@ -9217,6 +9217,7 @@ static void sony_a6400_init(MachineState *machine)
             object_property_add_child(OBJECT(machine), ccnr_units[k].name,
                                       OBJECT(ccnr));
             sysbus_realize_and_unref(SYS_BUS_DEVICE(ccnr), &error_fatal);
+            cxd90045_ccnr_set_source(ccnr, &sony_a6400_lv_src);
             sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ccnr), 0,
                                     ccnr_units[k].base, -400);
             sysbus_connect_irq(SYS_BUS_DEVICE(ccnr), 0,
