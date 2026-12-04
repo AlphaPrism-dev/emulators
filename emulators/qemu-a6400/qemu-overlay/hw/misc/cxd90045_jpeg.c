@@ -863,14 +863,20 @@ uint8_t *cxd90045_jpeg_encode_uyvy_ecs(const uint8_t *src_uyvy,
 
 /*
  * Sony ARW 2.3 (cRAW2, Compression=32767) 128-bit (16-byte) block format
- * (matches rawspeed SonyArw2Decompressor):
- *   bits [10:0]   : 11-bit max (pixels >> 3 or clamped 11-bit curve domain)
- *   bits [21:11]  : 11-bit min
+ * (as decoded by LibRaw sony_arw2_load_raw and rawspeed
+ * SonyArw2Decompressor):
+ *   bits [10:0]   : 11-bit max code
+ *   bits [21:11]  : 11-bit min code
  *   bits [25:22]  : 4-bit imax index (0..15)
  *   bits [29:26]  : 4-bit imin index (0..15, != imax)
- *   bits [127:30] : 14 x 7-bit unsigned deltas ((p - min) >> sh), sh in 0..4
+ *   bits [127:30] : 14 x 7-bit unsigned deltas ((p - min) >> sh), sh the
+ *                   smallest of 0..4 with max - min < 128 << sh
+ * One block holds 16 pixels of one colour: a 32-pixel span of a Bayer row is
+ * two blocks, the even columns first, then the odd ones.  LibRaw maps a code
+ * p to curve[p << 1] of the file's tone curve (SubIFD tag 0x7010); dcraw
+ * stores that value >> 2.
  */
-void cxd90045_craw2_pack_block16(const uint16_t pixels14[16],
+void cxd90045_craw2_pack_block16(const uint16_t codes11[16],
                                  uint8_t out_block[16])
 {
     uint16_t p11[16];
@@ -878,7 +884,7 @@ void cxd90045_craw2_pack_block16(const uint16_t pixels14[16],
     unsigned imax = 0, imin = 1;
 
     for (unsigned i = 0; i < 16; i++) {
-        uint16_t v = (pixels14[i] >> 3) & 0x7FFU;
+        uint16_t v = codes11[i] & 0x7FFU;
         p11[i] = v;
         if (i == 0 || v > max_v) {
             max_v = v;
@@ -927,7 +933,7 @@ void cxd90045_craw2_pack_block16(const uint16_t pixels14[16],
 }
 
 void cxd90045_craw2_unpack_block16(const uint8_t in_block[16],
-                                   uint16_t pixels14[16])
+                                   uint16_t codes11[16])
 {
     uint32_t hdr = (uint32_t)in_block[0] |
                    ((uint32_t)in_block[1] << 8) |
@@ -960,6 +966,75 @@ void cxd90045_craw2_unpack_block16(const uint8_t in_block[16],
             v11 = MIN(0x7FFU, (uint16_t)(min_v + (d << sh)));
             bitpos += 7U;
         }
-        pixels14[i] = (uint16_t)(v11 << 3);
+        codes11[i] = v11;
+    }
+}
+
+/*
+ * The tone curve the firmware writes to SubIFD tag 0x7010 (8000, 10400,
+ * 12900, 14100 in ILCE-7RM4A 1.13 and ILCE-6400 2.00 files, E0822): knees
+ * at 12-bit index tag >> 2, slope 1, 2, 4, 8 and 16 between them.
+ */
+static uint32_t craw2_curve14(unsigned j)
+{
+    static const uint16_t knee[6] = { 0, 2000, 2600, 3225, 3525, 4095 };
+    uint32_t v = 0;
+
+    for (unsigned i = 0; i < 5; i++) {
+        if (j <= knee[i]) {
+            break;
+        }
+        v += (uint32_t)(MIN(j, knee[i + 1]) - knee[i]) << i;
+    }
+    return v;
+}
+
+uint16_t cxd90045_craw2_code_for_level(uint16_t level14)
+{
+    unsigned lo = 0, hi = 0x7FF;
+
+    /* smallest code p with curve[p << 1] >= level14 */
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (craw2_curve14(mid << 1) >= level14) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return (uint16_t)lo;
+}
+
+void cxd90045_craw2_encode_bars_row(uint8_t *out, uint32_t width_px,
+                                    uint32_t full_width_px, uint32_t row)
+{
+    /*
+     * Eight vertical colour bars across full_width_px (white, yellow, cyan,
+     * green, magenta, red, blue, black) on an RGGB mosaic.  Black is 512.
+     * The bar code is the first code reaching 75 % of 512..16380, moved down
+     * to a multiple of 16 codes above black's, so blocks that span a bar edge
+     * encode both levels exactly whatever their delta shift (code 1888,
+     * level 12116 with the curve above).  width_px must be a multiple of 32.
+     */
+    static const uint8_t bar_rgb[8][3] = {
+        { 1, 1, 1 }, { 1, 1, 0 }, { 0, 1, 1 }, { 0, 1, 0 },
+        { 1, 0, 1 }, { 1, 0, 0 }, { 0, 0, 1 }, { 0, 0, 0 },
+    };
+    uint16_t lo = cxd90045_craw2_code_for_level(512);
+    uint16_t hi = lo + ((cxd90045_craw2_code_for_level(
+                             512 + (16380 - 512) * 3 / 4) - lo) & ~15u);
+    uint32_t fw = full_width_px ? full_width_px : width_px;
+
+    for (uint32_t x0 = 0; x0 + 32 <= width_px; x0 += 32) {
+        for (unsigned odd = 0; odd < 2; odd++) {
+            uint16_t codes[16];
+            for (unsigned i = 0; i < 16; i++) {
+                uint32_t x = x0 + odd + 2 * i;
+                unsigned bar = MIN(7u, (unsigned)(((uint64_t)x * 8) / fw));
+                unsigned c = (row & 1) ? (odd ? 2 : 1) : (odd ? 1 : 0);
+                codes[i] = bar_rgb[bar][c] ? hi : lo;
+            }
+            cxd90045_craw2_pack_block16(codes, out + x0 + 16 * odd);
+        }
     }
 }

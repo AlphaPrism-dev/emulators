@@ -1,5 +1,16 @@
 # QEMU `sony-a6400`: findings and next steps
 
+## Remote Keypad v3: Wheel, Dial, DISP, C2 and Advertised Codes (2026-12-03 / E0825)
+
+- **Mod (`mods/remote_keypad`, `kpguard3`, emulator only):** v3 replaces v2 with a text-only patch of `libInfraRemote.so`. The new `CtrlCode2InputKey` body posts the body-input message straight to InfraInput for `0xD2F1`–`0xD2FD`; no remote index, heap table or `tbh` entry is touched, so the keys keep working after a VBUS cycle with no reinstall. Two 4-byte `MakeSupportedCodeList` patches make `0x9202` list 31 controls instead of 18 from the next connection.
+- **Wheel format:** one control-wheel notch posts `{0x10000016, 0, ±24, 0}` then the same with 0; `0xD2FC` (wheel) and `0xD2FD` (dial, `0x10000017`) take a signed notch count. In the menu the wheel moves the cursor and the dial the page; Fn + wheel sets Drive Mode (`0x5013` 1 → 2 → 1); DISP cycles the display; C2 opens White Balance. With no lens, live view ignores both wheels.
+- **AF point:** stock `0xD232` already posts `{0x1A000019, value, 1/0, 0}`; the AF frame needs a lens (a cold boot with `EMOUNT_LENS=selp1650` stopped the display output). See [E0825](../../docs/evidence/0825-qemu-pc-remote-keypad-v3-wheel-dial-disp-c2-and-advertised-codes.md).
+## PC Remote Live-View JPEG Producer and the LVQ+ Mod (2026-12-03 / E0826)
+
+- **Producer:** Linux sends SET_PATH (`0x2009`) through IPC shared memory (PA `0x0883480c`); JPEG open (`0x63A8293C`) copies it into a static JPEG object at PA `0x043A6C8C`; the selector `0x63A83080` derives the height and the rate controller `0x63A834A8` steps the quality index toward `T = w·h·2/ratio`, clamped to [5, 40]. The source is the 1024 × 684 monitor plane: a 1280 or 1920 width builds the request but never issues the AIF copy (no frame).
+- **LVQ+ (`mods/liveview_quality`, emulator only):** a data-only `/dev/mem` guard sets ratio 6 and cap 80. At 1024 × 680 frames grow from 164,986 B to 192,628–200,500 B (index 58, luma quant sum 825 → 556); every frame decoded; `remove` gives stock. Reinstall after each USB connect.
+- **Emulator limit:** a frame above the 256,000-byte encoder extent (stock, full-detail chart: 339,790 B) wedges live view in the model; encoder overflow is not modelled. See [E0826](../../docs/evidence/0826-qemu-pc-remote-live-view-jpeg-producer-and-lvq-plus.md).
+
 ## PC Remote `0x9207` Controls and the Remote Keypad Mod (2026-12-02 / E0820)
 
 - **Stock `0x9207`:** on the E0818 session, 2 = press and 1 = release as a 2-byte UINT16; `ControlDevice` answers `0x2001` to every call. S1, S1+S2 (still in camera RAM, `DSC00001.JPG` 799,297 B), AEL, magnifier and movie ("No memory card") act; the remote arrows `0xD2CD`–`0xD2D0` act **only on value 1** and move only the magnifier frame. `qemu_pc_remote_ptp --control CODE:VALUE` sends them after the ladder.
