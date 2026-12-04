@@ -511,7 +511,9 @@ wizard, take an HMP `savevm` on the shooting screen and resume with `SNAPSHOT_OV
 built with `--body ilce_7rm4a`, sets every option this section lists for boot, the card slots, stills,
 movie and playback. A variable you set yourself, even to an empty value, is kept. `PCIE_SD0` and
 `PCIE_SD1` put a card image in slot 1 or 2 at start (qcow2 by extension, raw otherwise); without them
-both slots start empty for QMP `blockdev-change-medium`:
+both slots start empty for QMP `blockdev-change-medium`. The recipe already adds both `pcie-sd` drives,
+so don't also pass `-drive if=none,id=pcie-sd0` in `QEMU_EXTRA`: QEMU would refuse the duplicate id, and a
+`QEMU_EXTRA` you set also replaces the default `-icount`:
 
 ```sh
 RECIPE=ilce_7rm4a A6400_PACKAGED_DATA_DIR=<inputs> RUN_DIR=<new> PCIE_SD0=<card.qcow2> bash run.sh
@@ -522,6 +524,9 @@ one session ([E0828](../../docs/evidence/0828-ilce-7rm4a-one-switch-recipe-and-m
 Mod Loader v2 (`build_wsl.sh --target ilce_7rm4a`) runs on this machine. Stage the guard,
 request, `core.bin` and mods with `SETTING_FILES`, copy them to a tmpfs from the serial console, and
 run `mlv2_guard install` on the shooting screen; the menu then has a Mods tab (E0828, sec. 3).
+The SD boot companion of that build (`companion/`, `card/MLV2.TAR`) installs it on every cold boot
+instead, once it is in `/setting` and `/etc/ld.so.preload` of an overlay kept with
+`PERSIST_EMMC_OVERLAY` (E0828, sec. 4).
 
 For the ILCE-7RM4A 1.13 package pass `--body ilce_7rm4a`. A CRC scan of the body's own
 `nflasha5` puts its sub-micro frames at PA `0x034433A4`. That is the a6400 address, found by
