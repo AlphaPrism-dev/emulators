@@ -1,5 +1,11 @@
 # QEMU `sony-a6400`: findings and next steps
 
+## Remote Keypad v3: Wheel, Dial, DISP, C2 and Advertised Codes (2026-12-03 / E0825)
+
+- **Mod (`mods/remote_keypad`, `kpguard3`, emulator only):** v3 replaces v2 with a text-only patch of `libInfraRemote.so`. The new `CtrlCode2InputKey` body posts the body-input message straight to InfraInput for `0xD2F1`–`0xD2FD`; no remote index, heap table or `tbh` entry is touched, so the keys keep working after a VBUS cycle with no reinstall. Two 4-byte `MakeSupportedCodeList` patches make `0x9202` list 31 controls instead of 18 from the next connection.
+- **Wheel format:** one control-wheel notch posts `{0x10000016, 0, ±24, 0}` then the same with 0; `0xD2FC` (wheel) and `0xD2FD` (dial, `0x10000017`) take a signed notch count. In the menu the wheel moves the cursor and the dial the page; Fn + wheel sets Drive Mode (`0x5013` 1 → 2 → 1); DISP cycles the display; C2 opens White Balance. With no lens, live view ignores both wheels.
+- **AF point:** stock `0xD232` already posts `{0x1A000019, value, 1/0, 0}`; the AF frame needs a lens (a cold boot with `EMOUNT_LENS=selp1650` stopped the display output). See [E0825](../../docs/evidence/0825-qemu-pc-remote-keypad-v3-wheel-dial-disp-c2-and-advertised-codes.md).
+
 ## PC Remote `0x9207` Controls and the Remote Keypad Mod (2026-12-02 / E0820)
 
 - **Stock `0x9207`:** on the E0818 session, 2 = press and 1 = release as a 2-byte UINT16; `ControlDevice` answers `0x2001` to every call. S1, S1+S2 (still in camera RAM, `DSC00001.JPG` 799,297 B), AEL, magnifier and movie ("No memory card") act; the remote arrows `0xD2CD`–`0xD2D0` act **only on value 1** and move only the magnifier frame. `qemu_pc_remote_ptp --control CODE:VALUE` sends them after the ladder.
