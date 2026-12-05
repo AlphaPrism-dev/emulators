@@ -125,6 +125,9 @@
 #   /setting/Backup.bak, whichever backup.ko's own Data_check load rule picks; E0797).
 # SETTING_FILES ("HOST_PATH:NAME ..." added to /setting on the run's disposable overlay only;
 # host paths must not contain spaces). Mod development stages the guard and request this way.
+# RECIPE=ilce_7rm4a (with A6400_PACKAGED_DATA_DIR from qemu_packaged_inputs --body ilce_7rm4a):
+#   defaults for every ILCE-7RM4A option above that boot, card, stills, movie and playback need;
+#   PCIE_SD0 / PCIE_SD1 put a card image in slot 1 / 2. Variables already set are kept.
 # The machine models 4 Cortex-A5 cores by default (E0522); -smp 1 still works.
 set -euo pipefail
 E="$(cd "$(dirname "$0")" && pwd)"
@@ -148,6 +151,85 @@ sha256_check() {
         shasum -a 256 -c -s -
     fi
 }
+
+# RECIPE=ilce_7rm4a: every option the ILCE-7RM4A 1.13 package needs for boot, shooting screen,
+# card, still capture, movie and playback (E0812-E0827). Each one is only a default: a variable
+# that is already set, even to an empty value, is kept.
+recipe_default() {
+    if [ -z "${!1+x}" ]; then
+        printf -v "$1" '%s' "$2"
+        export "${1?}"
+    fi
+}
+RECIPE_ARGS=()
+case "${RECIPE:-}" in
+"") ;;
+ilce_7rm4a)
+    if [ -z "${A6400_PACKAGED_DATA_DIR:-}" ]; then
+        echo 'RECIPE=ilce_7rm4a needs A6400_PACKAGED_DATA_DIR (qemu_packaged_inputs --body ilce_7rm4a).' >&2
+        exit 1
+    fi
+    RECIPE_MANIFEST="$A6400_PACKAGED_DATA_DIR/manifest.json"
+    if [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("body", ""))' \
+            "$RECIPE_MANIFEST" 2>/dev/null)" != ilce_7rm4a ]; then
+        echo "RECIPE=ilce_7rm4a: $RECIPE_MANIFEST is not an ilce_7rm4a package." >&2
+        exit 1
+    fi
+    # Boot (E0812): the body's sub-micro frames with slot B powered, and the PCIe root port.
+    recipe_default MACHINE_NAME sony-a7rm4a
+    recipe_default SUBMICRO_PAGE ""
+    recipe_default ULOGIO ""
+    recipe_default SUBMICRO_FRAMES "$A6400_PACKAGED_DATA_DIR/submicro-frames-powered.bin"
+    if [ "$SUBMICRO_FRAMES" = "$A6400_PACKAGED_DATA_DIR/submicro-frames-powered.bin" ]; then
+        recipe_default SUBMICRO_FRAMES_SHA "$(python3 -c 'import json,sys
+for o in json.load(open(sys.argv[1]))["outputs"]:
+    if o["path"] == "submicro-frames-powered.bin":
+        print(o["sha256"])' "$RECIPE_MANIFEST")"
+    fi
+    for v in CRCDC_MODEL PCIE_LINKUP DFE_DDR_READY DFE_DDR_LP PCIE_ROOTPORT \
+             REAR_CONTROLS PCIE_CARD_READER; do
+        recipe_default "$v" 1
+    done
+    # Card reader and live view (E0813, E0816).
+    recipe_default PCIE_CARD_READER_DEVICE 0x8750+0x8751
+    recipe_default IDT_CAM "$A6400_PACKAGED_DATA_DIR/idt_cam.bin"
+    recipe_default LIVEVIEW_SOURCE bars
+    recipe_default EVSEL_LATE_US 500
+    # Still capture (E0820).
+    for v in STILL_CAPTURE FE_DMAC_POLL ZMA1_STARTUP ZMA1_JPEG_FILL ZMA1_JPEG_DECODE \
+             CLKRST_MODEL CAIF_CAPTURE_SYNC; do
+        recipe_default "$v" 1
+    done
+    RECIPE_ARGS+=(-global cxd90045-campig.iif1-model=on)
+    # Movie (E0825, E0827) and playback (E0823).
+    for v in MOVIE_CODEC_HLE CODEC_LIMITS PL330_DMA AUDIO_IO NFC_RFDET_IDLE; do
+        recipe_default "$v" 1
+    done
+    recipe_default EMOUNT_LENS fe50f18
+    RECIPE_ARGS+=(-global sd-card.speed-class=10)
+    # Card slots 1 and 2: PCIE_SD0 / PCIE_SD1 = an image (qcow2 by extension, else raw), or
+    # empty for a slot to fill at run time with QMP blockdev-change-medium.
+    for slot in 0 1; do
+        img_var="PCIE_SD$slot"
+        img="${!img_var:-}"
+        if [ -z "$img" ]; then
+            RECIPE_ARGS+=(-drive "if=none,id=pcie-sd$slot")
+        else
+            fmt=raw
+            case "$img" in *.qcow2) fmt=qcow2 ;; esac
+            if [ ! -f "$img" ]; then
+                echo "$img_var is not a file: $img" >&2
+                exit 1
+            fi
+            RECIPE_ARGS+=(-drive "if=none,id=pcie-sd$slot,file=$img,format=$fmt")
+        fi
+    done
+    ;;
+*)
+    echo "Unknown RECIPE=$RECIPE (known: ilce_7rm4a)." >&2
+    exit 1
+    ;;
+esac
 
 if [ "${ZMA1_JPEG_FILL:-0}" = 1 ] && [ "${ZMA1_STARTUP:-0}" != 1 ]; then
     echo "ZMA1_JPEG_FILL=1 requires ZMA1_STARTUP=1" >&2
@@ -754,4 +836,5 @@ exec ${T[@]+"${T[@]}"} "$Q/build/qemu-system-arm" -M "$MACHINE" -m 1G -nographic
   -device loader,file="$R/Backup.bin",addr="$BACKUP_PA",force-raw=on \
   -device loader,file="$R/av-cam.bin",addr="$AVCAM_PA",force-raw=on \
   ${IDT_BOOT[@]+"${IDT_BOOT[@]}"} ${EVSEL[@]+"${EVSEL[@]}"} ${P2S[@]+"${P2S[@]}"} ${SA[@]+"${SA[@]}"} ${LIVEVIEW_ARGS[@]+"${LIVEVIEW_ARGS[@]}"} ${SD[@]+"${SD[@]}"} \
-  ${LOADVM_ARGS[@]+"${LOADVM_ARGS[@]}"} ${QEMU_EXTRA--icount shift=0,sleep=on}
+  ${RECIPE_ARGS[@]+"${RECIPE_ARGS[@]}"} ${LOADVM_ARGS[@]+"${LOADVM_ARGS[@]}"} \
+  ${QEMU_EXTRA--icount shift=0,sleep=on}
