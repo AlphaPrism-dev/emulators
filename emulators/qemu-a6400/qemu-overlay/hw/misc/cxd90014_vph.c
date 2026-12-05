@@ -616,6 +616,23 @@ static int vph_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool vph_aif_busy_needed(void *opaque)
+{
+    VphState *s = opaque;
+    return s->aif_busy_us > 0;
+}
+
+static const VMStateDescription vmstate_cxd_vph_aif_busy = {
+    .name = "cxd90014-vph/aif-busy",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vph_aif_busy_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR_ARRAY(aif_done, VphState, 8),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd_vph = {
     .name = "cxd90014-vph",
     .version_id = 1,
@@ -636,6 +653,10 @@ static const VMStateDescription vmstate_cxd_vph = {
         VMSTATE_UINT32(h, VphState),
         VMSTATE_BOOL(hdmi_tmds, VphState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd_vph_aif_busy,
+        NULL
     }
 };
 

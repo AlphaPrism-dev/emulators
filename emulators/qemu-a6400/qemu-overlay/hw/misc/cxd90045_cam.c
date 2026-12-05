@@ -1015,6 +1015,30 @@ static const VMStateDescription vmstate_cxd90045_campig_iif1 = {
     }
 };
 
+static bool campig_sgc_extra_needed(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    if (s->still_capture) {
+        return false;
+    }
+    return timer_pending(s->sgc2_timer) ||
+           timer_pending(s->sgc3_timer) ||
+           timer_pending(s->sub_sgc_timer);
+}
+
+static const VMStateDescription vmstate_cxd90045_campig_sgc_extra = {
+    .name = "cxd90045-campig/sgc-extra",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = campig_sgc_extra_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(sgc2_timer, Cxd90045CamPigState),
+        VMSTATE_TIMER_PTR(sgc3_timer, Cxd90045CamPigState),
+        VMSTATE_TIMER_PTR(sub_sgc_timer, Cxd90045CamPigState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int campig_post_load(void *opaque, int version_id)
 {
     Cxd90045CamPigState *s = opaque;
@@ -1046,6 +1070,7 @@ static const VMStateDescription vmstate_cxd90045_campig = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd90045_campig_still,
         &vmstate_cxd90045_campig_iif1,
+        &vmstate_cxd90045_campig_sgc_extra,
         NULL
     }
 };

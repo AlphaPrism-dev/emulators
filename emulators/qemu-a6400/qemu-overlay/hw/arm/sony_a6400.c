@@ -3641,8 +3641,7 @@ static void sony_a6400_rear_key(DeviceState *dev, QemuConsole *src,
         }
         break;
     case Q_KEY_CODE_A:
-        qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, is_a7c ? 2 : 7),
-                     !key->down);
+        qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, 7), !key->down);
         return;
     case Q_KEY_CODE_C:
         if (is_a7c) {
