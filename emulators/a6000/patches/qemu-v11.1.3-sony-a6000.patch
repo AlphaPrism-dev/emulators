@@ -1522,7 +1522,7 @@ index 8d81f3d..0f1870f 100644
   *
   * Original description (a5000):
   *
-@@ -68,6 +71,26 @@ struct VphState {
+@@ -68,7 +71,27 @@ struct VphState {
      uint32_t aif_started;           /* bit k: AIF channel k was armed since the last vsync */
      uint32_t osd_visible;           /* ch53 was armed in the frame that just ended */
      uint32_t line_visible;          /* ch54 was armed in the frame that just ended */
@@ -1547,8 +1547,9 @@ index 8d81f3d..0f1870f 100644
 +     */
 +    bool uyvy_by_shape;
      QEMUTimer *tick, *lower, *vtick, *vlower, *sysv_1v_timer;
+     QEMUTimer *aif_done[8];
+     uint32_t aif_busy_us;
      qemu_irq irq_sysv, irq_v101, irq_v102;
-     qemu_irq vd_out;                /* -> evsel engine frame (source 29) */
 @@ -181,7 +204,7 @@ static void vph_tick(void *opaque)
      /* Compose the frame now, with this frame's arm state, exactly like the hardware scanout.
       * Lazy composition on screendump would sample an arbitrary moment and could show a blank
@@ -1621,10 +1622,11 @@ index 8d81f3d..0f1870f 100644
          uint32_t keep = R(0x140) & VPH_140_STICKY;
          uint32_t next = keep | (uint32_t)v;
          if (next != (uint32_t)v) {
-@@ -617,6 +653,8 @@ static const VMStateDescription vmstate_cxd_vph = {
+@@ -661,7 +699,9 @@ static const VMStateDescription vmstate_cxd_vph = {
  
  static const Property vph_props[] = {
      DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
+     DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 0),
 +    DEFINE_PROP_BOOL("scan-without-arm", VphState, scan_without_arm, false),
 +    DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),
  };

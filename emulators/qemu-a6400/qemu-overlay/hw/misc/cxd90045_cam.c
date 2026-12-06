@@ -244,6 +244,7 @@ struct Cxd90045CamPigState {
     bool still_capture;
     bool iif1_model;
     uint32_t mmio_size;
+    uint64_t sg_clock_hz;
     const Cxd90045LiveViewSource *lv_src;
 };
 
@@ -307,9 +308,9 @@ static void sgc1_update_timing_cache(Cxd90045CamPigState *s)
     }
     s->sgc1_hmax = (vh & 0x3fffu) + 1u;
     s->sgc1_vmax = ((vh >> 16) & 0x3fffu) + 1u;
+    uint64_t clk = s->sg_clock_hz ? s->sg_clock_hz : SGC1_CLOCK_HZ;
     s->sgc1_frame_ns = DIV_ROUND_UP((uint64_t)s->sgc1_vmax * s->sgc1_hmax *
-                                    NANOSECONDS_PER_SECOND,
-                                    SGC1_CLOCK_HZ);
+                                    NANOSECONDS_PER_SECOND, clk);
 }
 
 static void sgc1_start_frame(Cxd90045CamPigState *s, int64_t now)
@@ -327,13 +328,14 @@ static void sgc1_start_frame(Cxd90045CamPigState *s, int64_t now)
     }
 
     s->regs[0x218 >> 2] = 0x00800080u;
+    uint64_t clk = s->sg_clock_hz ? s->sg_clock_hz : SGC1_CLOCK_HZ;
     s->sg_end_ns = now + DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
-                                      SGC1_CLOCK_HZ);
+                                      clk);
     s->sg_cmp = cmp < lines;
     if (s->sg_cmp) {
         timer_mod(s->timer, now +
                   DIV_ROUND_UP(cmp * hclks * NANOSECONDS_PER_SECOND,
-                               SGC1_CLOCK_HZ));
+                               clk));
     } else {
         timer_mod(s->timer, s->sg_end_ns);
     }
@@ -395,9 +397,9 @@ static void sgc2_start_frame(Cxd90045CamPigState *s, int64_t now)
     }
 
     s->regs[0x318 >> 2] = 0x00800080u;
+    uint64_t clk = s->sg_clock_hz ? s->sg_clock_hz : SGC1_CLOCK_HZ;
     timer_mod(s->sgc2_timer, now +
-              DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
-                           SGC1_CLOCK_HZ));
+              DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND, clk));
 }
 
 static void sgc2_tick(void *opaque)
@@ -427,8 +429,9 @@ static void sgc3_start_frame(Cxd90045CamPigState *s, int64_t now)
     if (vh) {
         uint64_t lines = ((vh >> 16) & 0x3fff) + 1;
         uint64_t hclks = (vh & 0x3fff) + 1;
+        uint64_t clk = s->sg_clock_hz ? s->sg_clock_hz : SGC1_CLOCK_HZ;
         int64_t calc = DIV_ROUND_UP(lines * hclks * NANOSECONDS_PER_SECOND,
-                                    SGC1_CLOCK_HZ);
+                                    clk);
         dur_ns = MIN(calc, 5 * SCALE_MS);
     }
 
@@ -529,16 +532,16 @@ static void campig_input_frame(void *opaque, int n, int level)
 }
 
 /* IIF1 one-shot raster time from a +0x220-style VH word, capped like SGC3. */
-static int64_t iif1_raster_ns(uint32_t vh)
+static int64_t iif1_raster_ns(uint32_t vh, uint64_t sg_clock_hz)
 {
     int64_t dur_ns = 5 * SCALE_MS;
+    uint64_t clk = sg_clock_hz ? sg_clock_hz : SGC1_CLOCK_HZ;
 
     if (vh) {
         uint64_t lines = ((vh >> 16) & 0x3fff) + 1;
         uint64_t hclks = (vh & 0x3fff) + 1;
         dur_ns = MIN((int64_t)DIV_ROUND_UP(lines * hclks *
-                                           NANOSECONDS_PER_SECOND,
-                                           SGC1_CLOCK_HZ),
+                                           NANOSECONDS_PER_SECOND, clk),
                      5 * SCALE_MS);
     }
     return dur_ns;
@@ -640,7 +643,8 @@ static void campig_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                 s->regs[(w + 8) >> 2] = 0x00800080u;
                 timer_mod(s->iif1_timer[g],
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                          iif1_raster_ns(s->regs[(w + 0x10) >> 2]));
+                          iif1_raster_ns(s->regs[(w + 0x10) >> 2],
+                                         s->sg_clock_hz));
             } else if (!(v & 1u)) {
                 timer_del(s->iif1_timer[g]);
                 s->regs[(w + 8) >> 2] = 0x3fff3fffu;
@@ -971,6 +975,8 @@ static const Property campig_props[] = {
     DEFINE_PROP_BOOL("still-capture", Cxd90045CamPigState, still_capture, false),
     DEFINE_PROP_BOOL("iif1-model", Cxd90045CamPigState, iif1_model, false),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045CamPigState, mmio_size, 0x20000),
+    DEFINE_PROP_UINT64("sg-clock-hz", Cxd90045CamPigState, sg_clock_hz,
+                       SGC1_CLOCK_HZ),
 };
 
 static bool campig_still_needed(void *opaque)
@@ -1009,6 +1015,30 @@ static const VMStateDescription vmstate_cxd90045_campig_iif1 = {
     }
 };
 
+static bool campig_sgc_extra_needed(void *opaque)
+{
+    Cxd90045CamPigState *s = opaque;
+    if (s->still_capture) {
+        return false;
+    }
+    return timer_pending(s->sgc2_timer) ||
+           timer_pending(s->sgc3_timer) ||
+           timer_pending(s->sub_sgc_timer);
+}
+
+static const VMStateDescription vmstate_cxd90045_campig_sgc_extra = {
+    .name = "cxd90045-campig/sgc-extra",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = campig_sgc_extra_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(sgc2_timer, Cxd90045CamPigState),
+        VMSTATE_TIMER_PTR(sgc3_timer, Cxd90045CamPigState),
+        VMSTATE_TIMER_PTR(sub_sgc_timer, Cxd90045CamPigState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int campig_post_load(void *opaque, int version_id)
 {
     Cxd90045CamPigState *s = opaque;
@@ -1040,6 +1070,7 @@ static const VMStateDescription vmstate_cxd90045_campig = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd90045_campig_still,
         &vmstate_cxd90045_campig_iif1,
+        &vmstate_cxd90045_campig_sgc_extra,
         NULL
     }
 };

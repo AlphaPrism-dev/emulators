@@ -69,6 +69,8 @@ struct VphState {
     uint32_t osd_visible;           /* ch53 was armed in the frame that just ended */
     uint32_t line_visible;          /* ch54 was armed in the frame that just ended */
     QEMUTimer *tick, *lower, *vtick, *vlower, *sysv_1v_timer;
+    QEMUTimer *aif_done[8];
+    uint32_t aif_busy_us;
     qemu_irq irq_sysv, irq_v101, irq_v102;
     qemu_irq vd_out;                /* -> evsel engine frame (source 29) */
     qemu_irq sysv_vd_out;           /* -> DFE SyncSeq 1V clock (60 Hz) */
@@ -153,6 +155,19 @@ static void vph_vtick(void *opaque)
     timer_mod(s->vlower, now + 200 * SCALE_US);
     timer_mod(s->vtick, now + V_US * SCALE_US);
 }
+
+static void vph_aif_done(VphState *s, unsigned k)
+{
+    R(AIF(k)) &= ~1u;
+}
+#define VPH_AIF_DONE_CB(k) \
+    static void vph_aif_done##k(void *o) { vph_aif_done(o, k); }
+VPH_AIF_DONE_CB(0) VPH_AIF_DONE_CB(1) VPH_AIF_DONE_CB(2) VPH_AIF_DONE_CB(3)
+VPH_AIF_DONE_CB(4) VPH_AIF_DONE_CB(5) VPH_AIF_DONE_CB(6) VPH_AIF_DONE_CB(7)
+static QEMUTimerCB *const vph_aif_done_cb[8] = {
+    vph_aif_done0, vph_aif_done1, vph_aif_done2, vph_aif_done3,
+    vph_aif_done4, vph_aif_done5, vph_aif_done6, vph_aif_done7,
+};
 
 static void vph_lower(void *opaque)
 {
@@ -471,6 +486,11 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     if (off >= AIF(0) && off < AIF(8) && (off & 0x7f) == 0x00 && (v & 1u)) {
         unsigned k = (unsigned)((off - AIF(0)) / 0x80);
         s->aif_started |= 1u << k;
+        if (s->aif_busy_us > 0) {
+            timer_mod(s->aif_done[k],
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)s->aif_busy_us * SCALE_US);
+        }
     }
     R(off) = v;
 }
@@ -534,6 +554,9 @@ static void vph_reset(DeviceState *dev)
     s->aif_started = 0;
     s->osd_visible = 0;
     s->line_visible = 0;
+    for (int k = 0; k < 8; k++) {
+        timer_del(s->aif_done[k]);
+    }
     timer_mod(s->tick, now + NANOSECONDS_PER_SECOND / 60);
     timer_del(s->sysv_1v_timer);
     if (s->sysv_cold) {
@@ -576,6 +599,9 @@ static void vph_init(Object *obj)
     s->vtick = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_vtick, s);
     s->vlower = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_vlower, s);
     s->sysv_1v_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_sysv_1v_tick, s);
+    for (int k = 0; k < 8; k++) {
+        s->aif_done[k] = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_aif_done_cb[k], s);
+    }
     qdev_init_gpio_out(DEVICE(obj), &s->vd_out, 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->sysv_vd_out, "sysv-vd", 1);
     qdev_init_gpio_in_named(DEVICE(obj), vph_hdmi_tmds, "hdmi-tmds", 1);
@@ -589,6 +615,23 @@ static int vph_post_load(void *opaque, int version_id)
     }
     return 0;
 }
+
+static bool vph_aif_busy_needed(void *opaque)
+{
+    VphState *s = opaque;
+    return s->aif_busy_us > 0;
+}
+
+static const VMStateDescription vmstate_cxd_vph_aif_busy = {
+    .name = "cxd90014-vph/aif-busy",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vph_aif_busy_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR_ARRAY(aif_done, VphState, 8),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_cxd_vph = {
     .name = "cxd90014-vph",
@@ -610,11 +653,16 @@ static const VMStateDescription vmstate_cxd_vph = {
         VMSTATE_UINT32(h, VphState),
         VMSTATE_BOOL(hdmi_tmds, VphState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd_vph_aif_busy,
+        NULL
     }
 };
 
 static const Property vph_props[] = {
     DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
+    DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 0),
 };
 
 static void vph_class_init(ObjectClass *klass, const void *data)
