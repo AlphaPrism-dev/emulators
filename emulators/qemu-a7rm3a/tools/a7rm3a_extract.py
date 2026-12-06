@@ -159,7 +159,7 @@ def main() -> None:
 
     user_size = align(cursor)
     emmc_size = max(2 * 1024**3, USER_OFFSET + user_size)
-    emmc = img / "a7c_emmc.img"
+    emmc = img / "a7rm3a_emmc.img"
     img.mkdir(parents=True, exist_ok=True)
     with emmc.open("wb") as disk:
         disk.truncate(emmc_size)
@@ -186,15 +186,65 @@ def main() -> None:
     print("Extracted kernel, initrd and power-micro frames into the profile's ignored fw/ directory.")
 
 
+def _crc16(frame: bytes | bytearray) -> int:
+    """CRC-16/CCITT-FALSE over bytes 0..125 (stored LE at 126..127)."""
+    crc = 0xFFFF
+    for byte in frame[:126]:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return crc
+
+
+def _frame_ok(frame: bytes | bytearray, kind: int) -> bool:
+    return frame[0] == kind and (frame[126] | (frame[127] << 8)) == _crc16(frame)
+
+
 def extract_submicro(snapshot: Path) -> bytes:
-    # Reuse the repository's WBI and CRC-checked frame parser.
-    tools = Path(__file__).resolve().parents[2] / "qemu-a7c" / "tools"
-    sys.path.insert(0, str(tools))
-    from a7c_extract import submicro_frames
-    frames = submicro_frames(str(snapshot))
-    if len(frames) != 256:
-        raise ValueError("power-micro parser did not return two 128-byte frames")
-    return frames
+    """Extract RX slot A + slot B (256 bytes) from the WBI snapshot."""
+    tools = Path(__file__).resolve().parent
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    from wbi import Wbi
+
+    w = Wbi(str(snapshot))
+    frames = None
+    for index, (addr, _v, _osize, _o, _s) in enumerate(w.sections):
+        if not 0x02E68000 <= addr < 0x048C6000:
+            continue
+        data = w.section(index)
+        for offset in range(0, len(data) - 0x180, 4):
+            for gap in (0x100, 0x80):
+                if (
+                    data[offset] == 0x20
+                    and data[offset + gap] == 0x30
+                    and _frame_ok(data[offset:offset + 128], 0x20)
+                    and _frame_ok(data[offset + gap:offset + gap + 128], 0x30)
+                ):
+                    frames = bytearray(
+                        data[offset:offset + 128] + data[offset + gap:offset + gap + 128]
+                    )
+                    break
+            if frames:
+                break
+        if frames:
+            break
+    if not frames:
+        raise ValueError("nflasha5: sub-micro frames not found in the snapshot")
+
+    slot_b = frames[128:]
+    pos, end = 4, min(4 + slot_b[2], 126)
+    while pos + 4 <= end:
+        if slot_b[pos] == 0x03 and slot_b[pos + 1] >= 2:
+            slot_b[pos + 5] &= ~0x40
+            break
+        pos += 4 + slot_b[pos + 1]
+
+    for base, frame in ((0, frames[:128]), (128, slot_b)):
+        crc = _crc16(frame)
+        frame[126], frame[127] = crc & 0xFF, crc >> 8
+        frames[base:base + 128] = frame
+    return bytes(frames)
 
 
 if __name__ == "__main__":
