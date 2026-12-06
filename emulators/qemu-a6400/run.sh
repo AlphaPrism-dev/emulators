@@ -285,8 +285,56 @@ for o in json.load(open(sys.argv[1])).get("outputs", []):
         fi
     done
     ;;
+ilce_7m3)
+    if [ -z "${A6400_PACKAGED_DATA_DIR:-}" ]; then
+        echo 'RECIPE=ilce_7m3 needs A6400_PACKAGED_DATA_DIR (qemu_packaged_inputs --body ilce_7m3).' >&2
+        exit 1
+    fi
+    RECIPE_MANIFEST="$A6400_PACKAGED_DATA_DIR/manifest.json"
+    if [ -f "$RECIPE_MANIFEST" ]; then
+        RECIPE_BODY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("body", ""))'             "$RECIPE_MANIFEST" 2>/dev/null)
+        if [ "$RECIPE_BODY" != ilce_7m3 ] && [ "$RECIPE_BODY" != ilce_7m3_404 ]; then
+            echo "RECIPE=ilce_7m3: $RECIPE_MANIFEST is not an ilce_7m3 package (got $RECIPE_BODY)." >&2
+            exit 1
+        fi
+        if [ -z "${SUBMICRO_FRAMES:-}" ] && [ -f "$A6400_PACKAGED_DATA_DIR/submicro-frames-powered.bin" ]; then
+            recipe_default SUBMICRO_FRAMES_SHA "$(python3 -c 'import json,sys
+for o in json.load(open(sys.argv[1])).get("outputs", []):
+    if o.get("path") == "submicro-frames-powered.bin":
+        print(o.get("sha256", ""))' "$RECIPE_MANIFEST")"
+        fi
+    fi
+    recipe_default MACHINE_NAME sony-a7m3
+    recipe_default CAMERA_MODEL ilce_7m3
+    recipe_default SUBMICRO_PAGE ""
+    recipe_default ULOGIO ""
+    recipe_default SUBMICRO_FRAMES "$A6400_PACKAGED_DATA_DIR/submicro-frames-powered.bin"
+    for v in CRCDC_MODEL PCIE_LINKUP DFE_DDR_READY DFE_DDR_LP PCIE_ROOTPORT              REAR_CONTROLS PCIE_CARD_READER FE_DMAC_POLL IMAGER_THERMISTOR              IDT_REG_READBACK CLKRST_MODEL PL330_DMA AUDIO_IO; do
+        recipe_default "$v" 1
+    done
+    recipe_default IDT_CAM "$A6400_PACKAGED_DATA_DIR/idt_cam.bin"
+    recipe_default LIVEVIEW_SOURCE bars
+    recipe_default EVSEL_LATE_US 500
+    recipe_default EMOUNT_LENS none
+    RECIPE_ARGS+=(-global sd-card.speed-class=10)
+    for slot in 0 1; do
+        img_var="PCIE_SD$slot"
+        img="${!img_var:-}"
+        if [ -z "$img" ]; then
+            RECIPE_ARGS+=(-drive "if=none,id=pcie-sd$slot")
+        else
+            fmt=raw
+            case "$img" in *.qcow2) fmt=qcow2 ;; esac
+            if [ ! -f "$img" ]; then
+                echo "$img_var is not a file: $img" >&2
+                exit 1
+            fi
+            RECIPE_ARGS+=(-drive "if=none,id=pcie-sd$slot,file=$img,format=$fmt")
+        fi
+    done
+    ;;
 *)
-    echo "Unknown RECIPE=$RECIPE (known: ilce_7rm4a, ilce_7c)." >&2
+    echo "Unknown RECIPE=$RECIPE (known: ilce_7rm4a, ilce_7c, ilce_7m3)." >&2
     exit 1
     ;;
 esac
