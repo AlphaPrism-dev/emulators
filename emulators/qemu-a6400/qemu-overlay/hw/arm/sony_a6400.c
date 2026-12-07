@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/core/loader.h"
@@ -67,6 +68,9 @@
 #define CXD90045_RAM0_SIZE       (1 * GiB)
 #define CXD90045_RAM1_BASE       0x80000000ULL
 #define CXD90045_RAM1_SIZE       (1016 * MiB)
+
+static uint64_t sony_active_ram1_size(void);
+static uint64_t sony_active_sg_clock_hz(void);
 #define CXD90045_SRAM_BASE       0xFE000000ULL
 /*
  * The stock guest programs two 1024-wide Y8 live-view planes at 0xFE060000 and 0xFE16A400
@@ -328,6 +332,10 @@ typedef struct CxdPcieEp {
     uint32_t bar_mask[2];
     uint32_t cfg[64];
     uint32_t bar1_store[0x800 / 4];
+    MemoryRegion *sdhci_mr;
+    SDBus *sdbus;
+    QEMUTimer *cd_timer;
+    bool cd_signalled;
 } CxdPcieEp;
 
 typedef struct CxdPcieShell {
@@ -589,6 +597,29 @@ static const MemoryRegionOps cxd90045_pcie_bar1_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/*
+ * QEMU's SDHCI raises "card inserted" at realize time, before the guest
+ * powers the PCIe reader and enables NORINTSTSEN (0x34 bit 6).  Poll
+ * NORINTSTSEN every 20 ms and re-signal sdbus_set_inserted() once enabled,
+ * matching sony_a7c.c's a7c_card_cd_tick.
+ */
+static void cxd90045_pcie_card_cd_tick(void *opaque)
+{
+    CxdPcieEp *e = opaque;
+    uint64_t v = 0;
+
+    memory_region_dispatch_read(e->sdhci_mr, 0x34, &v, MO_32,
+                                MEMTXATTRS_UNSPECIFIED);
+    if (!(v & 0x40)) {
+        e->cd_signalled = false;
+    } else if (!e->cd_signalled) {
+        e->cd_signalled = true;
+        sdbus_set_inserted(e->sdbus, true);
+    }
+    timer_mod(e->cd_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
+}
+
 static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq,
                                               uint16_t device, bool multifunction)
 {
@@ -638,6 +669,12 @@ static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq
             }
             qdev_realize_and_unref(card, BUS(bus), &error_fatal);
             sony_a6400_pcie_sd_bus[fn] = bus;
+            e->sdbus = bus;
+            e->sdhci_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(sdhci), 0);
+            e->cd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                       cxd90045_pcie_card_cd_tick, e);
+            timer_mod(e->cd_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
         }
     }
     /* BAR1: O2-specific registers, plain storage [?] */
@@ -2955,8 +2992,8 @@ static void sony_a6400_linux_atags(MachineState *machine, uint32_t initrd_size)
     *p++ = cpu_to_le32((uint32_t)CXD90045_RAM0_BASE);
 
     *p++ = cpu_to_le32(4);
-    *p++ = cpu_to_le32(0x54410002); /* ATAG_MEM #1 (RAM bank 1: 1016 MiB) */
-    *p++ = cpu_to_le32((uint32_t)CXD90045_RAM1_SIZE);
+    *p++ = cpu_to_le32(0x54410002); /* ATAG_MEM #1 (RAM bank 1) */
+    *p++ = cpu_to_le32((uint32_t)sony_active_ram1_size());
     *p++ = cpu_to_le32((uint32_t)CXD90045_RAM1_BASE);
 
     if (initrd_size > 0) {
@@ -3238,12 +3275,48 @@ static bool sony_a6400_rear_controls;
 static DeviceState *sony_a6400_rear_adc;
 static QKeyCode sony_a6400_adc_owner[2];
 static uint16_t sony_a6400_front_pressed;
+static uint16_t sony_a6400_cakey_latch;
+static uint8_t sony_a6400_cakey_left[16];
 static bool sony_a6400_power_off;
 static bool sony_a6400_af_lever_low;
 static bool sony_a6400_eye_sensor_low;
 static bool sony_a6400_shutter_half;
 static bool sony_a6400_shutter_full;
 static uint16_t sony_a6400_wheel_count;
+static int sony_a7c_mode_dial_pos;
+static int sony_a7c_ev_dial;
+
+static bool sony_body_is_a7c(void);
+
+static void sony_a7c_set_mode_dial(int pos)
+{
+    static const uint16_t band5[5] = { 45, 182, 356, 520, 686 };
+
+    sony_a7c_mode_dial_pos = pos;
+    if (!sony_a6400_rear_adc) {
+        return;
+    }
+    cxd90014_adc_set(sony_a6400_rear_adc, 4,
+                     pos >= 0 && pos < 5 ? band5[pos] : 1023);
+    cxd90014_adc_set(sony_a6400_rear_adc, 5,
+                     pos >= 5 ? band5[pos - 5] : 1023);
+}
+
+static void sony_a7c_set_ev_dial(int ev)
+{
+    static const uint16_t band10[10] = {
+        29, 116, 232, 346, 460, 572, 684, 797, 909, 1010,
+    };
+
+    sony_a7c_ev_dial = ev;
+    if (!sony_a6400_rear_adc) {
+        return;
+    }
+    cxd90014_adc_set(sony_a6400_rear_adc, 6,
+                     ev > 0 ? band10[9 - ev] : 1023);
+    cxd90014_adc_set(sony_a6400_rear_adc, 7,
+                     ev < 0 ? band10[9 + ev] : 1023);
+}
 
 static uint64_t sony_a6400_sd_mode_read(void *opaque, hwaddr offset,
                                        unsigned size)
@@ -3455,12 +3528,20 @@ static void sony_a6400_rear_reset(void *opaque)
 {
     memset(sony_a6400_adc_owner, 0, sizeof(sony_a6400_adc_owner));
     sony_a6400_front_pressed = 0;
+    sony_a6400_cakey_latch = 0;
+    memset(sony_a6400_cakey_left, 0, sizeof(sony_a6400_cakey_left));
     sony_a6400_power_off = false;
     sony_a6400_af_lever_low = false;
     sony_a6400_eye_sensor_low = false;
     sony_a6400_shutter_half = false;
     sony_a6400_shutter_full = false;
     sony_a6400_wheel_count = 0;
+    sony_a7c_mode_dial_pos = 0;
+    sony_a7c_ev_dial = 0;
+    if (sony_body_is_a7c() && sony_a6400_rear_adc) {
+        sony_a7c_set_mode_dial(0);
+        sony_a7c_set_ev_dial(0);
+    }
 }
 
 static void sony_a6400_shutter_key(QKeyCode key, bool down)
@@ -3490,7 +3571,7 @@ static void sony_a6400_rear_key(DeviceState *dev, QemuConsole *src,
         QKeyCode key;
         unsigned channel;
         uint16_t level;
-    } keys[] = {
+    } keys_a6400[] = {
         { Q_KEY_CODE_RET,   3, 45  },
         { Q_KEY_CODE_UP,    3, 182 },
         { Q_KEY_CODE_LEFT,  3, 356 },
@@ -3498,7 +3579,18 @@ static void sony_a6400_rear_key(DeviceState *dev, QemuConsole *src,
         { Q_KEY_CODE_RIGHT, 3, 686 },
         { Q_KEY_CODE_DELETE, 0, 45 },
         { Q_KEY_CODE_F,     0, 520 },
+    }, keys_a7c[] = {
+        { Q_KEY_CODE_RET,      3, 45  },
+        { Q_KEY_CODE_KP_ENTER, 3, 45  },
+        { Q_KEY_CODE_UP,       3, 182 },
+        { Q_KEY_CODE_LEFT,     3, 356 },
+        { Q_KEY_CODE_DOWN,     3, 520 },
+        { Q_KEY_CODE_RIGHT,    3, 686 },
+        { Q_KEY_CODE_F,        0, 45  },
+        { Q_KEY_CODE_DELETE,   0, 520 },
     };
+    static const int a7c_dial_key[10] = { 1, 0, 9, 8, 7, 4, 3, 2, 6, 5 };
+    bool is_a7c = sony_body_is_a7c();
     QemuInputKeyEvent *key = &event->key;
     QKeyCode code = qemu_input_linux_to_qcode(key->key);
     uint16_t front = 0;
@@ -3509,6 +3601,12 @@ static void sony_a6400_rear_key(DeviceState *dev, QemuConsole *src,
             sony_a6400_power_off = !sony_a6400_power_off;
         }
         return;
+    case Q_KEY_CODE_H:
+        if (is_a7c) {
+            sony_a6400_shutter_key(Q_KEY_CODE_S, key->down);
+            return;
+        }
+        break;
     case Q_KEY_CODE_S:
     case Q_KEY_CODE_SPC:
         sony_a6400_shutter_key(code, key->down);
@@ -3516,13 +3614,41 @@ static void sony_a6400_rear_key(DeviceState *dev, QemuConsole *src,
     case Q_KEY_CODE_BRACKET_LEFT:
     case Q_KEY_CODE_BRACKET_RIGHT:
         if (key->down) {
-            /* The captured JogTpu path divides the phase count by four. */
-            sony_a6400_wheel_count += code == Q_KEY_CODE_BRACKET_RIGHT ? 4 : -4;
+            int step = is_a7c ? 1 : 4;
+            /* The captured a6400 JogTpu path divides the phase count by four. */
+            sony_a6400_wheel_count += code == Q_KEY_CODE_BRACKET_RIGHT ? step : -step;
         }
         return;
+    case Q_KEY_CODE_1 ... Q_KEY_CODE_0:
+        if (is_a7c && key->down) {
+            sony_a7c_set_mode_dial(a7c_dial_key[code == Q_KEY_CODE_0 ? 9
+                                                : code - Q_KEY_CODE_1]);
+            return;
+        }
+        break;
+    case Q_KEY_CODE_EQUAL:
+    case Q_KEY_CODE_KP_ADD:
+        if (is_a7c && key->down) {
+            sony_a7c_set_ev_dial(MIN(sony_a7c_ev_dial + 1, 9));
+            return;
+        }
+        break;
+    case Q_KEY_CODE_MINUS:
+    case Q_KEY_CODE_KP_SUBTRACT:
+        if (is_a7c && key->down) {
+            sony_a7c_set_ev_dial(MAX(sony_a7c_ev_dial - 1, -9));
+            return;
+        }
+        break;
     case Q_KEY_CODE_A:
         qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, 7), !key->down);
         return;
+    case Q_KEY_CODE_C:
+        if (is_a7c) {
+            qemu_set_irq(qdev_get_gpio_in(sony_a6400_gpio, 3), !key->down);
+            return;
+        }
+        break;
     case Q_KEY_CODE_B:
         if (key->down) {
             sony_a6400_af_lever_low = !sony_a6400_af_lever_low;
@@ -3555,20 +3681,28 @@ static void sony_a6400_rear_key(DeviceState *dev, QemuConsole *src,
     if (front) {
         if (key->down) {
             sony_a6400_front_pressed |= front;
+            for (unsigned b = 0; b < 16; b++) {
+                if (front & (1u << b)) {
+                    sony_a6400_cakey_latch |= 1u << b;
+                    sony_a6400_cakey_left[b] = 2;
+                }
+            }
         } else {
             sony_a6400_front_pressed &= ~front;
         }
         return;
     }
-    for (size_t i = 0; i < ARRAY_SIZE(keys); i++) {
-        if (keys[i].key != code) {
+    const size_t nkeys = is_a7c ? ARRAY_SIZE(keys_a7c) : ARRAY_SIZE(keys_a6400);
+    for (size_t i = 0; i < nkeys; i++) {
+        const typeof(keys_a6400[0]) *k = is_a7c ? &keys_a7c[i] : &keys_a6400[i];
+        if (k->key != code) {
             continue;
         }
-        unsigned channel = keys[i].channel;
+        unsigned channel = k->channel;
         QKeyCode *owner = &sony_a6400_adc_owner[channel != 0];
         if (key->down) {
             *owner = code;
-            cxd90014_adc_set(sony_a6400_rear_adc, channel, keys[i].level);
+            cxd90014_adc_set(sony_a6400_rear_adc, channel, k->level);
         } else if (*owner == code) {
             *owner = Q_KEY_CODE_UNMAPPED;
             cxd90014_adc_set(sony_a6400_rear_adc, channel, 1023);
@@ -5542,7 +5676,7 @@ static bool rcraw_pa_valid(uint32_t pa, size_t len)
         return true;
     }
     if (pa >= CXD90045_RAM1_BASE &&
-        (uint64_t)pa + len <= CXD90045_RAM1_BASE + CXD90045_RAM1_SIZE) {
+        (uint64_t)pa + len <= CXD90045_RAM1_BASE + sony_active_ram1_size()) {
         return true;
     }
     return false;
@@ -6851,6 +6985,7 @@ static void sony_a6400_create_liveview_pipeline(MachineState *machine,
     qdev_prop_set_bit(sg, "still-capture",
                       sony_a6400_still_capture || sony_a6400_movie_codec_hle);
     qdev_prop_set_uint32(sg, "mmio-size", 0x2000);
+    qdev_prop_set_uint64(sg, "sg-clock-hz", sony_active_sg_clock_hz());
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sg), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sg), 0, 0xF3120000ULL, -400);
     sysbus_connect_irq(SYS_BUS_DEVICE(sg), 0, pic[35 - 32]);
@@ -7425,7 +7560,8 @@ static void sony_a6400_patch_slot_a(uint8_t slot[128])
         !sony_a6400_pcie_sd_bus[0] && !sony_a6400_pcie_sd_bus[1] &&
         !sony_a6400_movie_codec_hle &&
         !(sony_a6400_rear_controls &&
-          (sony_a6400_front_pressed || sony_a6400_power_off))) {
+          (sony_a6400_front_pressed || sony_a6400_cakey_latch ||
+           sony_a6400_power_off))) {
         return;
     }
     if (sony_a6400_movie_codec_hle) {
@@ -7471,8 +7607,15 @@ static void sony_a6400_patch_slot_a(uint8_t slot[128])
             slot[28] &= ~BIT(0);
         }
         if (sony_a6400_rear_controls) {
-            slot[28] |= sony_a6400_front_pressed & (BIT(1) | BIT(2));
-            slot[29] &= ~(sony_a6400_front_pressed >> 8);
+            uint16_t keys = sony_a6400_front_pressed | sony_a6400_cakey_latch;
+            slot[28] |= keys & (BIT(1) | BIT(2));
+            slot[29] &= ~(keys >> 8);
+            for (unsigned b = 0; b < 16; b++) {
+                if ((sony_a6400_cakey_latch & (1u << b)) &&
+                    !--sony_a6400_cakey_left[b]) {
+                    sony_a6400_cakey_latch &= ~(1u << b);
+                }
+            }
         }
     }
     sony_a6400_submicro_crc(slot);
@@ -7833,53 +7976,62 @@ typedef struct SonyBodyProfile {
     bool has_ibis_imu;  /* 6-axis gyro/accel responder on SIO ch4 */
     bool has_dual_sd;   /* second SDHCI removable slot at mmc2 (0xF0302000) */
     bool full_frame;    /* defaults kit E-mount lens to FE 50mm F1.8 vs PZ1650 */
+    uint64_t ram1_size; /* RAM bank 1 size at 0x80000000 */
+    uint64_t sg_clock_hz;     /* E9317: CamPig SG raster clock (Hz) */
+    uint32_t vph_aif_busy_us; /* E9317: VPH AIF busy duration (us, 0 = vsync) */
 } SonyBodyProfile;
 
 static const SonyBodyProfile sony_body_profiles[] = {
     {
         "sony-a6400",  "ilce_6400",  "a6400",
         "Sony ILCE-6400 (BIONZ X / CXD90045)",
-        true,  false, false, false,
+        true,  false, false, false, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
     {
         "sony-a6400a", "ilce_6400a", "a6400a",
         "Sony ILCE-6400A (BIONZ X / CXD90045, J3 panel)",
-        true,  false, false, false,
+        true,  false, false, false, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
     {
         "sony-zve10",  "zv_e10",     "zve10",
         "Sony ZV-E10 (BIONZ X / CXD90045, vari-angle, no EVF)",
-        false, true,  false, false,
+        false, true,  false, false, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
     {
         "sony-a6100",  "ilce_6100",  "a6100",
         "Sony ILCE-6100 (BIONZ X / CXD90045)",
-        true,  false, false, false,
+        true,  false, false, false, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
     {
         "sony-a6600",  "ilce_6600",  "a6600",
         "Sony ILCE-6600 (BIONZ X / CXD90045, IBIS)",
-        true,  true,  false, false,
+        true,  true,  false, false, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
     {
         "sony-a7c",    "ilce_7c",    "a7c",
         "Sony ILCE-7C (BIONZ X / CXD90045, Full-Frame IBIS)",
-        true,  true,  false, true,
+        true,  true,  false, true, 256 * MiB, 43156837ULL, 2000,
     },
     {
         "sony-a7m3",   "ilce_7m3",   "a7m3",
         "Sony ILCE-7M3 (BIONZ X / CXD90045, Full-Frame IBIS, Dual SD)",
-        true,  true,  true,  true,
+        true,  true,  true,  true, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
     {
         "sony-a7rm4a", "ilce_7rm4a", "a7rm4a",
         "Sony ILCE-7RM4A (BIONZ X / CXD90045, Full-Frame IBIS, Dual SD, J3)",
-        true,  true,  true,  true,
+        true,  true,  true,  true, CXD90045_RAM1_SIZE, SGC1_CLOCK_HZ, 0,
     },
 };
 
 static char *sony_a6400_camera_model;
 static const SonyBodyProfile *sony_active_body = &sony_body_profiles[0];
+
+static bool sony_body_is_a7c(void)
+{
+    return sony_active_body &&
+           strcmp(sony_active_body->target_id, "ilce_7c") == 0;
+}
 static bool sony_a6400_peripherals;
 static bool sony_a6400_touchscreen;
 static bool sony_a6400_bcm4339;
@@ -7890,6 +8042,21 @@ static bool sony_a6400_audio_io;
 static bool sony_a6400_audio_mic_plugged;
 static char *sony_a6400_audio_input;
 static char *sony_a6400_emount_lens;
+static uint64_t sony_a6400_sg_clock_hz;
+static int sony_a6400_vph_aif_busy = -1;
+
+static uint64_t sony_active_ram1_size(void)
+{
+    return sony_active_body ? sony_active_body->ram1_size : CXD90045_RAM1_SIZE;
+}
+
+static uint64_t sony_active_sg_clock_hz(void)
+{
+    if (sony_a6400_sg_clock_hz) {
+        return sony_a6400_sg_clock_hz;
+    }
+    return sony_active_body ? sony_active_body->sg_clock_hz : SGC1_CLOCK_HZ;
+}
 
 static const SonyBodyProfile *sony_find_body_profile(const char *key)
 {
@@ -7932,6 +8099,59 @@ static void sony_set_camera_model(Object *obj, const char *value, Error **errp)
     }
     g_free(sony_a6400_camera_model);
     sony_a6400_camera_model = g_strdup(value);
+}
+
+static const SonyBodyProfile *sony_resolve_prop_body(Object *obj)
+{
+    if (sony_a6400_camera_model && *sony_a6400_camera_model) {
+        const SonyBodyProfile *p = sony_find_body_profile(sony_a6400_camera_model);
+        if (p) {
+            return p;
+        }
+    }
+    return sony_find_body_profile(MACHINE_GET_CLASS(obj)->name);
+}
+
+static void sony_get_sg_clock_hz(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    const SonyBodyProfile *p = sony_resolve_prop_body(obj);
+    uint64_t value = sony_a6400_sg_clock_hz
+        ? sony_a6400_sg_clock_hz
+        : (p ? p->sg_clock_hz : SGC1_CLOCK_HZ);
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void sony_set_sg_clock_hz(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    uint64_t value = 0;
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "sg-clock-hz is a startup option");
+        return;
+    }
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    sony_a6400_sg_clock_hz = value;
+}
+
+static bool sony_get_vph_aif_busy(Object *obj, Error **errp)
+{
+    if (sony_a6400_vph_aif_busy >= 0) {
+        return sony_a6400_vph_aif_busy != 0;
+    }
+    const SonyBodyProfile *p = sony_resolve_prop_body(obj);
+    return p ? (p->vph_aif_busy_us > 0) : false;
+}
+
+static void sony_set_vph_aif_busy(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "vph-aif-busy is a startup option");
+        return;
+    }
+    sony_a6400_vph_aif_busy = enabled ? 1 : 0;
 }
 
 static bool sony_get_peripherals(Object *obj, Error **errp)
@@ -8397,7 +8617,7 @@ static void sony_a6400_init(MachineState *machine)
     memory_region_add_subregion(sysmem, CXD90045_RAM0_BASE, ram0);
 
     memory_region_init_ram(ram1, NULL, "sony_a6400.ram1",
-                           CXD90045_RAM1_SIZE, &error_fatal);
+                           body->ram1_size, &error_fatal);
     memory_region_add_subregion(sysmem, CXD90045_RAM1_BASE, ram1);
 
     memory_region_init_ram(sram, NULL, "sony_a6400.sram",
@@ -8409,6 +8629,23 @@ static void sony_a6400_init(MachineState *machine)
         memory_region_init_ram(esram, NULL, "sony_a6400.esram",
                                7 * MiB, &error_fatal);
         memory_region_add_subregion(sysmem, 0xFE100000ULL, esram);
+    }
+
+    /*
+     * ILCE-7C: the kernel maps 0xFD000000..0xFEFFFFFF 1:1 and av-cam keeps
+     * live data past the 2 MiB + 128 KiB SRAM (e.g. 0xFE5F0B00 + 0x4948..0x4960
+     * feed YC/image-pipeline objects; a NULL readback at 0xFE5F5450 crashed
+     * liro-kliro_65 at 0x63daea30 in FW 2.03). Back 0xFE220000..0xFEFFFFFF
+     * with RAM at low priority (-1) on sony-a7c so modelled devices win.
+     */
+    if (sony_body_is_a7c()) {
+        MemoryRegion *xram = g_new(MemoryRegion, 1);
+        memory_region_init_ram(
+            xram, NULL, "sony_a7c.fe_xram",
+            0xFF000000ULL - (CXD90045_SRAM_BASE + CXD90045_SRAM_SIZE),
+            &error_fatal);
+        memory_region_add_subregion_overlap(
+            sysmem, CXD90045_SRAM_BASE + CXD90045_SRAM_SIZE, xram, -1);
     }
 
     a9mp = qdev_new(TYPE_A9MPCORE_PRIV);
@@ -9131,6 +9368,10 @@ static void sony_a6400_init(MachineState *machine)
             qdev_prop_set_int32(adc, "fixed-channel", CXD90045_IMAGER_THERM_CH);
             qdev_prop_set_uint32(adc, "fixed-level", CXD90045_IMAGER_THERM_25C);
         }
+        if (i == 1 && sony_a6400_rear_controls && sony_body_is_a7c()) {
+            qdev_prop_set_int32(adc, "fixed-channel", 4);
+            qdev_prop_set_uint32(adc, "fixed-level", 45);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(adc), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(adc), 0, CXD90045_ADC_BASE + i * 0x1000);
         sysbus_connect_irq(SYS_BUS_DEVICE(adc), 0,
@@ -9282,7 +9523,11 @@ static void sony_a6400_init(MachineState *machine)
          */
         DeviceState *vph = qdev_new("cxd90014-vph");
         DeviceState *ev = qdev_new("cxd90014-evsel");
+        uint32_t vph_aif_busy_us = sony_a6400_vph_aif_busy >= 0
+            ? (sony_a6400_vph_aif_busy ? 2000u : 0u)
+            : body->vph_aif_busy_us;
         qdev_prop_set_bit(vph, "sysv-cold", sony_a6400_sysv_cold);
+        qdev_prop_set_uint32(vph, "aif-busy-us", vph_aif_busy_us);
         qdev_set_id(vph, g_strdup("vph"), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(vph), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(vph), 0, 0xF3440000ULL);
@@ -10057,6 +10302,18 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "sysv-cold",
         "Hold SYSV 0xF3402000 master V-clock stopped at cold reset until the "
         "guest writes non-zero to SYSV control (+0x010/+0x020/+0x02C/+0x030/+0x100)");
+    object_class_property_add(OBJECT_CLASS(mc), "sg-clock-hz", "uint64",
+                              sony_get_sg_clock_hz, sony_set_sg_clock_hz,
+                              NULL, NULL);
+    object_class_property_set_description(OBJECT_CLASS(mc), "sg-clock-hz",
+        "CamPig SG raster clock in Hz (0 = body profile default; "
+        "43156837 for ILCE-7C per E9317, 36000000 for ILCE-6400)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "vph-aif-busy",
+                                   sony_get_vph_aif_busy,
+                                   sony_set_vph_aif_busy);
+    object_class_property_set_description(OBJECT_CLASS(mc), "vph-aif-busy",
+        "Clear VPH AIF ch51..58 busy bit after 2 ms instead of waiting for "
+        "the next vsync (E9317; default on for sony-a7c, off for others)");
 }
 
 #define DEFINE_SONY_CXD90045_BODY(fn_suffix, mname, mdesc)                  \
