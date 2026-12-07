@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Sony ILCE-7C (alpha 7C, BIONZ X / ARM-CXD900X0) Machine Model
  *
  * Derived from the sony-a6400 machine (same CXD900X0 SoC family).  A7C
@@ -33,6 +33,13 @@
 #include "hw/loader.h"
 #include "hw/core/split-irq.h"
 #include "hw/misc/cxd90045_cam.h"
+DeviceState *cxd90045_emount_lens_create(MachineState *machine,
+                                         MemoryRegion *sysmem,
+                                         qemu_irq uart1_irq,
+                                         qemu_irq dmac_irq,
+                                         DeviceState *gpio,
+                                         const char *lens_model,
+                                         bool work_dma_enabled);
 #include "qemu/error-report.h"
 #include "system/reset.h"
 #include "hw/boards.h"
@@ -102,6 +109,15 @@ static uint64_t cxd90045_crcdc_read(void *opaque, hwaddr offset, unsigned size)
 {
     /* +0x30 bit 0 ready after clock control writes (E0423) */
     if (offset == 0x30) {
+        /*
+         * av-cam (CPU2 RTOS) reads +0x30 in a busy-wait at 0x63dcfbc2 and
+         * loops until it reads 0 (busy clear); a constant 1 left CPU2 spinning
+         * forever, so the Drive Mode screen never drew (declared assumption,
+         * QEMU only).  The Linux/boot ready poll on the other CPUs keeps 1.
+         */
+        if (current_cpu && current_cpu->cpu_index == 2) {
+            return 0;
+        }
         return 0x1;
     }
     return 0;
@@ -4119,6 +4135,20 @@ static void sony_a7c_init(MachineState *machine)
         a7c_create_liveview_pipeline(machine, sysmem, pic);
     }
     a7c_create_gpio_sio_submicro(pic);
+    {
+        const char *lens_cfg = getenv("A7C_LENS");
+        if (lens_cfg && *lens_cfg && strcmp(lens_cfg, "none") != 0 &&
+            strcmp(lens_cfg, "off") != 0) {
+            cxd90045_emount_lens_create(machine, sysmem, pic[151 - 32],
+                                        pic[174 - 32], a7c_sm.gpio,
+                                        lens_cfg, true);
+            /* Tie lens power-good (P1.6) to P2.7 and H2 echo (P2.10) to P2.11. */
+            qdev_connect_gpio_out_named(a7c_sm.gpio, "out", 2 * 32 + 7,
+                                        qdev_get_gpio_in(a7c_sm.gpio, 1 * 32 + 6));
+            qdev_connect_gpio_out_named(a7c_sm.gpio, "out", 2 * 32 + 11,
+                                        qdev_get_gpio_in(a7c_sm.gpio, 2 * 32 + 10));
+        }
+    }
     if (a7c_units) {
         a7c_create_camera_units(pic);
     }

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A7C Bug Hunter</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #121314; --card: #1d1e20; --card2: #25272a; --edge: #3a3d42;
+    --txt: #d8dadd; --dim: #8b9097; --accent: #e8792b;
+    --pass: #4cb86b; --warn: #e0a83a; --fail: #e05252;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--txt);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1240px; margin: 16px auto; padding: 0 14px; }
+  header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+    gap: 10px; margin-bottom: 14px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  .nav { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  a.btn, button { font: inherit; color: var(--txt); background: #2f3236; border: 1px solid var(--edge);
+    border-radius: 8px; padding: 6px 11px; cursor: pointer; text-decoration: none; }
+  a.btn:hover, button:hover { background: #3d4146; }
+  button.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--edge); border-radius: 12px; padding: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid #2b2d31; vertical-align: top; }
+  th { color: var(--dim); font-weight: 600; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11px; font-weight: 700; }
+  .pass { background: #4cb86b24; color: var(--pass); border: 1px solid #4cb86b55; }
+  .warn { background: #e0a83a24; color: var(--warn); border: 1px solid #e0a83a55; }
+  .fail { background: #e0525224; color: var(--fail); border: 1px solid #e0525255; }
+  .chg { background: #e8792b28; color: #ffb37a; border-radius: 4px; padding: 0 3px; }
+  pre { margin: 0; max-height: 280px; overflow: auto; background: #141517; border: 1px solid #2a2c30;
+    border-radius: 8px; padding: 8px; font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; }
+  .meta { color: var(--dim); font-size: 12px; }
+  #test-out { margin-top: 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Sony A7C QEMU · Bug Hunter</h1>
+      <div class="meta" id="summary">Loading…</div>
+    </div>
+    <div class="nav">
+      <a class="btn" href="/">← Camera Panel</a>
+      <button id="btn-refresh">Refresh</button>
+      <label class="meta"><input type="checkbox" id="autopoll" checked> Auto-poll (3s)</label>
+      <button class="primary" id="btn-menu">Test MENU Key</button>
+      <button id="btn-export">Export JSON</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Automated Health Checks</h2>
+      <table>
+        <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead>
+        <tbody id="checks-body"></tbody>
+      </table>
+      <div id="test-out" class="meta"></div>
+    </section>
+
+    <section class="card">
+      <h2>GPIO Live Inspector (P0, P1, P2, P5, P9)</h2>
+      <table>
+        <thead><tr><th>Port</th><th>Dir</th><th>In</th><th>Out</th><th>Notes</th></tr></thead>
+        <tbody id="gpio-body"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Lens BL &amp; VPH / CamCore Registers</h2>
+      <table>
+        <thead><tr><th>Subsystem / Reg</th><th>Value</th></tr></thead>
+        <tbody id="hw-body"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <div class="grid" style="margin-top: 14px;">
+    <section class="card">
+      <h2>Guest Console Tail (filtered)</h2>
+      <pre id="console-log">(loading)</pre>
+    </section>
+    <section class="card">
+      <h2>QEMU Device Log Tail</h2>
+      <pre id="qemu-log">(loading)</pre>
+    </section>
+  </div>
+</main>
+<script>
+let prevGpio = {};
+let lastReport = null;
+
+function esc(s) {
+  return String(s).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+}
+
+function hex8(v) {
+  return v == null ? "—" : "0x" + (v >>> 0).toString(16).padStart(8, "0");
+}
+
+function render(r) {
+  lastReport = r;
+  document.getElementById("summary").textContent =
+    `State: ${r.state} · Host uptime: ${r.uptime}s · LCD: ${r.lcd_state} (${r.lcd_hash || "—"})`;
+
+  const cb = document.getElementById("checks-body");
+  cb.innerHTML = r.checks.map(c =>
+    `<tr><td>${esc(c.name)}</td><td><span class="badge ${c.status}">${c.status.toUpperCase()}</span></td><td class="mono">${esc(c.detail)}</td></tr>`
+  ).join("");
+
+  const gb = document.getElementById("gpio-body");
+  gb.innerHTML = (r.gpio || []).map(g => {
+    const p = prevGpio[g.port] || {};
+    const cls = (k) => (p[k] !== undefined && p[k] !== g[k]) ? "chg" : "";
+    return `<tr>
+      <td class="mono">P${g.port}</td>
+      <td class="mono ${cls("dir")}">${hex8(g.dir)}</td>
+      <td class="mono ${cls("in")}">${hex8(g.in)}</td>
+      <td class="mono ${cls("out")}">${hex8(g.out)}</td>
+      <td class="meta">${esc(g.note || "")}</td>
+    </tr>`;
+  }).join("");
+  prevGpio = Object.fromEntries((r.gpio || []).map(g => [g.port, g]));
+
+  const hb = document.getElementById("hw-body");
+  hb.innerHTML = Object.entries(r.hw || {}).map(([k, v]) =>
+    `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`
+  ).join("");
+
+  document.getElementById("console-log").textContent = (r.console_tail || []).join("\n") || "(empty)";
+  document.getElementById("qemu-log").textContent = (r.qemu_tail || []).join("\n") || "(empty)";
+}
+
+async function poll() {
+  try {
+    const res = await fetch("/api/debug/report");
+    if (res.ok) render(await res.json());
+  } catch (_) {}
+}
+
+document.getElementById("btn-refresh").onclick = poll;
+document.getElementById("btn-menu").onclick = async () => {
+  const out = document.getElementById("test-out");
+  out.textContent = "Testing MENU key (tapping 'm' and waiting 5s)…";
+  try {
+    const res = await fetch("/api/debug/test_menu", {method: "POST", headers: {"X-A7C-Panel": "1"}});
+    const j = await res.json();
+    out.textContent = j.error ? `Error: ${j.error}` :
+      `MENU test: ${j.changed ? "PASS (LCD changed)" : "UNCHANGED"} · before=${j.before_hash} after=${j.after_hash} (${j.lcd_state})`;
+    poll();
+  } catch (e) {
+    out.textContent = "Test failed: " + e;
+  }
+};
+document.getElementById("btn-export").onclick = () => {
+  if (!lastReport) return;
+  const blob = new Blob([JSON.stringify(lastReport, null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "a7c-debug-report.json";
+  a.click();
+};
+
+poll();
+setInterval(() => { if (document.getElementById("autopoll").checked) poll(); }, 3000);
+</script>
+</body>
+</html>
