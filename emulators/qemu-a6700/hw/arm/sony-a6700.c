@@ -4538,6 +4538,7 @@ typedef struct SonyA6700MachineState {
     bool cp_link_bell_latch;    /* M5e: latch a BELL that finds P17.4 high / handshake open */
     bool cp_link_bell_pulse;    /* E9577: BELL on a held P17.4 is a fresh edge */
     bool cp_link_bell_ch1_pin;  /* E9580: a BELL for channel 1 pulses P17.3 (INTID 91) */
+    bool cp_link_icdt_dma;      /* E9594: AP bank-A q=5 list data is written into CP DRAM over the link */
     bool cp_link_serve_pull;    /* M6a: answer CP READ_REQ AP_DRAM of own request slots (E9422 4) */
     bool cp_link_serve_pull_split; /* E9465: also 0xFF9..0x1000 slots, served in 0xFF8 chunks */
     bool cp_link_snap;          /* E9413: pair snapshots of a quiescent link (no blocker) */
@@ -5026,6 +5027,7 @@ typedef struct A6700CpStub {
 #define A6700_LINK_SPACE_AP         1
 #define A6700_LINK_SPACE_CP_POOL    2
 #define A6700_LINK_SPACE_AP_DRAM    3           /* E9422 4: CP READ_REQ of an AP request body */
+#define A6700_LINK_SPACE_CP_DRAM    4           /* E9594: AP icdt q=5 list data -> CP DRAM */
 
 /* [O] AP mirror minus CP page: bit 34 -> CP-local 0x03F8_0000. */
 #define A6700_LINK_CP_TO_AP_OFF     0x400000000ULL
@@ -5064,6 +5066,8 @@ typedef struct A6700LinkOps {
     /* One CP ring-back event (P17.4 / INTID 92, event only, never a level). */
     void (*bell)(void *opaque, unsigned ch);
     bool (*ready)(void *opaque);
+    /* E9594: bytes of outbound frames the peer has not taken yet (NULL = 0). */
+    size_t (*backlog)(void *opaque);
 } A6700LinkOps;
 
 struct A6700LinkBackend {
@@ -12737,6 +12741,41 @@ typedef struct A6700Pciedma {
     uint32_t strict_dropped;
 } A6700Pciedma;
 
+/*
+ * E9594 cp-link-icdt-dma=on (default off).  Model state is deliberately kept
+ * OUT of A6700Pciedma and A6700LinkChardev: both are saved as raw structs, so
+ * a new field would change their size and refuse every existing rung.  These
+ * file-scope statics are not in any snapshot; a transfer in flight blocks a
+ * pair snapshot instead (a6700_link_quiescent).
+ *
+ * Constants: queue 5 and the {kind 1.., kind 9, kind 6} list shape are [O]
+ * (E9249/E9256, refusal lines of E9552/E9590).  The PCIe outbound base
+ * 0x8_0000_0000 and the CP window 0x1B800000..0x3FFFFFFF (CP memcfg2) are [I]
+ * (E9552 section 0); the chunk size is [A] (one WRITE frame carries at most
+ * 0xFE8 data bytes), the total cap is [A].
+ */
+#define A6700_ICDT_QUEUE        5
+#define A6700_ICDT_OUT_BASE     0x800000000ULL
+#define A6700_ICDT_CP_LOW       0x1B800000ULL
+#define A6700_ICDT_CP_HIGH      0x40000000ULL
+#define A6700_ICDT_CHUNK        0xF00U
+#define A6700_ICDT_MAX_TOTAL    0x400000U
+#define A6700_ICDT_RETRY_NS     1000000ULL      /* 1 ms, QEMU_CLOCK_VIRTUAL */
+
+static bool a6700_icdt_dma_on;
+static unsigned a6700_link_tx_space;    /* space of the half-built WRITE batch (0 = CP_RING) */
+static struct {
+    bool active;                /* a list is being sent (blocks pair snapshots) */
+    bool defer_issue;           /* the issue tail must withhold the done bit */
+    unsigned n, idx;            /* data entries, current entry */
+    uint32_t off;               /* bytes of the current entry already sent */
+    uint32_t kind[4], len[4];
+    uint64_t src[4], dst[4];
+    unsigned transfers, refused, frames;
+    uint64_t bytes;
+    QEMUTimer *timer;
+} a6700_icdt;
+
 static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
 {
     return pa >= s->ram_base && len <= s->ram_size &&
@@ -14539,9 +14578,17 @@ static bool a6700_link_write(void *opaque, unsigned space, uint64_t pa,
         return false;
     }
     if (space != A6700_LINK_SPACE_CP_RING &&
-        space != A6700_LINK_SPACE_CP_POOL) {
+        space != A6700_LINK_SPACE_CP_POOL &&
+        !(space == A6700_LINK_SPACE_CP_DRAM && a6700_icdt_dma_on)) {
         error_printf("a6700-cp-link: outbound write to space %u is not a "
                      "peer space; refused\n", space);
+        return false;
+    }
+    if (l->nparts && (a6700_link_tx_space != space ||
+                      space == A6700_LINK_SPACE_CP_DRAM)) {
+        error_printf("a6700-cp-link: outbound write space %u cannot join a "
+                     "half-built batch of space %u; refused\n", space,
+                     a6700_link_tx_space);
         return false;
     }
     if (len == 0 || l->nparts >= A6700_LINK_MAX_PARTS ||
@@ -14550,6 +14597,7 @@ static bool a6700_link_write(void *opaque, unsigned space, uint64_t pa,
                      "one WRITE frame; refused\n", len);
         return false;
     }
+    a6700_link_tx_space = space;
     l->part_pa[l->nparts] = pa;
     l->part_len[l->nparts] = len;
     memcpy(l->tx_data + l->tx_len, bytes, len);
@@ -14571,7 +14619,7 @@ static bool a6700_link_flush(void *opaque)
     }
     body_len = A6700_LINK_WRITE_HDR + l->nparts * A6700_LINK_PART_SIZE +
                l->tx_len;
-    body[0] = A6700_LINK_SPACE_CP_RING;
+    body[0] = a6700_link_tx_space;
     body[1] = l->nparts;
     memset(body + 2, 0, A6700_LINK_WRITE_HDR - 2);
     for (i = 0; i < l->nparts; i++) {
@@ -14585,7 +14633,9 @@ static bool a6700_link_flush(void *opaque)
            l->nparts * A6700_LINK_PART_SIZE, l->tx_data, l->tx_len);
     if (a6700_link_send(l, A6700_LINK_F_WRITE, body, body_len)) {
         l->writes_out++;
-        if (l->writes_out <= 16) {
+        if (l->writes_out <= 16 || (a6700_link_tx_space ==
+                                    A6700_LINK_SPACE_CP_DRAM &&
+                                    l->writes_out % 64 == 0)) {
             error_printf("a6700-cp-link: WRITE #%u to peer: parts %u bytes %zu\n",
                          l->writes_out, l->nparts, l->tx_len);
             for (i = 0; i < l->nparts; i++) {
@@ -14598,7 +14648,15 @@ static bool a6700_link_flush(void *opaque)
     }
     l->nparts = 0;
     l->tx_len = 0;
+    a6700_link_tx_space = A6700_LINK_SPACE_CP_RING;
     return ok;
+}
+
+static size_t a6700_link_backlog(void *opaque)
+{
+    A6700LinkChardev *l = opaque;
+
+    return l->txq_len;
 }
 
 static bool a6700_link_read_req(void *opaque, uint32_t id, unsigned space,
@@ -14654,6 +14712,7 @@ static const A6700LinkOps a6700_link_chardev_ops = {
     .read_req = a6700_link_read_req,
     .bell = a6700_link_bell,
     .ready = a6700_link_ready,
+    .backlog = a6700_link_backlog,
 };
 
 static A6700LinkChardev *a6700_link_chardev_create(const char *id,
@@ -14714,6 +14773,9 @@ static const char *a6700_link_quiescent(A6700LinkChardev *l)
     }
     if (l->dma && l->dma->link_pull.used) {
         return "a bank-B pull is waiting for its READ_RESP";
+    }
+    if (a6700_icdt.active) {
+        return "an icdt-dma list is still leaving over the link";
     }
     return NULL;
 }
@@ -15029,6 +15091,179 @@ static void a6700_pciedma_link_refuse(A6700Pciedma *s, unsigned bank,
     error_printf("\n");
 }
 
+/*
+ * E9594 cp-link-icdt-dma: the AP dw-edma bank-A queue-5 list (icdt.ko,
+ * pcidma_transfer_async channel 0, cmd 0x300) is hardware, not a message:
+ * the engine reads AP DRAM and posts the bytes into CP memory.  The model
+ * copies exactly the bytes the guest's own list names, as WRITE frames of
+ * space CP_DRAM (CP PA = list dst - 0x8_0000_0000 [I]).  No CP register,
+ * interrupt or reply is synthesised: the list's last data entry is kind 9 =
+ * CB|LIE (local interrupt only, no remote-interrupt bit [I]), so the CP gets
+ * no hardware event from the transfer itself; the AP guest rings the doorbell
+ * (already modelled as a BELL frame) after its own done interrupt.
+ * Completion order [A]: done bit 5 (INTID 198) is raised once the last frame
+ * is handed to the in-order link, i.e. after the data is queued ahead of any
+ * later BELL, like a posted write; it does not wait for the CP.
+ * Anything that does not match the decoded shape stays a visible refusal.
+ */
+enum { A6700_ICDT_DONE, A6700_ICDT_WAIT, A6700_ICDT_FAIL };
+
+static int a6700_icdt_pump(A6700Pciedma *s)
+{
+    A6700LinkBackend *link = s->link;
+    uint8_t buf[A6700_ICDT_CHUNK];
+
+    while (a6700_icdt.idx < a6700_icdt.n) {
+        unsigned i = a6700_icdt.idx;
+        uint32_t chunk = MIN(a6700_icdt.len[i] - a6700_icdt.off,
+                             A6700_ICDT_CHUNK);
+        uint64_t cp_pa = a6700_icdt.dst[i] - A6700_ICDT_OUT_BASE +
+                         a6700_icdt.off;
+
+        if (link->ops->backlog && link->ops->backlog(link->opaque)) {
+            return A6700_ICDT_WAIT;
+        }
+        if (address_space_read(&address_space_memory,
+                               a6700_icdt.src[i] + a6700_icdt.off,
+                               MEMTXATTRS_UNSPECIFIED, buf, chunk) !=
+            MEMTX_OK ||
+            !link->ops->write(link->opaque, A6700_LINK_SPACE_CP_DRAM, cp_pa,
+                              chunk, buf) ||
+            !link->ops->flush(link->opaque)) {
+            return A6700_ICDT_FAIL;
+        }
+        a6700_icdt.frames++;
+        a6700_icdt.bytes += chunk;
+        a6700_icdt.off += chunk;
+        if (a6700_icdt.off == a6700_icdt.len[i]) {
+            a6700_icdt.idx++;
+            a6700_icdt.off = 0;
+        }
+    }
+    return A6700_ICDT_DONE;
+}
+
+static void a6700_icdt_finish(A6700Pciedma *s, bool ok)
+{
+    a6700_icdt.active = false;
+    if (ok) {
+        a6700_icdt.transfers++;
+    } else {
+        a6700_icdt.refused++;
+    }
+    if (a6700_icdt.transfers + a6700_icdt.refused <= 16 ||
+        (a6700_icdt.transfers + a6700_icdt.refused) % 100 == 0) {
+        error_printf("a6700-pciedma: icdt-dma bank A q=%u: %s (transfer #%u, "
+                     "%u data entries, %" PRIu64 " bytes and %u WRITE frames "
+                     "in total)\n", A6700_ICDT_QUEUE,
+                     ok ? "all list bytes handed to the link, done bit "
+                          "raised" : "link refused a frame, error bit raised",
+                     a6700_icdt.transfers + a6700_icdt.refused,
+                     a6700_icdt.n, a6700_icdt.bytes, a6700_icdt.frames);
+    }
+}
+
+static void a6700_icdt_tick(void *opaque)
+{
+    A6700Pciedma *s = opaque;
+    int r;
+
+    if (!a6700_icdt.active) {
+        return;
+    }
+    r = a6700_icdt_pump(s);
+    if (r == A6700_ICDT_WAIT) {
+        timer_mod(a6700_icdt.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  A6700_ICDT_RETRY_NS);
+        return;
+    }
+    a6700_icdt_finish(s, r == A6700_ICDT_DONE);
+    a6700_pciedma_complete(s, 0, r == A6700_ICDT_DONE ? BIT(A6700_ICDT_QUEUE) :
+                                 BIT(16 + A6700_ICDT_QUEUE));
+}
+
+static bool a6700_icdt_issue(A6700Pciedma *s, uint32_t q, hwaddr base,
+                             uint32_t cmd)
+{
+    A6700PciedmaEnt e[A6700_PCIEDMA_LIST_MAX];
+    const char *why = NULL;
+    uint64_t list, total = 0;
+    unsigned n = 0, i;
+    int r;
+
+    memset(e, 0, sizeof(e));
+    if (a6700_icdt.active) {
+        why = "icdt-dma: a q=5 list is still leaving over the link";
+        goto refuse;
+    }
+    if (!a6700_pciedma_parse_list(s, base, e, &n)) {
+        why = "icdt-dma: list outside DRAM or not terminated by a kind-6 link";
+        goto refuse;
+    }
+    list = a6700_pciedma_reg64(s, base + 0x1C);
+    if (n < 1 || n > A6700_PCIEDMA_LIST_MAX - 1 ||
+        a6700_pciedma_ld32(list + (uint64_t)n * A6700_PCIEDMA_LIST_ENTRY +
+                           0x04) != 0) {
+        why = "icdt-dma: not 1..3 data entries and a zero-length kind-6 link";
+        goto refuse;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t want = i + 1 == n ? A6700_PCIEDMA_KIND_CONST :
+                                     A6700_PCIEDMA_KIND_COPY;
+
+        if (e[i].kind != want || e[i].len == 0) {
+            why = "icdt-dma: data entries are not {kind 1.., last kind 9} "
+                  "with len > 0";
+            goto refuse;
+        }
+        if (!a6700_pciedma_in_ram(s, e[i].src, e[i].len)) {
+            why = "icdt-dma: a data entry source is outside AP DRAM";
+            goto refuse;
+        }
+        if (e[i].dst < A6700_ICDT_OUT_BASE + A6700_ICDT_CP_LOW ||
+            e[i].dst >= A6700_ICDT_OUT_BASE + A6700_ICDT_CP_HIGH ||
+            e[i].len > A6700_ICDT_OUT_BASE + A6700_ICDT_CP_HIGH - e[i].dst) {
+            why = "icdt-dma: a data entry destination is outside the CP "
+                  "window 0x1B800000..0x3FFFFFFF behind the 0x8_0000_0000 "
+                  "outbound base";
+            goto refuse;
+        }
+        total += e[i].len;
+    }
+    if (total > A6700_ICDT_MAX_TOTAL) {
+        why = "icdt-dma: list total is larger than 0x400000 bytes";
+        goto refuse;
+    }
+    a6700_icdt.n = n;
+    a6700_icdt.idx = 0;
+    a6700_icdt.off = 0;
+    for (i = 0; i < n; i++) {
+        a6700_icdt.kind[i] = e[i].kind;
+        a6700_icdt.len[i] = e[i].len;
+        a6700_icdt.src[i] = e[i].src;
+        a6700_icdt.dst[i] = e[i].dst;
+    }
+    if (!a6700_icdt.timer) {
+        a6700_icdt.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_icdt_tick,
+                                        s);
+    }
+    a6700_icdt.active = true;
+    r = a6700_icdt_pump(s);
+    if (r == A6700_ICDT_WAIT) {
+        /* the link backlog is not empty: the timer sends the rest, then completes */
+        a6700_icdt.defer_issue = true;
+        timer_mod(a6700_icdt.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  A6700_ICDT_RETRY_NS);
+        return true;
+    }
+    a6700_icdt_finish(s, r == A6700_ICDT_DONE);
+    return r == A6700_ICDT_DONE;      /* the issue tail sets bit 5, or 16+5 */
+
+refuse:
+    a6700_pciedma_link_refuse(s, 0, q, cmd, why, e, n);
+    return false;
+}
+
 static bool a6700_pciedma_link_issue(A6700Pciedma *s, unsigned bank,
                                      uint32_t q, hwaddr base, uint32_t cmd)
 {
@@ -15042,6 +15277,11 @@ static bool a6700_pciedma_link_issue(A6700Pciedma *s, unsigned bank,
         a6700_pciedma_link_refuse(s, bank, q, cmd,
                                   "the cp-link peer is not ready", e, n);
         return false;
+    }
+    if (a6700_icdt_dma_on && bank == 0 && q == A6700_ICDT_QUEUE &&
+        cmd == A6700_PCIEDMA_CMD_LIST) {
+        /* E9594: the AP -> CP icdt list; every other (bank, q, cmd) keeps the refusal below */
+        return a6700_icdt_issue(s, q, base, cmd);
     }
     if (q != 0) {
         why = "q != 0: not pcie-if (A5/B3)";
@@ -15421,6 +15661,13 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
     } else {
         a6700_pciedma_bad(s, "unknown slot command", 0, 0, cmd);
         ok = false;
+    }
+    if (a6700_icdt.defer_issue) {
+        /* E9594: the list is still leaving over the link; the last frame completes it */
+        a6700_icdt.defer_issue = false;
+        if (ok) {
+            return;
+        }
     }
     if (s->pull_defer_issue) {
         /*
@@ -16047,6 +16294,17 @@ static void sony_a6700_set_cp_link_bell_ch1_pin(Object *obj, bool value,
                                                 Error **errp)
 {
     ((SonyA6700MachineState *)obj)->cp_link_bell_ch1_pin = value;
+}
+
+static bool sony_a6700_get_cp_link_icdt_dma(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->cp_link_icdt_dma;
+}
+
+static void sony_a6700_set_cp_link_icdt_dma(Object *obj, bool value,
+                                            Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->cp_link_icdt_dma = value;
 }
 
 static bool sony_a6700_get_cp_link_snap(Object *obj, Error **errp)
@@ -18077,6 +18335,10 @@ static void sony_a6700_init(MachineState *machine)
                      "cp-link)");
         exit(1);
     }
+    if (ms->cp_link_icdt_dma && !(ms->cp_link && *ms->cp_link && ms->pciedma)) {
+        error_report("cp-link-icdt-dma requires cp-link and pciedma=on");
+        exit(1);
+    }
     if (ms->cp_link_snap && !(ms->cp_link && *ms->cp_link)) {
         error_report("cp-link-snap requires cp-link");
         exit(1);
@@ -18128,6 +18390,17 @@ static void sony_a6700_init(MachineState *machine)
                              "BELL for channel 1 pulses P17.3 (INTID 91); no "
                              "hold, latch or watchdog for channel 1\n");
             }
+        }
+        if (ms->cp_link_icdt_dma) {
+            a6700_icdt_dma_on = true;
+            error_printf("a6700-cp-link: cp-link-icdt-dma=on (E9594): a bank-A "
+                         "q=5 cmd 0x300 list of {kind 1.., last kind 9} data "
+                         "entries (src AP DRAM, dst 0x8_0000_0000 + CP PA in "
+                         "0x1B800000..0x3FFFFFFF) is sent as CP_DRAM WRITE "
+                         "frames of at most 0x%x bytes; done bit 5 after the "
+                         "last frame is queued; the CP needs "
+                         "cp-link-dram-write=on or its link fails; every "
+                         "other shape stays refused\n", A6700_ICDT_CHUNK);
         }
         if (!ms->pciedma || !ms->pcie_ep) {
             error_printf("a6700-cp-link: note: pciedma/pcie-ep are off, so no "
@@ -18839,6 +19112,19 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "lowered, raised and lowered in the same instant); no "
                                           "hold, latch or watchdog for channel 1 (requires "
                                           "cp-link-bell; default off)");
+    object_class_property_add_bool(oc, "cp-link-icdt-dma",
+                                   sony_a6700_get_cp_link_icdt_dma,
+                                   sony_a6700_set_cp_link_icdt_dma);
+    object_class_property_set_description(oc, "cp-link-icdt-dma",
+                                          "E9594: with cp-link and pciedma, a bank-A queue-5 "
+                                          "cmd 0x300 list (icdt.ko: data entries kind 1.., last "
+                                          "kind 9, kind-6 link; src in AP DRAM, dst 0x8_0000_0000 "
+                                          "+ a CP PA in 0x1B800000..0x3FFFFFFF) is carried to CP "
+                                          "DRAM as CP_DRAM WRITE frames of the bytes the list "
+                                          "names; done bit 5 (INTID 198) once the last frame is "
+                                          "queued; no CP register, interrupt or reply is "
+                                          "synthesised (the CP side needs cp-link-dram-write); "
+                                          "any other shape keeps the refusal (default off)");
     object_class_property_add_bool(oc, "cp-link-snap",
                                    sony_a6700_get_cp_link_snap,
                                    sony_a6700_set_cp_link_snap);

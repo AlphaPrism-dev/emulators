@@ -44,6 +44,7 @@
 #include "qemu/host-utils.h"
 #include "migration/blocker.h"
 #include "exec/address-spaces.h"
+#include "qemu/rcu.h"
 #include "hw/char/pl011.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/sysbus.h"
@@ -639,6 +640,7 @@ typedef struct SonyA6700CpState {
     bool cp_link_peer_pull;  /* M6a: bank-B pull of an AP request body over READ_REQ AP_DRAM */
     bool cp_link_peer_pull_split; /* E9465: carry a 0xFF9..0x1000 pull as <= 0xFF8 READ_REQ chunks */
     bool cp_link_snap;       /* E9413: pair snapshots of a quiescent link (no blocker) */
+    bool cp_link_dram_write; /* E9594: accept AP WRITE space CP_DRAM into guest RAM */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
@@ -3017,6 +3019,7 @@ static CpDmac *cp_create_dmac_model(MemoryRegion *sysmem, qemu_irq irq)
 #define CP_LINK_SPACE_AP         1
 #define CP_LINK_SPACE_CP_POOL    2
 #define CP_LINK_SPACE_AP_DRAM    3           /* E9422 4: CP READ_REQ of an AP request body */
+#define CP_LINK_SPACE_CP_DRAM    4           /* E9594: AP icdt q=5 list data -> CP DRAM */
 
 #define CP_LINK_MAX_PARTS        4
 #define CP_LINK_PART_SIZE        16          /* {u64 pa, u32 len, u32 rsv} */
@@ -3261,6 +3264,84 @@ static const char *cp_link_cp_ring_off(uint64_t pa, uint32_t len,
 }
 
 /*
+ * E9594 cp-link-dram-write=on (default off): an inbound WRITE of space CP_DRAM
+ * is the data of an AP dw-edma bank-A queue-5 list (icdt.ko), which on silicon
+ * lands in CP DRAM as posted PCIe writes.  The model writes exactly the bytes
+ * of the frame at the frame's CP physical address and nothing else: no
+ * register, interrupt, status or reply is touched (the CP is told only by the
+ * AP guest's own doorbell, a BELL frame).  Accepted only when the property is
+ * on, the frame has one part, the part lies in 0x1B800000..0x3FFFFFFF (the CP
+ * memcfg2 window [I], E9249/E9552) and the whole span is RAM in the CP's own
+ * address space (so cp-dram-window must back it); anything else fails the link
+ * visibly with no byte written.  The state is file-scope, not in
+ * CpLinkChardev, so no saved struct changes size.
+ */
+#define CP_LINK_DRAM_LOW   0x1B800000ULL
+#define CP_LINK_DRAM_HIGH  0x40000000ULL
+static struct {
+    bool on;
+    unsigned frames;
+    uint64_t bytes;
+} cp_link_dram;
+
+static bool cp_link_apply_dram(CpLinkChardev *l, unsigned n, const uint64_t *pa,
+                               const uint32_t *len, const uint8_t *data)
+{
+    MemoryRegion *mr;
+    hwaddr xaddr, xlen = len[0];
+
+    if (!cp_link_dram.on) {
+        cp_link_fail(l, "WRITE space CP_DRAM while cp-link-dram-write is off");
+        return false;
+    }
+    if (n != 1) {
+        cp_link_fail(l, "WRITE space CP_DRAM must carry exactly one part");
+        return false;
+    }
+    if (pa[0] < CP_LINK_DRAM_LOW || pa[0] >= CP_LINK_DRAM_HIGH ||
+        len[0] > CP_LINK_DRAM_HIGH - pa[0]) {
+        cp_link_failf(l, "WRITE space CP_DRAM PA 0x%" PRIx64 " len %u is outside "
+                      "0x%llx..0x%llx", pa[0], len[0],
+                      (unsigned long long)CP_LINK_DRAM_LOW,
+                      (unsigned long long)(CP_LINK_DRAM_HIGH - 1));
+        return false;
+    }
+    {
+        RCU_READ_LOCK_GUARD();
+        mr = address_space_translate(&address_space_memory, pa[0], &xaddr,
+                                     &xlen, true, MEMTXATTRS_UNSPECIFIED);
+        if (!memory_region_is_ram(mr) || xlen < len[0]) {
+            cp_link_failf(l, "WRITE space CP_DRAM PA 0x%" PRIx64 " len %u is not "
+                          "backed by RAM in one region (cp-dram-window off?)",
+                          pa[0], len[0]);
+            return false;
+        }
+    }
+    if (address_space_write(&address_space_memory, pa[0],
+                            MEMTXATTRS_UNSPECIFIED, data, len[0]) != MEMTX_OK) {
+        cp_link_failf(l, "WRITE space CP_DRAM PA 0x%" PRIx64 " len %u: the "
+                      "memory write failed", pa[0], len[0]);
+        return false;
+    }
+    cp_link_dram.frames++;
+    cp_link_dram.bytes += len[0];
+    if (cp_link_dram.frames <= 16 || cp_link_dram.frames % 64 == 0) {
+        char hex[3 * 16 + 1];
+        unsigned j, shown = MIN(len[0], 16U);
+
+        for (j = 0; j < shown; j++) {
+            snprintf(hex + j * 3, 4, "%02x ", data[j]);
+        }
+        hex[shown * 3] = '\0';
+        error_printf("a6700-cp-link: DRAM-WRITE #%u [PA 0x%" PRIx64 " len %u] "
+                     "(%" PRIu64 " bytes in total) first %u bytes: %s\n",
+                     cp_link_dram.frames, pa[0], len[0], cp_link_dram.bytes,
+                     shown, hex);
+    }
+    return true;
+}
+
+/*
  * All-or-nothing application of an inbound WRITE: every part is validated
  * (space, bounds, protected words) before any byte is written.  CP_RING lands
  * in guest DRAM, AP lands in the model's peer shadow.
@@ -3308,6 +3389,9 @@ static bool cp_link_apply_write(CpLinkChardev *l, unsigned space,
     if (CP_LINK_WRITE_HDR + n * CP_LINK_PART_SIZE + data_len != plen) {
         cp_link_fail(l, "WRITE declares parts that do not match its body");
         return false;
+    }
+    if (space == CP_LINK_SPACE_CP_DRAM) {
+        return cp_link_apply_dram(l, n, pa, len, data);
     }
     if (space != CP_LINK_SPACE_CP_RING && space != CP_LINK_SPACE_AP) {
         cp_link_failf(l, "WRITE space %u is neither CP_RING nor the AP peer "
@@ -4676,6 +4760,20 @@ static void sony_a6700_cp_init(MachineState *machine)
                      "READ_RESP; anything else keeps the abort\n",
                      CP_LINK_SPACE_AP_DRAM);
     }
+    if (s->cp_link_dram_write) {
+        if (!s->cp_link_dev) {
+            error_report("sony-a6700-cp: cp-link-dram-write=on needs cp-link");
+            exit(1);
+        }
+        cp_link_dram.on = true;
+        error_printf("sony-a6700-cp: cp-link-dram-write=on (E9594): an AP WRITE "
+                     "of space CP_DRAM (%u), one part inside 0x%llx..0x%llx and "
+                     "backed by RAM, is written into guest memory as is; no "
+                     "register, interrupt or reply is raised\n",
+                     CP_LINK_SPACE_CP_DRAM,
+                     (unsigned long long)CP_LINK_DRAM_LOW,
+                     (unsigned long long)(CP_LINK_DRAM_HIGH - 1));
+    }
     if (s->cp_link_peer_pull_split) {
         if (!s->cp_link_peer_pull) {
             error_report("sony-a6700-cp: cp-link-peer-pull-split=on needs "
@@ -5535,6 +5633,16 @@ static void cp_set_link_peer_pull_split(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull_split = value;
 }
 
+static bool cp_get_link_dram_write(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write;
+}
+
+static void cp_set_link_dram_write(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write = value;
+}
+
 static bool cp_get_link_snap(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->cp_link_snap;
@@ -6088,6 +6196,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0xFF8 bytes (the READ_RESP frame "
                                           "bound); done bit and INTID 403 after "
                                           "the last chunk (default: off)");
+    object_class_property_add_bool(oc, "cp-link-dram-write",
+                                   cp_get_link_dram_write, cp_set_link_dram_write);
+    object_class_property_set_description(oc, "cp-link-dram-write",
+                                          "E9594: with cp-link, an AP WRITE of space "
+                                          "CP_DRAM (the data of an AP icdt bank-A queue-5 "
+                                          "list), one part inside 0x1B800000..0x3FFFFFFF and "
+                                          "backed by RAM (cp-dram-window), is written into "
+                                          "guest memory as is; no register, interrupt or "
+                                          "reply is raised; anything else fails the link "
+                                          "(default: off)");
     object_class_property_add_bool(oc, "cp-link-snap", cp_get_link_snap, cp_set_link_snap);
     object_class_property_set_description(oc, "cp-link-snap",
                                           "E9413: with cp-link, the link endpoint is in "
