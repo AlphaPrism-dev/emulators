@@ -645,6 +645,7 @@ typedef struct SonyA6700CpState {
     bool cp_link_peer_pull_split; /* E9465: carry a 0xFF9..0x1000 pull as <= 0xFF8 READ_REQ chunks */
     bool cp_link_snap;       /* E9413: pair snapshots of a quiescent link (no blocker) */
     bool cp_link_dram_write; /* E9594: accept AP WRITE space CP_DRAM into guest RAM */
+    uint32_t defon_explicit; /* E9605: CP_DEFON_* bits the command line set explicitly */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
@@ -4866,7 +4867,57 @@ static GPtrArray *cp_parse_preloads(SonyA6700CpState *s)
     return out;
 }
 
+/*
+ * E9605 owner decision (2026-12-08): pure hardware models are default ON and
+ * switchable with =off; stand-ins, probes, debug and boot-mode alternatives stay
+ * opt-in.  A defaulted option whose prerequisite is absent stays inert with one
+ * visible line; an explicit =on without its prerequisite still refuses.
+ */
+enum {
+    CP_DEFON_BELL_OUT = 1u << 0,
+    CP_DEFON_PEER_PULL = 1u << 1,
+    CP_DEFON_PEER_PULL_SPLIT = 1u << 2,
+    CP_DEFON_DRAM_WRITE = 1u << 3,
+    CP_DEFON_VPH_SYNC = 1u << 4,
+};
+
+static void cp_defon_resolve(SonyA6700CpState *s)
+{
+    bool link = s->cp_link && *s->cp_link;
+    GString *inert = g_string_new("");
+
+#define CP_DEFON_DROP(cond, flag, bit, name)                                 \
+    do {                                                                     \
+        if ((cond) && s->flag && !(s->defon_explicit & (bit))) {             \
+            s->flag = false;                                                 \
+            g_string_append(inert, " " name);                                \
+        }                                                                    \
+    } while (0)
+
+    CP_DEFON_DROP(!link, cp_link_bell_out, CP_DEFON_BELL_OUT, "cp-link-bell-out");
+    CP_DEFON_DROP(!link || !s->dmac_model, cp_link_peer_pull, CP_DEFON_PEER_PULL,
+                  "cp-link-peer-pull");
+    CP_DEFON_DROP(!s->cp_link_peer_pull, cp_link_peer_pull_split,
+                  CP_DEFON_PEER_PULL_SPLIT, "cp-link-peer-pull-split");
+    CP_DEFON_DROP(!link, cp_link_dram_write, CP_DEFON_DRAM_WRITE, "cp-link-dram-write");
+    CP_DEFON_DROP(!s->vph_window, vph_sync, CP_DEFON_VPH_SYNC, "cp-vph-sync");
+#undef CP_DEFON_DROP
+    if (inert->len) {
+        error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, "
+                     "not set explicitly):%s\n", inert->str);
+    }
+    g_string_free(inert, true);
+}
+
+static void sony_a6700_cp_init_body(MachineState *machine);
+
 static void sony_a6700_cp_init(MachineState *machine)
+{
+    cp_defon_resolve(SONY_A6700_CP_MACHINE(machine));
+    sony_a6700_cp_init_body(machine);
+}
+
+static void sony_a6700_cp_init_body(MachineState *machine)
 {
     SonyA6700CpState *s = SONY_A6700_CP_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
@@ -6103,6 +6154,7 @@ static bool cp_get_link_bell_out(Object *obj, Error **errp)
 
 static void cp_set_link_bell_out(Object *obj, bool value, Error **errp)
 {
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_BELL_OUT;
     SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = value;
 }
 
@@ -6113,6 +6165,7 @@ static bool cp_get_link_peer_pull(Object *obj, Error **errp)
 
 static void cp_set_link_peer_pull(Object *obj, bool value, Error **errp)
 {
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_PEER_PULL;
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = value;
 }
 
@@ -6123,6 +6176,7 @@ static bool cp_get_link_peer_pull_split(Object *obj, Error **errp)
 
 static void cp_set_link_peer_pull_split(Object *obj, bool value, Error **errp)
 {
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_PEER_PULL_SPLIT;
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull_split = value;
 }
 
@@ -6133,6 +6187,7 @@ static bool cp_get_link_dram_write(Object *obj, Error **errp)
 
 static void cp_set_link_dram_write(Object *obj, bool value, Error **errp)
 {
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_DRAM_WRITE;
     SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write = value;
 }
 
@@ -6269,6 +6324,7 @@ static bool cp_get_vph_sync(Object *obj, Error **errp)
 
 static void cp_set_vph_sync(Object *obj, bool value, Error **errp)
 {
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_SYNC;
     SONY_A6700_CP_MACHINE(obj)->vph_sync = value;
 }
 
@@ -6333,34 +6389,50 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->loader = false;
     SONY_A6700_CP_MACHINE(obj)->loader_exec = false;
     SONY_A6700_CP_MACHINE(obj)->pcie_ep = false;
-    SONY_A6700_CP_MACHINE(obj)->timer_irq = false;
-    SONY_A6700_CP_MACHINE(obj)->dma_window = false;
-    SONY_A6700_CP_MACHINE(obj)->aif_window = false;
-    SONY_A6700_CP_MACHINE(obj)->aif_window2 = false;
-    SONY_A6700_CP_MACHINE(obj)->vph_window = false;
-    SONY_A6700_CP_MACHINE(obj)->aif_family = 0;
-    SONY_A6700_CP_MACHINE(obj)->f348_window = false;
-    SONY_A6700_CP_MACHINE(obj)->zpd_window = false;
-    SONY_A6700_CP_MACHINE(obj)->camtdl_window = false;
-    SONY_A6700_CP_MACHINE(obj)->tdlaif_ports = 0;
-    SONY_A6700_CP_MACHINE(obj)->camtdl_ports = 0;
+    SONY_A6700_CP_MACHINE(obj)->timer_irq = true;
+    SONY_A6700_CP_MACHINE(obj)->dma_window = true;
+    SONY_A6700_CP_MACHINE(obj)->aif_window = true;
+    SONY_A6700_CP_MACHINE(obj)->aif_window2 = true;
+    SONY_A6700_CP_MACHINE(obj)->vph_window = true;
+    SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
+    SONY_A6700_CP_MACHINE(obj)->f348_window = true;
+    SONY_A6700_CP_MACHINE(obj)->zpd_window = true;
+    SONY_A6700_CP_MACHINE(obj)->camtdl_window = true;
+    SONY_A6700_CP_MACHINE(obj)->tdlaif_ports = 3;
+    SONY_A6700_CP_MACHINE(obj)->camtdl_ports = 5;
     SONY_A6700_CP_MACHINE(obj)->rdcl0_groups = 0;
-    SONY_A6700_CP_MACHINE(obj)->dmac_model = false;
+    SONY_A6700_CP_MACHINE(obj)->dmac_model = true;
     a6700_runctl_init_defaults(&SONY_A6700_CP_MACHINE(obj)->rc);
     SONY_A6700_CP_MACHINE(obj)->cp_link = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->mmio_stop = true;
     SONY_A6700_CP_MACHINE(obj)->mmio_trace = false;
-    SONY_A6700_CP_MACHINE(obj)->ospi_model = false;
-    SONY_A6700_CP_MACHINE(obj)->gap_hs_latch = false;
-    SONY_A6700_CP_MACHINE(obj)->gap_prc_ports = false;
-    SONY_A6700_CP_MACHINE(obj)->gap_scu_cmd = false;
-    SONY_A6700_CP_MACHINE(obj)->gap_adc_irq = false;
+    SONY_A6700_CP_MACHINE(obj)->ospi_model = true;
+    SONY_A6700_CP_MACHINE(obj)->gap_hs_latch = true;
+    SONY_A6700_CP_MACHINE(obj)->gap_prc_ports = true;
+    SONY_A6700_CP_MACHINE(obj)->gap_scu_cmd = true;
+    SONY_A6700_CP_MACHINE(obj)->gap_adc_irq = true;
     SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
     SONY_A6700_CP_MACHINE(obj)->pc_sample = false;
-    SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = false;
+    SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = true;
     SONY_A6700_CP_MACHINE(obj)->pc_sample_probe = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->pc_sample_window = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->ospi_flash_image = g_strdup("");
+    /*
+     * E9605 owner decision 2026-12-08: pure hardware models default ON (=off for
+     * flag-off controls).  Kept off: cp-loader, cp-loader-exec (boot-mode
+     * alternative needing the loader preloads), cp-pcie-ep (host-made JUMP answer),
+     * cp-dma330 (alternative to cp-dma-window), adam-stub*, cp-ospi-flash (needs
+     * an image), cp-rdcl0-groups, cp-mtg-recv-period-ns (PROBE), cp-rr-slice-ns,
+     * cp-link-snap (harness-managed), mmio-stop (fail-closed guard), debug/trace.
+     */
+    SONY_A6700_CP_MACHINE(obj)->cp_jpeg = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
+    SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
+    SONY_A6700_CP_MACHINE(obj)->vph_sync = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull_split = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write = true;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
@@ -6443,14 +6515,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "a6700-timer compare event on GIC INTIDs 413..416 "
                                           "(channels 0..3, the image's static INTNO table at "
                                           "0x00E8CB04) instead of plain storage with no "
-                                          "compare event (default: off)");
+                                          "compare event (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-dma-window", cp_get_dma_window,
                                    cp_set_dma_window);
     object_class_property_set_description(oc, "cp-dma-window",
                                           "Map the two PL330/DMA330 controller pages "
                                           "0xF1056000/0xF1057000 (4 KiB each) as plain "
                                           "storage, reset 0 = idle, no command execution "
-                                          "and no completion IRQ (default: off, fail-closed)");
+                                          "and no completion IRQ (default: on (E9605), =off for a control, fail-closed)");
     object_class_property_add_bool(oc, "cp-aif-window", cp_get_aif_window,
                                    cp_set_aif_window);
     object_class_property_set_description(oc, "cp-aif-window",
@@ -6458,7 +6530,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(4 KiB, port rows 6/16/30/32) as plain storage, "
                                           "reset 0, no status bit, no clock gate and no "
                                           "transfer; the other port pages stay unmapped "
-                                          "(default: off, fail-closed)");
+                                          "(default: on (E9605), =off for a control, fail-closed)");
     object_class_property_add_bool(oc, "cp-aif-window2", cp_get_aif_window2,
                                    cp_set_aif_window2);
     object_class_property_set_description(oc, "cp-aif-window2",
@@ -6467,14 +6539,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "the 0xF3411000 page) as plain storage, reset 0, "
                                           "no status bit, no clock gate and no transfer; "
                                           "independent from cp-aif-window, the other port "
-                                          "pages stay unmapped (default: off, fail-closed)");
+                                          "pages stay unmapped (default: on (E9605), =off for a control, fail-closed)");
     object_class_property_add_bool(oc, "cp-vph-window", cp_get_vph_window,
                                    cp_set_vph_window);
     object_class_property_set_description(oc, "cp-vph-window",
                                           "[A] Map the first VPH page 0xF42A0000 (4 KiB) as "
                                           "plain storage, reset 0, no status bit, no "
                                           "interrupt, no side effect; a placeholder, not a "
-                                          "hardware contract (default: off, fail-closed)");
+                                          "hardware contract (default: on (E9605), =off for a control, fail-closed)");
     object_class_property_add(oc, "cp-aif-family", "uint32", cp_get_aif_family,
                               cp_set_aif_family, NULL, NULL);
     object_class_property_set_description(oc, "cp-aif-family",
@@ -6486,7 +6558,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(reset 0, no status bit, no clock gate, no "
                                           "transfer); only the pages up to N exist, no "
                                           "wide window, page N+1 stays fail-closed "
-                                          "(E9237 §8.2, E9245; default: 0)");
+                                          "(E9237 §8.2, E9245; default: 9 (E9605), 0 for a control)");
     object_class_property_add_bool(oc, "cp-f348-window", cp_get_f348_window,
                                    cp_set_f348_window);
     object_class_property_set_description(oc, "cp-f348-window",
@@ -6499,7 +6571,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "no transfer); 0xF3482000, "
                                           "0xF3484000 and everything above "
                                           "0xF3485FFF stay fail-closed "
-                                          "(E9247; default: off)");
+                                          "(E9247; default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-zpd-window", cp_get_zpd_window,
                                    cp_set_zpd_window);
     object_class_property_set_description(oc, "cp-zpd-window",
@@ -6510,7 +6582,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "and discards writes, and "
                                           "0xF5801000, 0xF5807000, "
                                           "0xF5808000..0xF580FFFF stay "
-                                          "fail-closed (default: off)");
+                                          "fail-closed (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-camtdl-window", cp_get_camtdl_window,
                                    cp_set_camtdl_window);
     object_class_property_set_description(oc, "cp-camtdl-window",
@@ -6521,7 +6593,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "and no side effect; 0xF3401000, "
                                           "0xF3402000 and "
                                           "0xF3403000..0xF340FFFF stay "
-                                          "fail-closed (default: off)");
+                                          "fail-closed (default: on (E9605), =off for a control)");
     object_class_property_add(oc, "cp-tdlaif-ports", "uint32",
                               cp_get_tdlaif_ports, cp_set_tdlaif_ports,
                               NULL, NULL);
@@ -6540,7 +6612,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "section 5); the hardware status, "
                                           "descriptor producer, transfer, "
                                           "clock and interrupt stay out "
-                                          "(default: 0/none)");
+                                          "(default: 3 (E9605), 0 for a control)");
     object_class_property_add(oc, "cp-camtdl-ports", "uint32",
                               cp_get_camtdl_ports, cp_set_camtdl_ports,
                               NULL, NULL);
@@ -6556,7 +6628,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "status bits, the AIF pages "
                                           "0xF3A2E000/0xF3A2F000/0xF3A58000 "
                                           "and any alias region stay out "
-                                          "(default: 0/none)");
+                                          "(default: 5 (E9605), 0 for a control)");
     object_class_property_add(oc, "cp-rdcl0-groups", "uint32",
                               cp_get_rdcl0_groups, cp_set_rdcl0_groups,
                               NULL, NULL);
@@ -6572,26 +6644,26 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(default: 0/none)");
     object_class_property_add_bool(oc, "cp-hs-latch", cp_get_gap_hs_latch, cp_set_gap_hs_latch);
     object_class_property_set_description(oc, "cp-hs-latch",
-        "E9599: HS page 0xF48081E0 latch strobe self-clears at once (fn 0xA46F5A spin); default off");
+        "E9599: HS page 0xF48081E0 latch strobe self-clears at once (fn 0xA46F5A spin); default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-prc-ports", cp_get_gap_prc_ports, cp_set_gap_prc_ports);
     object_class_property_set_description(oc, "cp-prc-ports",
         "E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
-        "clears when the stop bit 30 is written; default off");
+        "clears when the stop bit 30 is written; default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-scu-cmd", cp_get_gap_scu_cmd, cp_set_gap_scu_cmd);
     object_class_property_set_description(oc, "cp-scu-cmd",
         "E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "
-        "go write +0xF50 bit 0 (fn 0xBEF642); default off");
+        "go write +0xF50 bit 0 (fn 0xBEF642); default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-adc-irq", cp_get_gap_adc_irq, cp_set_gap_adc_irq);
     object_class_property_set_description(oc, "cp-adc-irq",
         "E9599: ADC0/1 start (+0x04 bit 0) completes at once, status +0x0C bit 0, clear bit 4, "
-        "enable bit 8, level IRQ INTID 452/453; default off");
+        "enable bit 8, level IRQ INTID 452/453; default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-ospi-model", cp_get_ospi_model,
                                    cp_set_ospi_model);
     object_class_property_set_description(oc, "cp-ospi-model",
                                           "Model the OctalSPI controller at 0xF1054000: "
                                           "CONFIG bit 31 idle reads 1, the read-back "
                                           "verified words are plain storage, other offsets "
-                                          "stay fail-closed; default: off)");
+                                          "stay fail-closed; default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-dma330", cp_get_dma330, cp_set_dma330);
     object_class_property_set_description(oc, "cp-dma330",
                                           "E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
@@ -6601,7 +6673,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-jpeg",
                                           "E9470: CP hardware JPEG codec, decode path (units "
                                           "0xF55A0000 + n*0x10000, INTID 0x8E + n, enable page "
-                                          "0xF300B000); fail-closed; default: off");
+                                          "0xF300B000); fail-closed; default: on (E9605), =off for a control");
     object_class_property_add_str(oc, "cp-gpe", cp_get_gpe, cp_set_gpe);
     object_class_property_set_description(oc, "cp-gpe",
                                           "E9502: CP GPE units 0xF5500000/0xF5510000: fifo = "
@@ -6609,7 +6681,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "commands NOT executed, no status/IRQ); E9503: sync "
                                           "= fifo + PE-unit/SP sync completion, status "
                                           "+0x14/+0x108, W1C +0x10/+0x104, INTID 0x7B..0x7E; "
-                                          "default: off");
+                                          "default: sync (E9605); cp-gpe=off for a control");
     object_class_property_add_bool(oc, "adam-stub", cp_get_adam_stub, cp_set_adam_stub);
     object_class_property_set_description(oc, "adam-stub",
                                           "E9428/E9423 s5: fail-closed Adam contract (GPIO "
@@ -6635,7 +6707,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "one edge pulse per ((reg & 0x3FFFFF) + 1) clocks of "
                                           "27 MHz [A] and 0xF54115BC[23:0] += 1 per tick; the "
                                           "GIC input is set to edge [A]; no other register or "
-                                          "reply (default: off)");
+                                          "reply (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-vph-sync", cp_get_vph_sync, cp_set_vph_sync);
     object_class_property_set_description(oc, "cp-vph-sync",
                                           "E9598: VPH vertical sync: while bit 31 of MTG VPH_PNL "
@@ -6643,7 +6715,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "clocks of 27 MHz [A] on event input 24/25 [A] of the "
                                           "unit-2 event router 0xF4850000 (INTID 0x29) plus the "
                                           "unit-2 one-shot timers (INTID 0x2A); needs "
-                                          "cp-vph-window=on (default: off)");
+                                          "cp-vph-window=on (default: on (E9605), =off for a control)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
@@ -6676,7 +6748,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-dram-window", cp_get_dram_ext, cp_set_dram_ext);
     object_class_property_set_description(oc, "cp-dram-window",
                                           "E9358 opt-in: back PA [0x10000000, 0x80000000) as RAM "
-                                          "(window table row 1); default: off");
+                                          "(window table row 1); default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-pc-sample", cp_get_pc_sample, cp_set_pc_sample);
     object_class_property_set_description(oc, "cp-pc-sample",
                                           "E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
@@ -6697,7 +6769,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "peer shadow separate from guest "
                                           "DRAM, INTID 403 completions, "
                                           "unmodelled words logged once and "
-                                          "fail-closed (default: off, plain "
+                                          "fail-closed (default: on (E9605), =off for a control, plain "
                                           "storage)");
     object_class_property_add_bool(oc, "cp-link-bell-out",
                                    cp_get_link_bell_out, cp_set_link_bell_out);
@@ -6705,7 +6777,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "M5c: every level change of the CP "
                                           "doorbell latch P18.3 (ch 0) / P18.2 "
                                           "(ch 1) sends one BELL frame to the AP; "
-                                          "needs cp-link (default: off)");
+                                          "needs cp-link (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-peer-pull",
                                    cp_get_link_peer_pull, cp_set_link_peer_pull);
     object_class_property_set_description(oc, "cp-link-peer-pull",
@@ -6715,7 +6787,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "is served by READ_REQ space AP_DRAM; "
                                           "done bit and INTID 403 wait for the "
                                           "READ_RESP; needs cp-link and "
-                                          "cp-dmac-model (default: off)");
+                                          "cp-dmac-model (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-peer-pull-split",
                                    cp_get_link_peer_pull_split,
                                    cp_set_link_peer_pull_split);
@@ -6726,7 +6798,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "pulled as READ_REQ chunks of at most "
                                           "0xFF8 bytes (the READ_RESP frame "
                                           "bound); done bit and INTID 403 after "
-                                          "the last chunk (default: off)");
+                                          "the last chunk (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-dram-write",
                                    cp_get_link_dram_write, cp_set_link_dram_write);
     object_class_property_set_description(oc, "cp-link-dram-write",
@@ -6736,7 +6808,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "backed by RAM (cp-dram-window), is written into "
                                           "guest memory as is; no register, interrupt or "
                                           "reply is raised; anything else fails the link "
-                                          "(default: off)");
+                                          "(default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-snap", cp_get_link_snap, cp_set_link_snap);
     object_class_property_set_description(oc, "cp-link-snap",
                                           "E9413: with cp-link, the link endpoint is in "

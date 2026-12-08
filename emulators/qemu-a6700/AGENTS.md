@@ -16,16 +16,9 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 ## 1. Scope and safety
 
 - Full tool index with every invocation: [docs/A6700_TOOLS.md](../../docs/A6700_TOOLS.md).
-  Core tools (`venv/bin/python -m tools.research.<name>`):
-  - `a6700_run`: QEMU runner; the observer-free run for stop claims.
-  - `a6700_cp_run`: co-processor runner (same early-exit gates as `a6700_run`, on `cp-uart.log`).
-  - `a6700_preflight`: read-only start-of-session checks.
-  - `a6700_strmap`: string maps (callers, vtables).
-  - `a6700_calls`: call-graph sidecars for the strmaps.
-  - `a6700_disasm`: Capstone disassembly and direct-reference scan.
-  - `a6700_address_map`: THE tool for address conversion.
-  - `knowledge_map`: subject lookup of evidence (`query <term>`).
-  - `gdb_rsp`: GDB client; an observer, never a stop-claim run.
+  Core tools (`venv/bin/python -m tools.research.<name>`): `a6700_run` (QEMU runner; the observer-free run
+  for stop claims), `a6700_cp_run` (CP runner, same gates), `a6700_preflight`, `a6700_strmap`, `a6700_calls`,
+  `a6700_disasm`, `a6700_address_map` (THE address conversion), `knowledge_map` (`query <term>`), `gdb_rsp` (observer).
 - Simulator work is host-only: no camera, USB, SD, service mode, `/dev/mem`, or firmware write.
   The root standing authorizations cover the camera, not the simulator.
 - Firmware captures and `artifacts/` are inputs; never edit them. Each run gets a fresh qcow2
@@ -34,9 +27,8 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   E9342): `a6700_run` (or `a6700_cp_run`) with no gdbstub, `-S`, single-stepping, `--trace-int`
   or HMP sampling. Label every other probe an observer: gdb (`gdb_rsp.py`), HMP `stop`/`xp`,
   TCG trace, `artifacts/a6700-boot/analysis/hwtimer_probe.py` (untrusted for stop claims).
-- Silence after a marker is not an idle or looping CP. Say [U] unless a PC or queue observation
-  shows it.
-- Never sample the early window (guest about 4.5 s) with HMP `stop` + `xp`; the run ends.
+- Silence after a marker is not an idle or looping CP: say [U] unless a PC or queue observation shows it.
+- Never sample the early window (guest about 4.5 s) with HMP `stop` + `xp`.
 - Unsafe guest reads: `cat /proc/osal/minfo` (oopses the kernel), `/proc/udm/dmm_global_que`
   (dequeues on read), any write to `/proc/udm/dmm_log`. Full list in setup section 3.
 
@@ -56,31 +48,27 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   `-rtc base=2026-01-01T00:00:00,clock=vm`; the RTC base is part of every snapshot and pair identity.
 - A ladder build can be non-canonical (E9431): after each build check `boot-uart` icount 145,058,138.
 - Rolling rungs: `--pair-save-every` (E9517); rebuilt binary: `A6700_REBIND_QEMU`/`_CP_ARGS` (E9551).
-- Minimum runs: one run per question, no routine repeats or controls. Start runs detached with
-  `--max-wall S`, stop with SIGTERM, verify with `ps`.
+- One run per question, no routine repeats or controls. Start detached with `--max-wall S`, stop with SIGTERM.
 - One QEMU-owning agent per run directory and per gdb port. Free ports come from
   `free_gdb_port()`, never a hardcoded `-s` or 1234.
 - Kill only your own QEMU, never by name or pattern. Ad-hoc scripts: `a6700_run._detach_kwargs()`
   and `a6700_run.terminate_tree(proc)` in `finally`. Stop a runner with SIGTERM (it then stops its
   QEMU); SIGKILL on a runner orphans QEMU. After each run, verify with `ps`.
-- Host RAM is not a blocker: full guest RAM, parallel QEMU is fine. Never skip, shorten or
-  memory-limit a run, and do not check host RAM.
-- Short run-directory names (AF_UNIX limit about 104 bytes), drain console sockets from `connect()`
-  (prefer `-serial file:`), keep logs bounded and about 6 GiB free, no gdb single-stepping over hot
-  breakpoints: [setup 5.1](../../docs/A6700_SESSION_SETUP.md).
+- Host RAM is not a blocker: full guest RAM, parallel QEMU is fine; never shorten or memory-limit a run.
+- Short run-directory names (AF_UNIX limit about 104 bytes), `-serial file:`, bounded logs, about 6 GiB
+  free, no gdb single-stepping over hot breakpoints: [setup 5.1](../../docs/A6700_SESSION_SETUP.md).
 - Build in your own tree, never the shared one (parallel ninja runs corrupt it). QEMU 11.1.4 is the
-  default (`bins/current`, E9460); 10.0.0 trees are frozen. Trees: `q11.1.4` (G14, AP-only probe) and
-  `q11.1.4b` (M6a, co-sim). Incremental builds only: rerun
-  `sh emulators/qemu-a6700/build_qemu.sh ~/qemu-a6700-build/qemu-11.1.4 ~/qemu-a6700-build/q11.1.4[b]`,
-  never a fresh tree without a reason in the record. Run with `QBIN=<printed path>`. Confirm a new
-  property (`strings $QBIN | rg '<name>'`); a run against an old binary is no receipt for new code.
+  default (`bins/current`, E9460); 10.0.0 trees are frozen. Rerun `sh emulators/qemu-a6700/build_qemu.sh
+  ~/qemu-a6700-build/qemu-11.1.4 <private dir>`; a copied tree needs a fresh `build/` (its build.ninja
+  points at the donor's sources, E9605). Run with `QBIN=<path>`. Confirm a new property
+  (`strings $QBIN | rg '<name>'`); a run against an old binary is no receipt for new code.
 - Record the exact command, QEMU SHA-256, machine options and `summary.json` per run. Preserve
   failed runs; never overwrite a run directory.
 
 ## 3. Emulator contract rules (`sony-a6700.c`)
 
-- Every new contract is an opt-in property, default off. With the flag off, the boot must still
-  stop at the same head as before (the regression control, for example `r32-ctl` in E9338).
+- A new contract is an opt-in property, default off, until it is a pure hardware model (section 10). With
+  the flag off, the boot must still stop at the same head as before (the regression control, e.g. `r32-ctl`, E9338).
 - ACK-only and fail-closed. Match exact words: pid, length, dst, src, type, `w1`, `w2`. A
   neighbouring or mixed word refuses. Refusal is a stop, not a guess.
 - Only a sender that is decoded as send-only (NULL reply, no wait) may be acked. Decode the
@@ -101,17 +89,14 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Strmap first: `python -m tools.research.a6700_strmap` (query CLI, setup section 2.10), with
   callers and vtable resolution. Then `a6700_calls` side-cars for call edges, `a6700_disasm`
   for bytes.
-- Coverage gaps exist (the strmap missed the `[ADF]` log strings of E9341). When a string search
-  comes back empty, grep the raw binary too.
-- Ghidra MCP is shared; use read-only queries. Never `close_program` with `save:false` or `save_all_programs`
-  on a shared program (H22: E9301 lost unsaved analysis). No project-wide re-analysis, and no
-  renames or retypes without owner agreement.
+- The strmap has gaps (it missed the `[ADF]` strings, E9341): when a search is empty, grep the raw binary.
+- Ghidra MCP is shared; read-only queries. Never `close_program` with `save:false` or `save_all_programs`
+  (H22: E9301 lost analysis); no project-wide re-analysis, renames or retypes without owner agreement.
 - Ports 8089-8092 and the pinned MCP servers `ghidra`, `ghidra-appfw`, `ghidra-cp` (never
   `connect_instance`): [setup 5.1](../../docs/A6700_SESSION_SETUP.md); `ghidra_mcp status --all`.
 - Addresses: appFw ELF VA + `0x100000` for `.so`/`.ko` programs. Convert with
   [docs/A6700_ADDRESS_MAP.md](../../docs/A6700_ADDRESS_MAP.md), not by hand.
-- Zero xrefs, callers or strmap references is not absence (H24): register-indirect stores and
-  indirect calls are invisible to the reference table. Say so in the record.
+- Zero xrefs or callers is not absence (H24): register-indirect stores and indirect calls are invisible.
 - Sender decodes cite: function address, queue, pid, length, reply buffer, blocking, and the
   call chain to the send primitive.
 
@@ -126,11 +111,9 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   claim the map marks retracted or refuted.
 - A record has: inputs and identities (SHA-256), method with observer labels, run and observation,
   findings, limits, repeatability and next boundary, commands (shape: E9340, E9342).
-- Workers write their own records; never copy another agent's numbers.
 - E-record only for a new build/run, a contract change, or a retraction. Partial, negative or intermediate static notes go to `artifacts/a6700-boot/analysis/notes/<finding-id>/` with a line in its `README.md` index, never the session scratchpad or `docs/evidence`. NEXT_SESSION gets one-line pointers only.
-- Preserve failed receipts. Mark superseded conclusions in place.
-- `artifacts/` is git-ignored: summarize artifact-based conclusions in tracked records.
-- No references to git-ignored artifacts in user-facing docs.
+- Preserve failed receipts; mark superseded conclusions in place. Workers write their own records.
+- `artifacts/` is git-ignored: summarize artifact-based conclusions in tracked records, never link them in docs.
 
 ## 6. Testing
 
@@ -158,20 +141,29 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - The orchestrator owns scope and risk, and owns the shared files: `sony-a6700.c`,
   `tools/research/a6700_run.py`, `tools/research/gdb_rsp.py`, `emulators/qemu-a6700/`, the
   shared toml and the Ghidra servers. Workers propose diffs for those files.
-- Hand a worker a whole goal with its files named. A worker reports its run directories, the
-  pids it started and stopped, and the reports it wrote.
-- Do not stop as "unresolved": switch approach. Stop only after 3+ concretely different
-  approaches with results, then name the single missing fact and the cheapest way to get it.
-- Keep output bounded (`| head`, `cut -c1-240`, offset/limit reads); never `cat` a whole record.
+- Hand a worker a whole goal with its files named; it reports run directories, pids and reports.
+- Do not stop as "unresolved": switch approach; stop after 3+ different approaches, naming the
+  single missing fact and the cheapest way to get it.
+- Keep output bounded (`| head`, `cut -c1-240`); never `cat` a whole record.
 - Commit with explicit paths only: `git commit -m "..." -- <paths>`. Never stage another agent's
   files, artifacts, or `docs/map/index.json` unless you regenerated it. Check `git diff --stat`.
 - Size cap: keep this file under 12,288 bytes (`wc -c`). Move history to `docs/archives/`.
-- Instruction-file edits need no evidence record (precedent: f43ae030).
 
 ## 9. Hardware waits: emulate the device
 
 - A hardware wait (register poll, missing interrupt, stuck status bit) needs a device model, not a
   documented stall: decode the driver, model its register contract, cite the driver address. Sensor
-  and lens use a host-side source. Every model is opt-in, default off, fail-closed, labelled
+  and lens use a host-side source. Every model is fail-closed and labelled (default per section 10)
   [O]/[I]/[A]; no canned replies or fabricated status; a software wait is not a device wait.
   Full text: [setup 5.1](../../docs/A6700_SESSION_SETUP.md).
+
+## 10. Default-on hardware models (owner decision 2026-12-08, E9605; ILCE-6700 only)
+
+- Pure hardware models (behaviour derived from the firmware's own register accesses: `gpe-*`, `hwtimer-irq`,
+  `sysv-clock`, `adc-complete`, `gpio-model`, `pcie-ep`, `pciedma*`, `ldec`, `cp-link-*` transport, `cp-gpe`,
+  `cp-ospi-model`, `cp-vph-*`, `cp-hs-latch`, ...) are default ON; `=off` is the flag-off control (E9211 applies).
+- Stand-ins, host-made replies, PROBE/LOOKAHEAD, debug/trace, boot-mode alternatives (`cp-loader*`, `cp-dma330`)
+  and input-bound options stay opt-in, default off. Classification: `tests/test_a6700_default_on.py`.
+- A defaulted option whose prerequisite is absent stays inert (one log line); an explicit `=on` still refuses.
+- Rungs saved before a flip load only with `A6700_REBIND_QEMU` + `A6700_REBIND_DROPPED_OPTS`/`_CP_ARGS`.
+- Launcher: `tools/research/a6700_cosim.sh`.
