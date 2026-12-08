@@ -119,12 +119,17 @@ if [ "$QVER" != "10.0" ]; then
   # The RCU thread's force-quiescent kick no longer cuts round-robin slices at host-timed
   # instruction counts (see patch_rr_rcu_det.py, E9498).
   python3 "$HERE/patch_rr_rcu_det.py" "$SRC"
+  # Round-robin cursor and vCPU exit flags saved with the snapshot (see patch_rr_cursor.py, E9613).
+  python3 "$HERE/patch_rr_cursor.py" "$SRC"
   # Host-side speed: SD/eMMC media check once per block instead of per byte; no guest-visible change
   # while the card stays inserted (see patch_sd_inserted_fast.py, E9490). Anchors are 11.1-only.
   python3 "$HERE/patch_sd_inserted_fast.py" "$SRC"
   # Plugin API icount fast-forward and slice query, inert unless a plugin calls them (spin_ff E9491,
   # loop_watch action=ff E9505; see patch_plugin_icount_ff.py).
   python3 "$HERE/patch_plugin_icount_ff.py" "$SRC"
+  # Plugin callbacks report the executing vCPU, not the one that translated the TB (see
+  # patch_plugin_vcpu_index.py, E9613).
+  python3 "$HERE/patch_plugin_vcpu_index.py" "$SRC"
   # Read-only AArch32 register view (r0..r15, aa32_cpsr) for AArch64-capable CPUs in AArch32 state
   # (the CP): plugins and gdb read live r-registers instead of stale xregs (see patch_gdb_aa32_view.py, E9517).
   python3 "$HERE/patch_gdb_aa32_view.py" "$SRC"
