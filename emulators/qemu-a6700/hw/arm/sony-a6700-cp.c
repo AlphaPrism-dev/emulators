@@ -657,6 +657,7 @@ typedef struct SonyA6700CpState {
     bool mtg_recv_tick;      /* E9551: MTG RECV tick -> INTID 0xFB (derived from 0xF5410A30) */
     uint32_t mtg_recv_period_ns; /* E9551 PROBE [A]: fixed tick period, 0 = off */
     bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
+    bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
     A6700Runctl rc;          /* run controller (plan P1), off by default */
@@ -2515,6 +2516,32 @@ static bool cp_gap_write(CpRegs *s, hwaddr word, uint32_t v)
     return false;
 }
 
+/*
+ * E9607 cp-mtg-status=on (default on, E9605 policy; =off is the flag-off control): MTG status
+ * bit 28 of 0xF5410800.  [O, cpapp-b.bin] 0xB7F510(n) returns bit n of that word; the sync
+ * notify routine 0x1E396C reads 0xB7F510(0x1C) for id 5 (table 0x1E3DB8, E9606), stores it as
+ * S[8], and 0x6CC7AE(S) returns S[8] != 0 for class 5, which starts the VPH mode request.
+ * The firmware never writes 0xF5410800 [O, E9606], so the model is a read-side derivation.
+ * [A] the bit reads 1 while the MTG RECV sync is enabled, i.e. while bit 31 of 0xF5410A30 (the
+ * RECV enable that 0xB82856 sets, E9550) is set.  The stored word is not changed, and while
+ * the enable is clear the stored bit is returned unchanged.  Other bits stay plain storage.
+ */
+#define CP_MTG_STATUS_OFF       0x800       /* MTG status word [I] */
+#define CP_MTG_STATUS_BIT       28          /* ref/sync enable, 0xB7F510(0x1C) [O] */
+
+static bool cp_mtg_status_on;               /* set from the cp-mtg-status property at init */
+
+static uint32_t cp_mtg_status_derive(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_mtg_status_on || r->base != CP_MTG_PIPE_BASE || word != CP_MTG_STATUS_OFF) {
+        return v;
+    }
+    if (r->r[CP_MTG_PERIOD_OFF >> 2] & BIT(31)) {
+        v |= BIT(CP_MTG_STATUS_BIT);
+    }
+    return v;
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -2523,6 +2550,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     if (cp_is_scu_pll(s->base + off) && (v & BIT(27))) {
         v |= BIT(24);
     }
+    v = cp_mtg_status_derive(s, off & ~3ULL, v);    /* E9607: no-op unless cp-mtg-status=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -5129,6 +5157,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     {
         MemoryRegion *pipe_mr = cp_create_regs(sysmem, "cp-pipe", CP_MTG_PIPE_BASE, 0x2000, false);
 
+        cp_mtg_status_on = s->mtg_status;     /* E9607: read-side derivation of 0xF5410800 bit 28 */
         if (s->mtg_recv_period_ns && !s->mtg_recv_tick) {
             error_report("sony-a6700-cp: cp-mtg-recv-period-ns needs cp-mtg-recv-tick=on");
             exit(1);
@@ -6339,6 +6368,17 @@ static void cp_set_mtg_recv_tick(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = value;
 }
 
+/* E9607 cp-mtg-status */
+static bool cp_get_mtg_status(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->mtg_status;
+}
+
+static void cp_set_mtg_status(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->mtg_status = value;
+}
+
 static void cp_get_mtg_recv_period_ns(Object *obj, Visitor *v, const char *name,
                                       void *opaque, Error **errp)
 {
@@ -6428,6 +6468,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_jpeg = true;
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
+    SONY_A6700_CP_MACHINE(obj)->mtg_status = true;
     SONY_A6700_CP_MACHINE(obj)->vph_sync = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = true;
@@ -6708,6 +6749,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "27 MHz [A] and 0xF54115BC[23:0] += 1 per tick; the "
                                           "GIC input is set to edge [A]; no other register or "
                                           "reply (default: on (E9605), =off for a control)");
+    object_class_property_add_bool(oc, "cp-mtg-status", cp_get_mtg_status, cp_set_mtg_status);
+    object_class_property_set_description(oc, "cp-mtg-status",
+                                          "E9607 [A]: MTG status bit 28 of 0xF5410800 (read by "
+                                          "0xB7F510(0x1C) in the class-5 sync notify, E9606) reads "
+                                          "1 while the MTG RECV sync is enabled (bit 31 of "
+                                          "0xF5410A30); read side only, no other bit changed "
+                                          "(default: on (E9605 policy), =off for a control)");
     object_class_property_add_bool(oc, "cp-vph-sync", cp_get_vph_sync, cp_set_vph_sync);
     object_class_property_set_description(oc, "cp-vph-sync",
                                           "E9598: VPH vertical sync: while bit 31 of MTG VPH_PNL "
