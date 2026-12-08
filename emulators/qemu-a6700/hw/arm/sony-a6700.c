@@ -4536,6 +4536,8 @@ typedef struct SonyA6700MachineState {
     bool pciedma_irq_mask;      /* E9417 #2: GPL INTMASK semantics for the IRQ line */
     bool pciedma_strict;        /* E9417 #3: one completion per accepted doorbell */
     bool cp_link_bell_latch;    /* M5e: latch a BELL that finds P17.4 high / handshake open */
+    bool cp_link_bell_pulse;    /* E9577: BELL on a held P17.4 is a fresh edge */
+    bool cp_link_bell_ch1_pin;  /* E9580: a BELL for channel 1 pulses P17.3 (INTID 91) */
     bool cp_link_serve_pull;    /* M6a: answer CP READ_REQ AP_DRAM of own request slots (E9422 4) */
     bool cp_link_serve_pull_split; /* E9465: also 0xFF9..0x1000 slots, served in 0xFF8 chunks */
     bool cp_link_snap;          /* E9413: pair snapshots of a quiescent link (no blocker) */
@@ -9945,6 +9947,23 @@ static bool a6700_cp_peer_ap_flags(A6700CpStub *s)
 }
 
 /*
+ * E9577 cp-link-bell-pulse=on, set from the machine property in init.  Kept
+ * out of A6700CpStub on purpose: that struct is saved raw by the
+ * a6700-cp-stub snapshot blob, so a new field there refuses every existing
+ * pair rung.  Not migrated; the counter restarts at 0 in each process.
+ */
+static bool a6700_cp_bell_pulse;
+static unsigned a6700_cp_bell_pulses;
+
+/*
+ * E9580 cp-link-bell-ch1-pin=on, set from the machine property in init.  Kept
+ * out of A6700CpStub for the same snapshot reason as above.  The IRQ is
+ * GPIO port 17 pin 3 (GIC SPI 59, INTID 91), resolved in init.
+ */
+static bool a6700_cp_bell_ch1_pin;
+static qemu_irq a6700_cp_bell_ch1_irq;
+
+/*
  * Doorbell P17.4 (INTID 92, level).  Held high until the AP's handlers have
  * cleared both attention flags (pcie-if rcv_int/snd_int, 0xa18-0xa3c and
  * 0x2e2c/0x2e3c) so the interrupt is not lost; dropped at the start of a tick
@@ -9969,6 +9988,23 @@ static void a6700_cp_peer_bell_drop(A6700CpStub *s, uint64_t now)
 
 static void a6700_cp_peer_bell_raise(A6700CpStub *s, uint64_t now, bool work)
 {
+    if (a6700_cp_bell_pulse && work && s->bell_high && s->handshake_pulsed) {
+        /*
+         * E9577: the line is already held, so this BELL is a fresh rising
+         * edge: lower and raise it at the same instant.  The GIC sets pending
+         * only on a 0->1 change (E9576), so the BELL is not lost while the
+         * hold lasts.  The hold stays as it was (the drop path is unchanged).
+         */
+        qemu_set_irq(s->p17_4, 0);
+        qemu_set_irq(s->p17_4, 1);
+        s->bell_t = now;
+        a6700_cp_bell_pulses++;
+        if (a6700_cp_bell_pulses <= 50 || a6700_cp_bell_pulses % 100 == 0) {
+            error_printf("a6700-cp: bell pulse P17.4 (n %u)\n",
+                         a6700_cp_bell_pulses);
+        }
+        return;
+    }
     if (s->bell_high || !s->handshake_pulsed) {
         return;
     }
@@ -9984,6 +10020,22 @@ static void a6700_cp_peer_bell_raise(A6700CpStub *s, uint64_t now, bool work)
         error_printf("a6700-cp: doorbell P17.4 raised%s (bell %u)\n",
                      work ? "" : " (retry: AP flag still set)", s->bells);
     }
+}
+
+/*
+ * E9580 cp-link-bell-ch1-pin=on: one link BELL for channel 1 is one edge on
+ * P17.3 (INTID 91, the pcie-if channel-1 line, E9578).  The line is lowered,
+ * raised and lowered again in the same instant, so it is left low: no hold,
+ * no latch and no watchdog for channel 1.  [I] The GIC latches the pending
+ * INTID on the level-1 call (edge-configured by pcie-if, registration flags
+ * 0x10001, E9578) until the guest acknowledges it.  [O] The channel-1 ISR
+ * reads and clears its own page-1 attention words in guest memory.
+ */
+static void a6700_cp_bell_ch1_edge(void)
+{
+    qemu_set_irq(a6700_cp_bell_ch1_irq, 0);
+    qemu_set_irq(a6700_cp_bell_ch1_irq, 1);
+    qemu_set_irq(a6700_cp_bell_ch1_irq, 0);
 }
 
 /* Process one ring page.  Returns true when something was produced to the AP. */
@@ -11799,8 +11851,9 @@ static void a6700_cp_stub_tick(void *opaque)
              * local peer's doorbell).
              */
             a6700_cp_peer_bell_drop(s, now);
-            if (s->bell_latch && s->bell_pending && s->handshake_pulsed &&
-                !s->bell_high && now - s->bell_drop_t >= 1000000ULL) {
+            if ((s->bell_latch || a6700_cp_bell_pulse) && s->bell_pending &&
+                s->handshake_pulsed && !s->bell_high &&
+                now - s->bell_drop_t >= 1000000ULL) {
                 s->bell_pending = false;
                 if (a6700_cp_peer_ap_flags(s)) {
                     s->bells_reraised++;
@@ -14300,9 +14353,23 @@ static void a6700_link_handle(A6700LinkChardev *l, uint8_t type, uint16_t flags,
             return;
         }
         l->bells_in++;
+        if (a6700_cp_bell_ch1_pin && p[0] == 1) {
+            /* E9580: channel 1 is P17.3 (INTID 91); no latch, hold or watchdog */
+            error_printf("a6700-cp-link: BELL ch %u kind %u level %u -> P17.3 "
+                         "(INTID 91) (bell %u)\n", p[0], p[1], p[2],
+                         l->bells_in);
+            a6700_cp_bell_ch1_edge();
+            return;
+        }
         error_printf("a6700-cp-link: BELL ch %u kind %u level %u -> P17.4 "
                      "(bell %u)\n", p[0], p[1], p[2], l->bells_in);
-        if (stub->bell_latch && (stub->bell_high || !stub->handshake_pulsed)) {
+        /*
+         * E9577 cp-link-bell-pulse: a BELL before the handshake is latched;
+         * a BELL on a held line is raised as a fresh edge (see the raise).
+         */
+        if ((a6700_cp_bell_pulse && !stub->handshake_pulsed) ||
+            (!a6700_cp_bell_pulse && stub->bell_latch &&
+             (stub->bell_high || !stub->handshake_pulsed))) {
             stub->bell_pending = true;
             stub->bells_latched++;
             if (stub->bells_latched <= 32 || stub->bells_latched % 100 == 0) {
@@ -15958,6 +16025,28 @@ static void sony_a6700_set_cp_link_bell_latch(Object *obj, bool value,
                                               Error **errp)
 {
     ((SonyA6700MachineState *)obj)->cp_link_bell_latch = value;
+}
+
+static bool sony_a6700_get_cp_link_bell_pulse(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->cp_link_bell_pulse;
+}
+
+static void sony_a6700_set_cp_link_bell_pulse(Object *obj, bool value,
+                                              Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->cp_link_bell_pulse = value;
+}
+
+static bool sony_a6700_get_cp_link_bell_ch1_pin(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->cp_link_bell_ch1_pin;
+}
+
+static void sony_a6700_set_cp_link_bell_ch1_pin(Object *obj, bool value,
+                                                Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->cp_link_bell_ch1_pin = value;
 }
 
 static bool sony_a6700_get_cp_link_snap(Object *obj, Error **errp)
@@ -17976,6 +18065,18 @@ static void sony_a6700_init(MachineState *machine)
         error_report("cp-link-bell-latch requires cp-link");
         exit(1);
     }
+    if (ms->cp_link_bell_pulse &&
+        !(ms->cp_link_bell && ms->cp_link && *ms->cp_link)) {
+        error_report("cp-link-bell-pulse requires cp-link-bell=on (and "
+                     "cp-link)");
+        exit(1);
+    }
+    if (ms->cp_link_bell_ch1_pin &&
+        !(ms->cp_link_bell && ms->cp_link && *ms->cp_link)) {
+        error_report("cp-link-bell-ch1-pin requires cp-link-bell=on (and "
+                     "cp-link)");
+        exit(1);
+    }
     if (ms->cp_link_snap && !(ms->cp_link && *ms->cp_link)) {
         error_report("cp-link-snap requires cp-link");
         exit(1);
@@ -17986,6 +18087,12 @@ static void sony_a6700_init(MachineState *machine)
         cp_state->ram_size = machine->ram_size;
         cp_state->link_peer = true;
         cp_state->bell_latch = ms->cp_link_bell_latch;
+        a6700_cp_bell_pulse = ms->cp_link_bell_pulse;
+        if (a6700_cp_bell_pulse) {
+            error_printf("a6700-cp-link: cp-link-bell-pulse=on (E9577): a BELL "
+                         "on a held P17.4 is a fresh rising edge; no BELL "
+                         "waits for the 200 ms hold\n");
+        }
         if (ms->cp_link_bell_latch) {
             error_printf("a6700-cp-link: cp-link-bell-latch=on: a BELL that "
                          "finds P17.4 high or the handshake open is latched "
@@ -18011,6 +18118,16 @@ static void sony_a6700_init(MachineState *machine)
             a6700_link_bell_connect(ms->gpio_dev, ms->cp_link_dev);
             error_printf("a6700-cp-link: cp-link-bell=on: every P18.9 (ch 0) "
                          "and P18.8 (ch 1) level change sends one BELL frame\n");
+            if (ms->cp_link_bell_ch1_pin) {
+                /* E9580: GPIO port 17 pin 3 = GIC SPI 59 = INTID 91 (gic_input) */
+                unsigned ch1_pin = A6700_GPIO_INT_PORT * 32 + 3;
+
+                a6700_cp_bell_ch1_pin = true;
+                a6700_cp_bell_ch1_irq = qdev_get_gpio_in(ms->gpio_dev, ch1_pin);
+                error_printf("a6700-cp-link: cp-link-bell-ch1-pin=on (E9580): a "
+                             "BELL for channel 1 pulses P17.3 (INTID 91); no "
+                             "hold, latch or watchdog for channel 1\n");
+            }
         }
         if (!ms->pciedma || !ms->pcie_ep) {
             error_printf("a6700-cp-link: note: pciedma/pcie-ep are off, so no "
@@ -18703,6 +18820,25 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "arrives before the handshake windows end is latched; "
                                           "after >= 1 ms of low line the stub re-raises P17.4 "
                                           "once if an AP flag word is set (default off)");
+    object_class_property_add_bool(oc, "cp-link-bell-pulse",
+                                   sony_a6700_get_cp_link_bell_pulse,
+                                   sony_a6700_set_cp_link_bell_pulse);
+    object_class_property_set_description(oc, "cp-link-bell-pulse",
+                                          "E9577: with cp-link-bell: a link BELL that finds P17.4 "
+                                          "held high is a fresh rising edge (the line is lowered "
+                                          "and raised at once), so no BELL is dropped while the "
+                                          "line is high; a BELL before the handshake is latched "
+                                          "(requires cp-link-bell; default off)");
+    object_class_property_add_bool(oc, "cp-link-bell-ch1-pin",
+                                   sony_a6700_get_cp_link_bell_ch1_pin,
+                                   sony_a6700_set_cp_link_bell_ch1_pin);
+    object_class_property_set_description(oc, "cp-link-bell-ch1-pin",
+                                          "E9580: with cp-link-bell: a link BELL for channel 1 "
+                                          "pulses P17.3 (GIC INTID 91, the pcie-if channel-1 "
+                                          "line) instead of P17.4, as one edge (the line is "
+                                          "lowered, raised and lowered in the same instant); no "
+                                          "hold, latch or watchdog for channel 1 (requires "
+                                          "cp-link-bell; default off)");
     object_class_property_add_bool(oc, "cp-link-snap",
                                    sony_a6700_get_cp_link_snap,
                                    sony_a6700_set_cp_link_snap);
