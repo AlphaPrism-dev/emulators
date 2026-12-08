@@ -4596,6 +4596,7 @@ typedef struct SonyA6700MachineState {
     bool cp_vdf_timecode;     /* 0x9059000E cmd 0x0205 VDF set_timecode row */
     bool cp_adf_svc9004;        /* E9305: 0x90040193 cmd 0x403d imaging row */
     bool cp_adf_svc9004_4037;   /* E9314: 0x90040193 pid 0x4037 send-only row */
+    bool cp_adf_vdf020b;        /* E9555: 0x9059000e cmd 0x020b send-only row (ack only) */
     bool cp_dmatx;
     /* display-scanout=on: stage-1 diagnostic tap of the guest's own GPE draws */
     bool display_scanout;
@@ -4940,6 +4941,9 @@ typedef struct A6700CpStub {
     bool adf_svc9004_4037;
     bool seen_svc9004_4037;
     unsigned svc9004_4037_acks;     /* 0..8 (A6700_CP_SVC9004_4037_BOUND) */
+    bool adf_vdf020b;
+    bool seen_vdf020b;
+    unsigned vdf020b_acks;          /* 0..8 (A6700_CP_VDF020B_BOUND) */
     bool seen_adf_status;
     unsigned adf_status_acks[7];    /* per-row acks (ST1..ST7, 0..8 each) */
     unsigned adf_status_replies;    /* ST2..ST4 replies published (0..24) */
@@ -5659,6 +5663,7 @@ typedef enum {
     A6700_CP_ACT_VDFTC,        /* consume + ack + CP->AP 0x9059000E cmd 0x1205 reply */
     A6700_CP_ACT_SVC9004,       /* consume + ack + CP->AP 12-byte 0x403d completion */
     A6700_CP_ACT_SVC9004_4037,  /* consume + ack only (E9314 0x4037 send-only) */
+    A6700_CP_ACT_VDF020B,       /* consume + ack only: send-only 0x9059000E cmd 0x020b (E9555) */
     A6700_CP_ACT_ZSYNC,         /* E9429 LOOKAHEAD PROBE: consume + ack + family-shaped zero-status reply (r.zs_*) */
     A6700_CP_ACT_FRONT,         /* E9451 LOOKAHEAD: sync 0x90280132, in-place reply + ack */
     A6700_CP_ACT_UDATE_REQ,     /* E9454 LOOKAHEAD: udate cmd 2 to 0x909005C5, ack + 44-byte date reply */
@@ -7794,6 +7799,50 @@ static void a6700_cp_svc033f_build_reply(uint8_t out[A6700_CP_SVC033F_REPLY_LEN]
 #define A6700_CP_VDFTC_REPLY_LEN    0x24U       /* 0x18 header + 12-byte body */
 #define A6700_CP_VDFTC_BOUND        8U          /* [A] 9th match is refused */
 
+/*
+ * E9555 (cp-adf-vdf020b, default off): the 0x9059000e VDF row that stops the
+ * settings-loading boot at head 32 (E9418 section 1 item 2, E9555 section 5).
+ * Layout [O] from the E9555 dump, first 32 bytes:
+ *   0..3    sender id = r->src (0x81cf61cd)
+ *   4..7    marker a0 a0 a0 a0
+ *   8..23   dataflow header 01 00 28 00 18 00 00 00 28 00 00 00 7f 00 00 00
+ *   24..31  payload 01 20 0b 02 10 00 01 00 (VDF cmd 0x020b)
+ *   32..39  not captured in the E9555 dump [U]: not constrained here
+ * Send-only per the machine source (FUN_035b141c, SendAsync; E9555 section 6):
+ * ack only, no reply, nothing published. Bound [A] 8 acks. The CP-side
+ * effect of cmd 0x020b is not modelled; not a fidelity claim.
+ */
+#define A6700_CP_VDF020B_LEN        40U         /* [O] row len */
+#define A6700_CP_VDF020B_CHECK      32U         /* [O] bytes verified */
+#define A6700_CP_VDF020B_BOUND      8U          /* [A] 9th match is refused */
+
+static bool a6700_cp_vdf020b_is_request(A6700CpStub *s, const A6700CpReq *r)
+{
+    static const uint8_t tmpl[A6700_CP_VDF020B_CHECK] = {
+        0x00, 0x00, 0x00, 0x00, 0xa0, 0xa0, 0xa0, 0xa0,   /* src, marker */
+        0x01, 0x00, 0x28, 0x00, 0x18, 0x00, 0x00, 0x00,   /* dataflow header */
+        0x28, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00,
+        0x01, 0x20, 0x0b, 0x02, 0x10, 0x00, 0x01, 0x00,   /* 0x2001 0x020b */
+    };
+    uint8_t b[A6700_CP_VDF020B_CHECK];
+    unsigned i;
+
+    if (r->len != A6700_CP_VDF020B_LEN ||
+        !a6700_cp_ap_ram(s, r->pa, A6700_CP_VDF020B_LEN)) {
+        return false;
+    }
+    a6700_cp_read(s->as, r->pa, b, sizeof(b));
+    if (ldl_le_p(b) != r->src) {
+        return false;                   /* sender id must be the row's src */
+    }
+    for (i = 4; i < A6700_CP_VDF020B_CHECK; i++) {
+        if (b[i] != tmpl[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool a6700_cp_vdftc_is_request(A6700CpStub *s, const A6700CpReq *r)
 {
     static const uint8_t tmpl[A6700_CP_VDFTC_LEN] = {
@@ -9536,6 +9585,15 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
              * property the destination keeps the generic refusal, byte for
              * byte, as in the default branch below.
              */
+            if (s->adf_vdf020b && s->stage >= 3 &&
+                a6700_cp_vdf020b_is_request(s, r)) {
+                if (s->vdf020b_acks >= A6700_CP_VDF020B_BOUND) {
+                    r->why = "0x9059000e cmd 0x020b: bounded at 8 acks, no "
+                             "more";
+                    break;
+                }
+                return A6700_CP_ACT_VDF020B;
+            }
             if (!s->vdf_timecode || s->stage < 3) {
                 r->why = "destination not in the allow-list";
                 break;
@@ -10793,6 +10851,9 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                      act == A6700_CP_ACT_IMG_40FB ?
                      " (img-40fb: send-only PID set 0x40fb, ack only; "
                      "CP-side store not modelled)" :
+                     act == A6700_CP_ACT_VDF020B ?
+                     " (vdf-020b: send-only VDF cmd 0x020b, ack only; CP-side "
+                     "effect not modelled)" :
                      act == A6700_CP_ACT_SVC9004_4037 ?
                      " (svc9004-4037: send-only PID set 0x4037 "
                      "set_still_unlock, ack only; CP-side store not modelled)" :
@@ -11020,6 +11081,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                          "imaging completion row, 12-byte reply follows the "
                          "shared publisher (acks %u/%u)\n", r.len,
                          s->svc9004_acks, A6700_CP_SVC9004_BOUND);
+        }
+        if (act == A6700_CP_ACT_VDF020B) {
+            s->vdf020b_acks++;
+            s->seen_vdf020b = true;
+            error_printf("a6700-cp: vdf 0x9059000e ack (cmd 0x020b, len %u, "
+                         "src 0x%08x): send-only row consumed, nothing "
+                         "published (acks %u/%u)\n", r.len, r.src,
+                         s->vdf020b_acks, A6700_CP_VDF020B_BOUND);
         }
         if (act == A6700_CP_ACT_SVC9004_4037) {
             s->svc9004_4037_acks++;
@@ -16696,6 +16765,21 @@ static void sony_a6700_set_cp_adf_svc9004_4037(Object *obj, bool value,
     s->cp_adf_svc9004_4037 = value;
 }
 
+static bool sony_a6700_get_cp_adf_vdf020b(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->cp_adf_vdf020b;
+}
+
+static void sony_a6700_set_cp_adf_vdf020b(Object *obj, bool value,
+                                          Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->cp_adf_vdf020b = value;
+}
+
 static bool sony_a6700_get_cp_dmatx(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -17403,6 +17487,11 @@ static void sony_a6700_init(MachineState *machine)
                      "set_shut_drive row is an opt-in inside both gates");
         exit(1);
     }
+    if (ms->cp_adf_vdf020b && !ms->cp_peer) {
+        error_report("cp-adf-vdf020b requires cp-peer=on: the 0x9059000e "
+                     "cmd 0x020b row is consumed by the CP peer shadow");
+        exit(1);
+    }
     if (ms->cp_vdf_timecode && !ms->cp_peer) {
         error_report("cp-vdf-timecode requires cp-peer=on: the 0x9059000e "
                      "row is answered by the cp-peer stub");
@@ -17724,6 +17813,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->vdf_timecode = ms->cp_vdf_timecode;
                 cp->adf_svc9004 = ms->cp_adf_svc9004;
                 cp->adf_svc9004_4037 = ms->cp_adf_svc9004_4037;
+                cp->adf_vdf020b = ms->cp_adf_vdf020b;
                 cp->dmatx = ms->cp_dmatx;
                 cp->ram_size = machine->ram_size;
                 for (pg = 0; pg < A6700_CP_NPAGES; pg++) {
@@ -19131,6 +19221,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "the request value, status +8=0xF000. "
                                           "Needs cp-adf-status-reply=on (stage "
                                           "3, cp-peer=on; default: off)");
+    object_class_property_add_bool(oc, "cp-adf-vdf020b",
+                                   sony_a6700_get_cp_adf_vdf020b,
+                                   sony_a6700_set_cp_adf_vdf020b);
+    object_class_property_set_description(oc, "cp-adf-vdf020b",
+                                          "E9555: ack the 0x9059000e cmd 0x020b "
+                                          "send-only VDF row (len 40, the head-32 "
+                                          "stop of the settings boot); ack only, "
+                                          "nothing published, needs cp-peer=on and "
+                                          "stage 3 (default: off)");
     object_class_property_add_bool(oc, "cp-adf-svc9004-4037",
                                    sony_a6700_get_cp_adf_svc9004_4037,
                                    sony_a6700_set_cp_adf_svc9004_4037);
