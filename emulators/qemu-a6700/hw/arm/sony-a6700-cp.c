@@ -2376,6 +2376,18 @@ static void cp_vphs_vm_state(void *opaque, bool running, RunState state)
                      m->pipe_r[CP_VPHS_PNLWIN_OFF >> 2], m->pipe_r[CP_VPHS_LINE_OFF >> 2],
                      m->pipe_r[CP_VPHS_LINEWIN_OFF >> 2], m->u2[0x04 >> 2], m->u2[0x10 >> 2],
                      m->u2[0x0C >> 2], m->u2[0xF4 >> 2], gv);
+        /*
+         * E9609: the restored timers are logged, because a resumed pulse train is silent for
+         * ticks 9..99 (only ticks <= 8 and multiples of 100 are logged).  A pending tick timer
+         * with ticks > 8 is a resumed train, not a dead one.
+         */
+        error_printf("a6700-cp-vph-sync: restored timers at %" PRId64 " ns: pulse timer %s "
+                     "(deadline %" PRId64 " ns, ticks %u), one-shot timer %s (deadline %" PRId64
+                     " ns)\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                     timer_pending(m->tick_timer) ? "pending" : "not pending",
+                     (int64_t)timer_expire_time_ns(m->tick_timer), m->ticks,
+                     timer_pending(m->rtg_timer) ? "pending" : "not pending",
+                     (int64_t)timer_expire_time_ns(m->rtg_timer));
     }
     if (!timer_pending(m->tick_timer) && cp_vphs_enabled(m)) {
         cp_vphs_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
