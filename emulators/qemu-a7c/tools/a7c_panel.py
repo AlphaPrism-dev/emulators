@@ -14,16 +14,16 @@ it was missed at times and auto-repeated in the menus at others. Only listens on
 GET  /                 the page (tools/a7c_panel.html, re-read on every load)
 GET  /lcd.png          current screen (PNG, header X-A7C-Lcd: blank|visible)
 GET  /status           JSON: emulator state, uptime, last console line
-GET  /3d               3D camera (tools/a7c_3d.html): live LCD on a GLB model, clickable controls
-GET  /model.glb        the GLB from A7C_MODEL (default assets/a7c_camera.glb; kept local, not committed)
 POST /key/down/NAME, /key/up/NAME, /key/tap/NAME    NAME = QEMU qcode (up, ret, m, ...)
 POST /emu/pause, /emu/resume, /emu/restart, /emu/screenshot
 Every POST needs the header X-A7C-Panel: 1 (blocks other web pages from sending keys).
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -44,8 +44,6 @@ MAX_MOD = 4 << 20
 
 HERE = Path(__file__).resolve().parent.parent
 OUT = HERE / "out"
-# 3D camera model for /3d (a local GLB; not part of the repository).
-MODEL = Path(os.environ.get("A7C_MODEL") or HERE / "assets" / "a7c_camera.glb")
 
 # Keys the emulator's rear-control model understands (sony_a7c.c a7c_rear_key).
 # Held keys are levels the camera samples; tapped keys act on the press.
@@ -290,10 +288,136 @@ class Emulator:
             pass
         return st
 
+    def _hmp_xp(self, addr):
+        try:
+            out = self.qmp.cmd("human-monitor-command", **{"command-line": f"xp /1wx 0x{addr:08x}"})
+            m = re.search(r":\s*0x([0-9a-fA-F]+)", out)
+            return int(m.group(1), 16) if m else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _qom_get(self, path, prop):
+        try:
+            return self.qmp.cmd("qom-get", path=path, property=prop)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def debug_report(self):
+        st = self.status()
+        lcd_state = "unknown"
+        lcd_hash = None
+        if self.alive():
+            try:
+                png, blank = self.grab()
+                lcd_state = "blank" if blank else "visible"
+                lcd_hash = hashlib.sha256(png).hexdigest()[:12]
+            except Exception as e:  # noqa: BLE001
+                lcd_state = f"error: {e}"
+
+        con_lines = []
+        oops_lines = []
+        boot_target = False
+        try:
+            raw = self.log.read_text(errors="replace").splitlines()
+            for l in raw:
+                if "Unhandled fault" in l or "Internal error:" in l or "Code: f8c8" in l or "Kernel panic" in l:
+                    oops_lines.append(l[:140])
+                if "SetContentTarget" in l or "BSA_trace" in l:
+                    boot_target = True
+                if l.strip() and "Software Tuning is forbiden" not in l:
+                    con_lines.append(l[:160])
+        except FileNotFoundError:
+            pass
+
+        qemu_lines = []
+        campig_cnt = 0
+        sa0_cnt = 0
+        try:
+            qraw = (OUT / "panel-qemu.log").read_text(errors="replace").splitlines()
+            for l in qraw:
+                if "[CamPig] frame" in l:
+                    campig_cnt += 1
+                if "[SA0] done" in l:
+                    sa0_cnt += 1
+                if l.strip():
+                    qemu_lines.append(l[:160])
+        except FileNotFoundError:
+            pass
+
+        gpio = []
+        hw = {}
+        if self.alive():
+            for port, note in ((0, "submicro/keys"), (1, "P1.4 det, P1.6 pwr-good"),
+                               (2, "P2.7 pwr, P2.11 H2, P2.10 echo"), (5, "keys/handshake"),
+                               (9, "submicro/misc")):
+                base = 0xF2910000 + port * 0x100
+                gpio.append({
+                    "port": port,
+                    "dir": self._hmp_xp(base + 0x00),
+                    "in": self._hmp_xp(base + 0x10),
+                    "out": self._hmp_xp(base + 0x40),
+                    "note": note,
+                })
+            for name, addr in (
+                ("VPH +0x140", 0xF3440140), ("VPH +0x144", 0xF3440144),
+                ("VPH ch51 base", 0xF3441220), ("VPH ch53 base", 0xF3441320),
+                ("IIF0 +0x400", 0xF3120400), ("IIF0 +0x410", 0xF3120410),
+                ("IIF0 +0x47C", 0xF312047C),
+                ("F304 +0x100", 0xF3040100), ("F304 +0x110", 0xF3040110),
+            ):
+                v = self._hmp_xp(addr)
+                hw[name] = f"0x{v:08x}" if v is not None else "—"
+            try:
+                regs_out = self.qmp.cmd("human-monitor-command", **{"command-line": "info registers -a"})
+                for idx, pc in enumerate(re.findall(r"\b(?:PC|R15)=([0-9a-fA-F]{8})", regs_out)):
+                    hw[f"CPU{idx} PC"] = f"0x{pc}"
+            except Exception:  # noqa: BLE001
+                pass
+            for prop in ("bl-packets-tx", "bl-packets-rx", "focus-position", "aperture-f100", "zoom-focal-mm10"):
+                v = self._qom_get("/machine/cxd90045-emount-lens", prop)
+                if v is not None:
+                    hw[f"lens.{prop}"] = str(v)
+
+        checks = [
+            {"name": "QEMU Process", "status": "pass" if st["running"] else "fail",
+             "detail": f"state={st['state']} uptime={st['uptime']}s"},
+            {"name": "Kernel Oops / Panic", "status": "fail" if oops_lines else "pass",
+             "detail": oops_lines[-1] if oops_lines else "0 faults"},
+            {"name": "Live View (CamPig / SA0)",
+             "status": "pass" if campig_cnt > 0 else ("warn" if st["running"] else "fail"),
+             "detail": f"CamPig={campig_cnt} frames, SA0={sa0_cnt}"},
+            {"name": "LCD Output",
+             "status": "pass" if lcd_state == "visible" else ("warn" if lcd_state == "blank" else "fail"),
+             "detail": f"{lcd_state} (hash={lcd_hash or '—'})"},
+            {"name": "Boot / Init Progress",
+             "status": "pass" if (boot_target or campig_cnt > 0) else "warn",
+             "detail": st["console"][:90] or "booting"},
+        ]
+        return {
+            "running": st["running"], "uptime": st["uptime"], "state": st["state"],
+            "lcd_state": lcd_state, "lcd_hash": lcd_hash,
+            "checks": checks, "gpio": gpio, "hw": hw,
+            "console_tail": con_lines[-25:], "qemu_tail": qemu_lines[-25:],
+        }
+
+    def test_menu(self):
+        if not self.alive():
+            return {"error": "emulator not running"}
+        png0, _ = self.grab()
+        h0 = hashlib.sha256(png0).hexdigest()[:12]
+        self.key("tap", "m")
+        time.sleep(5)
+        with self.frame_lock:
+            self.frame = (None, True, 0.0)
+        png1, blank1 = self.grab()
+        h1 = hashlib.sha256(png1).hexdigest()[:12]
+        return {"before_hash": h0, "after_hash": h1, "changed": h0 != h1,
+                "lcd_state": "blank" if blank1 else "visible"}
+
 
 def make_handler(emu):
     page = Path(__file__).resolve().parent / "a7c_panel.html"
-    page3d = Path(__file__).resolve().parent / "a7c_3d.html"
+    debug_page = Path(__file__).resolve().parent / "a7c_debug.html"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
@@ -309,18 +433,6 @@ def make_handler(emu):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, path, ctype):
-            if not path.is_file():
-                return self._json({"error": f"3D model not found: {path} (set A7C_MODEL)"}, 404)
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(path.stat().st_size))
-            self.send_header("Cache-Control", "max-age=3600")
-            self.end_headers()
-            with path.open("rb") as f:
-                while chunk := f.read(1 << 20):
-                    self.wfile.write(chunk)
-
         def _json(self, obj, code=200):
             self._send(code, json.dumps(obj).encode(), "application/json")
 
@@ -329,10 +441,10 @@ def make_handler(emu):
             try:
                 if path == "/":
                     self._send(200, page.read_bytes(), "text/html; charset=utf-8")
-                elif path == "/3d":
-                    self._send(200, page3d.read_bytes(), "text/html; charset=utf-8")
-                elif path == "/model.glb":
-                    self._send_file(MODEL, "model/gltf-binary")
+                elif path == "/debug":
+                    self._send(200, debug_page.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/debug/report":
+                    self._json(emu.debug_report())
                 elif path == "/lcd.png":
                     png, blank = emu.grab()
                     self._send(200, png, "image/png",
@@ -374,6 +486,8 @@ def make_handler(emu):
                     name = OUT / time.strftime("panel-%Y%m%d-%H%M%S.png")
                     name.write_bytes(png)
                     return self._json({"saved": str(name.relative_to(HERE))})
+                elif path == "/api/debug/test_menu":
+                    return self._json(emu.test_menu())
                 elif path.startswith(("/mods/", "/loader/", "/moddev/")):
                     if not emu.dev:
                         return self._json({"error": "mod loader disabled or not built (out/mlv2-a7c)"}, 404)

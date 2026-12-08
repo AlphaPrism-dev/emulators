@@ -199,6 +199,22 @@
 #define CP_AIF_PORT17_BASE 0xF3511000ULL
 #define CP_AIF_PAGE       0x1000
 /*
+ * [A] cp-vph-window=on maps exactly the first page of the VPH block,
+ * 0xF42A0000 (4 KiB), as plain storage: reads return the last written word,
+ * reset 0, no side effect. The block is measured by E9480/E9481 and E9522
+ * (227 functions reference it): the status core is +0xA0 (read at 0x00B9FFE0),
+ * +0xA4 and +0xA8 (written at 0x00B9FFEA/0x00B9FFF4); the VPH sync ISRs for
+ * INTIDs 0xC5/0xC6 do not touch +0x38 (E9522 refuted E9510 item 5).
+ * NOT modelled: any frame or sync status bit (no status ever sets), the
+ * write-1-to-clear behaviour of +0xA4 (inferred only), interrupts, the
+ * VFXMIX/AIC plane ports and the sub-pages 0xF42A1000..0xF42AE000. Plain
+ * storage is therefore a placeholder, not a hardware contract: a guest poll
+ * on a status bit spins, which the loop watch is expected to report. Default
+ * off: the page stays unmapped and fails closed at its first access.
+ */
+#define CP_VPH_BASE       0xF42A0000ULL
+#define CP_VPH_PAGE       0x1000
+/*
  * [O] The remaining AIF/AIC port register pages, in the measured first-touch
  * order of E9228 cp-run-119 and E9245 cp-run-133 (the page table of E9237 §2
  * and the first-unmapped receipt of E9245 §4), after the two pages of
@@ -599,6 +615,7 @@ typedef struct SonyA6700CpState {
     bool dma_window;
     bool aif_window;
     bool aif_window2;
+    bool vph_window;
     uint32_t aif_family;
     bool f348_window;
     bool zpd_window;
@@ -4794,6 +4811,13 @@ static void sony_a6700_cp_init(MachineState *machine)
         cp_create_regs(sysmem, "cp-dma0", CP_DMA0_BASE, CP_DMA_PAGE, false);
         cp_create_regs(sysmem, "cp-dma1", CP_DMA1_BASE, CP_DMA_PAGE, false);
     }
+    if (s->vph_window) {
+        /*
+         * [A] cp-vph-window: the first VPH page 0xF42A0000 as plain storage
+         * (CP_VPH_BASE above). One page only; the rest stays fail-closed.
+         */
+        cp_create_regs(sysmem, "cp-vph-status", CP_VPH_BASE, CP_VPH_PAGE, false);
+    }
     if (s->aif_window) {
         /*
          * [A] cp-aif-window: the single AIF/AIC port register page the first
@@ -5236,6 +5260,16 @@ static void cp_set_aif_window(Object *obj, bool value, Error **errp)
 static bool cp_get_aif_window2(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->aif_window2;
+}
+
+static bool cp_get_vph_window(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_window;
+}
+
+static void cp_set_vph_window(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_window = value;
 }
 
 static void cp_set_aif_window2(Object *obj, bool value, Error **errp)
@@ -5691,6 +5725,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->dma_window = false;
     SONY_A6700_CP_MACHINE(obj)->aif_window = false;
     SONY_A6700_CP_MACHINE(obj)->aif_window2 = false;
+    SONY_A6700_CP_MACHINE(obj)->vph_window = false;
     SONY_A6700_CP_MACHINE(obj)->aif_family = 0;
     SONY_A6700_CP_MACHINE(obj)->f348_window = false;
     SONY_A6700_CP_MACHINE(obj)->zpd_window = false;
@@ -5817,6 +5852,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "no status bit, no clock gate and no transfer; "
                                           "independent from cp-aif-window, the other port "
                                           "pages stay unmapped (default: off, fail-closed)");
+    object_class_property_add_bool(oc, "cp-vph-window", cp_get_vph_window,
+                                   cp_set_vph_window);
+    object_class_property_set_description(oc, "cp-vph-window",
+                                          "[A] Map the first VPH page 0xF42A0000 (4 KiB) as "
+                                          "plain storage, reset 0, no status bit, no "
+                                          "interrupt, no side effect; a placeholder, not a "
+                                          "hardware contract (default: off, fail-closed)");
     object_class_property_add(oc, "cp-aif-family", "uint32", cp_get_aif_family,
                               cp_set_aif_family, NULL, NULL);
     object_class_property_set_description(oc, "cp-aif-family",
