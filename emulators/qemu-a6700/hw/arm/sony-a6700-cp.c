@@ -655,6 +655,7 @@ typedef struct SonyA6700CpState {
     uint32_t rr_slice_ns;    /* E9432: icount round-robin slice grid, 0 = off */
     bool mtg_recv_tick;      /* E9551: MTG RECV tick -> INTID 0xFB (derived from 0xF5410A30) */
     uint32_t mtg_recv_period_ns; /* E9551 PROBE [A]: fixed tick period, 0 = off */
+    bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
     A6700Runctl rc;          /* run controller (plan P1), off by default */
@@ -2058,6 +2059,360 @@ static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_pe
 }
 
 /*
+ * E9598 cp-vph-sync=on (opt-in, default off): the hardware behind the VPH vertical-sync callbacks
+ * (analysis/notes/e9598/vph_sync_impl.md).  Contract derived from cpapp-b.bin only:
+ *   [O] ISRs 0xBC72AA ("VPH_NTSCV") / 0xBC7370 ("VPH_PALV") read and acknowledge no register; the
+ *       firmware never enables GIC INTIDs 0xC6/0xC5 (E9598 cold run: enable mask stays 0 for 10 s)
+ *       but registers the same functions as event-router callbacks: 0xBC7572(mode) ->
+ *       0x795736(slot 0x12, event 0x58 (NTSC) / 0x59 (PAL) / 0x57, flag 1, callback) [O, gate hit
+ *       at icount 173,247,062 of the cold run].  Slot 0x12 = unit 2 (0xF4850000), channel 2, input
+ *       event%32 = 24/25/23.
+ *   [O] event-router unit (INT_NO_FRC0/1/2 = INTID 0x25/0x27/0x29; unit 2 = 0xF4850000):
+ *       channel k: +0x40+4k = selected input (0x270E00), input i: +0x60+4i = 1 (0x270E94), enable
+ *       bit k set in +0x10 and cleared in +0x0C (0x7955F0); ISR 0x7958BE reads status +0x04 (bit =
+ *       channel), writes the same bits to +0x08 to clear, and calls the channel's callback with
+ *       r0 = the word at +0x20+4k (0x2710E0, a latch; 0 here [A]).
+ *   [O] one-shot timer (INT_NO_RTG0/1/2 = INTID 0x26/0x28/0x2A; unit 2): channel k (0..9) delay
+ *       +0x114+8k, start/mode +0x110+8k (written last, 1 = one-shot; 0 = stop, 0x27126C), status
+ *       +0xF4 (bit k), clear +0xFC, init writes +0xF8 = 0x3FF.  The sync ISR arms 0xBC7500 ->
+ *       0x7957C4(slot 0x14 = unit 2 channel 0, delay 0x104A/0x1388 + r0, mode 1); 8 steps of
+ *       0x104A = 33.36 ms = one 29.97 Hz frame, so the delay unit is 1 us [I].
+ *   [O] MTG VPH_PNL (cp-pipe +0x9A0): bit 31 on/off (0xB8179C), bits 25:0 period (0xB817FC); the
+ *       cold run writes 0x800DBF23 = 900,900 + 1 clocks = exactly one 29.97 Hz frame at 27 MHz.
+ *   [A] the VPH_PNL generator is the source of the sync event: while bit 31 is set one pulse per
+ *       ((reg & 0x3FFFFFF) + 1) clocks of 27 MHz drives event input 24 (NTSC family) or 25 (PAL,
+ *       period within 1 Hz of 25/50 Hz) of unit 2; VPH_LINE (+0x9A8) is only logged.
+ *   [A] the pulse sets the status bit of every channel of unit 2 whose input select equals the
+ *       event, whose input control word (+0x60+4i) is non-zero and whose enable bit (+0x10) is set;
+ *       the unit's line (INTID 0x29) is high while status & enable & ~mask is non-zero, the timer
+ *       line (INTID 0x2A) while +0xF4 & +0xF8 is non-zero (level lines; no GIC edge change).
+ * Nothing else is created: no status of any other register, no memory content, no reply.  The sync
+ * ISR also writes the VPH +0x38 marker, so cp-vph-window=on is required.  Units 0 and 1 and the
+ * event inputs other than 24/25 stay plain storage.  State: the register words (snapshot
+ * section cp-regs) plus the blob "cp-vph-sync" that exists only with the option on.
+ */
+#define CP_VPHS_PNL_OFF         0x9A0
+#define CP_VPHS_PNLWIN_OFF      0x9A4
+#define CP_VPHS_LINE_OFF        0x9A8
+#define CP_VPHS_LINEWIN_OFF     0x9AC
+#define CP_VPHS_CLK_HZ          27000000ULL /* [A] */
+#define CP_FRC2_BASE            0xF4850000ULL
+#define CP_FRC2_INTID           0x29        /* INT_NO_FRC2 */
+#define CP_RTG2_INTID           0x2A        /* INT_NO_RTG2 */
+#define CP_RTG_NCH              10
+#define CP_VPHS_IN_NTSC         24
+#define CP_VPHS_IN_PAL          25
+
+typedef struct CpVphSync {
+    uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
+    uint32_t *u2;               /* cp-dev-f485 storage words (keep) */
+    qemu_irq irq_frc;           /* GIC input 41 - 32 (keep) */
+    qemu_irq irq_rtg;           /* GIC input 42 - 32 (keep) */
+    GICState *gic;              /* keep */
+    QEMUTimer *tick_timer;      /* MTG pulse (keep) */
+    QEMUTimer *rtg_timer;       /* one timer for the earliest of the 10 deadlines (keep) */
+    int64_t rtg_deadline[CP_RTG_NCH];
+    uint32_t ticks;
+    uint32_t rtg_fires;
+    uint32_t last_period_ns;
+    int64_t next_ns;            /* absolute deadline of the armed pulse */
+    uint32_t seen_enabled[3];   /* last logged GIC enable masks: INTID 0x29 / 0x2A / 0xA0 */
+} CpVphSync;
+
+static CpVphSync *cp_vphs;
+static CpRegs *cp_vph_sync_pending_pipe;
+
+static uint32_t cp_vphs_period_ns(const CpVphSync *m)
+{
+    uint64_t clocks = (uint64_t)(m->pipe_r[CP_VPHS_PNL_OFF >> 2] & 0x3FFFFFF) + 1;
+
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_VPHS_CLK_HZ);
+}
+
+static bool cp_vphs_enabled(const CpVphSync *m)
+{
+    return m->pipe_r[CP_VPHS_PNL_OFF >> 2] & BIT(31);
+}
+
+static uint32_t cp_vphs_input(uint32_t period_ns)
+{
+    /* frequency in mHz from the period, compared with the 25 Hz / 50 Hz families [A] */
+    uint64_t mhz = period_ns ? 1000000000000ULL / period_ns : 0;
+
+    if ((mhz > 24000 && mhz < 26000) || (mhz > 49000 && mhz < 51000)) {
+        return CP_VPHS_IN_PAL;
+    }
+    return CP_VPHS_IN_NTSC;
+}
+
+static void cp_vphs_gic_view(const CpVphSync *m, uint32_t intid, char *buf, size_t n)
+{
+    const GICState *g = m->gic;
+    const gic_irq_state *st = &g->irq_state[intid];
+
+    snprintf(buf, n, "gic enabled=0x%x target=0x%x prio=0x%x pending=0x%x active=0x%x "
+             "level=0x%x edge=%d distctl=0x%x", st->enabled, g->irq_target[intid],
+             g->priority2[intid - 32], st->pending, st->active, st->level,
+             st->edge_trigger, g->ctlr);
+}
+
+/* Level lines of unit 2 from the register words. */
+static void cp_vphs_update_lines(CpVphSync *m)
+{
+    uint32_t frc = m->u2[0x04 >> 2] & m->u2[0x10 >> 2] & ~m->u2[0x0C >> 2] & 0xFF;
+    uint32_t rtg = m->u2[0xF4 >> 2] & m->u2[0xF8 >> 2] & 0x3FF;
+
+    qemu_set_irq(m->irq_frc, frc != 0);
+    qemu_set_irq(m->irq_rtg, rtg != 0);
+}
+
+static void cp_vphs_note_gic(CpVphSync *m, const char *why, int64_t now)
+{
+    uint32_t a = m->gic->irq_state[CP_FRC2_INTID].enabled;
+    uint32_t b = m->gic->irq_state[CP_RTG2_INTID].enabled;
+    uint32_t c = m->gic->irq_state[0xA0].enabled;
+
+    if (a != m->seen_enabled[0] || b != m->seen_enabled[1] || c != m->seen_enabled[2]) {
+        m->seen_enabled[0] = a;
+        m->seen_enabled[1] = b;
+        m->seen_enabled[2] = c;
+        error_printf("a6700-cp-vph-sync: GIC enable changed (%s, %" PRId64 " ns): INTID 0x29 "
+                     "(FRC2) enabled=0x%x, INTID 0x2A (RTG2) enabled=0x%x, INTID 0xA0 (VPH "
+                     "status) enabled=0x%x\n", why, now, a, b, c);
+    }
+}
+
+/* One sync pulse on event input @in of unit 2. */
+static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
+{
+    uint32_t hit = 0;
+    int ch;
+
+    for (ch = 0; ch < 8; ch++) {
+        if ((m->u2[0x10 >> 2] & BIT(ch)) && m->u2[(0x40 >> 2) + ch] == in &&
+            m->u2[(0x60 >> 2) + in] != 0) {
+            hit |= BIT(ch);
+        }
+    }
+    m->u2[0x04 >> 2] |= hit;
+    cp_vphs_update_lines(m);
+    if (m->ticks <= 8 || m->ticks % 100 == 0) {
+        char gv[160];
+
+        cp_vphs_gic_view(m, CP_FRC2_INTID, gv, sizeof(gv));
+        error_printf("a6700-cp-vph-sync: pulse %u at %" PRId64 " ns, period %u ns (MTG reg "
+                     "0x%08x) -> unit 2 input %u: channels 0x%x set, status 0x%x enable 0x%x "
+                     "mask 0x%x; INTID 0x29 %s\n", m->ticks, now, m->last_period_ns,
+                     m->pipe_r[CP_VPHS_PNL_OFF >> 2], in, hit, m->u2[0x04 >> 2],
+                     m->u2[0x10 >> 2], m->u2[0x0C >> 2], gv);
+    }
+}
+
+static void cp_vphs_arm(CpVphSync *m, int64_t now)
+{
+    m->last_period_ns = cp_vphs_period_ns(m);
+    m->next_ns = now + m->last_period_ns;
+    timer_mod(m->tick_timer, m->next_ns);
+}
+
+static void cp_vphs_tick(void *opaque)
+{
+    CpVphSync *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!cp_vphs_enabled(m)) {
+        return;                 /* disabled between arm and expiry: no pulse, no re-arm */
+    }
+    m->last_period_ns = cp_vphs_period_ns(m);
+    m->ticks++;
+    cp_vphs_note_gic(m, "pulse", now);
+    cp_vphs_event(m, cp_vphs_input(m->last_period_ns), now);
+    m->next_ns += m->last_period_ns;
+    if (m->next_ns <= now) {
+        m->next_ns = now + m->last_period_ns;
+    }
+    timer_mod(m->tick_timer, m->next_ns);
+}
+
+static void cp_vphs_rtg_rearm(CpVphSync *m)
+{
+    int64_t next = 0;
+    int ch;
+
+    for (ch = 0; ch < CP_RTG_NCH; ch++) {
+        if (m->rtg_deadline[ch] && (!next || m->rtg_deadline[ch] < next)) {
+            next = m->rtg_deadline[ch];
+        }
+    }
+    if (next) {
+        timer_mod(m->rtg_timer, next);
+    } else {
+        timer_del(m->rtg_timer);
+    }
+}
+
+static void cp_vphs_rtg_fire(void *opaque)
+{
+    CpVphSync *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int ch;
+
+    for (ch = 0; ch < CP_RTG_NCH; ch++) {
+        if (!m->rtg_deadline[ch] || m->rtg_deadline[ch] > now) {
+            continue;
+        }
+        m->rtg_deadline[ch] = 0;
+        m->u2[0xF4 >> 2] |= BIT(ch);
+        m->rtg_fires++;
+        if (m->rtg_fires <= 12 || m->rtg_fires % 200 == 0) {
+            char gv[160];
+
+            cp_vphs_gic_view(m, CP_RTG2_INTID, gv, sizeof(gv));
+            error_printf("a6700-cp-vph-sync: unit 2 timer %d expired (#%u) at %" PRId64
+                         " ns, status 0x%x enable 0x%x; INTID 0x2A %s\n", ch, m->rtg_fires,
+                         now, m->u2[0xF4 >> 2], m->u2[0xF8 >> 2], gv);
+        }
+    }
+    cp_vphs_update_lines(m);
+    cp_vphs_note_gic(m, "timer", now);
+    cp_vphs_rtg_rearm(m);
+}
+
+/* cp-dev-f485 word written (called from cp_regs_write after the store). */
+static void cp_vphs_u2_written(CpVphSync *m, hwaddr word)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (word == 0x08) {                     /* FRC status clear, write 1 to clear */
+        m->u2[0x04 >> 2] &= ~m->u2[0x08 >> 2];
+        cp_vphs_update_lines(m);
+    } else if (word == 0x0C || word == 0x10) {
+        cp_vphs_update_lines(m);
+    } else if (word == 0xFC) {              /* timer status clear, write 1 to clear */
+        m->u2[0xF4 >> 2] &= ~m->u2[0xFC >> 2];
+        cp_vphs_update_lines(m);
+    } else if (word == 0xF8) {
+        cp_vphs_update_lines(m);
+    } else if (word >= 0x110 && word < 0x110 + 8 * CP_RTG_NCH && !((word - 0x110) & 7)) {
+        int ch = (word - 0x110) >> 3;
+        uint32_t mode = m->u2[word >> 2];
+        uint32_t delay_us = m->u2[(word + 4) >> 2];
+
+        if (mode) {
+            m->rtg_deadline[ch] = now + (int64_t)delay_us * 1000;
+            cp_vphs_rtg_rearm(m);
+            if (m->rtg_fires < 12) {
+                error_printf("a6700-cp-vph-sync: unit 2 timer %d started: mode %u, %u us\n",
+                             ch, mode, delay_us);
+            }
+        } else {
+            m->rtg_deadline[ch] = 0;
+            cp_vphs_rtg_rearm(m);
+        }
+    }
+}
+
+/* Called from cp_regs_write after the store (any CpRegs). */
+static void cp_vph_written(const CpRegs *r, hwaddr word)
+{
+    CpVphSync *m = cp_vphs;
+
+    if (!m) {
+        return;
+    }
+    if (r->base == CP_FRC2_BASE) {
+        cp_vphs_u2_written(m, word);
+        return;
+    }
+    if (r->base != CP_MTG_PIPE_BASE || word < CP_VPHS_PNL_OFF || word > CP_VPHS_LINEWIN_OFF) {
+        return;
+    }
+    {
+        static unsigned logged;
+
+        if (logged++ < 64) {
+            error_printf("a6700-cp-vph-sync: MTG write +0x%03x = 0x%08x (%s)\n", (unsigned)word,
+                         r->r[word >> 2],
+                         word == CP_VPHS_PNL_OFF ? "VPH_PNL period/enable" :
+                         word == CP_VPHS_PNLWIN_OFF ? "VPH_PNL window" :
+                         word == CP_VPHS_LINE_OFF ? "VPH_LINE period/enable, log only [A]" :
+                         "VPH_LINE window, log only [A]");
+        }
+    }
+    if (word != CP_VPHS_PNL_OFF) {
+        return;
+    }
+    if (cp_vphs_enabled(m)) {
+        if (!timer_pending(m->tick_timer)) {
+            cp_vphs_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            error_printf("a6700-cp-vph-sync: VPH_PNL enabled (reg 0x%08x): pulse every %u ns "
+                         "from %" PRId64 " ns\n", m->pipe_r[CP_VPHS_PNL_OFF >> 2],
+                         m->last_period_ns, m->next_ns);
+        }
+    } else if (timer_pending(m->tick_timer)) {
+        timer_del(m->tick_timer);
+        error_printf("a6700-cp-vph-sync: VPH_PNL disabled: pulses stopped\n");
+    }
+}
+
+static void cp_vphs_vm_state(void *opaque, bool running, RunState state)
+{
+    CpVphSync *m = opaque;
+    static bool logged;
+
+    if (!running) {
+        return;
+    }
+    if (!logged) {
+        char gv[160];
+
+        logged = true;
+        cp_vphs_gic_view(m, CP_FRC2_INTID, gv, sizeof(gv));
+        error_printf("a6700-cp-vph-sync: run start: MTG +0x9A0=0x%08x +0x9A4=0x%08x "
+                     "+0x9A8=0x%08x +0x9AC=0x%08x; unit 2 status 0x%x enable 0x%x mask 0x%x "
+                     "timer status 0x%x; INTID 0x29 %s\n", m->pipe_r[CP_VPHS_PNL_OFF >> 2],
+                     m->pipe_r[CP_VPHS_PNLWIN_OFF >> 2], m->pipe_r[CP_VPHS_LINE_OFF >> 2],
+                     m->pipe_r[CP_VPHS_LINEWIN_OFF >> 2], m->u2[0x04 >> 2], m->u2[0x10 >> 2],
+                     m->u2[0x0C >> 2], m->u2[0xF4 >> 2], gv);
+    }
+    if (!timer_pending(m->tick_timer) && cp_vphs_enabled(m)) {
+        cp_vphs_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        error_printf("a6700-cp-vph-sync: enable (bit 31) found set at run/resume start: pulse "
+                     "every %u ns from %" PRId64 " ns\n", m->last_period_ns, m->next_ns);
+    }
+    cp_vphs_update_lines(m);
+}
+
+static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
+{
+    CpVphSync *m = g_new0(CpVphSync, 1);
+    A6700SnapBlob *b;
+
+    m->pipe_r = pipe->r;
+    m->u2 = u2->r;
+    m->irq_frc = qdev_get_gpio_in(gic, CP_FRC2_INTID - 32);
+    m->irq_rtg = qdev_get_gpio_in(gic, CP_RTG2_INTID - 32);
+    m->gic = ARM_GIC_COMMON(gic);
+    m->tick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vphs_tick, m);
+    m->rtg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vphs_rtg_fire, m);
+    b = a6700_snap_register("cp-vph-sync", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, pipe_r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, u2));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, irq_frc));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, irq_rtg));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, gic));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, tick_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphSync, rtg_timer));
+    a6700_snap_timer(b, m->tick_timer);
+    a6700_snap_timer(b, m->rtg_timer);
+    cp_vphs = m;
+    qemu_add_vm_change_state_handler(cp_vphs_vm_state, m);
+    error_printf("sony-a6700-cp: cp-vph-sync=on (E9598): MTG VPH_PNL 0xF54109A0 (27 MHz [A]) -> "
+                 "unit-2 event input 24/25 [A] -> INTID 0x29; unit-2 one-shot timers (1 us "
+                 "[I]) -> INTID 0x2A; no other register or reply\n");
+}
+
+/*
  * [O] SCU PLL0..PLL7 range. The CP code (0xb589b2..0xb58a9c) reads a word here,
  * ORs bit 27 and writes it back, then polls bit 24; the main machine's av-cam
  * 0x12a2330 does the same at +0x0. Because the guest read-modify-writes these
@@ -2188,6 +2543,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (!s->setclr || cp_is_scu_pll(s->base + word)) {
         s->r[word >> 2] = v;
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
+        cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         return;
     }
     switch (word & 0xC) {
@@ -4729,6 +5085,14 @@ static void sony_a6700_cp_init(MachineState *machine)
         if (s->mtg_recv_tick) {
             cp_mtg_recv_create(container_of(pipe_mr, CpRegs, mr), gic, s->mtg_recv_period_ns);
         }
+        if (s->vph_sync) {
+            if (!s->vph_window) {
+                error_report("sony-a6700-cp: cp-vph-sync needs cp-vph-window=on (the sync ISRs "
+                             "write the +0x38 marker of the VPH block)");
+                exit(1);
+            }
+            cp_vph_sync_pending_pipe = container_of(pipe_mr, CpRegs, mr);
+        }
     }
     /*
      * [A] Watchdog at 0xF1052000 (ctrl +0x0, timeout +0x4, counter +0x8, key +0xC,
@@ -4944,7 +5308,13 @@ static void sony_a6700_cp_init(MachineState *machine)
     }
     cp_create_regs(sysmem, "cp-dev-f483", 0xF4830000, 0x1000, false);
     cp_create_regs(sysmem, "cp-dev-f484", 0xF4840000, 0x1000, false);
-    cp_create_regs(sysmem, "cp-dev-f485", 0xF4850000, 0x1000, false);
+    {
+        MemoryRegion *u2_mr = cp_create_regs(sysmem, "cp-dev-f485", CP_FRC2_BASE, 0x1000, false);
+
+        if (s->vph_sync) {
+            cp_vph_sync_create(cp_vph_sync_pending_pipe, container_of(u2_mr, CpRegs, mr), gic);
+        }
+    }
     cp_create_regs(sysmem, "cp-dev-f493", 0xF4930000, 0x1000, false);
     /* [A] The same stream-link accessor library continues at +0x4200..+0x4500. */
     cp_create_regs(sysmem, "cp-hs", 0xF4800000, 0x10000, false);
@@ -5891,6 +6261,17 @@ static void cp_set_adam_rdy_ns(Object *obj, Visitor *v, const char *name, void *
     SONY_A6700_CP_MACHINE(obj)->adam_stub_rdy_ns = n;
 }
 
+/* E9598 cp-vph-sync */
+static bool cp_get_vph_sync(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_sync;
+}
+
+static void cp_set_vph_sync(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_sync = value;
+}
+
 /* E9551 cp-mtg-recv-tick / cp-mtg-recv-period-ns */
 static bool cp_get_mtg_recv_tick(Object *obj, Error **errp)
 {
@@ -6255,6 +6636,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "27 MHz [A] and 0xF54115BC[23:0] += 1 per tick; the "
                                           "GIC input is set to edge [A]; no other register or "
                                           "reply (default: off)");
+    object_class_property_add_bool(oc, "cp-vph-sync", cp_get_vph_sync, cp_set_vph_sync);
+    object_class_property_set_description(oc, "cp-vph-sync",
+                                          "E9598: VPH vertical sync: while bit 31 of MTG VPH_PNL "
+                                          "0xF54109A0 is set, one pulse per ((reg & 0x3FFFFFF) + 1) "
+                                          "clocks of 27 MHz [A] on event input 24/25 [A] of the "
+                                          "unit-2 event router 0xF4850000 (INTID 0x29) plus the "
+                                          "unit-2 one-shot timers (INTID 0x2A); needs "
+                                          "cp-vph-window=on (default: off)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
