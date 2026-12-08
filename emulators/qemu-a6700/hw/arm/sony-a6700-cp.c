@@ -628,6 +628,10 @@ typedef struct SonyA6700CpState {
     bool mmio_stop;
     bool mmio_trace;
     bool ospi_model;
+    bool gap_hs_latch;       /* E9599 cp-hs-latch */
+    bool gap_prc_ports;      /* E9599 cp-prc-ports */
+    bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
+    bool gap_adc_irq;        /* E9599 cp-adc-irq */
     bool ospi_flash;
     char *ospi_flash_image;
     bool pc_sample;
@@ -2066,6 +2070,95 @@ static bool cp_is_scu_pll(hwaddr abs)
     return abs >= 0xF1388100 && abs < 0xF1388120;
 }
 
+/*
+ * E9599 hardware-gap models (all opt-in, default off, set from the machine
+ * properties; file-scope state only, so CpRegs and the snapshot layout are
+ * unchanged). Behaviour is derived from the firmware's own register accesses
+ * (docs/a6700-cp/cp-map/contracts, notes/e9599/cp_gaps.md); nothing here
+ * replies for the firmware or invents data, and every unevidenced choice is [A].
+ *
+ *  cp-hs-latch: 0xF48081E0 (fn 0xA46F5A writes 1, then spins while the whole
+ *    word reads 1, then reads the latched words +0x1E4/+0x1E8/+0x1EC). [A]
+ *    The strobe self-clears immediately; the latched words stay plain storage.
+ *  cp-prc-ports: map 0xF35A1000 (PRC0 AIC port page, fn 0x0079A0C8 stop wait)
+ *    as plain storage; [A] bit 31 (busy) of the secondary words +0x204/+0x284
+ *    reads 0 once bit 30 (stop request) was written; no engine sets it.
+ *  cp-scu-cmd: SCU command block 0xF1388F40..F5F (fn 0xBEF642), which the
+ *    16-byte SET/CLR rule mis-aliases. +0xF48 is a write-1-to-clear status
+ *    [A]: after the write of 0x101 it reads 0, the "go" write (+0xF50 bit 0)
+ *    completes at once and sets bit 0 (bit 8 stays clear), which is the exit
+ *    value (v & 0x101) == 1 of the poll at 0xBEF680. Other words are plain.
+ *  cp-adc-irq: ADC0/1 (0xF1040000/0xF1041000, INTID 452/453; halfword regs):
+ *    +0x04 bit 0 = start, [A] completes at once: it self-clears and sets the
+ *    status bit 0 of +0x0C (read-only); +0x0C bit 4 (write 1) clears the
+ *    status (ISR 0xBD8EA0 reads bit 0, then 0xBD8BE0 sets bit 4); the GIC
+ *    line is level = status bit 0 AND enable bit 8 of +0x0C. Result data
+ *    registers (+0x14..) stay plain storage (no value is invented).
+ */
+static bool cp_gap_hs_latch, cp_gap_prc_ports, cp_gap_scu_cmd, cp_gap_adc_irq;
+static qemu_irq cp_gap_adc_line[2];
+
+static void cp_gap_adc_update(CpRegs *s)
+{
+    unsigned ch = (s->base >> 12) & 1;
+    uint32_t c = s->r[0x0C >> 2];
+
+    if (cp_gap_adc_line[ch]) {
+        qemu_set_irq(cp_gap_adc_line[ch], (c & 1) && (c & BIT(8)));
+    }
+}
+
+/* Returns true when the word was stored here (the generic path must not store). */
+static bool cp_gap_write(CpRegs *s, hwaddr word, uint32_t v)
+{
+    hwaddr abs = s->base + word;
+
+    if (cp_gap_hs_latch && abs == 0xF48081E0) {
+        s->r[word >> 2] = v & ~1u;
+        return true;
+    }
+    if (cp_gap_prc_ports && s->base == 0xF35A1000 && (word == 0x204 || word == 0x284)) {
+        s->r[word >> 2] = (v & BIT(30)) ? (v & ~BIT(31)) : v;
+        return true;
+    }
+    if (cp_gap_scu_cmd && abs >= 0xF1388F40 && abs < 0xF1388F60) {
+        if (abs == 0xF1388F48) {
+            s->r[word >> 2] &= ~v;
+        } else {
+            s->r[word >> 2] = v;
+            if (abs == 0xF1388F50 && (v & 1)) {
+                s->r[(0xF48) >> 2] |= 1;
+            }
+        }
+        return true;
+    }
+    if (cp_gap_adc_irq && (s->base == 0xF1040000 || s->base == 0xF1041000) &&
+        (word == 0x04 || word == 0x0C)) {
+        uint32_t st = s->r[0x0C >> 2] & 1;
+
+        if (word == 0x04) {
+            if (v & 1) {
+                v &= ~1u;
+                st = 1;
+            }
+            s->r[0x04 >> 2] = v;
+        } else {
+            if (v & 0x10) {
+                st = 0;
+            }
+            v = (v & ~0x11u) | st;
+        }
+        if (word == 0x04) {
+            s->r[0x0C >> 2] = (s->r[0x0C >> 2] & ~1u) | st;
+        } else {
+            s->r[0x0C >> 2] = v;
+        }
+        cp_gap_adc_update(s);
+        return true;
+    }
+    return false;
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -2088,6 +2181,9 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
 
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
+    }
+    if (cp_gap_write(s, word, v)) {     /* E9599: no-op unless a cp-hs-latch/-prc-ports/-scu-cmd/-adc-irq opt-in is on */
+        return;
     }
     if (!s->setclr || cp_is_scu_pll(s->base + word)) {
         s->r[word >> 2] = v;
@@ -4834,6 +4930,18 @@ static void sony_a6700_cp_init(MachineState *machine)
      */
     cp_create_regs(sysmem, "cp-adc0", 0xF1040000, 0x1000, false);
     cp_create_regs(sysmem, "cp-adc1", 0xF1041000, 0x1000, false);
+    /* E9599 opt-ins (default off); see the comment above cp_gap_write() */
+    cp_gap_hs_latch = s->gap_hs_latch;
+    cp_gap_scu_cmd = s->gap_scu_cmd;
+    cp_gap_prc_ports = s->gap_prc_ports;
+    cp_gap_adc_irq = s->gap_adc_irq;
+    if (s->gap_prc_ports) {
+        cp_create_regs(sysmem, "cp-prc-ports", 0xF35A1000, 0x1000, false);
+    }
+    if (s->gap_adc_irq) {
+        cp_gap_adc_line[0] = qdev_get_gpio_in(gic, 452 - 32);
+        cp_gap_adc_line[1] = qdev_get_gpio_in(gic, 453 - 32);
+    }
     cp_create_regs(sysmem, "cp-dev-f483", 0xF4830000, 0x1000, false);
     cp_create_regs(sysmem, "cp-dev-f484", 0xF4840000, 0x1000, false);
     cp_create_regs(sysmem, "cp-dev-f485", 0xF4850000, 0x1000, false);
@@ -5513,6 +5621,21 @@ static void cp_set_ospi_model(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->ospi_model = value;
 }
 
+/* E9599 gap opt-ins */
+#define CP_GAP_PROP(field, name)                                              \
+    static bool cp_get_##field(Object *obj, Error **errp)                     \
+    {                                                                         \
+        return SONY_A6700_CP_MACHINE(obj)->field;                             \
+    }                                                                         \
+    static void cp_set_##field(Object *obj, bool value, Error **errp)         \
+    {                                                                         \
+        SONY_A6700_CP_MACHINE(obj)->field = value;                            \
+    }
+CP_GAP_PROP(gap_hs_latch, "cp-hs-latch")
+CP_GAP_PROP(gap_prc_ports, "cp-prc-ports")
+CP_GAP_PROP(gap_scu_cmd, "cp-scu-cmd")
+CP_GAP_PROP(gap_adc_irq, "cp-adc-irq")
+
 static bool cp_get_ospi_flash(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->ospi_flash;
@@ -5847,6 +5970,10 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->mmio_stop = true;
     SONY_A6700_CP_MACHINE(obj)->mmio_trace = false;
     SONY_A6700_CP_MACHINE(obj)->ospi_model = false;
+    SONY_A6700_CP_MACHINE(obj)->gap_hs_latch = false;
+    SONY_A6700_CP_MACHINE(obj)->gap_prc_ports = false;
+    SONY_A6700_CP_MACHINE(obj)->gap_scu_cmd = false;
+    SONY_A6700_CP_MACHINE(obj)->gap_adc_irq = false;
     SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
     SONY_A6700_CP_MACHINE(obj)->pc_sample = false;
     SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = false;
@@ -6062,6 +6189,21 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "effect; B+0x1000 (the AIF port page) "
                                           "is never mapped by this property "
                                           "(default: 0/none)");
+    object_class_property_add_bool(oc, "cp-hs-latch", cp_get_gap_hs_latch, cp_set_gap_hs_latch);
+    object_class_property_set_description(oc, "cp-hs-latch",
+        "E9599: HS page 0xF48081E0 latch strobe self-clears at once (fn 0xA46F5A spin); default off");
+    object_class_property_add_bool(oc, "cp-prc-ports", cp_get_gap_prc_ports, cp_set_gap_prc_ports);
+    object_class_property_set_description(oc, "cp-prc-ports",
+        "E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
+        "clears when the stop bit 30 is written; default off");
+    object_class_property_add_bool(oc, "cp-scu-cmd", cp_get_gap_scu_cmd, cp_set_gap_scu_cmd);
+    object_class_property_set_description(oc, "cp-scu-cmd",
+        "E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "
+        "go write +0xF50 bit 0 (fn 0xBEF642); default off");
+    object_class_property_add_bool(oc, "cp-adc-irq", cp_get_gap_adc_irq, cp_set_gap_adc_irq);
+    object_class_property_set_description(oc, "cp-adc-irq",
+        "E9599: ADC0/1 start (+0x04 bit 0) completes at once, status +0x0C bit 0, clear bit 4, "
+        "enable bit 8, level IRQ INTID 452/453; default off");
     object_class_property_add_bool(oc, "cp-ospi-model", cp_get_ospi_model,
                                    cp_set_ospi_model);
     object_class_property_set_description(oc, "cp-ospi-model",
