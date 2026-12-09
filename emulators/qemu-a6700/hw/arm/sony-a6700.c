@@ -17970,6 +17970,7 @@ static void sony_a6700_init(MachineState *machine)
     A6700CpStub *cp_state = NULL;
     unsigned i;
 
+    a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
     a6700_defon_resolve(ms);
     if (ms->cp_peer && !(ms->cp_stub && ms->pciedma && ms->pcie_ep)) {
         error_report("cp-peer requires cp-stub=on, pciedma=on and pcie-ep=on: "
@@ -20265,6 +20266,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     sony_a6700_tb_class_props(oc);
     sony_a6700_rc_class_props(oc);
     sony_a6700_uart_tap_class_props(oc);
+    a6700_opts_class_init(oc);      /* P-004 E1: explicit-set tracking and models= (after every property) */
 }
 
 static const TypeInfo sony_a6700_machine_type = {

@@ -176,5 +176,6 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Stand-ins, host-made replies, PROBE/LOOKAHEAD, debug/trace, boot-mode alternatives (`cp-loader*`, `cp-dma330`)
   and input-bound options stay opt-in, default off. Classification: `tests/test_a6700_default_on.py`.
 - A defaulted option whose prerequisite is absent stays inert (one log line); an explicit `=on` still refuses.
-- Rungs saved before a flip load only with `A6700_REBIND_QEMU` + `A6700_REBIND_DROPPED_OPTS`/`_CP_ARGS`.
-- Launcher: `tools/research/a6700_cosim.sh`.
+- Rungs saved before a flip load through their `layout-rebind.json`.
+- Option groups (`a6700_options.json`), `models=verified|none`, the `a6700-options:` start line and the
+  subsection rule for opt-in state (E2): README.md "Option groups and snapshot subsections".

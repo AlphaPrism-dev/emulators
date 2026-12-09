@@ -43,6 +43,8 @@ def manifest() -> dict:
                  "machines": {}}
     for machine, rel in MACHINES.items():
         src = (HERE / rel).read_text(encoding="utf-8")
+        # properties both machines get from the shared layout header (``models=``, E1)
+        src += "\n" + (HERE / "hw/arm/a6700-layout.h").read_text(encoding="utf-8")
         types = {n: "bool" for n in _BOOL.findall(src)}
         types.update({n: "str" for n in _STR.findall(src)})
         types.update({n: t for n, t in _TYPED.findall(src)})

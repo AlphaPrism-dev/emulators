@@ -344,6 +344,10 @@
     "group": "diagnostic",
     "type": "str"
    },
+   "models": {
+    "group": "param",
+    "type": "str"
+   },
    "pcie-ep": {
     "group": "model",
     "type": "bool"
@@ -645,6 +649,10 @@
    "mmio-trace": {
     "group": "diagnostic",
     "type": "bool"
+   },
+   "models": {
+    "group": "param",
+    "type": "str"
    },
    "tomco": {
     "group": "param",

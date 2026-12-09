@@ -5173,6 +5173,7 @@ static void sony_a6700_cp_init_body(MachineState *machine);
 
 static void sony_a6700_cp_init(MachineState *machine)
 {
+    a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
     cp_defon_resolve(SONY_A6700_CP_MACHINE(machine));
     sony_a6700_cp_init_body(machine);
 }
@@ -7222,6 +7223,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     sony_a6700_cp_tb_class_props(oc);
     sony_a6700_cp_rc_class_props(oc);
     sony_a6700_cp_uart_tap_class_props(oc);
+    a6700_opts_class_init(oc);      /* P-004 E1: explicit-set tracking and models= (after every property) */
 }
 
 static const TypeInfo sony_a6700_cp_machine_type = {

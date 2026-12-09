@@ -79,8 +79,9 @@ static void a6700_layout_vmsd(FILE *f, const VMStateDescription *vmsd, int depth
 
     fprintf(f, "{\"name\":");
     a6700_layout_str(f, vmsd->name);
-    fprintf(f, ",\"version_id\":%d,\"minimum_version_id\":%d,\"fields\":[",
-            vmsd->version_id, vmsd->minimum_version_id);
+    /* E2: "needed" tells the research tools which subsections are optional in the stream. */
+    fprintf(f, ",\"needed\":%s,\"version_id\":%d,\"minimum_version_id\":%d,\"fields\":[",
+            vmsd->needed ? "true" : "false", vmsd->version_id, vmsd->minimum_version_id);
     for (fl = vmsd->fields; fl && fl->name; fl++) {
         fprintf(f, "%s{\"name\":", first ? "" : ",");
         a6700_layout_str(f, fl->name);
@@ -204,6 +205,202 @@ static void a6700_layout_options(FILE *f, Object *obj)
     }
 }
 
+/*
+ * Option groups at run time (P-004 E1).
+ *
+ * a6700_opts_class_init() runs at the end of a machine's class_init, after every property and its
+ * group tag exist.  It (1) wraps the setter of every tagged bool property so the machine knows which
+ * options the command line set explicitly, and (2) adds the `models=` profile property:
+ *
+ *   models=verified   (default, same as no models=) verified hardware models keep their defaults
+ *   models=none       every [model] bool the command line did not set explicitly is switched off
+ *                     (the flag-off control of all verified models at once; `name=on` after or
+ *                     before it still wins, so per-model overrides need no ordering)
+ *
+ * Explicit `name=on/off` options work exactly as before.  a6700_models_apply() runs first in the
+ * machine's init.  a6700_effective_options() prints the effective set once, at machine-init-done,
+ * as one line (`a6700-options: {...}`) that the harness copies into harness.json.
+ */
+static GHashTable *a6700_opt_orig_set;      /* property name -> original setter */
+static GHashTable *a6700_opt_explicit;      /* property names the command line set */
+static bool a6700_opt_applying;
+static char *a6700_models_profile;          /* NULL = verified */
+
+static void a6700_opt_set_shim(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    ObjectPropertyAccessor *orig = g_hash_table_lookup(a6700_opt_orig_set, name);
+    Error *local = NULL;
+
+    orig(obj, v, name, opaque, &local);
+    if (local) {
+        error_propagate(errp, local);
+        return;
+    }
+    if (!a6700_opt_applying) {
+        g_hash_table_add(a6700_opt_explicit, g_strdup(name));
+    }
+}
+
+static char *a6700_models_get(Object *obj, Error **errp)
+{
+    return g_strdup(a6700_models_profile ? a6700_models_profile : "");
+}
+
+static void a6700_models_set(Object *obj, const char *value, Error **errp)
+{
+    if (!*value || !strcmp(value, "verified")) {
+        g_free(a6700_models_profile);
+        a6700_models_profile = NULL;
+    } else if (!strcmp(value, "none")) {
+        g_free(a6700_models_profile);
+        a6700_models_profile = g_strdup(value);
+    } else {
+        error_setg(errp, "models=%s: unknown profile (verified, none)", value);
+    }
+}
+
+static void a6700_opts_class_init(ObjectClass *oc)
+{
+    ObjectPropertyIterator it;
+    ObjectProperty *prop;
+
+    a6700_opt_orig_set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    a6700_opt_explicit = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    object_class_property_iter_init(&it, oc);
+    while ((prop = object_property_iter_next(&it))) {
+        if (prop->set && !strcmp(prop->type, "bool") && a6700_layout_group(prop->description)) {
+            g_hash_table_insert(a6700_opt_orig_set, g_strdup(prop->name), (gpointer)prop->set);
+            prop->set = a6700_opt_set_shim;
+        }
+    }
+    object_class_property_add_str(oc, "models", a6700_models_get, a6700_models_set);
+    object_class_property_set_description(oc, "models",
+        "[param] Verified-model profile: verified (default; models keep their defaults, =off per "
+        "model is the control) or none (every [model] bool not set explicitly is off)");
+}
+
+static void a6700_models_apply(Object *machine)
+{
+    ObjectPropertyIterator it;
+    ObjectProperty *prop;
+    unsigned n = 0;
+
+    if (!a6700_models_profile) {
+        return;
+    }
+    a6700_opt_applying = true;
+    object_property_iter_init(&it, machine);
+    while ((prop = object_property_iter_next(&it))) {
+        if (strcmp(prop->type, "bool") || g_strcmp0(a6700_layout_group(prop->description), "model") ||
+            g_hash_table_contains(a6700_opt_explicit, prop->name)) {
+            continue;
+        }
+        object_property_set_bool(machine, prop->name, false, &error_abort);
+        n++;
+    }
+    a6700_opt_applying = false;
+    error_printf("a6700-models: profile %s: %u verified model option(s) switched off "
+                 "(explicit name=on/off kept)\n", a6700_models_profile, n);
+}
+
+static void a6700_opts_json_name(GString *g, const char *s)
+{
+    g_string_append_c(g, '"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+
+        if (c == '"' || c == '\\') {
+            g_string_append_c(g, '\\');
+            g_string_append_c(g, c);
+        } else if (c < 0x20) {
+            g_string_append_printf(g, "\\u%04x", c);
+        } else {
+            g_string_append_c(g, c);
+        }
+    }
+    g_string_append_c(g, '"');
+}
+
+/* One machine-readable line with the effective option set, grouped (stand-ins listed explicitly). */
+static void a6700_effective_options(Object *machine)
+{
+    static const char *const lists[] = { "model_on", "model_off", "stand_in_on", "stand_in_off",
+                                         "diagnostic_on", "harness_set" };
+    GString *l[ARRAY_SIZE(lists)], *params = g_string_new("");
+    ObjectPropertyIterator it;
+    ObjectProperty *prop;
+    GString *out = g_string_new("a6700-options: {\"schema\":\"a6700-effective-options\","
+                                "\"version\":1,\"machine\":");
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(lists); i++) {
+        l[i] = g_string_new("");
+    }
+    a6700_opts_json_name(out, object_get_typename(machine));
+    g_string_append_printf(out, ",\"models\":\"%s\"", a6700_models_profile ? a6700_models_profile : "verified");
+    object_property_iter_init(&it, machine);
+    while ((prop = object_property_iter_next(&it))) {
+        const char *group = a6700_layout_group(prop->description);
+        Error *err = NULL;
+        bool is_bool = !strcmp(prop->type, "bool");
+        bool on = false;
+        GString *dst = NULL;
+
+        if (!group || !prop->get || !prop->set) {
+            continue;
+        }
+        if (is_bool) {
+            on = object_property_get_bool(machine, prop->name, &err);
+            if (err) {
+                error_free(err);
+                continue;
+            }
+        }
+        if (!strcmp(group, "model")) {
+            dst = l[on ? 0 : 1];
+        } else if (!strcmp(group, "stand-in")) {
+            dst = l[on ? 2 : 3];
+        } else if (!strcmp(group, "diagnostic") && is_bool && on) {
+            dst = l[4];
+        } else if (!strcmp(group, "harness") && is_bool && on) {
+            dst = l[5];
+        } else if (!strcmp(group, "param") || (!strcmp(group, "diagnostic") && !is_bool)) {
+            char *val = object_property_print(machine, prop->name, false, &err);
+
+            if (err) {
+                error_free(err);
+            } else if (val && *val && strcmp(val, "\"\"") && strcmp(val, "0")) {
+                size_t n = strlen(val);
+                bool numeric = (strstart(prop->type, "uint", NULL) || strstart(prop->type, "int", NULL)) &&
+                               strspn(val, "-0123456789") == n;
+
+                g_string_append_printf(params, "%s", params->len ? "," : "");
+                a6700_opts_json_name(params, prop->name);
+                g_string_append_c(params, ':');
+                if (numeric || (n >= 2 && val[0] == '"' && val[n - 1] == '"')) {
+                    g_string_append(params, val);       /* a JSON number or string as QEMU printed it */
+                } else {
+                    a6700_opts_json_name(params, val);  /* a bare string or enum value */
+                }
+            }
+            g_free(val);
+            continue;
+        }
+        if (dst) {
+            g_string_append_printf(dst, "%s", dst->len ? "," : "");
+            a6700_opts_json_name(dst, prop->name);
+        }
+    }
+    for (i = 0; i < ARRAY_SIZE(lists); i++) {
+        g_string_append_printf(out, ",\"%s\":[%s]", lists[i], l[i]->str);
+        g_string_free(l[i], true);
+    }
+    g_string_append_printf(out, ",\"params\":{%s}}", params->str);
+    error_printf("%s\n", out->str);
+    g_string_free(out, true);
+    g_string_free(params, true);
+}
+
 static void a6700_layout_dump(Notifier *n, void *data)
 {
     const char *path = getenv("A6700_LAYOUT_DUMP");
@@ -212,6 +409,7 @@ static void a6700_layout_dump(Notifier *n, void *data)
     FILE *f;
     unsigned i;
 
+    a6700_effective_options(machine);
     if (!path || !*path) {
         return;
     }
