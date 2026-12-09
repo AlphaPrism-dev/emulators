@@ -34,7 +34,14 @@ if [ -n "$PRIVATE" ]; then
   fi
   SRC="$DEST"
 fi
-sh "$HERE/install_machine.sh" "$SRC"
+# A6700_NO_INSTALL=1 builds the tree's own machine sources (an older rung base, F-055): put the
+# base commit's files into the tree (git show <commit>:<path>), and install_machine.sh is skipped.
+if [ "$A6700_NO_INSTALL" = 1 ]; then
+  [ -f "$SRC/hw/arm/sony-a6700.c" ] || { echo "A6700_NO_INSTALL=1 but $SRC has no machine sources" >&2; exit 2; }
+  echo "A6700_NO_INSTALL=1: building the machine sources already in $SRC (install_machine.sh skipped)"
+else
+  sh "$HERE/install_machine.sh" "$SRC"
+fi
 mkdir -p "$SRC/build" && cd "$SRC/build"
 [ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg
 if command -v nproc >/dev/null 2>&1; then

@@ -4845,9 +4845,6 @@ typedef struct A6700CpStub {
     bool img_set_ack;
     bool seen_img_set;
     unsigned img_set_acks[4];   /* per-row acks (IMG-0..IMG-3, 0..8 each) */
-    /* cp-img-set-dispres0=on: IMG-4, 0x402a with w2 = 0 (own counter, 0..8) */
-    bool img_set_dispres0;
-    unsigned img_set_dispres0_acks;
     unsigned img_set_trips;     /* cp-img-set TRIPWIRE refusals */
     const char *img_set_why_seen[8]; /* first trip of each why-class */
     unsigned img_set_why_n;
@@ -4880,9 +4877,6 @@ typedef struct A6700CpStub {
     bool adf_status_reply;
     /* E9298: the ST5..ST7 rows (0x0429, 0x0500, 0x0147), each its own opt-in */
     bool adf_st5;
-    /* cp-adf-st5-freq10=on: ST5b, 0x0429 with raw[8] = 0x0a (own counter, 0..8) */
-    bool adf_st5_freq10;
-    unsigned adf_st5_freq10_acks;
     bool adf_st6;
     bool adf_st7;
     /* E9302: the 0x909C015B cmd 0x0101 row (16-byte status reply), own opt-in */
@@ -4958,9 +4952,6 @@ typedef struct A6700CpStub {
     bool adf_svc9004_4037;
     bool seen_svc9004_4037;
     unsigned svc9004_4037_acks;     /* 0..8 (A6700_CP_SVC9004_4037_BOUND) */
-    bool adf_vdf020b;
-    bool seen_vdf020b;
-    unsigned vdf020b_acks;          /* 0..8 (A6700_CP_VDF020B_BOUND) */
     bool seen_adf_status;
     unsigned adf_status_acks[7];    /* per-row acks (ST1..ST7, 0..8 each) */
     unsigned adf_status_replies;    /* ST2..ST4 replies published (0..24) */
@@ -4999,6 +4990,28 @@ typedef struct A6700CpStub {
     bool udate_sent;
     unsigned udate_replies, udate_dones;
 } A6700CpStub;
+
+/*
+ * F-054: default-off opt-in state kept out of A6700CpStub.  That struct is
+ * saved raw by the a6700-cp-stub blob, so a field there changes its size and
+ * refuses every existing pair rung.  This state is saved in its own blob
+ * "a6700-cp-stub-opt", registered only when one of these options is on; with
+ * all of them off the stream is identical to the e9590 rung binary.
+ */
+typedef struct A6700CpStubOpt {
+    /* cp-img-set-dispres0=on: IMG-4, 0x402a with w2 = 0 (own counter, 0..8) */
+    bool img_set_dispres0;
+    unsigned img_set_dispres0_acks;
+    /* cp-adf-st5-freq10=on: ST5b, 0x0429 with raw[8] = 0x0a (own counter, 0..8) */
+    bool adf_st5_freq10;
+    unsigned adf_st5_freq10_acks;
+    /* cp-adf-vdf020b=on: 0x9059000e cmd 0x020b row (ack only) */
+    bool adf_vdf020b;
+    bool seen_vdf020b;
+    unsigned vdf020b_acks;          /* 0..8 (A6700_CP_VDF020B_BOUND) */
+} A6700CpStubOpt;
+
+static A6700CpStubOpt a6700_cp_opt;
 
 /*
  * ---------------------------------------------------------------------------
@@ -9274,8 +9287,8 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
                            ? A6700_CP_ACT_ADF_STATUS
                            : A6700_CP_ACT_ADF_STATUS_ACK;
                 }
-                if (s->adf_st5_freq10 && a6700_cp_adf_st5_is_freq10(r)) {
-                    if (s->adf_st5_freq10_acks >= A6700_CP_ADF_STATUS_BOUND) {
+                if (a6700_cp_opt.adf_st5_freq10 && a6700_cp_adf_st5_is_freq10(r)) {
+                    if (a6700_cp_opt.adf_st5_freq10_acks >= A6700_CP_ADF_STATUS_BOUND) {
                         r->adf_status_tripwire = true;
                         r->why = A6700_CP_ADF_STATUS_ST5B_BOUND_WHY;
                         break;
@@ -9350,9 +9363,9 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
              * a generic mismatch.
              */
             row = a6700_cp_img_set_row(r);
-            if (row < 0 && s->img_set_dispres0 &&
+            if (row < 0 && a6700_cp_opt.img_set_dispres0 &&
                 a6700_cp_img_set_is_dispres0(r)) {
-                if (s->img_set_dispres0_acks >= A6700_CP_IMG_SET_BOUND) {
+                if (a6700_cp_opt.img_set_dispres0_acks >= A6700_CP_IMG_SET_BOUND) {
                     r->img_set_tripwire = true;
                     r->why = a6700_cp_img_set_dispres0_row.bound_why;
                     break;
@@ -9605,9 +9618,9 @@ static A6700CpAct a6700_cp_classify(A6700CpStub *s, unsigned ch,
              * property the destination keeps the generic refusal, byte for
              * byte, as in the default branch below.
              */
-            if (s->adf_vdf020b && s->stage >= 3 &&
+            if (a6700_cp_opt.adf_vdf020b && s->stage >= 3 &&
                 a6700_cp_vdf020b_is_request(s, r)) {
-                if (s->vdf020b_acks >= A6700_CP_VDF020B_BOUND) {
+                if (a6700_cp_opt.vdf020b_acks >= A6700_CP_VDF020B_BOUND) {
                     r->why = "0x9059000e cmd 0x020b: bounded at 8 acks, no "
                              "more";
                     break;
@@ -10946,14 +10959,14 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
         }
         if (act == A6700_CP_ACT_IMG_SET &&
             r.img_set_row == A6700_CP_IMG_SET_DISPRES0_ROW) {
-            s->img_set_dispres0_acks++;
+            a6700_cp_opt.img_set_dispres0_acks++;
             s->seen_img_set = true;
             error_printf("a6700-cp: img-set ack %s (PID 0x%04x, w1=0x%08x "
                          "w2=0x%08x): TYPE_PARAM_SET consumed, nothing "
                          "published (row acks %u/%u)\n",
                          a6700_cp_img_set_dispres0_row.name,
                          a6700_cp_img_set_dispres0_row.pid, r.w[1], r.w[2],
-                         s->img_set_dispres0_acks, A6700_CP_IMG_SET_BOUND);
+                         a6700_cp_opt.img_set_dispres0_acks, A6700_CP_IMG_SET_BOUND);
         } else if (act == A6700_CP_ACT_IMG_SET) {
             s->img_set_acks[r.img_set_row]++;
             s->seen_img_set = true;
@@ -11033,12 +11046,12 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
         }
         if (act == A6700_CP_ACT_ADF_STATUS_ACK &&
             r.adf_status_row == A6700_CP_ADF_STATUS_ST5B_ROW) {
-            s->adf_st5_freq10_acks++;
+            a6700_cp_opt.adf_st5_freq10_acks++;
             s->seen_adf_status = true;
             error_printf("a6700-cp: adf-status ack ST5b (cmd 0x0429, len %u, "
                          "raw[8]=0x%02x): [A] CP-side effect not modelled; "
                          "message dropped after ack (row acks %u/%u)\n",
-                         r.len, r.raw[8], s->adf_st5_freq10_acks,
+                         r.len, r.raw[8], a6700_cp_opt.adf_st5_freq10_acks,
                          A6700_CP_ADF_STATUS_BOUND);
         } else if (act == A6700_CP_ACT_ADF_STATUS ||
                    act == A6700_CP_ACT_ADF_STATUS_ACK) {
@@ -11153,12 +11166,12 @@ static bool a6700_cp_peer_page(A6700CpStub *s, unsigned ch, unsigned mode)
                          s->svc9004_acks, A6700_CP_SVC9004_BOUND);
         }
         if (act == A6700_CP_ACT_VDF020B) {
-            s->vdf020b_acks++;
-            s->seen_vdf020b = true;
+            a6700_cp_opt.vdf020b_acks++;
+            a6700_cp_opt.seen_vdf020b = true;
             error_printf("a6700-cp: vdf 0x9059000e ack (cmd 0x020b, len %u, "
                          "src 0x%08x): send-only row consumed, nothing "
                          "published (acks %u/%u)\n", r.len, r.src,
-                         s->vdf020b_acks, A6700_CP_VDF020B_BOUND);
+                         a6700_cp_opt.vdf020b_acks, A6700_CP_VDF020B_BOUND);
         }
         if (act == A6700_CP_ACT_SVC9004_4037) {
             s->svc9004_4037_acks++;
@@ -11778,11 +11791,11 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
             snprintf(imgset, sizeof(imgset), " img-set acks %u/%u/%u/%u trips "
                      "%u", s->img_set_acks[0], s->img_set_acks[1],
                      s->img_set_acks[2], s->img_set_acks[3], s->img_set_trips);
-            if (s->img_set_dispres0) {
+            if (a6700_cp_opt.img_set_dispres0) {
                 size_t used = strlen(imgset);
 
                 snprintf(imgset + used, sizeof(imgset) - used,
-                         " img4 acks %u", s->img_set_dispres0_acks);
+                         " img4 acks %u", a6700_cp_opt.img_set_dispres0_acks);
             }
         }
         img401c[0] = '\0';
@@ -11806,11 +11819,11 @@ static void a6700_cp_peer_tick(A6700CpStub *s, uint64_t now)
                      s->adf_status_acks[4], s->adf_status_acks[5],
                      s->adf_status_acks[6],
                      s->adf_status_replies, s->adf_status_trips);
-            if (s->adf_st5_freq10) {
+            if (a6700_cp_opt.adf_st5_freq10) {
                 size_t used = strlen(adfstatus);
 
                 snprintf(adfstatus + used, sizeof(adfstatus) - used,
-                         " st5b acks %u", s->adf_st5_freq10_acks);
+                         " st5b acks %u", a6700_cp_opt.adf_st5_freq10_acks);
             }
         }
         error_printf("a6700-cp: peer heartbeat virtual t=%.1f s: acks %u "
@@ -18273,7 +18286,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf016a_reply = ms->cp_adf016a_reply;
                 cp->adf_async = ms->cp_adf_async;
                 cp->img_set_ack = ms->cp_img_set_ack;
-                cp->img_set_dispres0 = ms->cp_img_set_dispres0;
+                a6700_cp_opt.img_set_dispres0 = ms->cp_img_set_dispres0;
                 cp->adf_img401c = ms->cp_adf_img401c;
                 cp->adf_imgq[0] = ms->cp_adf_img404e;
                 cp->adf_imgq[1] = ms->cp_adf_img4043;
@@ -18287,7 +18300,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->adf_svc909a_0127 = ms->cp_adf_svc909a_0127;
                 cp->adf_status_reply = ms->cp_adf_status_reply;
                 cp->adf_st5 = ms->cp_adf_st5;
-                cp->adf_st5_freq10 = ms->cp_adf_st5_freq10;
+                a6700_cp_opt.adf_st5_freq10 = ms->cp_adf_st5_freq10;
                 cp->adf_st6 = ms->cp_adf_st6;
                 cp->adf_st7 = ms->cp_adf_st7;
                 cp->adf_svc909c = ms->cp_adf_svc909c;
@@ -18306,7 +18319,7 @@ static void sony_a6700_init(MachineState *machine)
                 cp->vdf_timecode = ms->cp_vdf_timecode;
                 cp->adf_svc9004 = ms->cp_adf_svc9004;
                 cp->adf_svc9004_4037 = ms->cp_adf_svc9004_4037;
-                cp->adf_vdf020b = ms->cp_adf_vdf020b;
+                a6700_cp_opt.adf_vdf020b = ms->cp_adf_vdf020b;
                 cp->dmatx = ms->cp_dmatx;
                 cp->ram_size = machine->ram_size;
                 for (pg = 0; pg < A6700_CP_NPAGES; pg++) {
@@ -18454,6 +18467,12 @@ static void sony_a6700_init(MachineState *machine)
                 }
                 a6700_snap_buf(b, cp->dmatx_shadow, A6700_CP_DMM_EXT_SIZE);
                 a6700_snap_timer(b, cp->timer);
+            }
+            if (a6700_cp_opt.img_set_dispres0 || a6700_cp_opt.adf_st5_freq10 ||
+                a6700_cp_opt.adf_vdf020b) {
+                /* F-054: only with an option on, so the default stream is unchanged */
+                a6700_snap_register("a6700-cp-stub-opt", 0, &a6700_cp_opt,
+                                    sizeof(a6700_cp_opt));
             }
             cp_state = cp;
         }
