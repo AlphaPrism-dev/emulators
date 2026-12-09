@@ -24,7 +24,8 @@
  *   mem=r4+0x4@+0x30:4=00000000 ptr=4      writes 4 zero bytes at [[r4+4]+0x30]
  * HEX is the little-endian byte string written (LEN bytes, 1..64).
  * Register writes go through qemu_plugin_write_register. The CP's AArch32 view (r0..r15,
- * patch_gdb_aa32_view.py) is read-only, so a reg= poke there logs ok=0; use mem= pokes.
+ * patch_gdb_aa32_view.py) is read-only, so a reg= poke there would log ok=0; a6700_probe_poke refuses
+ * side=cp reg= when it parses the poke file (use mem= pokes).
  *
  * Output (flushed at each line):
  *   PROBE run=<name> pokes=<n> stamp=A6700-PROBE-RUN
