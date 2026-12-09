@@ -4030,8 +4030,9 @@ static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns)
  * inputs 56..79 (INTIDs 88..111), bit 24 to input 187 (INTID 219), bit 25 to
  * input 186 (INTID 218).  The key table is not decoded, so no line has a key
  * polarity or a reset level: all external inputs reset low.  With
- * gpio-model=on and no reset-high list, every active-low input therefore reads
- * as pressed.  That is an explicit default, not a decoded "no key" state.
+ * gpio-model=on and no reset-high list (gpio-key-idle-high=off), every active-low
+ * input therefore reads as pressed.  With the default gpio-key-idle-high=on, the one
+ * live-verified key line (A6700_GPIO_KEY_IDLE_HIGH, E9619) starts released.
  * reset-high is an operator-supplied list of line levels (port.pin entries
  * separated by a comma, colon or semicolon), derived from the decoded key table;
  * it is not a key table and the model invents none.  A hardware interrupt
@@ -4043,6 +4044,17 @@ static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns)
 #define A6700_GPIO_NPIN       32
 #define A6700_GPIO_INT_PORT   17
 #define A6700_GPIO_NIRQ       26
+
+/*
+ * E9619 default-on idle level (hardware model, AGENTS.md section 10). The only GPIO-configured
+ * key in the live a6700 key table is `GPIO KeyConfig: ID 0-2 port:11-18 ... L2 key: 66-1`
+ * (artifacts/dumps/a6700-live-2026-12-06-state-3/state/udm_input.txt). input.ko prints the port
+ * in hex (0x11 = port 17) and the pin in decimal (18): printf "port:%2x-" then "%-2u " in
+ * FUN_00100530 (input.ko). The live RDATA of port 17 in udm_gpio.txt (0x027faf66) has bit 18 = 1,
+ * which is the released level; the owner reported the normal no-key state. The key code 0x66
+ * and its polarity letter ('L') are not decoded in this file.
+ */
+#define A6700_GPIO_KEY_IDLE_HIGH "17.18"
 
 #define TYPE_A6700_GPIO "a6700-gpio"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700GpioState, A6700_GPIO)
@@ -4512,6 +4524,7 @@ typedef struct SonyA6700MachineState {
     uint16_t adc_released;
     bool gpio_model;
     char *gpio_reset_high;
+    bool gpio_key_idle_high;    /* E9619 default on: reset-high 17.18 when gpio-reset-high is unset */
     bool crypt_window_wait;
     bool dwc3_gadget;           /* default off: no CXD90045 DWC3 device */
     char *dwc3_hwparams;        /* "" = default; see cxd90045_dwc3.c */
@@ -16101,6 +16114,20 @@ static void sony_a6700_set_gpio_reset_high(Object *obj, const char *value,
     s->gpio_reset_high = g_strdup(value);
 }
 
+static bool sony_a6700_get_gpio_key_idle_high(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->gpio_key_idle_high;
+}
+
+static void sony_a6700_set_gpio_key_idle_high(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->gpio_key_idle_high = value;
+}
+
 /*
  * dwc3-gadget (E9283 M0/M1, opt-in, default off). When on, the CXD90045
  * DWC3 device model is mapped at 0xF10CC000 (16 KiB, overlap priority 1 over
@@ -17494,6 +17521,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->adc_complete = true;
     s->sysv_clock = true;
     s->gpio_model = true;
+    s->gpio_key_idle_high = true;
     s->crypt_window_wait = true;
     s->ldec = true;
     s->pl330_dmaend_flush = true;
@@ -18195,7 +18223,16 @@ static void sony_a6700_init(MachineState *machine)
         ms->adc_dev = a6700_create_adc(sysmem, gic, ms->adc_released);
     }
     if (ms->gpio_model) {
-        DeviceState *gpio = a6700_create_gpio(sysmem, gic, ms->gpio_reset_high);
+        /*
+         * An explicit gpio-reset-high (even "") replaces the key default (E9619).
+         */
+        const char *reset_high = ms->gpio_reset_high;
+        DeviceState *gpio;
+
+        if (!reset_high && ms->gpio_key_idle_high) {
+            reset_high = A6700_GPIO_KEY_IDLE_HIGH;
+        }
+        gpio = a6700_create_gpio(sysmem, gic, reset_high);
 
         ms->gpio_dev = gpio;
         if (ms->cp_stub) {
@@ -18996,6 +19033,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_set_description(oc, "gpio-reset-high",
                                           "port.pin list driven high at GPIO reset; operator input "
                                           "from a decoded key table, not a decoded table");
+    object_class_property_add_bool(oc, "gpio-key-idle-high",
+                                   sony_a6700_get_gpio_key_idle_high,
+                                   sony_a6700_set_gpio_key_idle_high);
+    object_class_property_set_description(oc, "gpio-key-idle-high",
+                                          "Start GPIO key line 17.18 released (E9619; default: on; "
+                                          "=off resets all external inputs low; needs gpio-model=on; "
+                                          "an explicit gpio-reset-high replaces it)");
     object_class_property_add(oc, "cp-osd-bound", "uint32",
                               sony_a6700_get_cp_osd_bound,
                               sony_a6700_set_cp_osd_bound, NULL, NULL);
