@@ -660,6 +660,7 @@ typedef struct SonyA6700CpState {
     int evr_diag_input;      /* E9634 DIAGNOSTIC STAND-IN: unit-2 input pulsed via cp-vph-sync, -1 = off */
     uint32_t evr_diag_period_ns; /* E9634 DIAGNOSTIC STAND-IN: pulse period (required with the input) */
     bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
+    bool vph_pnl_frame;      /* E9644: VPH_PNL frame -> MTG VFC2 0xF5411484 += 1 and unit-2 input 15 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
@@ -2225,6 +2226,96 @@ static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
     }
 }
 
+/*
+ * E9644 cp-vph-pnl-frame=on (opt-in, default off until verified): the MTG VPH_PNL frame event as
+ * seen by the SYS_EVENT path.  Contract (prism-research notes e9644, derived from cpapp-b.bin):
+ *   [O] the MTG VFC block (debug table 0xE75174, "MTG_REG_VFC*"): VFC_CONTROL 0xF5411400, VFC_EN
+ *       0xF5411404 (bit k = counter k, 0xB8485C), VFC_RESET 0xF5411408 (0xB84900); counter k at
+ *       0xF5411410 + 0x38 * (k & 3) + 0x100 * (k >> 2): +0 SUB, +4 MAIN_L, +8 MAIN_H, +0xC..+0x28
+ *       INT0/INT1 compare, +0x2C/+0x30 MAIN_LDVAL.  Reader 0x52CE54(k) returns MAIN_L & 0xFFFFFF.
+ *   [O] boot init 0x671C5E enables counters 0, 9, 7, 2 and 3 together (0xB8485C(k, 1)).
+ *   [O] SYS_EVENT notify 0x1E396C reads counter 2 for sys-event 0 (table 0xD02AFC) and counter 7
+ *       for sys-event 5 (the RECV tick that cp-mtg-recv-tick models as MAIN_L += 1 per tick).
+ *   [O] sys-event 0 is unit-2 router input 15 (router record 0x16E7074, E9626).
+ *   [I] counter 2 counts VPH_PNL frames: the MTG test 0x1A25E0 case 0x24B samples counter 2 around
+ *       the VPH_PNL enable 0xB8179C(1) (case 0x24C pairs counter 3 with VPH_LINE 0xB818B2(1)).
+ *   [I] hence one VPH_PNL frame = counter 2 MAIN_L[23:0] += 1 (while VFC_EN bit 2 is set) and one
+ *       pulse on unit-2 input 15, at the cp-vph-sync VPH_PNL pulse (period from 0xF54109A0).
+ *   [A] order: the counter is advanced before the input pulse (as cp-mtg-recv-tick); SUB, MAIN_H,
+ *       the compare and load registers and VFC_RESET stay plain storage (only logged).
+ * No other register, status bit or reply.  The blob "cp-vph-pnl-frame" exists only with the
+ * option on, so every rung saved without it still loads.
+ */
+#define CP_VPF_EN_OFF           0x1404      /* MTG_REG_VFC_EN */
+#define CP_VPF_CNT_OFF          0x1484      /* MTG_REG_VFC2_MAIN_L */
+#define CP_VPF_VFC              2
+#define CP_VPF_INPUT            15          /* unit-2 router input of sys-event 0 */
+
+typedef struct CpVphPnlFrame {
+    CpVphSync *vph;             /* keep: shared unit-2 status path and cp-pipe words */
+    uint32_t frames;
+    uint32_t counted;
+} CpVphPnlFrame;
+
+static CpVphPnlFrame *cp_vpf;
+
+static void cp_vpf_frame(CpVphPnlFrame *f, int64_t now)
+{
+    uint32_t *pipe = f->vph->pipe_r;
+    uint32_t *cnt = &pipe[CP_VPF_CNT_OFF >> 2];
+    bool en = pipe[CP_VPF_EN_OFF >> 2] & BIT(CP_VPF_VFC);
+    uint32_t hit;
+
+    f->frames++;
+    if (en) {
+        *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+        f->counted++;
+    }
+    hit = cp_vphs_set_status(f->vph, CP_VPF_INPUT);
+    if (f->frames <= 8 || f->frames % 100 == 0) {
+        error_printf("a6700-cp-vph-pnl-frame: frame %u at %" PRId64 " ns: VFC_EN 0x%03x, "
+                     "VFC2 MAIN_L 0x%08x%s -> unit 2 input %u: channels 0x%x set, status 0x%x\n",
+                     f->frames, now, pipe[CP_VPF_EN_OFF >> 2] & 0x3FF, *cnt,
+                     en ? "" : " (VFC_EN bit 2 clear: not counted)", CP_VPF_INPUT, hit,
+                     f->vph->u2[0x04 >> 2]);
+    }
+}
+
+static void cp_vpf_vm_state(void *opaque, bool running, RunState state)
+{
+    CpVphPnlFrame *f = opaque;
+    uint32_t *pipe = f->vph->pipe_r;
+    static bool logged;
+
+    if (!running || logged) {
+        return;
+    }
+    logged = true;
+    error_printf("a6700-cp-vph-pnl-frame: run start: VFC_CONTROL 0x%08x VFC_EN 0x%08x "
+                 "VFC_RESET 0x%08x VFC2 SUB 0x%08x MAIN_L 0x%08x MAIN_H 0x%08x; unit 2 input %u "
+                 "flag 0x%x, channel 6 select 0x%x, enable 0x%x; frames so far %u\n",
+                 pipe[0x1400 >> 2], pipe[0x1404 >> 2], pipe[0x1408 >> 2], pipe[0x1480 >> 2],
+                 pipe[0x1484 >> 2], pipe[0x1488 >> 2], CP_VPF_INPUT,
+                 f->vph->u2[(0x60 >> 2) + CP_VPF_INPUT], f->vph->u2[(0x40 >> 2) + 6],
+                 f->vph->u2[0x10 >> 2], f->frames);
+}
+
+static void cp_vpf_create(CpVphSync *vph)
+{
+    CpVphPnlFrame *f = g_new0(CpVphPnlFrame, 1);
+    A6700SnapBlob *b;
+
+    f->vph = vph;
+    b = a6700_snap_register("cp-vph-pnl-frame", 0, f, sizeof(*f));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphPnlFrame, vph));
+    cp_vpf = f;
+    qemu_add_vm_change_state_handler(cp_vpf_vm_state, f);
+    error_printf("sony-a6700-cp: cp-vph-pnl-frame=on (E9644): each cp-vph-sync VPH_PNL pulse also "
+                 "advances MTG VFC2 0xF5411484[23:0] (while VFC_EN 0xF5411404 bit 2 is set) and "
+                 "pulses unit-2 router input %u (sys-event 0); opt-in until verified\n",
+                 CP_VPF_INPUT);
+}
+
 static void cp_vphs_arm(CpVphSync *m, int64_t now)
 {
     m->last_period_ns = cp_vphs_period_ns(m);
@@ -2244,6 +2335,9 @@ static void cp_vphs_tick(void *opaque)
     m->ticks++;
     cp_vphs_note_gic(m, "pulse", now);
     cp_vphs_event(m, cp_vphs_input(m->last_period_ns), now);
+    if (cp_vpf) {
+        cp_vpf_frame(cp_vpf, now);          /* E9644: no-op unless cp-vph-pnl-frame=on */
+    }
     m->next_ns += m->last_period_ns;
     if (m->next_ns <= now) {
         m->next_ns = now + m->last_period_ns;
@@ -5273,6 +5367,16 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                          "cp-vph-sync=on (its status path) and cp-evr-diag-period-ns");
             exit(1);
         }
+        if (s->vph_pnl_frame && !s->vph_sync) {
+            error_report("sony-a6700-cp: cp-vph-pnl-frame needs cp-vph-sync=on (its VPH_PNL pulse "
+                         "and unit-2 status path)");
+            exit(1);
+        }
+        if (s->vph_pnl_frame && s->evr_diag_input == CP_VPF_INPUT) {
+            error_report("sony-a6700-cp: cp-vph-pnl-frame and cp-evr-diag-pulse=%d both drive "
+                         "unit-2 input %d; use one", CP_VPF_INPUT, CP_VPF_INPUT);
+            exit(1);
+        }
         if (s->vph_sync) {
             if (!s->vph_window) {
                 error_report("sony-a6700-cp: cp-vph-sync needs cp-vph-window=on (the sync ISRs "
@@ -5503,6 +5607,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_vph_sync_create(cp_vph_sync_pending_pipe, container_of(u2_mr, CpRegs, mr), gic);
             if (s->evr_diag_input >= 0) {
                 cp_evr_diag_create(cp_vphs, (uint32_t)s->evr_diag_input, s->evr_diag_period_ns);
+            }
+            if (s->vph_pnl_frame) {
+                cp_vpf_create(cp_vphs);
             }
         }
     }
@@ -6468,6 +6575,17 @@ static void cp_set_vph_sync(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->vph_sync = value;
 }
 
+/* E9644 cp-vph-pnl-frame (opt-in until verified) */
+static bool cp_get_vph_pnl_frame(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame;
+}
+
+static void cp_set_vph_pnl_frame(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = value;
+}
+
 /* E9551 cp-mtg-recv-tick / cp-mtg-recv-period-ns */
 static bool cp_get_mtg_recv_tick(Object *obj, Error **errp)
 {
@@ -6922,6 +7040,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "unit-2 event router 0xF4850000 (INTID 0x29) plus the "
                                           "unit-2 one-shot timers (INTID 0x2A); needs "
                                           "cp-vph-window=on (default: on (E9605), =off for a control)");
+    object_class_property_add_bool(oc, "cp-vph-pnl-frame", cp_get_vph_pnl_frame,
+                                   cp_set_vph_pnl_frame);
+    object_class_property_set_description(oc, "cp-vph-pnl-frame",
+                                          "[model] E9644: each cp-vph-sync VPH_PNL pulse also advances "
+                                          "MTG VFC2 0xF5411484[23:0] by 1 (while VFC_EN 0xF5411404 "
+                                          "bit 2 is set) and pulses unit-2 router input 15 "
+                                          "(sys-event 0); needs cp-vph-sync=on; refused with "
+                                          "cp-evr-diag-pulse=15 (default: off until verified)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",

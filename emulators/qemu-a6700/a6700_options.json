@@ -618,6 +618,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-vph-pnl-frame": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-vph-sync": {
     "group": "model",
     "type": "bool"
