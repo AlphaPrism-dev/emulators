@@ -162,6 +162,10 @@ errors; with them it loads.
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0        # tarball SHA-256 22c07560...3896
 # parallel agents: clone and build a private tree, then run with the printed QBIN=...
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0 ~/qemu-a6700-build/<agent-id>
+# freeze the result as <build root>/bins/<id>-<sha8>/ with a tree.json manifest (F-113)
+A6700_BIN_ID=<id> sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-11.1.4 ~/qemu-a6700-build/<tree>
+# one TCG plugin (tools/<name>.c) without rebuilding QEMU: the single plugin build entry point (F-112)
+bash emulators/qemu-a6700/build_plugin.sh /path/to/qemu-tree <name> <out dir>
 sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
 # opt-in GPE command model (executes the C-FIFO register writes and the PE-unit sync)
 GPE_EXECUTE=1 EXTRA_QEMU="-device loader,file=/path/to/av-cam.bin,addr=0x401000000,force-raw=on" \

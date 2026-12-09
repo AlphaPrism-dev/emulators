@@ -18,6 +18,13 @@ Subcommands (all read-only on the trees except ``gen``, which writes one generat
       another base tree (F-060) has another core identity.
     * ``emulators_commit``: informational.
 
+``bin-manifest TREE BUILD_ROOT [HERE]``
+    Print the ``tree.json`` manifest that ``build_qemu.sh`` (``A6700_BIN_ID``) writes beside a binary
+    frozen under ``BUILD_ROOT/bins/`` (F-113): ``tree`` (TREE relative to BUILD_ROOT, POSIX form),
+    ``emulators_commit``, ``plugin_api_version`` (``QEMU_PLUGIN_VERSION`` of the tree's
+    ``include/plugins/qemu-plugin.h``) and that header's SHA-256. The research tools
+    (``a6700_probe_poke.find_tree``, ``a6700_trace.plugin_include``) find the plugin tree through it.
+
 ``core-diff TREE CANONICAL``
     Print the core files whose content differs between TREE and CANONICAL (F-060 guard); exit 0
     when they are identical, 1 when they differ.
@@ -192,12 +199,28 @@ def core_diff(tree: Path, canonical: Path) -> int:
     return 1
 
 
+def bin_manifest(tree: Path, build_root: Path) -> dict:
+    tree, build_root = tree.resolve(), build_root.resolve()
+    header = tree / "include" / "plugins" / "qemu-plugin.h"
+    if not header.is_file():
+        raise SystemExit(f"bin-manifest: {tree} has no include/plugins/qemu-plugin.h")
+    m = re.search(rb"#define\s+QEMU_PLUGIN_VERSION\s+(\d+)", header.read_bytes())
+    return {"schema": "a6700-bin-tree", "schema_version": 1,
+            "tree": Path(os.path.relpath(tree, build_root)).as_posix(),
+            "emulators_commit": _commit(),
+            "plugin_api_version": int(m.group(1)) if m else None,
+            "qemu_plugin_h_sha256": _sha_file(header)}
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) == 2 and argv[0] == "gen":
         return gen(Path(argv[1]))
     if len(argv) == 3 and argv[0] == "core-diff":
         return core_diff(Path(argv[1]), Path(argv[2]))
+    if len(argv) in (3, 4) and argv[0] == "bin-manifest":
+        print(json.dumps(bin_manifest(Path(argv[1]), Path(argv[2])), indent=1, sort_keys=True))
+        return 0
     print(__doc__, file=sys.stderr)
     return 2
 

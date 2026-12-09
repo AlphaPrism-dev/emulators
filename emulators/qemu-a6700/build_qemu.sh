@@ -23,6 +23,11 @@
 #                        ~/qemu-a6700-build/q11.1.4/qemu-11.1.4); a difference is a warning.
 #   A6700_LAYOUT_STRICT=1  fail the script when the built binary's snapshot layout drifted from a
 #                        pinned rung (default: warning only; see tools.research.a6700_layout).
+#   A6700_BIN_ID=<id>    freeze the built binary as <build root>/bins/<id>-<sha8>/qemu-system-aarch64
+#                        (build root: A6700_QEMU_BUILD, default ~/qemu-a6700-build) with a tree.json
+#                        manifest (F-113: source tree relative to the build root, emulators commit,
+#                        plugin API version, qemu-plugin.h SHA-256); the plugins then go to
+#                        <repo>/artifacts/a6700-boot/plugins/<id>-<sha8>/ unless PLUGIN_OUT is set.
 set -e
 SRC="$1"; PRIVATE="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || { echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2; exit 2; }
@@ -72,14 +77,31 @@ else
   JOBS=$(sysctl -n hw.ncpu)
 fi
 ninja -j"$JOBS" qemu-system-aarch64
-# Plugins: every tools/*.c is built against this tree's include/qemu/qemu-plugin.h into
-# PLUGIN_OUT (default <repo>/artifacts/a6700-boot/plugins/<build-id>) as lib<name>.dylib (macOS) or lib<name>.so.
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+QBIN_OUT="$SRC/$BDIR/qemu-system-aarch64"
+# F-113: freeze the binary under bins/ with a manifest naming the tree it came from.
+BIN_TAG=""
+if [ -n "$A6700_BIN_ID" ]; then
+  BROOT="${A6700_QEMU_BUILD:-$HOME/qemu-a6700-build}"
+  BIN_TAG="$A6700_BIN_ID-$(sha256_of "$QBIN_OUT" | cut -c1-8)"
+  BIN_DIR="$BROOT/bins/$BIN_TAG"
+  [ -e "$BIN_DIR" ] && { echo "build_qemu.sh: $BIN_DIR exists; frozen bins are never overwritten" >&2; exit 2; }
+  mkdir -p "$BIN_DIR"
+  cp "$QBIN_OUT" "$BIN_DIR/qemu-system-aarch64"
+  python3 "$HERE/build_info.py" bin-manifest "$SRC" "$BROOT" "$HERE" > "$BIN_DIR/tree.json.tmp"
+  mv -f "$BIN_DIR/tree.json.tmp" "$BIN_DIR/tree.json"
+  QBIN_OUT="$BIN_DIR/qemu-system-aarch64"
+  echo "BIN=$QBIN_OUT manifest=$BIN_DIR/tree.json"
+fi
+# Plugins: every tools/*.c is built by build_plugin.sh (the single plugin build entry point) against
+# this tree's include/plugins/qemu-plugin.h into PLUGIN_OUT (default
+# <repo>/artifacts/a6700-boot/plugins/<build-id>) as lib<name>.dylib (macOS) or lib<name>.so.
 # Plugin symbols resolve from the running QEMU (-undefined dynamic_lookup on macOS); one binary works
 # with patched and unpatched QEMU (pc_gate_trace detects qemu_plugin_runctl_event with dlsym).
 # A compile failure is reported but does not fail the QEMU build.
-# Per build: plugins/<build-id>/ where build-id is the PRIVATE_DIR name ("shared" without one), so a
-# private build never overwrites another build's plugin and the runners find the plugin next to QBIN.
-BUILD_ID="shared"; [ -n "$PRIVATE" ] && BUILD_ID="$(basename "$PRIVATE")"
+# Per build: plugins/<build-id>/ where build-id is the frozen bin tag (A6700_BIN_ID), else the
+# PRIVATE_DIR name ("shared" without one), so a build never overwrites another build's plugin.
+BUILD_ID="shared"; [ -n "$PRIVATE" ] && BUILD_ID="$(basename "$PRIVATE")"; [ -n "$BIN_TAG" ] && BUILD_ID="$BIN_TAG"
 # <repo> is the prism-research checkout (it owns artifacts/): PRISM_RESEARCH_ROOT, else the checkout
 # containing this directory (pre-split layout), else a sibling clone beside the emulators repository.
 RESEARCH=""
@@ -92,18 +114,14 @@ if [ -z "$PLUGIN_OUT" ]; then
   PLUGIN_OUT="$RESEARCH/artifacts/a6700-boot/plugins/$BUILD_ID"
 fi
 mkdir -p "$PLUGIN_OUT"; PLUGIN_OUT="$(cd "$PLUGIN_OUT" && pwd)"
-if [ "$(uname -s)" = Darwin ]; then PEXT=dylib; PLDFLAGS="-undefined dynamic_lookup"; else PEXT=so; PLDFLAGS=""; fi
-GLIB_CFLAGS="$(pkg-config --cflags glib-2.0 2>/dev/null || true)"
 for csrc in "$HERE"/tools/*.c; do
   [ -f "$csrc" ] || continue
-  pname="lib$(basename "$csrc" .c).$PEXT"
-  # shellcheck disable=SC2086
-  if cc -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -shared $PLDFLAGS $GLIB_CFLAGS \
-        -I"$SRC/include/plugins" -I"$SRC/include/qemu" "$csrc" -o "$PLUGIN_OUT/.$pname.tmp"; then
-    mv -f "$PLUGIN_OUT/.$pname.tmp" "$PLUGIN_OUT/$pname"
-    echo "PLUGIN=$PLUGIN_OUT/$pname sha256=$(shasum -a 256 "$PLUGIN_OUT/$pname" | cut -d' ' -f1)"
+  pname="$(basename "$csrc" .c)"
+  if out="$(bash "$HERE/build_plugin.sh" "$SRC" "$pname" "$PLUGIN_OUT")"; then
+    so="${out#PLUGIN=}"
+    echo "PLUGIN=$so sha256=$(sha256_of "$so")"
   else
-    rm -f "$PLUGIN_OUT/.$pname.tmp"; echo "WARNING: plugin build failed: $csrc" >&2
+    echo "WARNING: plugin build failed: $csrc" >&2
   fi
 done
 # Snapshot layout drift against the pinned rungs (F-054 follow-up): caught here, not at load time.
@@ -113,4 +131,4 @@ if [ -n "$RESEARCH" ] && [ -f "$RESEARCH/tools/research/a6700_layout.py" ]; then
     [ "$A6700_LAYOUT_STRICT" = 1 ] && exit 3
   fi
 fi
-echo "QBIN=$SRC/$BDIR/qemu-system-aarch64"
+echo "QBIN=$QBIN_OUT"
