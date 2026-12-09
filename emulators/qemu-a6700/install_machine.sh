@@ -37,6 +37,7 @@ fi
 cp "$HERE/hw/arm/sony-a6700.c" "$SRC/hw/arm/sony-a6700.c"
 cp "$HERE/hw/arm/sony-a6700-cp.c" "$SRC/hw/arm/sony-a6700-cp.c"
 cp "$HERE/hw/arm/a6700-timebase.h" "$SRC/hw/arm/a6700-timebase.h"
+cp "$HERE/hw/arm/a6700-tbbarrier.h" "$SRC/hw/arm/a6700-tbbarrier.h"
 cp "$HERE/hw/arm/a6700-runctl.h" "$SRC/hw/arm/a6700-runctl.h"
 cp "$HERE/hw/arm/a6700-uart-tap.h" "$SRC/hw/arm/a6700-uart-tap.h"
 cp "$HERE/hw/arm/a6700-logrl.h" "$SRC/hw/arm/a6700-logrl.h"
