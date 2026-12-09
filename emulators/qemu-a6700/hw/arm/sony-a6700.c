@@ -54,6 +54,40 @@
 #include "a6700-uart-tap.h"
 #include "a6700-logrl.h"
 
+/*
+ * F-130: in a lockstep run every AP machine line written from this file carries the epoch, appended
+ * as " epoch=N" (the F-103 form), so model.log lines of two runs can be placed against each other and
+ * against the CP gate epochs.  Lines that already name their epoch, and runs without the lockstep time
+ * base, are left as they were.  Pieces are collected up to their newline; the headers above keep the
+ * plain error_printf.
+ */
+static GString *a6700_eline;
+
+static void G_GNUC_PRINTF(1, 2) a6700_error_printf(const char *fmt, ...)
+{
+    va_list ap;
+    char *text;
+    const char *p, *nl;
+
+    va_start(ap, fmt);
+    text = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    if (!a6700_eline) {
+        a6700_eline = g_string_new(NULL);
+    }
+    for (p = text; (nl = strchr(p, '\n')) != NULL; p = nl + 1) {
+        g_string_append_len(a6700_eline, p, nl - p);
+        if (a6700_bar.tb && a6700_eline->len && !strstr(a6700_eline->str, " epoch=")) {
+            g_string_append_printf(a6700_eline, " epoch=%" PRIu64, a6700_bar_epoch());
+        }
+        (error_printf)("%s\n", a6700_eline->str);
+        g_string_truncate(a6700_eline, 0);
+    }
+    g_string_append(a6700_eline, p);
+    g_free(text);
+}
+#define error_printf a6700_error_printf
+
 #define A6700_RAM_BASE      0x400000000ULL
 #define A6700_GIC_DIST      0xF13A1000ULL
 #define A6700_GIC_CPU       0xF13A2000ULL
