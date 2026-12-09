@@ -46,6 +46,29 @@
  *                      qemu_plugin_icount_slice, a6700 patch; one epoch = 1e6 ns); without the patch
  *                      the window is ignored and meta "insn_window" says so
  *   insn_cap=N         instruction records (default 200000; then the trace stops, meta "insn_dropped")
+ *   dump_every=N       also write the tables every N epochs of guest time (QEMU_CLOCK_VIRTUAL, 1 epoch =
+ *                      1e6 ns, read through qemu_plugin_icount_slice; checked every 1024 executed blocks),
+ *                      so a killed run keeps them. Each dump goes to dumps/eEPOCH.tmp/ and is renamed to
+ *                      dumps/eEPOCH/ when complete: cov, edges, lastw, rbw, mmio, meta.json and
+ *                      streams.txt (record counts of the irq/watch/insn streams at the dump; the streams
+ *                      stay in the top directory). The newest dump_keep dumps are kept. Without the a6700
+ *                      icount patch the dumps are off and meta "dump" says so. 0 = off (default)
+ *   dump_keep=N        dumps kept (default 2)
+ *   send=ADDR          log every execution of the instruction at ADDR (hex; a function entry such as
+ *                      osal_snd_msg, set_flg, wup_tsk) to sends.bin with r0, r1, the return address (lr
+ *                      or x30), the icount and the guest ns: the queue, flag or task id the call signals
+ *                      and its caller (F-117). Repeatable, at most 32; send_cap=N records (default 2000000)
+ *
+ * Process identity (side=ap): AP user addresses are virtual and shared between processes. Every AP
+ * record of a user address (below 1 << 48) carries the process key "proc": TTBR0_EL1 with the ASID
+ * and CnP bits cleared (the translation table base, one per address space). The plugin tracks it
+ * read-only: before every msr TTBR0_EL1 / TTBR1_EL1 / CONTEXTIDR_EL1 it reads the source register
+ * (TTBR0: the new process; TTBR1: the ASID when TCR_EL1.A1 = 1; CONTEXTIDR: the pid when the kernel
+ * writes it), and at every exception or interrupt taken from a user address it reads TTBR0_EL1.
+ * Kernel addresses have proc 0; user records before the first switch or exception have proc 1
+ * (unknown). meta.json "procs" lists every key with its ASIDs and CONTEXTIDR values. Modules are
+ * resolved offline from the first 16 code bytes of every block (cov.bin "code") against the rootfs
+ * (tools.research.a6700_trace modules).
  *
  * icount: the plugin counts executed instructions itself (sum over vCPUs, from the plugin load, TB
  * granular: an event carries the count at the start of its block). Under -icount this drifts like the
@@ -54,10 +77,14 @@
  *
  * Binary files: 32-byte header (magic "A6700TR1", kind[8], u32 version, u32 record size, u64 record
  * count; UINT64_MAX = run killed before exit, read records to EOF), then little-endian records (layouts
- * in the structs below and in tools/native/a6700-trace/src/main.rs). Tables are sorted by address.
+ * in the structs below and in tools/native/a6700-trace/src/main.rs). Tables are sorted by address
+ * (then proc). Every table is written to NAME.tmp and renamed, so a reader never sees a torn table.
+ * Version 2: cov 64 bytes (+proc, +code[16]), edges 48 (+proc), watch 48 (+proc); the readers also
+ * read version 1 (proc 0).
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <unistd.h>
 #include <glib.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -71,19 +98,21 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-#define TR_VERSION 1
+#define TR_VERSION 2
 #define MAX_VCPUS 64
 #define MAX_WATCH 16
 #define PAGE_WORDS 1024u           /* 4 KiB of 4-byte words */
 #define FLUSH_EVERY 4096u
 
 /* ---- on-disk records (packed, little-endian host) ------------------------------------------- */
+#define CODE_BYTES 16
 typedef struct __attribute__((packed)) {
-    uint64_t vaddr; uint32_t size, ninsns; uint64_t count, first_ic, last_ic;
-} CovRec;                                                       /* 40 */
+    uint64_t vaddr; uint32_t size, ninsns; uint64_t count, first_ic, last_ic, proc;
+    uint8_t code[CODE_BYTES];
+} CovRec;                                                       /* 64 */
 typedef struct __attribute__((packed)) {
-    uint64_t site, target; uint32_t kind, site_size; uint64_t count, first_ic;
-} EdgeRec;                                                      /* 40 */
+    uint64_t site, target; uint32_t kind, site_size; uint64_t count, first_ic, proc;
+} EdgeRec;                                                      /* 48 */
 typedef struct __attribute__((packed)) {
     uint64_t addr, last_pc, last_val, last_ic, first_pc, first_ic;
     uint32_t count; uint8_t last_size, last_off; uint16_t pad;
@@ -99,8 +128,12 @@ typedef struct __attribute__((packed)) {
     uint32_t kind, intid; uint64_t ic, pc, to_pc, value;
 } IrqRec;                                                       /* 40 */
 typedef struct __attribute__((packed)) {
-    uint32_t range, flags; uint64_t addr, pc, value, ic;
-} WatchRec;                                                     /* 40 */
+    uint32_t range, flags; uint64_t addr, pc, value, ic, proc;
+} WatchRec;                                                     /* 48 */
+typedef struct __attribute__((packed)) {
+    uint64_t entry, lr, r0, r1, ic, ns;
+} SendRec;                                                      /* 48 */
+_Static_assert(sizeof(SendRec) == 48, "SendRec");
 
 #define INSN_MEMS 8
 typedef struct __attribute__((packed)) {
@@ -114,13 +147,13 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(InsnMem) == 24, "InsnMem");
 _Static_assert(sizeof(InsnRec) == 288, "InsnRec");
 
-_Static_assert(sizeof(CovRec) == 40, "CovRec");
-_Static_assert(sizeof(EdgeRec) == 40, "EdgeRec");
+_Static_assert(sizeof(CovRec) == 64, "CovRec");
+_Static_assert(sizeof(EdgeRec) == 48, "EdgeRec");
 _Static_assert(sizeof(LastwRec) == 56, "LastwRec");
 _Static_assert(sizeof(RbwRec) == 32, "RbwRec");
 _Static_assert(sizeof(MmioRec) == 88, "MmioRec");
 _Static_assert(sizeof(IrqRec) == 40, "IrqRec");
-_Static_assert(sizeof(WatchRec) == 40, "WatchRec");
+_Static_assert(sizeof(WatchRec) == 48, "WatchRec");
 
 enum { EDGE_CALL = 1, EDGE_JUMP = 2, EDGE_TABLE = 3, EDGE_LOADPC = 4 };
 enum { IRQ_ENTRY = 1, IRQ_ACK = 2, IRQ_EOI = 3, IRQ_ENABLE = 4, IRQ_DISABLE = 5 };
@@ -128,13 +161,18 @@ enum { IRQ_ENTRY = 1, IRQ_ACK = 2, IRQ_EOI = 3, IRQ_ENABLE = 4, IRQ_DISABLE = 5 
 #define WF_IO    (1u << 16)
 
 /* ---- state ------------------------------------------------------------------------------------ */
+typedef struct TbKey { uint64_t vaddr, proc; } TbKey;
 typedef struct TbInfo {
-    uint64_t vaddr; uint32_t size, ninsns; uint64_t count, first_ic, last_ic;
+    TbKey k; uint32_t size, ninsns; uint64_t count, first_ic, last_ic;
+    uint8_t code[CODE_BYTES];
 } TbInfo;
 
 /* One translation of a block (several per vaddr when QEMU retranslates with another length). */
 typedef struct Trans {
-    TbInfo *info;
+    TbInfo *info;           /* record of the last execution: (vaddr, proc of that execution) */
+    uint64_t vaddr;
+    uint32_t size;
+    uint8_t code[CODE_BYTES];
     uint32_t ninsns;
     uint32_t site_size;     /* 0: the block does not end in an indirect branch */
     uint32_t kind;
@@ -142,7 +180,7 @@ typedef struct Trans {
     uint64_t fallthrough;
 } Trans;
 
-typedef struct EdgeKey { uint64_t site, target; } EdgeKey;
+typedef struct EdgeKey { uint64_t site, target, proc; } EdgeKey;
 typedef struct Edge { EdgeKey k; uint32_t kind, site_size; uint64_t count, first_ic; } Edge;
 
 typedef struct Word {
@@ -179,7 +217,7 @@ static const Trans *pending[MAX_VCPUS];
 static uint64_t edges_unresolved;
 static uint64_t n_trans, n_mem_cb_ram, n_mem_cb_io;
 
-static GHashTable *tbs;            /* vaddr -> TbInfo */
+static GHashTable *tbs;            /* TbKey -> TbInfo */
 static GHashTable *edges;          /* EdgeKey -> Edge */
 static GHashTable *mmios;          /* addr -> Mmio */
 static GHashTable *dev_ids;        /* interned name -> index + 1 */
@@ -197,8 +235,67 @@ static icount_slice_fn icount_slice;
 typedef struct InsnSite { uint64_t pc; uint32_t opcode; uint8_t size; } InsnSite;
 static char *args_text;
 
+/* process identity (side=ap) */
+#define PROC_KERNEL 0ull
+#define PROC_UNKNOWN 1ull
+#define AP_USER_TOP (1ull << 48)
+#define TTBR_BADDR 0x0000FFFFFFFFFFFEull
+static uint64_t cur_proc[MAX_VCPUS];
+static uint64_t cur_ttbr1[MAX_VCPUS], cur_ctxid[MAX_VCPUS];
+static struct qemu_plugin_register *xreg_h[31], *ttbr0_h;
+#define PROC_SLOTS 8
+typedef struct Proc {
+    uint64_t proc, first_ic, switches, resyncs;
+    uint64_t asids[PROC_SLOTS]; unsigned n_asid;
+    uint64_t ctxids[PROC_SLOTS]; unsigned n_ctxid;
+} Proc;
+static GHashTable *procs;          /* proc -> Proc */
+enum { MSR_TTBR0 = 1, MSR_TTBR1 = 2, MSR_CTXID = 3 };
+static uint64_t n_msr;
+
+/* periodic dumps */
+static uint64_t dump_every_ns, next_dump_ns, n_dumps, dump_keep = 2;
+static uint32_t dump_tick;
+static GQueue dump_names = G_QUEUE_INIT;
+
+/* send log (F-117) */
+#define MAX_SEND 32
+static uint64_t send_addr[MAX_SEND];
+static int n_send;
+static uint64_t send_cap = 2000000, send_n, send_dropped;
+static FILE *f_sends;
+static void dump_now(uint64_t ns);
+
 /* ---- helpers ---------------------------------------------------------------------------------- */
 static char *path_of(const char *name) { return g_strdup_printf("%s/%s", out_dir, name); }
+static char *path_in(const char *dir, const char *name) { return g_strdup_printf("%s/%s", dir, name); }
+
+static inline unsigned vidx(unsigned vcpu) { return vcpu < MAX_VCPUS ? vcpu : MAX_VCPUS - 1; }
+
+/* Process key of an access at addr on this vCPU: AP user addresses only. */
+static inline uint64_t proc_of(unsigned v, uint64_t addr)
+{
+    return side_ap && addr < AP_USER_TOP ? cur_proc[v] : PROC_KERNEL;
+}
+
+static void slot_add(uint64_t *slots, unsigned *n, uint64_t v)
+{
+    for (unsigned i = 0; i < *n; i++) if (slots[i] == v) return;
+    if (*n < PROC_SLOTS) slots[(*n)++] = v;
+}
+
+/* Caller holds the lock. */
+static Proc *proc_note(uint64_t proc)
+{
+    Proc *p = g_hash_table_lookup(procs, &proc);
+    if (!p) {
+        p = g_new0(Proc, 1);
+        p->proc = proc;
+        p->first_ic = icount;
+        g_hash_table_insert(procs, &p->proc, p);
+    }
+    return p;
+}
 
 static void put_header(FILE *f, const char *kind, uint32_t recsize, uint64_t count)
 {
@@ -236,14 +333,27 @@ static void close_stream(FILE *f, uint64_t count)
 static guint edge_hash(gconstpointer p)
 {
     const EdgeKey *k = p;
-    uint64_t h = k->site * 0x9E3779B97F4A7C15ull ^ (k->target + 0x632BE59BD9B4E019ull);
+    uint64_t h = k->site * 0x9E3779B97F4A7C15ull ^ (k->target + 0x632BE59BD9B4E019ull) ^ (k->proc * 31);
     return (guint)(h ^ (h >> 32));
 }
 
 static gboolean edge_eq(gconstpointer a, gconstpointer b)
 {
     const EdgeKey *x = a, *y = b;
-    return x->site == y->site && x->target == y->target;
+    return x->site == y->site && x->target == y->target && x->proc == y->proc;
+}
+
+static guint tbkey_hash(gconstpointer p)
+{
+    const TbKey *k = p;
+    uint64_t h = k->vaddr * 0x9E3779B97F4A7C15ull ^ (k->proc + 0x632BE59BD9B4E019ull);
+    return (guint)(h ^ (h >> 32));
+}
+
+static gboolean tbkey_eq(gconstpointer a, gconstpointer b)
+{
+    const TbKey *x = a, *y = b;
+    return x->vaddr == y->vaddr && x->proc == y->proc;
 }
 
 static uint64_t mem_value(qemu_plugin_meminfo_t info)
@@ -291,10 +401,10 @@ static uint32_t decode_indirect(const uint8_t *b, size_t len)
 }
 
 /* ---- execution callbacks ---------------------------------------------------------------------- */
-static void record_edge(const Trans *t, uint64_t target)
+static void record_edge(const Trans *t, uint64_t target, unsigned v)
 {
     if (target == t->fallthrough) return;           /* conditional branch not taken */
-    EdgeKey k = { t->site, target };
+    EdgeKey k = { t->site, target, proc_of(v, t->site) };
     Edge *e = g_hash_table_lookup(edges, &k);
     if (!e) {
         e = g_new0(Edge, 1);
@@ -307,16 +417,51 @@ static void record_edge(const Trans *t, uint64_t target)
     e->count++;
 }
 
+/* The (vaddr, proc) record of a block; created on its first execution in that process. */
+static TbInfo *tb_info(Trans *t, uint64_t proc)
+{
+    g_mutex_lock(&lock);
+    TbKey k = { t->vaddr, proc };
+    TbInfo *ti = g_hash_table_lookup(tbs, &k);
+    if (!ti) {
+        ti = g_new0(TbInfo, 1);
+        ti->k = k;
+        memcpy(ti->code, t->code, CODE_BYTES);
+        g_hash_table_insert(tbs, &ti->k, ti);
+    }
+    if (t->size > ti->size) ti->size = t->size;
+    if (t->ninsns > ti->ninsns) ti->ninsns = t->ninsns;
+    t->info = ti;
+    g_mutex_unlock(&lock);
+    return ti;
+}
+
 static void tb_exec(unsigned int vcpu, void *udata)
 {
-    const Trans *t = udata;
+    Trans *t = udata;
+    unsigned v = vidx(vcpu);
+    uint64_t proc = proc_of(v, t->vaddr);
     TbInfo *ti = t->info;
+    if (!ti || ti->k.proc != proc) ti = tb_info(t, proc);
     cur_ic = icount;
     icount += t->ninsns;
-    unsigned v = vcpu < MAX_VCPUS ? vcpu : MAX_VCPUS - 1;
     if (pending[v]) {
-        record_edge(pending[v], ti->vaddr);
+        record_edge(pending[v], t->vaddr, v);
         pending[v] = NULL;
+    }
+    if (dump_every_ns && ++dump_tick >= 1024) {
+        dump_tick = 0;
+        uint64_t ex, left;
+        int64_t ns;
+        bool pend;
+        if (icount_slice && icount_slice(&ex, &left, &ns, &pend) && ns >= 0) {
+            if (!next_dump_ns) {
+                next_dump_ns = ((uint64_t)ns / dump_every_ns + 1) * dump_every_ns;
+            } else if ((uint64_t)ns >= next_dump_ns) {
+                dump_now((uint64_t)ns);
+                next_dump_ns = ((uint64_t)ns / dump_every_ns + 1) * dump_every_ns;
+            }
+        }
     }
     if (want_cov) {
         if (!ti->count) ti->first_ic = cur_ic;
@@ -327,16 +472,34 @@ static void tb_exec(unsigned int vcpu, void *udata)
 }
 
 #if QEMU_PLUGIN_VERSION >= 5
+static void resolve_regs(void);
+static uint64_t read_reg64(struct qemu_plugin_register *h, bool *ok);
+
 static void discon_cb(unsigned int vcpu, enum qemu_plugin_discon_type type, uint64_t from_pc,
                       uint64_t to_pc, void *udata)
 {
-    unsigned v = vcpu < MAX_VCPUS ? vcpu : MAX_VCPUS - 1;
+    unsigned v = vidx(vcpu);
     if (pending[v]) {
         /* An interrupt taken right after the branch: from_pc is the branch target. An exception
          * (fault, svc) in between: the target is unknown, count it. */
-        if (type == QEMU_PLUGIN_DISCON_INTERRUPT) record_edge(pending[v], from_pc);
+        if (type == QEMU_PLUGIN_DISCON_INTERRUPT) record_edge(pending[v], from_pc, v);
         else edges_unresolved++;
         pending[v] = NULL;
+    }
+    if (side_ap && from_pc < AP_USER_TOP) {
+        /* Taken from user code: TTBR0_EL1 still holds that process's table (registers are readable
+         * in discontinuity callbacks). Read only. */
+        if (!regs_resolved) resolve_regs();
+        bool ok = ttbr0_h != NULL;
+        uint64_t t0 = ok ? read_reg64(ttbr0_h, &ok) : 0;
+        if (ok && (t0 & TTBR_BADDR) != cur_proc[v]) {
+            g_mutex_lock(&lock);
+            cur_proc[v] = t0 & TTBR_BADDR;
+            Proc *p = proc_note(cur_proc[v]);
+            p->resyncs++;
+            if (t0 >> 48) slot_add(p->asids, &p->n_asid, t0 >> 48);
+            g_mutex_unlock(&lock);
+        }
     }
     if (type == QEMU_PLUGIN_DISCON_INTERRUPT && f_irq) {
         if (irq_n < irq_cap) {
@@ -446,8 +609,10 @@ static void mem_cb(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t va, v
         if (va + size > w->lo && va < w->hi && (w->rw & (st ? 2u : 1u))) {
             if (w->n >= watch_cap) { w->dropped++; continue; }
             if (!have_val) { val = mem_value(info); have_val = true; }
+            unsigned v = vidx(vcpu);
+            uint64_t pr = side_ap && (pc < AP_USER_TOP || va < AP_USER_TOP) ? cur_proc[v] : PROC_KERNEL;
             WatchRec r = { (uint32_t)i, (st ? WF_STORE : 0) | (size << 8) | (io ? WF_IO : 0),
-                           va, pc, val, cur_ic };
+                           va, pc, val, cur_ic, pr };
             if (f_watch) {
                 fwrite(&r, sizeof r, 1, f_watch);
                 if ((w->n + 1) % FLUSH_EVERY == 0) fflush(f_watch);
@@ -511,6 +676,19 @@ static uint32_t read_reg32(struct qemu_plugin_register *h, bool *ok)
     return v;
 }
 
+static uint64_t read_reg64(struct qemu_plugin_register *h, bool *ok)
+{
+    GByteArray *b = g_byte_array_new();
+    uint64_t v = 0;
+    if (h && A6700_READ_REG_OK(h, b)) {
+        for (guint i = 0; i < b->len && i < 8; i++) v |= (uint64_t)b->data[i] << (8 * i);
+    } else {
+        *ok = false;
+    }
+    g_byte_array_free(b, TRUE);
+    return v;
+}
+
 static void resolve_regs(void)
 {
     regs_resolved = true;
@@ -520,13 +698,91 @@ static void resolve_regs(void)
         qemu_plugin_reg_descriptor *rd = &g_array_index(d, qemu_plugin_reg_descriptor, i);
         if (!rd->name) continue;
         if (!strcmp(rd->name, "aa32_cpsr")) cpsr_h = rd->handle;
-        else if (rd->name[0] == 'r') {
+        else if (!strcmp(rd->name, "TTBR0_EL1")) ttbr0_h = rd->handle;
+        else if (rd->name[0] == 'r' || rd->name[0] == 'x') {
             char *end;
             long n = strtol(rd->name + 1, &end, 10);
-            if (end != rd->name + 1 && !*end && n >= 0 && n < 16) reg_h[n] = rd->handle;
+            if (end == rd->name + 1 || *end) continue;
+            if (rd->name[0] == 'r' && n >= 0 && n < 16) reg_h[n] = rd->handle;
+            if (rd->name[0] == 'x' && n >= 0 && n < 31) xreg_h[n] = rd->handle;
         }
     }
     g_array_free(d, TRUE);
+}
+
+/* Before an msr TTBR0_EL1 / TTBR1_EL1 / CONTEXTIDR_EL1, Xt: udata = kind << 8 | Rt. Read only. */
+static void msr_exec(unsigned int vcpu, void *udata)
+{
+    unsigned kind = (unsigned)((uintptr_t)udata >> 8), rt = (unsigned)((uintptr_t)udata & 31);
+    unsigned v = vidx(vcpu);
+    if (!regs_resolved) resolve_regs();
+    bool ok = true;
+    uint64_t val = rt == 31 ? 0 : read_reg64(xreg_h[rt], &ok);
+    if (!ok) return;
+    g_mutex_lock(&lock);
+    n_msr++;
+    if (kind == MSR_TTBR0) {
+        cur_proc[v] = val & TTBR_BADDR;
+        Proc *p = proc_note(cur_proc[v]);
+        p->switches++;
+        uint64_t asid = (val >> 48) ? (val >> 48) : (cur_ttbr1[v] >> 48);
+        if (asid) slot_add(p->asids, &p->n_asid, asid);
+        if (cur_ctxid[v]) slot_add(p->ctxids, &p->n_ctxid, cur_ctxid[v]);
+    } else if (kind == MSR_TTBR1) {
+        cur_ttbr1[v] = val;
+    } else {
+        cur_ctxid[v] = val;
+        if (cur_proc[v] != PROC_UNKNOWN) {
+            Proc *p = proc_note(cur_proc[v]);
+            if (val) slot_add(p->ctxids, &p->n_ctxid, val);
+        }
+    }
+    g_mutex_unlock(&lock);
+}
+
+/* Entry of a send= function: r0, r1 and the return address before it executes. Read only. */
+static void send_exec(unsigned int vcpu, void *udata)
+{
+    uint64_t entry = send_addr[(uintptr_t)udata];
+    if (!regs_resolved) resolve_regs();
+    bool ok = true;
+    uint64_t r0, r1, lr;
+    if (side_ap) {
+        r0 = read_reg64(xreg_h[0], &ok);
+        r1 = read_reg64(xreg_h[1], &ok);
+        lr = read_reg64(xreg_h[30], &ok);
+    } else {
+        r0 = read_reg32(reg_h[0], &ok);
+        r1 = read_reg32(reg_h[1], &ok);
+        lr = read_reg32(reg_h[14], &ok);
+    }
+    uint64_t ns = UINT64_MAX, ex, left;
+    int64_t gns;
+    bool pend;
+    if (icount_slice && icount_slice(&ex, &left, &gns, &pend) && gns >= 0) ns = (uint64_t)gns;
+    g_mutex_lock(&lock);
+    if (!ok || !f_sends) {
+        g_mutex_unlock(&lock);
+        return;
+    }
+    if (send_n >= send_cap) {
+        send_dropped++;
+    } else {
+        SendRec r = { entry, lr, r0, r1, cur_ic, ns };
+        fwrite(&r, sizeof r, 1, f_sends);
+        if (++send_n % FLUSH_EVERY == 0) fflush(f_sends);
+    }
+    g_mutex_unlock(&lock);
+}
+
+static unsigned msr_kind(uint32_t w)
+{
+    switch (w & 0xFFFFFFE0u) {
+    case 0xD5182000u: return MSR_TTBR0;      /* msr TTBR0_EL1, Xt */
+    case 0xD5182020u: return MSR_TTBR1;      /* msr TTBR1_EL1, Xt */
+    case 0xD518D020u: return MSR_CTXID;      /* msr CONTEXTIDR_EL1, Xt */
+    default: return 0;
+    }
 }
 
 static void insn_flush(void)
@@ -579,18 +835,21 @@ static void tb_trans A6700_TB_CB_PARAMS(tb)
     uint64_t end = qemu_plugin_insn_vaddr(last) + qemu_plugin_insn_size(last);
 
     g_mutex_lock(&lock);
-    TbInfo *ti = g_hash_table_lookup(tbs, &va);
-    if (!ti) {
-        ti = g_new0(TbInfo, 1);
-        ti->vaddr = va;
-        g_hash_table_insert(tbs, &ti->vaddr, ti);
-    }
-    if (end - va > ti->size) ti->size = (uint32_t)(end - va);
-    if (n > ti->ninsns) ti->ninsns = (uint32_t)n;
     Trans *t = g_new0(Trans, 1);
     n_trans++;
-    t->info = ti;
+    t->vaddr = va;
+    t->size = (uint32_t)(end - va);
     t->ninsns = (uint32_t)n;
+    for (size_t i = 0, got = 0; i < n && got < CODE_BYTES; i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+        uint8_t buf[16];
+        size_t len = qemu_plugin_insn_size(insn);
+        if (len > sizeof buf) len = sizeof buf;
+        len = qemu_plugin_insn_data(insn, buf, len);
+        size_t take = len < CODE_BYTES - got ? len : CODE_BYTES - got;
+        memcpy(t->code + got, buf, take);
+        got += take;
+    }
     if (want_edges) {
         uint8_t buf[4];
         size_t len = qemu_plugin_insn_size(last);
@@ -607,6 +866,28 @@ static void tb_trans A6700_TB_CB_PARAMS(tb)
     g_mutex_unlock(&lock);
 
     qemu_plugin_register_vcpu_tb_exec_cb(tb, tb_exec, QEMU_PLUGIN_CB_NO_REGS, t);
+    for (size_t i = 0; n_send && i < n; i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+        uint64_t pc = qemu_plugin_insn_vaddr(insn);
+        for (int k = 0; k < n_send; k++) {
+            if (pc == send_addr[k]) {
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, send_exec, QEMU_PLUGIN_CB_R_REGS,
+                                                       (void *)(uintptr_t)k);
+            }
+        }
+    }
+    if (side_ap && va >= AP_USER_TOP) {
+        for (size_t i = 0; i < n; i++) {
+            struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+            uint32_t w = 0;
+            if (qemu_plugin_insn_size(insn) != 4 || qemu_plugin_insn_data(insn, &w, 4) != 4) continue;
+            unsigned kind = msr_kind(w);
+            if (kind) {
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, msr_exec, QEMU_PLUGIN_CB_R_REGS,
+                                                       (void *)(uintptr_t)(kind << 8 | (w & 31)));
+            }
+        }
+    }
     if (f_insn) {
         for (size_t i = 0; i < n; i++) {
             struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
@@ -635,11 +916,20 @@ static gint cmp_u64p(gconstpointer a, gconstpointer b)
     return x < y ? -1 : x > y;
 }
 
+/* (vaddr, proc) and (site, target, proc): the key fields lead the structs. */
+static gint cmp_u64x2(gconstpointer a, gconstpointer b)
+{
+    const uint64_t *x = *(const uint64_t * const *)a, *y = *(const uint64_t * const *)b;
+    if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1;
+    return x[1] < y[1] ? -1 : x[1] > y[1];
+}
+
 static gint cmp_edge(gconstpointer a, gconstpointer b)
 {
     const Edge *x = *(const Edge * const *)a, *y = *(const Edge * const *)b;
     if (x->k.site != y->k.site) return x->k.site < y->k.site ? -1 : 1;
-    return x->k.target < y->k.target ? -1 : x->k.target > y->k.target;
+    if (x->k.target != y->k.target) return x->k.target < y->k.target ? -1 : 1;
+    return x->k.proc < y->k.proc ? -1 : x->k.proc > y->k.proc;
 }
 
 static GPtrArray *sorted_values(GHashTable *h, GCompareFunc cmp)
@@ -653,16 +943,36 @@ static GPtrArray *sorted_values(GHashTable *h, GCompareFunc cmp)
     return a;
 }
 
-static FILE *open_table(const char *name, const char *kind, uint32_t recsize, uint64_t count)
+/* A table is written to DIR/NAME.tmp and renamed by close_table (a reader never sees it torn). */
+typedef struct TableOut { FILE *f; char *tmp, *final; } TableOut;
+
+static TableOut open_table(const char *dir, const char *name, const char *kind, uint32_t recsize,
+                           uint64_t count)
 {
-    char *p = path_of(name);
-    FILE *f = fopen(p, "wb");
-    g_free(p);
-    if (f) {
-        setvbuf(f, NULL, _IOFBF, 1 << 20);
-        put_header(f, kind, recsize, count);
+    TableOut t = { NULL, NULL, path_in(dir, name) };
+    t.tmp = g_strdup_printf("%s.tmp", t.final);
+    t.f = fopen(t.tmp, "wb");
+    if (t.f) {
+        setvbuf(t.f, NULL, _IOFBF, 1 << 20);
+        put_header(t.f, kind, recsize, count);
     }
-    return f;
+    return t;
+}
+
+static void close_table(TableOut *t, bool patch_count, uint64_t count)
+{
+    if (t->f) {
+        if (patch_count) {
+            fflush(t->f);
+            fseek(t->f, 24, SEEK_SET);
+            fwrite(&count, 8, 1, t->f);
+        }
+        if (fclose(t->f) == 0) rename(t->tmp, t->final);
+        else unlink(t->tmp);
+    }
+    g_free(t->tmp);
+    g_free(t->final);
+    t->f = NULL;
 }
 
 static void json_str(GString *s, const char *v)
@@ -676,9 +986,17 @@ static void json_str(GString *s, const char *v)
     g_string_append_c(s, '"');
 }
 
-static void write_meta(bool complete, uint64_t n_cov, uint64_t n_edges, uint64_t n_lw, uint64_t n_rbw,
-                       uint64_t n_mmio)
+typedef struct Counts { uint64_t cov, edges, lw, rbw, mmio; } Counts;
+
+static gint cmp_proc(gconstpointer a, gconstpointer b)
 {
+    const Proc *x = *(const Proc * const *)a, *y = *(const Proc * const *)b;
+    return x->proc < y->proc ? -1 : x->proc > y->proc;
+}
+
+static void write_meta(const char *dir, bool complete, const Counts *c, uint64_t dump_ns)
+{
+    uint64_t n_cov = c->cov, n_edges = c->edges, n_lw = c->lw, n_rbw = c->rbw, n_mmio = c->mmio;
     GString *s = g_string_new("{\n");
     g_string_append_printf(s, "  \"format\": \"a6700-trace\",\n  \"version\": %d,\n  \"complete\": %s,\n",
                            TR_VERSION, complete ? "true" : "false");
@@ -711,13 +1029,38 @@ static void write_meta(bool complete, uint64_t n_cov, uint64_t n_edges, uint64_t
                                PRIu64 ", \"dropped\": %" PRIu64 "}", watches[i].lo, watches[i].hi,
                                watches[i].rw, watches[i].n, watches[i].dropped);
     }
+    g_string_append_printf(s, "],\n  \"dump\": {\"every_ns\": %" PRIu64 ", \"keep\": %" PRIu64
+                           ", \"written\": %" PRIu64 ", \"state\": \"%s\"",
+                           dump_every_ns, dump_keep, n_dumps,
+                           !dump_every_ns ? "off" : icount_slice ? "on"
+                           : "off (no qemu_plugin_icount_slice in this QEMU)");
+    if (dump_ns != UINT64_MAX) {
+        g_string_append_printf(s, ", \"this\": {\"guest_ns\": %" PRIu64 ", \"epoch\": %" PRIu64
+                               ", \"icount\": %" PRIu64 "}", dump_ns, dump_ns / 1000000, icount);
+    }
+    g_string_append_printf(s, "},\n  \"sends\": {\"records\": %" PRIu64 ", \"dropped\": %" PRIu64
+                           ", \"entries\": [", send_n, send_dropped);
+    for (int k = 0; k < n_send; k++) g_string_append_printf(s, "%s%" PRIu64, k ? ", " : "", send_addr[k]);
+    g_string_append_printf(s, "]},\n  \"msr_events\": %" PRIu64 ",\n  \"procs\": [", n_msr);
+    GPtrArray *pa = sorted_values(procs, cmp_proc);
+    for (guint i = 0; i < pa->len; i++) {
+        Proc *p = g_ptr_array_index(pa, i);
+        g_string_append_printf(s, "%s{\"proc\": %" PRIu64 ", \"first_ic\": %" PRIu64 ", \"switches\": %"
+                               PRIu64 ", \"resyncs\": %" PRIu64 ", \"asids\": [", i ? ", " : "", p->proc,
+                               p->first_ic, p->switches, p->resyncs);
+        for (unsigned k = 0; k < p->n_asid; k++) g_string_append_printf(s, "%s%" PRIu64, k ? ", " : "", p->asids[k]);
+        g_string_append(s, "], \"contextidr\": [");
+        for (unsigned k = 0; k < p->n_ctxid; k++) g_string_append_printf(s, "%s%" PRIu64, k ? ", " : "", p->ctxids[k]);
+        g_string_append(s, "]}");
+    }
+    g_ptr_array_free(pa, TRUE);
     g_string_append(s, "],\n  \"devices\": [");
     for (guint i = 0; i < dev_names->len; i++) {
         if (i) g_string_append(s, ", ");
         json_str(s, g_ptr_array_index(dev_names, i));
     }
     g_string_append(s, "]\n}\n");
-    char *p = path_of("meta.json");
+    char *p = path_in(dir, "meta.json");
     char *tmp = g_strdup_printf("%s.tmp", p);
     FILE *f = fopen(tmp, "w");
     if (f) {
@@ -730,83 +1073,157 @@ static void write_meta(bool complete, uint64_t n_cov, uint64_t n_edges, uint64_t
     g_string_free(s, TRUE);
 }
 
-static void plugin_exit A6700_EXIT_CB_PARAMS(p)
+/* The sorted tables (cov, edges, lastw, rbw, mmio) into DIR. Caller holds the lock. */
+static Counts write_tables(const char *dir)
 {
-    g_mutex_lock(&lock);
-    uint64_t n_cov = 0, n_edges = 0, n_lw = 0, n_rbw = 0, n_mmio = 0;
+    Counts c = {0};
     if (want_cov) {
-        GPtrArray *a = sorted_values(tbs, cmp_u64p);
-        FILE *f = open_table("cov.bin", "cov", sizeof(CovRec), 0);
-        for (guint i = 0; f && i < a->len; i++) {
+        GPtrArray *a = sorted_values(tbs, cmp_u64x2);
+        TableOut f = open_table(dir, "cov.bin", "cov", sizeof(CovRec), 0);
+        for (guint i = 0; f.f && i < a->len; i++) {
             TbInfo *t = g_ptr_array_index(a, i);
             if (!t->count) continue;
-            CovRec r = { t->vaddr, t->size, t->ninsns, t->count, t->first_ic, t->last_ic };
-            fwrite(&r, sizeof r, 1, f);
-            n_cov++;
+            CovRec r = { t->k.vaddr, t->size, t->ninsns, t->count, t->first_ic, t->last_ic, t->k.proc, {0} };
+            memcpy(r.code, t->code, CODE_BYTES);
+            fwrite(&r, sizeof r, 1, f.f);
+            c.cov++;
         }
-        close_stream(f, n_cov);
+        close_table(&f, true, c.cov);
         g_ptr_array_free(a, TRUE);
     }
     if (want_edges) {
         GPtrArray *a = sorted_values(edges, cmp_edge);
-        FILE *f = open_table("edges.bin", "edges", sizeof(EdgeRec), a->len);
-        for (guint i = 0; f && i < a->len; i++) {
+        TableOut f = open_table(dir, "edges.bin", "edges", sizeof(EdgeRec), a->len);
+        for (guint i = 0; f.f && i < a->len; i++) {
             Edge *e = g_ptr_array_index(a, i);
-            EdgeRec r = { e->k.site, e->k.target, e->kind, e->site_size, e->count, e->first_ic };
-            fwrite(&r, sizeof r, 1, f);
+            EdgeRec r = { e->k.site, e->k.target, e->kind, e->site_size, e->count, e->first_ic, e->k.proc };
+            fwrite(&r, sizeof r, 1, f.f);
         }
-        n_edges = a->len;
-        if (f) fclose(f);
+        c.edges = a->len;
+        close_table(&f, false, 0);
         g_ptr_array_free(a, TRUE);
     }
     if (want_mem && lw_hi) {
-        FILE *f = open_table("lastw.bin", "lastw", sizeof(LastwRec), 0);
-        FILE *g = want_rbw ? open_table("rbw.bin", "rbw", sizeof(RbwRec), 0) : NULL;
+        TableOut f = open_table(dir, "lastw.bin", "lastw", sizeof(LastwRec), 0);
+        TableOut g = { NULL, NULL, NULL };
+        if (want_rbw) g = open_table(dir, "rbw.bin", "rbw", sizeof(RbwRec), 0);
         for (uint64_t pg = 0; pg < lw_npages; pg++) {
             Word *w = lw_pages[pg];
             RWord *r = rb_pages[pg];
             for (unsigned i = 0; (w || r) && i < PAGE_WORDS; i++) {
                 uint64_t addr = lw_lo + (pg << 12) + 4ull * i;
-                if (w && w[i].count && f) {
+                if (w && w[i].count && f.f) {
                     LastwRec o = { addr, w[i].last_pc, w[i].last_val, w[i].last_ic, w[i].first_pc,
                                    w[i].first_ic, w[i].count, w[i].last_size, w[i].last_off, 0 };
-                    fwrite(&o, sizeof o, 1, f);
-                    n_lw++;
+                    fwrite(&o, sizeof o, 1, f.f);
+                    c.lw++;
                 }
-                if (r && r[i].count && g) {
+                if (r && r[i].count && g.f) {
                     uint32_t flags = (w && w[i].count ? 1u : 0u) | (r[i].size & 0xFF) << 8;
                     RbwRec o = { addr, r[i].first_pc, r[i].first_ic, r[i].count, flags };
-                    fwrite(&o, sizeof o, 1, g);
-                    n_rbw++;
+                    fwrite(&o, sizeof o, 1, g.f);
+                    c.rbw++;
                 }
             }
         }
-        close_stream(f, n_lw);
-        close_stream(g, n_rbw);
+        close_table(&f, true, c.lw);
+        if (want_rbw) close_table(&g, true, c.rbw);
     }
     if (want_mem) {
         GPtrArray *a = sorted_values(mmios, cmp_u64p);
-        FILE *f = open_table("mmio.bin", "mmio", sizeof(MmioRec), a->len);
-        for (guint i = 0; f && i < a->len; i++) {
+        TableOut f = open_table(dir, "mmio.bin", "mmio", sizeof(MmioRec), a->len);
+        for (guint i = 0; f.f && i < a->len; i++) {
             Mmio *m = g_ptr_array_index(a, i);
             MmioRec r = { m->addr, m->phys, m->reads, m->writes, m->first_pc, m->last_pc, m->last_rval,
                           m->last_wval, m->first_ic, m->last_ic, m->dev, 0 };
-            fwrite(&r, sizeof r, 1, f);
+            fwrite(&r, sizeof r, 1, f.f);
         }
-        n_mmio = a->len;
-        if (f) fclose(f);
+        c.mmio = a->len;
+        close_table(&f, false, 0);
         g_ptr_array_free(a, TRUE);
     }
+    return c;
+}
+
+static uint64_t watch_records(void)
+{
+    uint64_t nw = 0;
+    for (int i = 0; i < n_watch; i++) nw += watches[i].n;
+    return nw;
+}
+
+static void remove_dir(const char *dir)
+{
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (d) {
+        const char *n;
+        while ((n = g_dir_read_name(d))) {
+            char *p = path_in(dir, n);
+            unlink(p);
+            g_free(p);
+        }
+        g_dir_close(d);
+    }
+    rmdir(dir);
+}
+
+/* One periodic dump: dumps/eEPOCH.tmp/ written completely, then renamed to dumps/eEPOCH/; the oldest
+ * dumps beyond dump_keep are removed. Called from tb_exec; writes host files only. */
+static void dump_now(uint64_t ns)
+{
+    g_mutex_lock(&lock);
+    char *root = path_of("dumps");
+    char *name = g_strdup_printf("e%06" PRIu64, ns / 1000000);
+    char *dir = path_in(root, name);
+    char *tmp = g_strdup_printf("%s.tmp", dir);
+    if (g_file_test(dir, G_FILE_TEST_EXISTS)) goto out;    /* same epoch already dumped */
+    remove_dir(tmp);
+    if (g_mkdir_with_parents(tmp, 0755)) goto out;
+    if (f_irq) fflush(f_irq);
+    if (f_watch) fflush(f_watch);
+    if (f_insn) fflush(f_insn);
+    if (f_sends) fflush(f_sends);
+    Counts c = write_tables(tmp);
+    char *sp = path_in(tmp, "streams.txt");
+    FILE *sf = fopen(sp, "w");
+    if (sf) {
+        fprintf(sf, "irq %" PRIu64 "\nwatch %" PRIu64 "\ninsn %" PRIu64 "\nsends %" PRIu64 "\n", irq_n,
+                watch_records(), insn_n, send_n);
+        fclose(sf);
+    }
+    g_free(sp);
+    n_dumps++;
+    write_meta(tmp, false, &c, ns);
+    if (rename(tmp, dir) == 0) {
+        g_queue_push_tail(&dump_names, g_strdup(dir));
+        while (g_queue_get_length(&dump_names) > dump_keep) {
+            char *old = g_queue_pop_head(&dump_names);
+            remove_dir(old);
+            g_free(old);
+        }
+    }
+out:
+    g_free(tmp);
+    g_free(dir);
+    g_free(name);
+    g_free(root);
+    g_mutex_unlock(&lock);
+}
+
+static void plugin_exit A6700_EXIT_CB_PARAMS(p)
+{
+    g_mutex_lock(&lock);
+    Counts c = write_tables(out_dir);
     insn_flush();
     close_stream(f_insn, insn_n);
     f_insn = NULL;
     close_stream(f_irq, irq_n);
     f_irq = NULL;
-    uint64_t nw = 0;
-    for (int i = 0; i < n_watch; i++) nw += watches[i].n;
-    close_stream(f_watch, nw);
+    close_stream(f_watch, watch_records());
     f_watch = NULL;
-    write_meta(true, n_cov, n_edges, n_lw, n_rbw, n_mmio);
+    close_stream(f_sends, send_n);
+    f_sends = NULL;
+    write_meta(out_dir, true, &c, UINT64_MAX);
     g_mutex_unlock(&lock);
 }
 
@@ -909,6 +1326,15 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         else if (!strcmp(k, "insn_cap")) ok = parse_u64(v, &insn_cap);
         else if (!strcmp(k, "insn_from_ns")) ok = parse_u64(v, &in_from_ns);
         else if (!strcmp(k, "insn_to_ns")) ok = parse_u64(v, &in_to_ns);
+        else if (!strcmp(k, "dump_every")) {
+            uint64_t ep = 0;
+            ok = parse_u64(v, &ep);
+            dump_every_ns = ep * 1000000ull;
+        } else if (!strcmp(k, "dump_keep")) ok = parse_u64(v, &dump_keep) && dump_keep > 0;
+        else if (!strcmp(k, "send")) {
+            ok = n_send < MAX_SEND && parse_hex(v, &send_addr[n_send]);
+            if (ok) send_addr[n_send++] &= side_ap ? ~0ull : ~1ull;     /* Thumb bit */
+        } else if (!strcmp(k, "send_cap")) ok = parse_u64(v, &send_cap);
         else if (!strcmp(k, "insn")) {
             char buf[64];
             g_strlcpy(buf, v, sizeof buf);
@@ -954,8 +1380,15 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         lw_pages = g_new0(Word *, lw_npages);
         rb_pages = g_new0(RWord *, lw_npages);
     }
-    tbs = g_hash_table_new(g_int64_hash, g_int64_equal);
+    tbs = g_hash_table_new(tbkey_hash, tbkey_eq);
     edges = g_hash_table_new(edge_hash, edge_eq);
+    procs = g_hash_table_new(g_int64_hash, g_int64_equal);
+    for (int i = 0; i < MAX_VCPUS; i++) cur_proc[i] = side_ap ? PROC_UNKNOWN : PROC_KERNEL;
+    icount_slice = (icount_slice_fn)dlsym(RTLD_DEFAULT, "qemu_plugin_icount_slice");
+    if (dump_every_ns && !icount_slice) {
+        fprintf(stderr, "window_trace: dump_every needs qemu_plugin_icount_slice (a6700 icount patch); "
+                "periodic dumps are off (meta.json \"dump\")\n");
+    }
     mmios = g_hash_table_new(g_direct_hash, g_direct_equal);
     dev_ids = g_hash_table_new(g_direct_hash, g_direct_equal);
     dev_names = g_ptr_array_new();
@@ -971,11 +1404,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         if (side_ap) { fprintf(stderr, "window_trace: insn= is side=cp only\n"); return -1; }
         if (!want_mem) { fprintf(stderr, "window_trace: insn= needs mem=on\n"); return -1; }
         f_insn = open_stream("insn.bin", "insn", sizeof(InsnRec));
-        icount_slice = (icount_slice_fn)dlsym(RTLD_DEFAULT, "qemu_plugin_icount_slice");
         in_window_ok = icount_slice != NULL;
     }
     if (want_mem && n_watch) f_watch = open_stream("watch.bin", "watch", sizeof(WatchRec));
-    write_meta(false, 0, 0, 0, 0, 0);
+    if (n_send) f_sends = open_stream("sends.bin", "sends", sizeof(SendRec));
+    Counts zero = {0};
+    write_meta(out_dir, false, &zero, UINT64_MAX);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans A6700_REG_UDATA);
     qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
     return 0;
