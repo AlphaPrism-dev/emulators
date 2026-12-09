@@ -8,6 +8,10 @@ repositories side by side (`prism-research/` and `emulators/`) and run the tools
 prism-research. Its root file `AGENTS.MD` (uppercase) applies too. Where a rule here conflicts with
 it, that file wins and this file needs fixing.
 
+Tests that need only this directory (patch scripts on synthetic QEMU files, source-contract checks,
+the panel) are in `emulators/qemu-a6700/tests/`: `python -m unittest discover -s emulators/qemu-a6700/tests`.
+Tests that also need the research tools stay in prism-research.
+
 Machine code, QEMU patches, plugins and the panel change here; runners, tests, records and the
 knowledge map change in prism-research. A change that spans both is two linked pull requests:
 merge the emulators one first, then the prism-research one that cites its commit.

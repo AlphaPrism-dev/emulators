@@ -73,8 +73,16 @@ def research_root(here=HERE, env=None):
         f"{', '.join(str(c) for c in candidates)}; set {RESEARCH_ENV}")
 
 
-REPO = research_root()
-COSIM = REPO / "tools" / "research" / "a6700_cosim.sh"
+try:
+    REPO = research_root()
+except FileNotFoundError:
+    REPO = None         # importable for hermetic tests; running the panel needs the research checkout
+COSIM = REPO / "tools" / "research" / "a6700_cosim.sh" if REPO else None
+
+
+def require_research():
+    """The research checkout, or the lookup error when run control is used without one."""
+    return REPO or research_root()
 PAGE = HERE / "a6700_panel.html"
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 TAP_RE = re.compile(r"^surf(\d+)-c(\d+)-draw(\d+)-(\d+)x(\d+)-(\w+)\.json$")
@@ -95,7 +103,7 @@ def default_runs():
 
 def default_pair_root():
     return Path(os.environ.get("A6700_PAIR_ROOT")
-                or REPO / "artifacts" / "a6700-boot" / "snapshots" / "cosim").expanduser()
+                or require_research() / "artifacts" / "a6700-boot" / "snapshots" / "cosim").expanduser()
 
 
 # --- screen -------------------------------------------------------------------------------
@@ -317,7 +325,7 @@ class Panel:
         name = args[0]
         standins = []
         if keys:
-            allowed = [REPO / "artifacts" / "a6700-boot" / "keys", self.runs]
+            allowed = [require_research() / "artifacts" / "a6700-boot" / "keys", self.runs]
             standins.append("ap-keys=" + check_key_path(keys, allowed))
         with self.lock:
             if self.active and self.alive():
@@ -340,7 +348,9 @@ class Panel:
                            "rung": body.get("rung") or None, "ap_standins": standins}
             # cosim.sh detaches the harness (setsid) and returns at once; the harness is tracked
             # by its run directory afterwards.
-            self.launch = subprocess.Popen(["bash", str(COSIM), *args], cwd=str(REPO), env=env,
+            repo = require_research()
+            self.launch = subprocess.Popen(["bash", str(repo / "tools" / "research" / "a6700_cosim.sh"), *args],
+                                           cwd=str(repo), env=env,
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True)
             threading.Thread(target=self._reap, daemon=True).start()
