@@ -23,6 +23,8 @@
 #                        ~/qemu-a6700-build/q11.1.4/qemu-11.1.4); a difference is a warning.
 #   A6700_LAYOUT_STRICT=1  fail the script when the built binary's snapshot layout drifted from a
 #                        pinned rung (default: warning only; see tools.research.a6700_layout).
+#                        A frozen bin (A6700_BIN_ID) also gets bins/<id>/machine-identity.json (P-004 E3:
+#                        `a6700_layout record-bin`, the machine identity per pinned rung).
 #   A6700_BIN_ID=<id>    freeze the built binary as <build root>/bins/<id>-<sha8>/qemu-system-aarch64
 #                        (build root: A6700_QEMU_BUILD, default ~/qemu-a6700-build) with a tree.json
 #                        manifest (F-113: source tree relative to the build root, emulators commit,
@@ -129,6 +131,13 @@ if [ -n "$RESEARCH" ] && [ -f "$RESEARCH/tools/research/a6700_layout.py" ]; then
   if ! (cd "$RESEARCH" && python3 -m tools.research.a6700_layout check-build "$SRC/$BDIR/qemu-system-aarch64"); then
     echo "WARNING: snapshot layout check did not pass (see above)" >&2
     [ "$A6700_LAYOUT_STRICT" = 1 ] && exit 3
+  fi
+  # P-004 E3: machine identity (hash of the vmstate layout and machine struct definitions) of a frozen
+  # binary, per pinned rung, recorded as bins/<id>/machine-identity.json; the research tools accept a
+  # rung load when this identity matches the rung's record (binary hash then is information only).
+  if [ -n "$BIN_TAG" ]; then
+    (cd "$RESEARCH" && python3 -m tools.research.a6700_layout record-bin "$BIN_DIR/qemu-system-aarch64") \
+      || echo "WARNING: machine identity of $BIN_TAG not recorded" >&2
   fi
 fi
 echo "QBIN=$QBIN_OUT"
