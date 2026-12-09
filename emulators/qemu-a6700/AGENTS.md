@@ -95,36 +95,13 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Write the expected next row (pid, length, w1, sender) into the record before the run, then
   compare it with the receipt.
 
-## 4. Reverse-engineering workflow
+## 4. Reverse-engineering workflow and 5. Evidence and map discipline
 
-- Strmap first: `python -m tools.research.a6700_strmap` (query CLI, setup section 2.10), with
-  callers and vtable resolution. Then `a6700_calls` side-cars for call edges, `a6700_disasm`
-  for bytes.
-- The strmap has gaps (it missed the `[ADF]` strings, E9341): when a search is empty, grep the raw binary.
-- Ghidra MCP is shared; read-only queries. Never `close_program` with `save:false` or `save_all_programs`
-  (H22: E9301 lost analysis); no project-wide re-analysis, renames or retypes without owner agreement.
-- Ports 8089-8092 and the pinned MCP servers `ghidra`, `ghidra-appfw`, `ghidra-cp` (never
-  `connect_instance`): [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md); `ghidra_mcp status --all`.
-- Addresses: appFw ELF VA + `0x100000` for `.so`/`.ko` programs. Convert with
-  [docs/A6700_ADDRESS_MAP.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_ADDRESS_MAP.md), not by hand.
-- Zero xrefs or callers is not absence (H24): register-indirect stores and indirect calls are invisible.
-- Sender decodes cite: function address, queue, pid, length, reply buffer, blocking, and the
-  call chain to the send primitive.
-
-## 5. Evidence and map discipline
-
-- IDs: use the range the owner assigned; otherwise `python -m tools.research.knowledge_map
-  next-ids` right before writing (no reservation). Files `NNNN-a6700-<slug>.md`, title `# EXXXX - ...`.
-- Map: edit `docs/map/sources/qemu-a6700.toml`, then run
-  `python -m tools.research.knowledge_map build` and `... check`. Never hand-edit the generated
-  `docs/map/*.md` or `docs/map/index.json`. The toml is shared; merge carefully.
-- Look up a subject first: `python -m tools.research.knowledge_map query <term>`. Do not act on a
-  claim the map marks retracted or refuted.
-- A record has: inputs and identities (SHA-256), method with observer labels, run and observation,
-  findings, limits, repeatability and next boundary, commands (shape: E9340, E9342).
-- E-record only for a new build/run, a contract change, or a retraction. Partial, negative or intermediate static notes go to `artifacts/a6700-boot/analysis/notes/<finding-id>/` with a line in its `README.md` index, never the session scratchpad or `docs/evidence`. NEXT_SESSION gets one-line pointers only.
-- Preserve failed receipts; mark superseded conclusions in place. Workers write their own records.
-- `artifacts/` is git-ignored: summarize artifact-based conclusions in tracked records, never link them in docs.
+Full rules (strmap first, shared Ghidra MCP limits, address conversion, evidence IDs, records, map
+edits) are in [docs/AGENT_RULES_RE_EVIDENCE.md](docs/AGENT_RULES_RE_EVIDENCE.md) and bind like this
+file. Short form: look up a subject with `knowledge_map query <term>` first; Ghidra is read-only and
+shared (never `save_all_programs`); zero xrefs is not absence; E-record only for a new build/run,
+a contract change or a retraction; preserve failed receipts.
 
 ## 6. Testing
 
