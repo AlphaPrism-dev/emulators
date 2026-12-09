@@ -14063,6 +14063,7 @@ static bool a6700_link_send(A6700LinkChardev *l, uint8_t type,
     }
     l->tx_seq++;
     a6700_runctl_event_g("link-tx", A6700_RC_PROGRESS);
+    a6700_tbbarrier_note_tx();          /* P-003b: this epoch had link traffic */
     if (l->txq_len) {
         a6700_link_txq_drain(l);
     }

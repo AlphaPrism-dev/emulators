@@ -3778,6 +3778,7 @@ static bool cp_link_send(CpLinkChardev *l, uint8_t type, const uint8_t *body,
     }
     l->tx_seq++;
     a6700_runctl_event_g("link-tx", A6700_RC_PROGRESS);
+    a6700_tbbarrier_note_tx();          /* P-003b: this epoch had link traffic */
     if (l->txq_len) {
         cp_link_txq_drain(l);
     }
