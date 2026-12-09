@@ -3814,6 +3814,17 @@ static bool cp_link_txq_push(CpLinkChardev *l, const uint8_t *frame,
     return true;
 }
 
+/*
+ * F-142: host POLLOUT watch tag (one CP link endpoint per machine; a file
+ * static keeps the CpLinkChardev snapshot layout).  The watch is a
+ * main-loop source, so the backlog also drains while the machine is paused
+ * at a lockstep boundary, where QEMU_CLOCK_VIRTUAL (the retry timer) stops.
+ */
+static guint cp_link_tx_watch;
+
+static gboolean cp_link_txq_writable(void *do_not_use, GIOCondition cond,
+                                     void *opaque);
+
 static void cp_link_txq_drain(CpLinkChardev *l)
 {
     while (l->txq_len && !l->failed && l->opened) {
@@ -3828,7 +3839,19 @@ static void cp_link_txq_drain(CpLinkChardev *l)
     if (l->txq_len && !l->failed && l->opened) {
         timer_mod(l->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   CP_LINK_TX_RETRY_NS);
+        if (!cp_link_tx_watch) {
+            cp_link_tx_watch = qemu_chr_fe_add_watch(
+                &l->chr, G_IO_OUT | G_IO_HUP, cp_link_txq_writable, l);
+        }
     }
+}
+
+static gboolean cp_link_txq_writable(void *do_not_use, GIOCondition cond,
+                                     void *opaque)
+{
+    cp_link_tx_watch = 0;               /* G_SOURCE_REMOVE below; drain re-adds */
+    cp_link_txq_drain(opaque);
+    return G_SOURCE_REMOVE;
 }
 
 static void cp_link_txq_tick(void *opaque)

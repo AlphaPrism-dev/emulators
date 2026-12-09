@@ -5074,7 +5074,7 @@ static A6700CpStubOpt a6700_cp_opt;
  * READ_RESP and BELL are the AP-side extension this model defines.  The
  * stream is one direction of frames per side, length-prefixed, and no frame
  * is applied before the HELLO handshake has completed.  Outbound frames
- * never wait for the peer: the bounded backlog (A6700_LINK_TXQ_MAX) plus a
+ * never wait for the peer: the bounded backlog (A6700_LINK_TXQ_BOUND) plus a
  * 1 ms drain timer replace the blocking write_all of the first version, so
  * a stalled peer fails the link visibly instead of freezing the VM.
  */
@@ -5129,7 +5129,17 @@ static A6700CpStubOpt a6700_cp_opt;
  * at most this much before the link fails visibly (no silent drops: the
  * refused frame is logged and the guest's DMA issue gets its error bit).
  */
-#define A6700_LINK_TXQ_MAX         (8 * 1024)
+#define A6700_LINK_TXQ_MAX         (8 * 1024)   /* unused struct field size (snapshot layout) */
+/*
+ * F-142 (E9646): the backlog lives in a heap buffer bounded by
+ * A6700_LINK_TXQ_BOUND, large enough for one whole icdt-dma list
+ * (A6700_ICDT_MAX_TOTAL 4 MiB of data plus one 16-byte header and the
+ * 8-byte WRITE header per 3840-byte frame) with room to spare.  It drains
+ * from a host-side POLLOUT watch on the main loop, which also runs while
+ * the machine is paused at a lockstep boundary; the virtual-clock timer is
+ * kept only as a second wake-up.
+ */
+#define A6700_LINK_TXQ_BOUND       (8 * 1024 * 1024)
 #define A6700_LINK_TX_RETRY_NS     1000000ULL  /* 1 ms, QEMU_CLOCK_VIRTUAL */
 
 typedef struct A6700LinkOps {
@@ -14009,6 +14019,28 @@ struct A6700LinkChardev {
 static void a6700_link_fail(A6700LinkChardev *l, const char *why);
 
 /*
+ * F-142: the outbound backlog bytes and the POLLOUT watch tag.  The machine
+ * has one link endpoint, so these are file statics; keeping them out of
+ * A6700LinkChardev keeps the raw snapshot blob layout of rung e9590.  The
+ * backlog is empty at every snapshot (a6700_link_quiescent), so nothing of
+ * it needs saving.  l->txq_len mirrors a6700_link_txq_buf->len.
+ */
+static GByteArray *a6700_link_txq_buf;
+static guint a6700_link_tx_watch;
+
+static void a6700_link_txq_clear(A6700LinkChardev *l)
+{
+    if (a6700_link_txq_buf) {
+        g_byte_array_set_size(a6700_link_txq_buf, 0);
+    }
+    if (a6700_link_tx_watch) {
+        g_source_remove(a6700_link_tx_watch);
+        a6700_link_tx_watch = 0;
+    }
+    l->txq_len = 0;
+}
+
+/*
  * Park `len` bytes of a frame the peer has not taken yet.  Returns false at
  * the bound: the caller fails the link visibly (the frame is refused, not
  * dropped silently, and the guest's DMA issue takes its error path).
@@ -14016,11 +14048,14 @@ static void a6700_link_fail(A6700LinkChardev *l, const char *why);
 static bool a6700_link_txq_push(A6700LinkChardev *l, const uint8_t *frame,
                                 uint32_t len)
 {
-    if (l->txq_len + len > A6700_LINK_TXQ_MAX) {
+    if (l->txq_len + len > A6700_LINK_TXQ_BOUND) {
         return false;
     }
-    memcpy(l->txq + l->txq_len, frame, len);
-    l->txq_len += len;
+    if (!a6700_link_txq_buf) {
+        a6700_link_txq_buf = g_byte_array_new();
+    }
+    g_byte_array_append(a6700_link_txq_buf, frame, len);
+    l->txq_len = a6700_link_txq_buf->len;
     l->txq_frames++;
     if (l->txq_frames <= 8 || l->txq_frames % 100 == 0) {
         error_printf("a6700-cp-link: peer is not taking bytes: frame "
@@ -14030,22 +14065,45 @@ static bool a6700_link_txq_push(A6700LinkChardev *l, const uint8_t *frame,
     return true;
 }
 
-/* Retry the backlog from the main loop; never blocks, never drops. */
+static gboolean a6700_link_txq_writable(void *do_not_use, GIOCondition cond,
+                                        void *opaque);
+
+/*
+ * Retry the backlog; never blocks, never drops, never reorders (bytes leave
+ * from the head only).  Called from the send path, the virtual-clock timer
+ * and the host POLLOUT watch.  The watch is a main-loop source, so the
+ * backlog also drains while the vCPUs are stopped (F-142); draining only
+ * moves bytes the guest has already handed over into the socket and changes
+ * no guest-visible state.
+ */
 static void a6700_link_txq_drain(A6700LinkChardev *l)
 {
     while (l->txq_len && !l->failed && l->opened) {
-        int n = qemu_chr_fe_write(&l->chr, l->txq, l->txq_len);
+        int n = qemu_chr_fe_write(&l->chr, a6700_link_txq_buf->data,
+                                  l->txq_len);
 
         if (n <= 0) {
             break;              /* EAGAIN, or the chardev died (CLOSED follows) */
         }
-        memmove(l->txq, l->txq + n, l->txq_len - n);
-        l->txq_len -= n;
+        g_byte_array_remove_range(a6700_link_txq_buf, 0, n);
+        l->txq_len = a6700_link_txq_buf->len;
     }
     if (l->txq_len && !l->failed && l->opened) {
         timer_mod(l->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   A6700_LINK_TX_RETRY_NS);
+        if (!a6700_link_tx_watch) {
+            a6700_link_tx_watch = qemu_chr_fe_add_watch(
+                &l->chr, G_IO_OUT | G_IO_HUP, a6700_link_txq_writable, l);
+        }
     }
+}
+
+static gboolean a6700_link_txq_writable(void *do_not_use, GIOCondition cond,
+                                        void *opaque)
+{
+    a6700_link_tx_watch = 0;            /* G_SOURCE_REMOVE below; drain re-adds */
+    a6700_link_txq_drain(opaque);
+    return G_SOURCE_REMOVE;
 }
 
 static void a6700_link_txq_tick(void *opaque)
@@ -14079,7 +14137,7 @@ static bool a6700_link_send(A6700LinkChardev *l, uint8_t type,
      * backlog and the drain timer retries it.  The old qemu_chr_fe_write_all
      * waited here (g_usleep(100) retries under the BQL), so a peer that
      * stopped reading froze the VM; now the worst case is a visible link
-     * failure at A6700_LINK_TXQ_MAX bytes of backlog.
+     * failure at A6700_LINK_TXQ_BOUND bytes of backlog.
      */
     if (l->txq_len) {
         /* Keep the stream in order: never write past a buffered frame. */
@@ -14108,7 +14166,7 @@ overflow:
     error_printf("a6700-cp-link: outbound backlog is full (%zu of %d bytes "
                  "pending, overflow %u): the %u-byte %s frame is refused and "
                  "the link is closed; the guest's DMA issue takes its error "
-                 "bit\n", l->txq_len, A6700_LINK_TXQ_MAX, l->txq_overflows,
+                 "bit\n", l->txq_len, A6700_LINK_TXQ_BOUND, l->txq_overflows,
                  total, type == A6700_LINK_F_HELLO ? "HELLO" :
                  type == A6700_LINK_F_ACK ? "ACK" :
                  type == A6700_LINK_F_WRITE ? "WRITE" :
@@ -14622,7 +14680,7 @@ static void a6700_link_event(void *opaque, QEMUChrEvent event)
         if (l->txq_len) {
             error_printf("a6700-cp-link: discarding %zu stale backlog bytes "
                          "from the previous connection\n", l->txq_len);
-            l->txq_len = 0;
+            a6700_link_txq_clear(l);
         }
         l->tx_seq = 0;
         l->rx_seq = 0;
@@ -14641,7 +14699,7 @@ static void a6700_link_event(void *opaque, QEMUChrEvent event)
         if (l->txq_len) {
             error_printf("a6700-cp-link: discarding %zu backlog bytes the "
                          "peer never took; the link is closed\n", l->txq_len);
-            l->txq_len = 0;
+            a6700_link_txq_clear(l);
         }
         error_printf("a6700-cp-link: chardev closed; the peer is no longer "
                      "ready\n");
@@ -15201,9 +15259,13 @@ static int a6700_icdt_pump(A6700Pciedma *s)
         uint64_t cp_pa = a6700_icdt.dst[i] - A6700_ICDT_OUT_BASE +
                          a6700_icdt.off;
 
-        if (link->ops->backlog && link->ops->backlog(link->opaque)) {
-            return A6700_ICDT_WAIT;
-        }
+        /*
+         * F-142: no pacing on the host socket.  The engine posts the whole
+         * list into the in-order link at issue time (the completion order
+         * [A] above); the endpoint backlog holds what the socket has not
+         * taken and drains on the main loop.  Pacing on the backlog made
+         * the done-bit epoch depend on the host socket buffer size.
+         */
         if (address_space_read(&address_space_memory,
                                a6700_icdt.src[i] + a6700_icdt.off,
                                MEMTXATTRS_UNSPECIFIED, buf, chunk) !=

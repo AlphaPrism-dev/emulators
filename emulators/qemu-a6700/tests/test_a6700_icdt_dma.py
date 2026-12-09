@@ -63,6 +63,36 @@ class ApIcdtDmaTests(unittest.TestCase):
         self.assertIn("a6700_icdt.active", body)
 
 
+class LinkBacklogDrainTests(unittest.TestCase):
+    """F-142 (E9646): the outbound backlog drains while paused, in order, and paces nothing."""
+
+    def test_ap_backlog_drains_from_a_host_pollout_watch(self):
+        drain = _body(AP, "static void a6700_link_txq_drain(")
+        self.assertIn("qemu_chr_fe_add_watch(", drain)
+        self.assertIn("G_IO_OUT", drain)
+        # head-only removal: order kept, nothing dropped
+        self.assertIn("g_byte_array_remove_range(a6700_link_txq_buf, 0, n);", drain)
+        cb = _body(AP, "void *opaque)\n{\n    a6700_link_tx_watch = 0;")
+        self.assertIn("a6700_link_txq_drain(opaque);", cb)
+
+    def test_ap_backlog_holds_a_whole_icdt_list_and_keeps_the_struct_layout(self):
+        self.assertIn("#define A6700_LINK_TXQ_BOUND       (8 * 1024 * 1024)", AP)
+        self.assertIn("uint8_t txq[A6700_LINK_TXQ_MAX];", AP)   # struct text unchanged
+        link_struct = AP[AP.index("struct A6700LinkChardev {"):]
+        link_struct = link_struct[:link_struct.index("\n};")]
+        self.assertNotIn("txq_buf", link_struct)
+        self.assertNotIn("tx_watch", link_struct)
+
+    def test_icdt_pump_is_not_paced_by_the_host_socket(self):
+        pump = _body(AP, "static int a6700_icdt_pump(")
+        self.assertNotIn("backlog(", pump)
+
+    def test_cp_backlog_drains_from_a_host_pollout_watch(self):
+        drain = _body(CP, "static void cp_link_txq_drain(")
+        self.assertIn("qemu_chr_fe_add_watch(", drain)
+        self.assertIn("static guint cp_link_tx_watch;", CP)
+
+
 class CpDramWriteTests(unittest.TestCase):
     def test_default_on_since_e9605_and_fail_closed(self):
         self.assertIn("} cp_link_dram;", CP)
