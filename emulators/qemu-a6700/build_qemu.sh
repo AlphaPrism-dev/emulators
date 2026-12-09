@@ -51,7 +51,17 @@ ninja -j"$JOBS" qemu-system-aarch64
 # Per build: plugins/<build-id>/ where build-id is the PRIVATE_DIR name ("shared" without one), so a
 # private build never overwrites another build's plugin and the runners find the plugin next to QBIN.
 BUILD_ID="shared"; [ -n "$PRIVATE" ] && BUILD_ID="$(basename "$PRIVATE")"
-PLUGIN_OUT="${PLUGIN_OUT:-$HERE/../../artifacts/a6700-boot/plugins/$BUILD_ID}"
+# <repo> is the prism-research checkout (it owns artifacts/): PRISM_RESEARCH_ROOT, else the checkout
+# containing this directory (pre-split layout), else a sibling clone beside the emulators repository.
+if [ -z "$PLUGIN_OUT" ]; then
+  RESEARCH=""
+  for cand in "$PRISM_RESEARCH_ROOT" "$HERE/../.." "$HERE/../../../prism-research" "$HERE/../../../bionz-x-research"; do
+    [ -n "$cand" ] && [ -f "$cand/tools/research/a6700_run.py" ] && { RESEARCH="$cand"; break; }
+    [ -n "$PRISM_RESEARCH_ROOT" ] && break
+  done
+  [ -n "$RESEARCH" ] || { echo "build_qemu.sh: no prism-research checkout found; set PRISM_RESEARCH_ROOT or PLUGIN_OUT" >&2; exit 2; }
+  PLUGIN_OUT="$RESEARCH/artifacts/a6700-boot/plugins/$BUILD_ID"
+fi
 mkdir -p "$PLUGIN_OUT"; PLUGIN_OUT="$(cd "$PLUGIN_OUT" && pwd)"
 if [ "$(uname -s)" = Darwin ]; then PEXT=dylib; PLDFLAGS="-undefined dynamic_lookup"; else PEXT=so; PLDFLAGS=""; fi
 GLIB_CFLAGS="$(pkg-config --cflags glib-2.0 2>/dev/null || true)"

@@ -1,13 +1,20 @@
 # ILCE-6700 (sony-a6700) agent instructions
 
-Applies to work on `emulators/qemu-a6700/`, `tools/research/a6700_*.py`, `docs/a6700-cp/`,
-`docs/A6700_*.md`, `docs/map/qemu-a6700.md` and the a6700 evidence records. The root
-file `AGENTS.MD` (uppercase) applies too. Where a rule here conflicts with it, the root file
-wins and this file needs fixing.
+Applies to work on `emulators/qemu-a6700/` (this repository, `AlphaPrism-dev/emulators`) and on
+`tools/research/a6700_*.py`, `docs/a6700-cp/`, `docs/A6700_*.md`, `docs/map/qemu-a6700.md` and the
+a6700 evidence records, which live in `AlphaPrism-dev/prism-research`. Every `docs/`, `tools/`,
+`tests/` and `artifacts/` path below is relative to the prism-research checkout; clone both
+repositories side by side (`prism-research/` and `emulators/`) and run the tools from
+prism-research. Its root file `AGENTS.MD` (uppercase) applies too. Where a rule here conflicts with
+it, that file wins and this file needs fixing.
 
-Start with [docs/A6700_SESSION_SETUP.md](../../docs/A6700_SESSION_SETUP.md) (checklist,
+Machine code, QEMU patches, plugins and the panel change here; runners, tests, records and the
+knowledge map change in prism-research. A change that spans both is two linked pull requests:
+merge the emulators one first, then the prism-research one that cites its commit.
+
+Start with [docs/A6700_SESSION_SETUP.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md) (checklist,
 Ghidra ports, strmap, probe conventions, parallel agents) and
-[docs/a6700-cp/NEXT_SESSION.md](../../docs/a6700-cp/NEXT_SESSION.md) (current frontier). Run
+[docs/a6700-cp/NEXT_SESSION.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/a6700-cp/NEXT_SESSION.md) (current frontier). Run
 `python -m tools.research.a6700_preflight` first (QEMU binary age, running QEMU, Ghidra ports).
 
 Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, **[U]** unknown,
@@ -15,7 +22,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 
 ## 1. Scope and safety
 
-- Full tool index with every invocation: [docs/A6700_TOOLS.md](../../docs/A6700_TOOLS.md).
+- Full tool index with every invocation: [docs/A6700_TOOLS.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_TOOLS.md).
   Core tools (`venv/bin/python -m tools.research.<name>`): `a6700_run` (QEMU runner; the observer-free run
   for stop claims), `a6700_cp_run` (CP runner, same gates), `a6700_preflight`, `a6700_strmap`, `a6700_calls`,
   `a6700_disasm`, `a6700_address_map` (THE address conversion), `knowledge_map` (`query <term>`), `gdb_rsp` (observer).
@@ -42,7 +49,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - AP runs start from the snapshot ladder (auto in runctl mode); `--cold` only when the boot itself is
   under test, with the reason in the record. Lockstep co-sims (`a6700_link_harness --timebase
   lockstep`) start from the latest matching pair rung (E9413, auto); save one per QEMU build
-  (details: [setup 5.1](../../docs/A6700_SESSION_SETUP.md)).
+  (details: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md)).
 - Deterministic cold boots (E9463): binaries with `patch_icount_det.py` (`bins/current` is
   `det-b69f3fc7`) give identical cold and loaded runs, so a mismatch is a finding. Runners pin
   `-rtc base=2026-01-01T00:00:00,clock=vm`; the RTC base is part of every snapshot and pair identity.
@@ -56,7 +63,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   QEMU); SIGKILL on a runner orphans QEMU. After each run, verify with `ps`.
 - Host RAM is not a blocker: full guest RAM, parallel QEMU is fine; never shorten or memory-limit a run.
 - Short run-directory names (AF_UNIX limit about 104 bytes), `-serial file:`, bounded logs, about 6 GiB
-  free, no gdb single-stepping over hot breakpoints: [setup 5.1](../../docs/A6700_SESSION_SETUP.md).
+  free, no gdb single-stepping over hot breakpoints: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
 - Build in your own tree, never the shared one (parallel ninja runs corrupt it). QEMU 11.1.4 is the
   default (`bins/current`, E9460); 10.0.0 trees are frozen. Rerun `sh emulators/qemu-a6700/build_qemu.sh
   ~/qemu-a6700-build/qemu-11.1.4 <private dir>`; a copied tree needs a fresh `build/` (its build.ninja
@@ -93,9 +100,9 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Ghidra MCP is shared; read-only queries. Never `close_program` with `save:false` or `save_all_programs`
   (H22: E9301 lost analysis); no project-wide re-analysis, renames or retypes without owner agreement.
 - Ports 8089-8092 and the pinned MCP servers `ghidra`, `ghidra-appfw`, `ghidra-cp` (never
-  `connect_instance`): [setup 5.1](../../docs/A6700_SESSION_SETUP.md); `ghidra_mcp status --all`.
+  `connect_instance`): [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md); `ghidra_mcp status --all`.
 - Addresses: appFw ELF VA + `0x100000` for `.so`/`.ko` programs. Convert with
-  [docs/A6700_ADDRESS_MAP.md](../../docs/A6700_ADDRESS_MAP.md), not by hand.
+  [docs/A6700_ADDRESS_MAP.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_ADDRESS_MAP.md), not by hand.
 - Zero xrefs or callers is not absence (H24): register-indirect stores and indirect calls are invisible.
 - Sender decodes cite: function address, queue, pid, length, reply buffer, blocking, and the
   call chain to the send primitive.
@@ -155,7 +162,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   documented stall: decode the driver, model its register contract, cite the driver address. Sensor
   and lens use a host-side source. Every model is fail-closed and labelled (default per section 10)
   [O]/[I]/[A]; no canned replies or fabricated status; a software wait is not a device wait.
-  Full text: [setup 5.1](../../docs/A6700_SESSION_SETUP.md).
+  Full text: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
 
 ## 10. Default-on hardware models (owner decision 2026-12-08, E9605; ILCE-6700 only)
 

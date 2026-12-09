@@ -47,7 +47,33 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[2]                      # emulators/qemu-a6700/tools -> repository root
+RESEARCH_ENV = "PRISM_RESEARCH_ROOT"
+RESEARCH_NAMES = ("prism-research", "bionz-x-research")   # current and former repository name
+
+
+def research_root(here=HERE, env=None):
+    """Checkout of AlphaPrism-dev/prism-research: it owns tools.research.* and artifacts/.
+
+    Order: PRISM_RESEARCH_ROOT, the checkout that contains this directory (pre-split layout),
+    then a sibling clone of the emulators repository. No match is an error, not a guess.
+    """
+    env = os.environ if env is None else env
+    marker = Path("tools") / "research" / "a6700_cosim.sh"
+    override = env.get(RESEARCH_ENV, "")
+    if override:
+        candidates = [Path(override).expanduser()]
+    else:
+        checkout = here.parents[2]              # emulators/qemu-a6700/tools -> repository root
+        candidates = [checkout] + [checkout.parent / name for name in RESEARCH_NAMES]
+    for candidate in candidates:
+        if (candidate / marker).is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"no prism-research checkout with {marker.as_posix()} in "
+        f"{', '.join(str(c) for c in candidates)}; set {RESEARCH_ENV}")
+
+
+REPO = research_root()
 COSIM = REPO / "tools" / "research" / "a6700_cosim.sh"
 PAGE = HERE / "a6700_panel.html"
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
