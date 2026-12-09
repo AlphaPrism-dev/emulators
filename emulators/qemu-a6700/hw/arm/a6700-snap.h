@@ -13,6 +13,12 @@
  * The CP machine (sony-a6700-cp.c) uses this header.  The AP machine (sony-a6700.c) still has
  * its own identical static copy from E9396 (same names, same stream format); merging the two
  * is a cleanup for a time when no other agent edits that file.
+ *
+ * RULE (F-054, P-004): state that exists only with an opt-in or stand-in option lives in its own
+ * blob (or vmstate subsection) registered only when that option is on, never as new fields of an
+ * existing blob: a rung saved without the option then keeps loading.  The layout descriptor
+ * (a6700-layout.h, A6700_LAYOUT_DUMP) and build_qemu.sh's check against the pinned rungs
+ * (tools.research.a6700_layout check-build) catch a violation at build time.
  */
 #ifndef A6700_SNAP_H
 #define A6700_SNAP_H
@@ -177,6 +183,23 @@ static inline void a6700_snap_timer(A6700SnapBlob *b, QEMUTimer *t)
 {
     assert(b->ntimer < A6700_SNAP_MAX_TIMERS);
     b->timer[b->ntimer++] = t;
+}
+
+/* Layout descriptor entry of one blob (a6700-layout.h): what the stream checks, plus the keeps. */
+static void a6700_snap_describe(FILE *f, void *opaque)
+{
+    A6700SnapBlob *b = opaque;
+    unsigned i;
+
+    fprintf(f, "\"size\":%u,\"keep\":[", b->size);
+    for (i = 0; i < b->nkeep; i++) {
+        fprintf(f, "%s[%zu,%zu]", i ? "," : "", b->keep[i].off, b->keep[i].len);
+    }
+    fprintf(f, "],\"bufs\":[");
+    for (i = 0; i < b->nbuf; i++) {
+        fprintf(f, "%s%u", i ? "," : "", b->buf[i].ptr ? b->buf[i].len : 0);
+    }
+    fprintf(f, "],\"timers\":%u", b->ntimer);
 }
 
 #endif /* A6700_SNAP_H */

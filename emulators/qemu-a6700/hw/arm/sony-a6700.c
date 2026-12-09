@@ -48,6 +48,7 @@
 #include "system/block-backend.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
+#include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
@@ -381,6 +382,23 @@ static void a6700_snap_timer(A6700SnapBlob *b, QEMUTimer *t)
 {
     assert(b->ntimer < ARRAY_SIZE(b->timer));
     b->timer[b->ntimer++] = t;
+}
+
+/* Layout descriptor entry of one blob (a6700-layout.h): what the stream checks, plus the keeps. */
+static void a6700_snap_describe(FILE *f, void *opaque)
+{
+    A6700SnapBlob *b = opaque;
+    unsigned i;
+
+    fprintf(f, "\"size\":%u,\"keep\":[", b->size);
+    for (i = 0; i < b->nkeep; i++) {
+        fprintf(f, "%s[%zu,%zu]", i ? "," : "", b->keep[i].off, b->keep[i].len);
+    }
+    fprintf(f, "],\"bufs\":[");
+    for (i = 0; i < b->nbuf; i++) {
+        fprintf(f, "%s%u", i ? "," : "", b->buf[i].ptr ? b->buf[i].len : 0);
+    }
+    fprintf(f, "],\"timers\":%u", b->ntimer);
 }
 
 typedef struct A6700CryptWindow {
@@ -14045,7 +14063,6 @@ static bool a6700_link_send(A6700LinkChardev *l, uint8_t type,
     }
     l->tx_seq++;
     a6700_runctl_event_g("link-tx", A6700_RC_PROGRESS);
-    a6700_tbbarrier_note_tx();          /* P-003b: this epoch had link traffic */
     if (l->txq_len) {
         a6700_link_txq_drain(l);
     }
@@ -18979,20 +18996,20 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_gpe_execute,
                                    sony_a6700_set_gpe_execute);
     object_class_property_set_description(oc, "gpe-execute",
-                                          "Execute GPE C-FIFO register packets and complete the "
+                                          "[model] Execute GPE C-FIFO register packets and complete the "
                                           "PE-unit sync (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "sfifo-complete",
                                    sony_a6700_get_sfifo_complete,
                                    sony_a6700_set_sfifo_complete);
     object_class_property_set_description(oc, "sfifo-complete",
-                                          "Acknowledge the GPE S-FIFO SP sync (0xd000) with "
+                                          "[model] Acknowledge the GPE S-FIFO SP sync (0xd000) with "
                                           "status bit 0x10000000; payloads stay unexecuted "
                                           "(default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "gpe-draw",
                                    sony_a6700_get_gpe_draw,
                                    sony_a6700_set_gpe_draw);
     object_class_property_set_description(oc, "gpe-draw",
-                                          "Execute the GPE CMF FillRect/BitBlit command ring "
+                                          "[model] Execute the GPE CMF FillRect/BitBlit command ring "
                                           "(MMIO +0x70/+0x74/+0x78/+0x80, 0xE000 sprites, "
                                           "0xB00..0xB14) and complete with status 0x01000000; "
                                           "unknown commands produce no completion (default: on (E9605), =off for a control)");
@@ -19000,7 +19017,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_gpe_draw_spc,
                                    sony_a6700_set_gpe_draw_spc);
     object_class_property_set_description(oc, "gpe-draw-spc",
-                                          "E9444 LOOKAHEAD PROBE (requires gpe-draw): CME draws "
+                                          "[stand-in] E9444 LOOKAHEAD PROBE (requires gpe-draw): CME draws "
                                           "start on PE[0xB00], PE[0] is the sync request only; "
                                           "SPC 0xB000 register sprites, 0x9000 fill and 0x1000 "
                                           "texture sprites on RGBA4444/RGBA8888 surfaces with "
@@ -19010,33 +19027,33 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_hwtimer_irq,
                                    sony_a6700_set_hwtimer_irq);
     object_class_property_set_description(oc, "hwtimer-irq",
-                                          "Model the PBL timer compare match, flag and hwtimer0..3 "
+                                          "[model] Model the PBL timer compare match, flag and hwtimer0..3 "
                                           "level IRQs on GIC 232..235 (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "adc-complete",
                                    sony_a6700_get_adc_complete,
                                    sony_a6700_set_adc_complete);
     object_class_property_set_description(oc, "adc-complete",
-                                          "Model the 0xF1040000 PBL ADC register block and its "
+                                          "[model] Model the 0xF1040000 PBL ADC register block and its "
                                           "channel-completion IRQs 264/265 (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "sysv-clock",
                                    sony_a6700_get_sysv_clock,
                                    sony_a6700_set_sysv_clock);
     object_class_property_set_description(oc, "sysv-clock",
-                                          "Model the 0xF3402000 SYSV frame-clock block and its "
+                                          "[model] Model the 0xF3402000 SYSV frame-clock block and its "
                                           "INTID 69 (SPI 37) level IRQ (default: on (E9605), =off for a control: the "
                                           "a6700-f2 catch-all keeps reading zero)");
     object_class_property_add(oc, "sysv-tick-ns", "uint64",
                               sony_a6700_get_sysv_tick_ns,
                               sony_a6700_set_sysv_tick_ns, NULL, NULL);
     object_class_property_set_description(oc, "sysv-tick-ns",
-                                          "SYSV virtual tick period in ns; the 16666667 ns "
+                                          "[param] SYSV virtual tick period in ns; the 16666667 ns "
                                           "default is [A] a placeholder, not a verified a6700 "
                                           "rate and not a 60 Hz camera claim");
     object_class_property_add(oc, "adc-released", "uint16",
                               sony_a6700_get_adc_released,
                               sony_a6700_set_adc_released, NULL, NULL);
     object_class_property_set_description(oc, "adc-released",
-                                          "16-bit value latched into the result of every ADC "
+                                          "[param] 16-bit value latched into the result of every ADC "
                                           "port enabled by +0x00 on START when adc-complete=on "
                                           "(default: 1023 = 0x3FF, the derived 10-bit full "
                                           "scale from the BK4 0x01120000 top band 0x304; not "
@@ -19045,32 +19062,32 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_gpio_model,
                                    sony_a6700_set_gpio_model);
     object_class_property_set_description(oc, "gpio-model",
-                                          "Model the 0xF101D000 19-port GPIO block and its "
+                                          "[model] Model the 0xF101D000 19-port GPIO block and its "
                                           "port-17 level IRQs (default: on (E9605), =off keeps the catch-all read-zero)");
     object_class_property_add_str(oc, "gpio-reset-high",
                                   sony_a6700_get_gpio_reset_high,
                                   sony_a6700_set_gpio_reset_high);
     object_class_property_set_description(oc, "gpio-reset-high",
-                                          "port.pin list driven high at GPIO reset; operator input "
+                                          "[param] port.pin list driven high at GPIO reset; operator input "
                                           "from a decoded key table, not a decoded table");
     object_class_property_add_bool(oc, "gpio-key-idle-high",
                                    sony_a6700_get_gpio_key_idle_high,
                                    sony_a6700_set_gpio_key_idle_high);
     object_class_property_set_description(oc, "gpio-key-idle-high",
-                                          "Start GPIO key line 17.18 released (E9619; default: on; "
+                                          "[model] Start GPIO key line 17.18 released (E9619; default: on; "
                                           "=off resets all external inputs low; needs gpio-model=on; "
                                           "an explicit gpio-reset-high replaces it)");
     object_class_property_add(oc, "cp-osd-bound", "uint32",
                               sony_a6700_get_cp_osd_bound,
                               sony_a6700_set_cp_osd_bound, NULL, NULL);
     object_class_property_set_description(oc, "cp-osd-bound",
-                                          "E9449 LOOKAHEAD: cp-osd-reply serves each OSD "
+                                          "[param] E9449 LOOKAHEAD: cp-osd-reply serves each OSD "
                                           "row (0x2001 reply, 0x2002 ack) at most N times "
                                           "(default 8, the earlier [A] bound)");
     object_class_property_add_str(oc, "ap-keys", sony_a6700_get_ap_keys,
                                   sony_a6700_set_ap_keys);
     object_class_property_set_description(oc, "ap-keys",
-                                          "E9448 file of '<guest_ms> <key> press|release' "
+                                          "[param] E9448 file of '<guest_ms> <key> press|release' "
                                           "lines: sets PBL ADC result levels and GPIO input "
                                           "lines at those guest times; the guest's input.ko "
                                           "scan turns them into key events (needs "
@@ -19079,27 +19096,27 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_dwc3_gadget,
                                    sony_a6700_set_dwc3_gadget);
     object_class_property_set_description(oc, "dwc3-gadget",
-                                          "Opt-in CXD90045 DWC3 device model at 0xF10CC000, "
+                                          "[stand-in] Opt-in CXD90045 DWC3 device model at 0xF10CC000, "
                                           "SPI 184 (default: off, no device)");
     object_class_property_add_str(oc, "dwc3-hwparams",
                                   sony_a6700_get_dwc3_hwparams,
                                   sony_a6700_set_dwc3_hwparams);
     object_class_property_set_description(oc, "dwc3-hwparams",
-                                          "DWC3 GHWPARAMS profile with dwc3-gadget=on: "
+                                          "[param] DWC3 GHWPARAMS profile with dwc3-gadget=on: "
                                           "'gadget' (default) or 'hypothesis-drd' (labelled "
                                           "a6400 stand-in, not a6700 evidence)");
     object_class_property_add_bool(oc, "ldec",
                                    sony_a6700_get_ldec,
                                    sony_a6700_set_ldec);
     object_class_property_set_description(oc, "ldec",
-                                          "Opt-in CXD90057 LDEC LZ77 decoder (E9421): regs "
+                                          "[model] Opt-in CXD90057 LDEC LZ77 decoder (E9421): regs "
                                           "0xF1055000, INTID 224, input window 0xFC000000 "
                                           "(default: on (E9605), =off keeps the log-only a6700-soc window)");
     object_class_property_add_bool(oc, "cp-stub",
                                    sony_a6700_get_cp_stub,
                                    sony_a6700_set_cp_stub);
     object_class_property_set_description(oc, "cp-stub",
-                                          "Opt-in, fail-closed co-processor message stub: "
+                                          "[stand-in] Opt-in, fail-closed co-processor message stub: "
                                           "completes the pcie-if handshake (P17.4/INTID 92) and "
                                           "answers only the decoded updater request "
                                           "{dst 0x912503D0, len 8, cmd 4} with {4, 0}; any other "
@@ -19108,7 +19125,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_crypt_window_wait,
                                    sony_a6700_set_crypt_window_wait);
     object_class_property_set_description(oc, "crypt-window-wait",
-                                          "Defer card-bound SDHCI ADMA descriptors sourced from "
+                                          "[model] Defer card-bound SDHCI ADMA descriptors sourced from "
                                           "the 0xF8000000 crypt window until the DMA330/PIO "
                                           "producer has filled the requested range "
                                           "(default: RAM-backed window, no gating) "
@@ -19117,7 +19134,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pcie_ep,
                                    sony_a6700_set_pcie_ep);
     object_class_property_set_description(oc, "pcie-ep",
-                                          "Back the pcie_i DBI/ctrl window 0xF7000000 with "
+                                          "[model] Back the pcie_i DBI/ctrl window 0xF7000000 with "
                                           "storage (byte-merge, iATU CTRL_2 read-back) and the "
                                           "config window 0xDFFC0000 with one static 1556:1100 "
                                           "type-0 endpoint at 0000:01:00.0, no BARs and no IRQ; "
@@ -19127,7 +19144,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pciedma,
                                    sony_a6700_set_pciedma);
     object_class_property_set_description(oc, "pciedma",
-                                          "Model pcidma channel 0 at 0xF7380000: the issue "
+                                          "[model] Model pcidma channel 0 at 0xF7380000: the issue "
                                           "writes 0x010/0x030 run the slot's 0x300 command list "
                                           "as synchronous DRAM copies and latch 0x04C with "
                                           "INTID 198; out-of-range segments and unknown "
@@ -19137,7 +19154,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pcie_rtsta_w1c,
                                    sony_a6700_set_pcie_rtsta_w1c);
     object_class_property_set_description(oc, "pcie-rtsta-w1c",
-                                          "With pcie-ep=on, make the pcie_i root-port Root "
+                                          "[stand-in] With pcie-ep=on, make the pcie_i root-port Root "
                                           "Status word (DBI 0x90) PCIe-spec: bit 16 PME Status "
                                           "is write-1-to-clear, bit 17 PME Pending is read-only; "
                                           "no PME is ever latched and no other DBI word changes "
@@ -19146,7 +19163,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_ap_send_trace,
                                    sony_a6700_set_ap_send_trace);
     object_class_property_set_description(oc, "ap-send-trace",
-                                          "Log-only: for every AP ring send on the cp-peer "
+                                          "[diagnostic] Log-only: for every AP ring send on the cp-peer "
                                           "A1 route, log the descriptor, payload, the AP "
                                           "vCPU registers, the current task comm, the "
                                           "kernel and EL0 frame chains, code bytes and the "
@@ -19157,7 +19174,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_ap_send_trace_dst,
                               sony_a6700_set_ap_send_trace_dst, NULL, NULL);
     object_class_property_set_description(oc, "ap-send-trace-dst",
-                                          "Log-only, with ap-send-trace=on: when an A1 send "
+                                          "[diagnostic] Log-only, with ap-send-trace=on: when an A1 send "
                                           "has this destination qid, also log every user "
                                           "thread (comm, state, EL0 registers of its last "
                                           "kernel entry, EL0 frame chain read through its "
@@ -19167,7 +19184,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_ap_send_trace_dst_w0,
                               sony_a6700_set_ap_send_trace_dst_w0, NULL, NULL);
     object_class_property_set_description(oc, "ap-send-trace-dst-w0",
-                                          "Log-only, with ap-send-trace-dst: dump threads "
+                                          "[diagnostic] Log-only, with ap-send-trace-dst: dump threads "
                                           "only for sends whose payload word 0 (little "
                                           "endian, first four payload bytes) equals this "
                                           "value; the 4-dump bound is then spent on the "
@@ -19176,7 +19193,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pcie_link_gen3,
                                    sony_a6700_set_pcie_link_gen3);
     object_class_property_set_description(oc, "pcie-link-gen3",
-                                          "With pcie-ep=on, let the pcie_i root port advertise "
+                                          "[stand-in] With pcie-ep=on, let the pcie_i root port advertise "
                                           "8 GT/s (LNKCAP max speed 3); a retrain (LNKCTL bit 5) "
                                           "sets the current speed (LNKSTA) to the lower of the "
                                           "LNKCTL2 target and the max, and the bit self-clears; "
@@ -19186,7 +19203,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_cp_peer_stage,
                               sony_a6700_set_cp_peer_stage, NULL, NULL);
     object_class_property_set_description(oc, "cp-peer-stage",
-                                          "cp-peer behaviour level 1|2|3 (only with "
+                                          "[param] cp-peer behaviour level 1|2|3 (only with "
                                           "cp-peer=on; default 2): 1 redirect and absorb, "
                                           "nothing acked; 2 acks allow-listed async upm "
                                           "requests; 3 also the cmd-4 reply (compiled, "
@@ -19194,7 +19211,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_add_str(oc, "log-level", sony_a6700_get_log_level,
                                   sony_a6700_set_log_level);
     object_class_property_set_description(oc, "log-level",
-                                          "summary (default): high-frequency -d unimp lines "
+                                          "[diagnostic] summary (default): high-frequency -d unimp lines "
                                           "(crypt-emmc, pbl-adc, gpe read/write) are written "
                                           "for the first 64 per site, later ones counted and "
                                           "summarised at exit; full: every line, as before");
@@ -19202,7 +19219,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                   sony_a6700_get_cp_link,
                                   sony_a6700_set_cp_link);
     object_class_property_set_description(oc, "cp-link",
-                                          "Chardev id of the typed AP<->CP link peer "
+                                          "[harness] Chardev id of the typed AP<->CP link peer "
                                           "(default: empty/off). Frames are HELLO, WRITE, "
                                           "READ_REQ/READ_RESP, BELL and ERROR over a "
                                           "16-byte-header little-endian stream; bank-A ring "
@@ -19216,14 +19233,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_pull_defer,
                                    sony_a6700_set_cp_link_pull_defer);
     object_class_property_set_description(oc, "cp-link-pull-defer",
-                                          "With cp-link-pull: the bank-B done bit and IRQ of a "
+                                          "[model] With cp-link-pull: the bank-B done bit and IRQ of a "
                                           "validated pull are raised by its READ_RESP instead of "
                                           "at the issue write (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-serve-pull",
                                    sony_a6700_get_cp_link_serve_pull,
                                    sony_a6700_set_cp_link_serve_pull);
     object_class_property_set_description(oc, "cp-link-serve-pull",
-                                          "M6a (E9422 4): answer a CP READ_REQ in space AP_DRAM "
+                                          "[model] M6a (E9422 4): answer a CP READ_REQ in space AP_DRAM "
                                           "from AP DRAM only for an exact (addr, len) of an AP "
                                           "request slot this AP sent into the CP ring; anything "
                                           "else gets READ_RESP status 1 (needs cp-link, pciedma; "
@@ -19232,7 +19249,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_serve_pull_split,
                                    sony_a6700_set_cp_link_serve_pull_split);
     object_class_property_set_description(oc, "cp-link-serve-pull-split",
-                                          "E9465: with cp-link-serve-pull, also record AP request "
+                                          "[model] E9465: with cp-link-serve-pull, also record AP request "
                                           "slots of len 0xFF9..0x1000 (guest send-core bound) and "
                                           "serve them only as chunks on the 0xFF8 READ_RESP grid "
                                           "(pairs with the CP's cp-link-peer-pull-split; default "
@@ -19242,7 +19259,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_defer_all,
                                    sony_a6700_set_cp_link_defer_all);
     object_class_property_set_description(oc, "cp-link-defer-all",
-                                          "E9417: with cp-link, every accepted bank-B READ_REQ "
+                                          "[model] E9417: with cp-link, every accepted bank-B READ_REQ "
                                           "(pool, ring page, descriptor) completes only on its "
                                           "READ_RESP (done bit q, or error bit 16+q); no "
                                           "completion at issue (default: on (E9605), =off for a control)");
@@ -19250,21 +19267,21 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pciedma_irq_mask,
                                    sony_a6700_set_pciedma_irq_mask);
     object_class_property_set_description(oc, "pciedma-irq-mask",
-                                          "E9417: pciedma 0x054/0x0A8 are per-bank INTMASK "
+                                          "[model] E9417: pciedma 0x054/0x0A8 are per-bank INTMASK "
                                           "registers; the IRQ line is OR of status & ~mask; "
                                           "0x00C/0x02C no longer gate it (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "pciedma-strict",
                                    sony_a6700_get_pciedma_strict,
                                    sony_a6700_set_pciedma_strict);
     object_class_property_set_description(oc, "pciedma-strict",
-                                          "E9417: one outstanding flag per (bank, q); a "
+                                          "[model] E9417: one outstanding flag per (bank, q); a "
                                           "completion with nothing outstanding is dropped with "
                                           "a log line (requires pciedma-irq-mask; default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-bell-latch",
                                    sony_a6700_get_cp_link_bell_latch,
                                    sony_a6700_set_cp_link_bell_latch);
     object_class_property_set_description(oc, "cp-link-bell-latch",
-                                          "With cp-link: a link BELL that finds P17.4 high or "
+                                          "[model] With cp-link: a link BELL that finds P17.4 high or "
                                           "arrives before the handshake windows end is latched; "
                                           "after >= 1 ms of low line the stub re-raises P17.4 "
                                           "once if an AP flag word is set (default: on (E9605), =off for a control)");
@@ -19272,7 +19289,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_bell_pulse,
                                    sony_a6700_set_cp_link_bell_pulse);
     object_class_property_set_description(oc, "cp-link-bell-pulse",
-                                          "E9577: with cp-link-bell: a link BELL that finds P17.4 "
+                                          "[model] E9577: with cp-link-bell: a link BELL that finds P17.4 "
                                           "held high is a fresh rising edge (the line is lowered "
                                           "and raised at once), so no BELL is dropped while the "
                                           "line is high; a BELL before the handshake is latched "
@@ -19281,7 +19298,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_bell_ch1_pin,
                                    sony_a6700_set_cp_link_bell_ch1_pin);
     object_class_property_set_description(oc, "cp-link-bell-ch1-pin",
-                                          "E9580: with cp-link-bell: a link BELL for channel 1 "
+                                          "[model] E9580: with cp-link-bell: a link BELL for channel 1 "
                                           "pulses P17.3 (GIC INTID 91, the pcie-if channel-1 "
                                           "line) instead of P17.4, as one edge (the line is "
                                           "lowered, raised and lowered in the same instant); no "
@@ -19291,7 +19308,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_icdt_dma,
                                    sony_a6700_set_cp_link_icdt_dma);
     object_class_property_set_description(oc, "cp-link-icdt-dma",
-                                          "E9594: with cp-link and pciedma, a bank-A queue-5 "
+                                          "[model] E9594: with cp-link and pciedma, a bank-A queue-5 "
                                           "cmd 0x300 list (icdt.ko: data entries kind 1.., last "
                                           "kind 9, kind-6 link; src in AP DRAM, dst 0x8_0000_0000 "
                                           "+ a CP PA in 0x1B800000..0x3FFFFFFF) is carried to CP "
@@ -19304,20 +19321,20 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_snap,
                                    sony_a6700_set_cp_link_snap);
     object_class_property_set_description(oc, "cp-link-snap",
-                                          "E9413: with cp-link, the link endpoint is in vmstate "
+                                          "[harness] E9413: with cp-link, the link endpoint is in vmstate "
                                           "and a snapshot is allowed only while the link is "
                                           "quiescent (each save checks; default off: cp-link "
                                           "blocks snapshots)");
     object_class_property_add_str(oc, "cp-link-status",
                                   sony_a6700_get_cp_link_status, NULL);
     object_class_property_set_description(oc, "cp-link-status",
-                                          "Read-only JSON: link endpoint state (sequence "
+                                          "[harness] Read-only JSON: link endpoint state (sequence "
                                           "numbers, buffers, outstanding pull, quiescence)");
     object_class_property_add_bool(oc, "cp-link-pull",
                                    sony_a6700_get_cp_link_pull,
                                    sony_a6700_set_cp_link_pull);
     object_class_property_set_description(oc, "cp-link-pull",
-                                          "With cp-link: a bank-B pull whose CP source lies "
+                                          "[model] With cp-link: a bank-B pull whose CP source lies "
                                           "inside a descriptor the CP wrote into the AP ring "
                                           "(and inside CP DRAM) is sent as a READ_REQ (space "
                                           "CP_POOL) and completed with the CP's bytes; every "
@@ -19326,7 +19343,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_link_bell,
                                    sony_a6700_set_cp_link_bell);
     object_class_property_set_description(oc, "cp-link-bell",
-                                          "With cp-link: the AP's pcie-if doorbell (P18.9 ch 0 / "
+                                          "[model] With cp-link: the AP's pcie-if doorbell (P18.9 ch 0 / "
                                           "P18.8 ch 1 output toggle) sends one link BELL frame per "
                                           "level change; dropped while the peer is not ready "
                                           "(default: on (E9605), =off for a control)");
@@ -19334,7 +19351,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_peer,
                                    sony_a6700_set_cp_peer);
     object_class_property_set_description(oc, "cp-peer",
-                                          "Peer-copy CP transport: pciedma routes the AP's "
+                                          "[stand-in] Peer-copy CP transport: pciedma routes the AP's "
                                           "ring DMA by bank into a stub-private shadow of "
                                           "the ring pages instead of the AP's own page, and "
                                           "the stub acks only allow-listed async requests "
@@ -19347,7 +19364,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_dmm_reply,
                                    sony_a6700_set_cp_dmm_reply);
     object_class_property_set_description(oc, "cp-dmm-reply",
-                                          "Answer the two decoded CP DMM pool-1 allocations "
+                                          "[stand-in] Answer the two decoded CP DMM pool-1 allocations "
                                           "(dst 0x9061003C, len 0x28, unit 0x63a) with the "
                                           "dmm.ko 0x8020 single-extent reply, published "
                                           "through the cp-peer producer path; every other "
@@ -19358,7 +19375,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_opt_reply,
                                    sony_a6700_set_cp_opt_reply);
     object_class_property_set_description(oc, "cp-opt-reply",
-                                          "Answer the 0x90280964 OptionInstall/"
+                                          "[stand-in] Answer the 0x90280964 OptionInstall/"
                                           "TimeManagement requests A (w0 0x100) and B "
                                           "(w0 0x200) with the 12-byte reply the two "
                                           "initialize_time_manager receivers validate "
@@ -19373,7 +19390,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_capid_reply,
                                    sony_a6700_set_cp_capid_reply);
     object_class_property_set_description(oc, "cp-capid-reply",
-                                          "Answer the 0x9004015E mpr::capidtbl "
+                                          "[stand-in] Answer the 0x9004015E mpr::capidtbl "
                                           "capture-ID-table service: the 0x1000 attach "
                                           "gets the 16-byte {u32 1, u32 cmd, u64 token} "
                                           "reply with a declared non-zero synthetic "
@@ -19389,7 +19406,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_capidtbl_reply,
                                    sony_a6700_set_cp_capidtbl_reply);
     object_class_property_set_description(oc, "cp-capidtbl-reply",
-                                          "Answer the 0x92850750 mpr::capidtbl "
+                                          "[stand-in] Answer the 0x92850750 mpr::capidtbl "
                                           "table-transfer RPC: the exact request "
                                           "shapes (src pinned to the fixed qid "
                                           "0x8285074F, the token the cp-capid-reply "
@@ -19407,7 +19424,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_seq_reply,
                                    sony_a6700_set_cp_seq_reply);
     object_class_property_set_description(oc, "cp-seq-reply",
-                                          "Answer the two cold-boot HDMI sequence RPCs "
+                                          "[stand-in] Answer the two cold-boot HDMI sequence RPCs "
                                           "through a two-row table: 0x92840747 "
                                           "adf_set_hdmi_format (cmd 0x032f, len 10) and "
                                           "0x909A015A hdmi_set_premium_photo (cmd 0x0102, "
@@ -19421,7 +19438,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_osd_reply,
                                    sony_a6700_set_cp_osd_reply);
     object_class_property_set_description(oc, "cp-osd-reply",
-                                          "Answer the osdTrans requests on 0x9281074E: "
+                                          "[stand-in] Answer the osdTrans requests on 0x9281074E: "
                                           "the 8-byte 0x2001 request (src 0x8280xxxx) "
                                           "gets a 0x20-byte reply carrying an [A] CP "
                                           "pool handle at +0x08, the 0x2002 request "
@@ -19433,7 +19450,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_cp_udate,
                               sony_a6700_set_cp_udate, NULL, NULL);
     object_class_property_set_description(oc, "cp-udate",
-                                          "E9454 LOOKAHEAD stand-in for the CP udate clock "
+                                          "[param] E9454 LOOKAHEAD stand-in for the CP udate clock "
                                           "distribution: at this guest time (ms) publish one "
                                           "44-byte cmd-1 message to AP qid 0x809005C5 (src "
                                           "0x909005C5); answer the AP's cmd-2 request on "
@@ -19445,7 +19462,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_cp_front_media,
                               sony_a6700_set_cp_front_media, NULL, NULL);
     object_class_property_set_description(oc, "cp-front-media",
-                                          "E9453 LOOKAHEAD stand-in for the CP front media "
+                                          "[param] E9453 LOOKAHEAD stand-in for the CP front media "
                                           "notify (cpapp FUN_00af2cac): at this guest time "
                                           "(ms) publish one 7-byte message {02 00 00 02 00 02 "
                                           "00} (EnFlag RM2, rm2 port_state 1) to AP qid "
@@ -19454,13 +19471,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_add_bool(oc, "sd-slot", sony_a6700_get_sd_slot,
                                    sony_a6700_set_sd_slot);
     object_class_property_set_description(oc, "sd-slot",
-                                          "E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
+                                          "[stand-in] E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
                                           "(udif mmc0), with a QEMU SD card on IF_SD index 1 "
                                           "when that drive is given (default: off)");
     object_class_property_add_bool(oc, "sd-card-detect", sony_a6700_get_sd_card_detect,
                                    sony_a6700_set_sd_card_detect);
     object_class_property_set_description(oc, "sd-card-detect",
-                                          "E9453: report the mmca card as inserted (SCU "
+                                          "[stand-in] E9453: report the mmca card as inserted (SCU "
                                           "0xF1388F44 bit 24 = 0 (active low), write protect "
                                           "bit 25 = 0) "
                                           "(requires sd-slot=on; default: off)");
@@ -19468,7 +19485,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_front_key,
                                    sony_a6700_set_cp_front_key);
     object_class_property_set_description(oc, "cp-front-key",
-                                          "E9451 LOOKAHEAD stand-in for the CP "
+                                          "[stand-in] E9451 LOOKAHEAD stand-in for the CP "
                                           "front-key server 0x90280132: the "
                                           "24-byte sync query (sub 0/1) gets an "
                                           "in-place reply {rc 0, +0x08 CAkey "
@@ -19481,7 +19498,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_icdt_reply,
                                    sony_a6700_set_cp_icdt_reply);
     object_class_property_set_description(oc, "cp-icdt-reply",
-                                          "Answer the icdt.ko handle->extent "
+                                          "[stand-in] Answer the icdt.ko handle->extent "
                                           "resolve on 0x9061003C (len 0x28, "
                                           "type 0x2a, handle 0x8001/0x8002, "
                                           "all other bytes zero) with the "
@@ -19501,7 +19518,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf016a_reply,
                                    sony_a6700_set_cp_adf016a_reply);
     object_class_property_set_description(oc, "cp-adf-016a-reply",
-                                          "Answer the 0x92840747 cmd 0x016a "
+                                          "[stand-in] Answer the 0x92840747 cmd 0x016a "
                                           "panelevf device info RPC: the exact "
                                           "8-byte request 0d 20 6a 01 08 00 01 "
                                           "80 (dst 0x92840747, len 8) gets a "
@@ -19522,7 +19539,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_async,
                                    sony_a6700_set_cp_adf_async);
     object_class_property_set_description(oc, "cp-adf-async",
-                                          "Answer the 0x92840747 cmd 0x0118 "
+                                          "[stand-in] Answer the 0x92840747 cmd 0x0118 "
                                           "vdf_set_panel_out request: the exact "
                                           "22-byte request (0d 20 18 01 16 00 "
                                           "01 80 03 ... with the decoded body "
@@ -19541,7 +19558,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_img_set_ack,
                                    sony_a6700_set_cp_img_set_ack);
     object_class_property_set_description(oc, "cp-img-set-ack",
-                                          "Acknowledge the send-only imaging "
+                                          "[stand-in] Acknowledge the send-only imaging "
                                           "TYPE_PARAM_SET requests on "
                                           "0x90030001 (len 12, src "
                                           "0x80020002): the four decoded rows "
@@ -19560,7 +19577,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_img_set_dispres0,
                                    sony_a6700_set_cp_img_set_dispres0);
     object_class_property_set_description(oc, "cp-img-set-dispres0",
-                                          "With cp-img-set-ack=on, also ack "
+                                          "[stand-in] With cp-img-set-ack=on, also ack "
                                           "IMG-4 0x402a/0x80000001/0 (PID_SET_"
                                           "DISP_RESOLUTION with w2 = 0, the "
                                           "body a boot sends when it loads a "
@@ -19572,7 +19589,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_status_reply,
                                    sony_a6700_set_cp_adf_status_reply);
     object_class_property_set_description(oc, "cp-adf-status-reply",
-                                          "Answer the four 0x92840747 ADF "
+                                          "[stand-in] Answer the four 0x92840747 ADF "
                                           "status rows behind the imaging "
                                           "block: ST1 0x0159 len 10 "
                                           "0d 20 59 01 0a 00 01 80 07 00 is "
@@ -19607,7 +19624,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_st5,
                                    sony_a6700_set_cp_adf_st5);
     object_class_property_set_description(oc, "cp-adf-st5",
-                                          "E9292 ST5: answer the 0x92840747 "
+                                          "[stand-in] E9292 ST5: answer the 0x92840747 "
                                           "0x0429 len 10 row (body 0d 20 29 04 "
                                           "0a 00 01 80 00 00) with the LOW "
                                           "send-ack only; no reply. Needs "
@@ -19617,7 +19634,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_st5_freq10,
                                    sony_a6700_set_cp_adf_st5_freq10);
     object_class_property_set_description(oc, "cp-adf-st5-freq10",
-                                          "With cp-adf-status-reply=on, also "
+                                          "[stand-in] With cp-adf-status-reply=on, also "
                                           "ack ST5b: the 0x92840747 cmd 0x0429 "
                                           "len 10 body with raw[8] = 0x0a (the "
                                           "stored last_recformat_freq of a PAL "
@@ -19629,7 +19646,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_st6,
                                    sony_a6700_set_cp_adf_st6);
     object_class_property_set_description(oc, "cp-adf-st6",
-                                          "E9292 ST6: answer the 0x92840747 "
+                                          "[stand-in] E9292 ST6: answer the 0x92840747 "
                                           "0x0500 len 10 row (body 0d 20 00 05 "
                                           "0a 00 01 80 {00,01} 00) with the LOW "
                                           "send-ack only; no reply. Needs "
@@ -19639,7 +19656,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_st7,
                                    sony_a6700_set_cp_adf_st7);
     object_class_property_set_description(oc, "cp-adf-st7",
-                                          "E9292 ST7: answer the 0x92840747 "
+                                          "[stand-in] E9292 ST7: answer the 0x92840747 "
                                           "0x0147 len 680 row (header 0d 20 47 "
                                           "01 a8 02 01 80, raw[8] 01, raw[10] "
                                           "00, raw[11] 02) with the LOW send-ack "
@@ -19650,7 +19667,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc909c,
                                    sony_a6700_set_cp_adf_svc909c);
     object_class_property_set_description(oc, "cp-adf-svc909c",
-                                          "E9302: answer the 0x909C015B cmd "
+                                          "[stand-in] E9302: answer the 0x909C015B cmd "
                                           "0x0101 len 12 row (body 00 00 01 01 "
                                           "0c 00 01 00 {00,01} 00 00 00) with "
                                           "the LOW send-ack and a 16-byte "
@@ -19662,7 +19679,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc909a,
                                    sony_a6700_set_cp_adf_svc909a);
     object_class_property_set_description(oc, "cp-adf-svc909a",
-                                          "E9303: answer the 0x909A015A cmd "
+                                          "[stand-in] E9303: answer the 0x909A015A cmd "
                                           "0x0109 len 12 row (body 00 25 09 01 "
                                           "0c 00 01 00 {00,01} 00 00 00) with "
                                           "the LOW send-ack and a 12-byte "
@@ -19674,7 +19691,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc9284,
                                    sony_a6700_set_cp_adf_svc9284);
     object_class_property_set_description(oc, "cp-adf-svc9284",
-                                          "E9304: answer the 0x92840747 cmd "
+                                          "[stand-in] E9304: answer the 0x92840747 cmd "
                                           "0x0161 len 10 row (body 0d 20 61 01 "
                                           "0a 00 01 80 {00..04} 00) with the "
                                           "LOW send-ack and a 12-byte reply to "
@@ -19685,7 +19702,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_so10,
                                    sony_a6700_set_cp_adf_so10);
     object_class_property_set_description(oc, "cp-adf-so10",
-                                          "F12: ack only the 0x92840747 "
+                                          "[stand-in] F12: ack only the 0x92840747 "
                                           "send-only len-10 rows cmd "
                                           "0x0142/0x015a/0x0145 (sender "
                                           "send_no_wait, decoded [O]); "
@@ -19696,7 +19713,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_so10_vdf,
                                    sony_a6700_set_cp_adf_so10_vdf);
     object_class_property_set_description(oc, "cp-adf-so10-vdf",
-                                          "E9418 PROBE: extend cp-adf-so10 "
+                                          "[stand-in] E9418 PROBE: extend cp-adf-so10 "
                                           "with send-only cmds 0x011b, "
                                           "0x0160, 0x0150 (ack only). Needs "
                                           "cp-adf-so10=on (default: off)");
@@ -19704,7 +19721,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc0165_zero,
                                    sony_a6700_set_cp_adf_svc0165_zero);
     object_class_property_set_description(oc, "cp-adf-svc0165-zero",
-                                          "E9418 PROBE: 0x92840747 cmd 0x0165 "
+                                          "[stand-in] E9418 PROBE: 0x92840747 cmd 0x0165 "
                                           "12-byte zero-status stand-in reply "
                                           "(not a verified CP reply). Needs "
                                           "cp-adf-status-reply=on (stage 3; "
@@ -19713,7 +19730,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_seq_probe_ackall,
                                    sony_a6700_set_cp_seq_probe_ackall);
     object_class_property_set_description(oc, "cp-seq-probe-ackall",
-                                          "E9419 PROBE (lookahead, not a "
+                                          "[stand-in] E9419 PROBE (lookahead, not a "
                                           "contract): ack every otherwise "
                                           "refused async request as "
                                           "send-only (no reply), one log "
@@ -19723,7 +19740,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pl330_dmaend_flush,
                                    sony_a6700_set_pl330_dmaend_flush);
     object_class_property_set_description(oc, "pl330-dmaend-flush",
-                                          "E9441: both DMA330 (PL330) controllers "
+                                          "[model] E9441: both DMA330 (PL330) controllers "
                                           "discard a channel's leftover MFIFO data "
                                           "at DMAEND, as the DMA-330 TRM specifies, "
                                           "instead of QEMU's stall + LOCKUP fault "
@@ -19733,7 +19750,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_seq_probe_zero_sync,
                                    sony_a6700_set_cp_seq_probe_zero_sync);
     object_class_property_set_description(oc, "cp-seq-probe-zero-sync",
-                                          "E9429 LOOKAHEAD PROBE (not a "
+                                          "[stand-in] E9429 LOOKAHEAD PROBE (not a "
                                           "contract, not a CP reply): send a "
                                           "family-shaped zero-status reply "
                                           "(ADF, HDMI, dataflow 0x2001/0x1000, "
@@ -19747,7 +19764,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_hdmi_probe_zero,
                                    sony_a6700_set_cp_hdmi_probe_zero);
     object_class_property_set_description(oc, "cp-hdmi-probe-zero",
-                                          "E9426 PROBE: 0x909A015A cmds "
+                                          "[stand-in] E9426 PROBE: 0x909A015A cmds "
                                           "0x010a/0x0101/0x0117 zero-status "
                                           "12-byte stand-in replies (not "
                                           "verified CP replies). Needs "
@@ -19757,7 +19774,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_probe_0329_zero,
                                    sony_a6700_set_cp_adf_probe_0329_zero);
     object_class_property_set_description(oc, "cp-adf-probe-0329-zero",
-                                          "E9426 PROBE: 0x92840747 cmd 0x0329 "
+                                          "[stand-in] E9426 PROBE: 0x92840747 cmd 0x0329 "
                                           "len 40 -> 12 zero bytes (fabricates "
                                           "'table registered'). Needs "
                                           "cp-adf-status-reply=on (default: "
@@ -19766,7 +19783,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_probe_0327_zero,
                                    sony_a6700_set_cp_adf_probe_0327_zero);
     object_class_property_set_description(oc, "cp-adf-probe-0327-zero",
-                                          "E9426 PROBE: 0x92840747 cmd 0x0327 "
+                                          "[stand-in] E9426 PROBE: 0x92840747 cmd 0x0327 "
                                           "len 8 -> 28 zero bytes (all "
                                           "capability flags zero). Needs "
                                           "cp-adf-status-reply=on (default: "
@@ -19775,7 +19792,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc033f,
                                    sony_a6700_set_cp_adf_svc033f);
     object_class_property_set_description(oc, "cp-adf-svc033f",
-                                          "E9362: 0x92840747 cmd 0x033f "
+                                          "[stand-in] E9362: 0x92840747 cmd 0x033f "
                                           "SYS_GET_SYSTEM_SOUND_ADDRESS row, "
                                           "24-byte status 0 and zero payload "
                                           "(boot-state [O]/[A]). Needs "
@@ -19785,7 +19802,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc0330,
                                    sony_a6700_set_cp_adf_svc0330);
     object_class_property_set_description(oc, "cp-adf-svc0330",
-                                          "E9348: answer the 0x92840747 cmd "
+                                          "[stand-in] E9348: answer the 0x92840747 cmd "
                                           "0x0330 len 10 row (adf_set_volume; "
                                           "body 0d 20 30 03 0a 00 01 80 "
                                           "{00..10} 00) with the LOW send-ack "
@@ -19797,7 +19814,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_vdf_timecode,
                                    sony_a6700_set_cp_vdf_timecode);
     object_class_property_set_description(oc, "cp-vdf-timecode",
-                                          "Answer the 0x9059000E len 52 VDF "
+                                          "[stand-in] Answer the 0x9059000E len 52 VDF "
                                           "set_timecode row (dataflow header + "
                                           "2001 0205 001c 0001, sel 1) with the "
                                           "LOW send-ack and a 36-byte dataflow "
@@ -19809,7 +19826,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc9004,
                                    sony_a6700_set_cp_adf_svc9004);
     object_class_property_set_description(oc, "cp-adf-svc9004",
-                                          "E9305: answer the 0x90040193 pid "
+                                          "[stand-in] E9305: answer the 0x90040193 pid "
                                           "0x403d len 16 imaging row (body 05 "
                                           "00 3d 40 {u32 value} {8000|200000} "
                                           "{0,1} 00 00 00, src 0x80020002) with "
@@ -19822,7 +19839,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_vdf020b,
                                    sony_a6700_set_cp_adf_vdf020b);
     object_class_property_set_description(oc, "cp-adf-vdf020b",
-                                          "E9555: ack the 0x9059000e cmd 0x020b "
+                                          "[stand-in] E9555: ack the 0x9059000e cmd 0x020b "
                                           "send-only VDF row (len 40, the head-32 "
                                           "stop of the settings boot); ack only, "
                                           "nothing published, needs cp-peer=on and "
@@ -19831,7 +19848,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc9004_4037,
                                    sony_a6700_set_cp_adf_svc9004_4037);
     object_class_property_set_description(oc, "cp-adf-svc9004-4037",
-                                          "E9314: ack the next 0x90040193 row, "
+                                          "[stand-in] E9314: ack the next 0x90040193 row, "
                                           "pid 0x4037 PID_SET_STILL_UNLOCK "
                                           "(len 16 send-only body 05 00 37 40 "
                                           "0a 00 00 80 12 00 00 00 ff ff ff ff, "
@@ -19849,7 +19866,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img401c,
                                    sony_a6700_set_cp_adf_img401c);
     object_class_property_set_description(oc, "cp-adf-img401c",
-                                          "E9307: ack the 0x90030001 pid 0x401c "
+                                          "[stand-in] E9307: ack the 0x90030001 pid 0x401c "
                                           "len 12 send-only PID set "
                                           "PID_SET_SHUT_DRIVE (body 05 00 1c 40 "
                                           "03 00 00 80 00 00 00 00, src "
@@ -19866,7 +19883,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img404e,
                                    sony_a6700_set_cp_adf_img404e);
     object_class_property_set_description(oc, "cp-adf-img404e",
-                                          "E9310: ack the 0x90030001 pid "
+                                          "[stand-in] E9310: ack the 0x90030001 pid "
                                           "0x404e len 8 send-only PID set "
                                           "PID_SET_TRACKING_OFF (body 05 00 4e "
                                           "40 04 00 00 80, src 0x80020002) "
@@ -19881,7 +19898,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img4043,
                                    sony_a6700_set_cp_adf_img4043);
     object_class_property_set_description(oc, "cp-adf-img4043",
-                                          "E9310: ack the 0x90030001 pid "
+                                          "[stand-in] E9310: ack the 0x90030001 pid "
                                           "0x4043 len 8 send-only PID set "
                                           "PID_SET_P_SHIFT_RESET (body 05 00 43 "
                                           "40 05 00 00 80, src 0x80020002) "
@@ -19896,7 +19913,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img4070,
                                    sony_a6700_set_cp_adf_img4070);
     object_class_property_set_description(oc, "cp-adf-img4070",
-                                          "E9310: ack the 0x90030001 pid "
+                                          "[stand-in] E9310: ack the 0x90030001 pid "
                                           "0x4070 len 12 send-only PID set "
                                           "PID_SET_BRAKET_STATE_CLEAR (body 05 "
                                           "00 70 40 06 00 00 80 00 00 00 00, "
@@ -19912,7 +19929,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img4028,
                                    sony_a6700_set_cp_adf_img4028);
     object_class_property_set_description(oc, "cp-adf-img4028",
-                                          "E9310/E9334: ack the 0x90030001 pid "
+                                          "[stand-in] E9310/E9334: ack the 0x90030001 pid "
                                           "0x4028 len 16 send-only PID set "
                                           "PID_SET_IRIS_DRIVE (body 05 00 28 40 "
                                           "07 00 00 80 00 00 00 00 00 00 00 "
@@ -19930,7 +19947,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img4022,
                                    sony_a6700_set_cp_adf_img4022);
     object_class_property_set_description(oc, "cp-adf-img4022",
-                                          "E9316: ack the 0x90030001 pid "
+                                          "[stand-in] E9316: ack the 0x90030001 pid "
                                           "0x4022 len 32 send-only PID set "
                                           "AF area (set_af_area_i; header 05 "
                                           "00 22 40, w1 0x8000000c, w2 "
@@ -19945,7 +19962,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img4023,
                                    sony_a6700_set_cp_adf_img4023);
     object_class_property_set_description(oc, "cp-adf-img4023",
-                                          "E9322: ack the 0x90030001 pid "
+                                          "[stand-in] E9322: ack the 0x90030001 pid "
                                           "0x4023 len 12 send-only PID set "
                                           "AF mode (set_af_mode_i via "
                                           "FUN_03600608; header 05 00 23 40, "
@@ -19960,7 +19977,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img4084,
                                    sony_a6700_set_cp_adf_img4084);
     object_class_property_set_description(oc, "cp-adf-img4084",
-                                          "E9327: ack the 0x90030001 pid "
+                                          "[stand-in] E9327: ack the 0x90030001 pid "
                                           "0x4084 len 12 send-only PID set "
                                           "AE lock (set_aelock_mode via "
                                           "FUN_036015a4; header 05 00 84 40, "
@@ -19975,7 +19992,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_svc909a_0127,
                                    sony_a6700_set_cp_adf_svc909a_0127);
     object_class_property_set_description(oc, "cp-adf-svc909a-0127",
-                                          "E9338: ack the 0x909A015A cmd 0x0127 "
+                                          "[stand-in] E9338: ack the 0x909A015A cmd 0x0127 "
                                           "len 12 send-only row (FUN_035b45cc; "
                                           "body 00 25 27 01 0c 00 01 00 16 01 "
                                           "2a 80, src 0x81CF dynamic qid), LOW "
@@ -19986,7 +20003,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img40fb,
                                    sony_a6700_set_cp_adf_img40fb);
     object_class_property_set_description(oc, "cp-adf-img40fb",
-                                          "E9328: ack the 0x90030001 pid "
+                                          "[stand-in] E9328: ack the 0x90030001 pid "
                                           "0x40fb len 12 send-only PID set "
                                           "(FUN_0360151c; header 05 00 fb 40, "
                                           "w1 0x80000017 or 0x8000001a, w2 "
@@ -20001,7 +20018,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_adf_img409c,
                                    sony_a6700_set_cp_adf_img409c);
     object_class_property_set_description(oc, "cp-adf-img409c",
-                                          "E9310: ack the 0x90030001 pid "
+                                          "[stand-in] E9310: ack the 0x90030001 pid "
                                           "0x409c len 8 send-only PID set "
                                           "PID_SET_RESET_EZOOM_MAG (body 05 00 "
                                           "9c 40 08 00 00 80, src 0x80020002) "
@@ -20016,7 +20033,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_cp_dmatx,
                                    sony_a6700_set_cp_dmatx);
     object_class_property_set_description(oc, "cp-dmatx",
-                                          "Execute the AP -> CP OSD data "
+                                          "[stand-in] Execute the AP -> CP OSD data "
                                           "transfer that follows the icdt 0x2a "
                                           "resolve: the exact decoded shape "
                                           "(channel 0, bank A, queue 5, slot "
@@ -20037,7 +20054,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_display_scanout,
                                    sony_a6700_set_display_scanout);
     object_class_property_set_description(oc, "display-scanout",
-                                          "Stage-1 diagnostic scanout tap: latch "
+                                          "[diagnostic] Stage-1 diagnostic scanout tap: latch "
                                           "at most two windows from the guest's "
                                           "own GPE draw destinations (double "
                                           "buffer), snapshot the whole window "
@@ -20051,7 +20068,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                   sony_a6700_get_scanout_dir,
                                   sony_a6700_set_scanout_dir);
     object_class_property_set_description(oc, "scanout-dir",
-                                          "Existing directory the tap writes "
+                                          "[diagnostic] Existing directory the tap writes "
                                           "its raw+JSON snapshots into; required "
                                           "with display-scanout=on and never "
                                           "created by the machine (must not "
@@ -20060,7 +20077,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_scanout_max_frames,
                               sony_a6700_set_scanout_max_frames, NULL, NULL);
     object_class_property_set_description(oc, "scanout-max-frames",
-                                          "Maximum snapshot pairs written per "
+                                          "[diagnostic] Maximum snapshot pairs written per "
                                           "run, clamped to [1, 1024]; later "
                                           "draws are counted and logged but not "
                                           "written (default: 64)");
@@ -20068,7 +20085,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_scanout_console,
                                    sony_a6700_set_scanout_console);
     object_class_property_set_description(oc, "scanout-console",
-                                          "Create a graphic console head 0 that "
+                                          "[diagnostic] Create a graphic console head 0 that "
                                           "shows the last tapped window, so HMP "
                                           "screendump -f png works under "
                                           "-display none; alpha is dropped and "
@@ -20078,7 +20095,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_scanout_base,
                               sony_a6700_set_scanout_base, NULL, NULL);
     object_class_property_set_description(oc, "scanout-base",
-                                          "Optional [A] fixed window: low DRAM "
+                                          "[diagnostic] Optional [A] fixed window: low DRAM "
                                           "alias PA of the surface, used instead "
                                           "of the first-draw latch (all-or-none "
                                           "with scanout-width/height/stride/"
@@ -20087,25 +20104,25 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_scanout_width,
                               sony_a6700_set_scanout_width, NULL, NULL);
     object_class_property_set_description(oc, "scanout-width",
-                                          "Optional [A] fixed window width in "
+                                          "[diagnostic] Optional [A] fixed window width in "
                                           "pixels (see scanout-base)");
     object_class_property_add(oc, "scanout-height", "uint32",
                               sony_a6700_get_scanout_height,
                               sony_a6700_set_scanout_height, NULL, NULL);
     object_class_property_set_description(oc, "scanout-height",
-                                          "Optional [A] fixed window height in "
+                                          "[diagnostic] Optional [A] fixed window height in "
                                           "pixels (see scanout-base)");
     object_class_property_add(oc, "scanout-stride", "uint32",
                               sony_a6700_get_scanout_stride,
                               sony_a6700_set_scanout_stride, NULL, NULL);
     object_class_property_set_description(oc, "scanout-stride",
-                                          "Optional [A] fixed window stride in "
+                                          "[diagnostic] Optional [A] fixed window stride in "
                                           "pixels, >= width (see scanout-base)");
     object_class_property_add_str(oc, "scanout-format",
                                   sony_a6700_get_scanout_format,
                                   sony_a6700_set_scanout_format);
     object_class_property_set_description(oc, "scanout-format",
-                                          "Optional [A] fixed window format: "
+                                          "[diagnostic] Optional [A] fixed window format: "
                                           "rgba4444 (16 bpp, R in bits 15..12) "
                                           "or rgba8888/rrggbbaa32 (32 bpp "
                                           "0xRRGGBBAA little-endian); selects "

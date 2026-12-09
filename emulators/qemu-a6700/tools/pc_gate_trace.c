@@ -174,6 +174,26 @@ static qemu_plugin_u64 icount;
 static uint64_t seq;
 static struct timespec t0;
 
+/*
+ * P-003 item 5: the log is block-buffered (OUT_BUF bytes) and flushed at most every
+ * FLUSH_EVERY_NS of wall time from the hit path, at every EVENT (stop) line and at exit, instead of
+ * one fflush per printed hit (+11 % gated run time).  The bytes written are unchanged; only a reader
+ * tailing the file live sees them up to FLUSH_EVERY_NS later.
+ */
+#define OUT_BUF (1u << 20)
+#define FLUSH_EVERY_NS 1000000000ull
+static uint64_t last_flush_ns;
+static uint64_t wall_ns(void);
+
+static void flush_maybe(void)
+{
+    uint64_t now = wall_ns();
+    if (now - last_flush_ns >= FLUSH_EVERY_NS) {
+        fflush(out);
+        last_flush_ns = now;
+    }
+}
+
 static uint64_t wall_ns(void)
 {
     struct timespec t;
@@ -381,7 +401,7 @@ static void dump_gate(Gate *g, uint64_t hit, uint64_t modbase, unsigned cpu)
                        &unused);
         }
     }
-    fflush(out);
+    flush_maybe();
 }
 
 static void cb_site(unsigned int cpu, void *udata)
@@ -446,7 +466,7 @@ static void cb_site(unsigned int cpu, void *udata)
         fprintf(out, "HIT name=%s hits=%" PRIu64 " seq=%" PRIu64 " vcpu=%u pc=0x%" PRIx64
                 " base=%s icount=%s wall_ns=%" PRIu64 "\n",
                 g->name, h, sq, cpu, s->pc, b, i, wall_ns());
-        fflush(out);
+        flush_maybe();
     }
     if (dump_now) {
         dump_gate(g, h, base, cpu);
@@ -736,6 +756,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         if (!strcmp(k, "out")) {
             out = fopen(v, "w");
             if (!out) return -1;
+            setvbuf(out, NULL, _IOFBF, OUT_BUF);
         } else if (!strcmp(k, "gates")) {
             gates_path = v;
         } else if (!strcmp(k, "reglist")) {

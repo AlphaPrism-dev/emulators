@@ -15,6 +15,14 @@
 # clone is built in its own build/. Parallel agents each use their own PRIVATE_DIR, so no
 # two ninja runs share a build directory and no agent's machine sources overwrite another's.
 # Run the result with QBIN=<printed path>.
+#
+# Environment:
+#   A6700_LTO=1          opt-in link-time optimisation and -O3, built in <tree>/build-lto (its own
+#                        configure; the normal build/ stays untouched). QBIN then points there.
+#   A6700_BASE_TREE      canonical base tree for the F-060 core-file check (default
+#                        ~/qemu-a6700-build/q11.1.4/qemu-11.1.4); a difference is a warning.
+#   A6700_LAYOUT_STRICT=1  fail the script when the built binary's snapshot layout drifted from a
+#                        pinned rung (default: warning only; see tools.research.a6700_layout).
 set -e
 SRC="$1"; PRIVATE="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || { echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2; exit 2; }
@@ -24,7 +32,7 @@ if [ -n "$PRIVATE" ]; then
     mkdir -p "$DEST"
     for entry in "$SRC"/* "$SRC"/.[!.]*; do
       [ -e "$entry" ] || continue
-      [ "$(basename "$entry")" = build ] && continue
+      case "$(basename "$entry")" in build|build-*) continue ;; esac
       # APFS clone (macOS), then reflink (GNU cp), then a plain copy.
       cp -c -R "$entry" "$DEST/" 2>/dev/null \
         || cp -R --reflink=auto "$entry" "$DEST/" 2>/dev/null \
@@ -42,8 +50,22 @@ if [ "$A6700_NO_INSTALL" = 1 ]; then
 else
   sh "$HERE/install_machine.sh" "$SRC"
 fi
-mkdir -p "$SRC/build" && cd "$SRC/build"
-[ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg
+# Build identity (struct-definition hashes, core tree hash) embedded in the layout descriptor.
+python3 "$HERE/build_info.py" gen "$SRC"
+# F-060: the core files must match the canonical base tree the pinned rungs were built from.
+CANON="${A6700_BASE_TREE:-$HOME/qemu-a6700-build/q11.1.4/qemu-11.1.4}"
+if [ -f "$CANON/VERSION" ] && [ "$(cat "$CANON/VERSION")" = "$(cat "$SRC/VERSION")" ] \
+   && [ "$(cd "$CANON" && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then
+  python3 "$HERE/build_info.py" core-diff "$SRC" "$CANON" || true
+fi
+BDIR=build; EXTRA_CONF=""
+if [ "$A6700_LTO" = 1 ]; then
+  BDIR=build-lto; EXTRA_CONF="--enable-lto --extra-cflags=-O3"
+  echo "A6700_LTO=1: link-time optimisation and -O3 in $SRC/$BDIR"
+fi
+mkdir -p "$SRC/$BDIR" && cd "$SRC/$BDIR"
+# shellcheck disable=SC2086
+[ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg $EXTRA_CONF
 if command -v nproc >/dev/null 2>&1; then
   JOBS=$(nproc)
 else
@@ -60,12 +82,12 @@ ninja -j"$JOBS" qemu-system-aarch64
 BUILD_ID="shared"; [ -n "$PRIVATE" ] && BUILD_ID="$(basename "$PRIVATE")"
 # <repo> is the prism-research checkout (it owns artifacts/): PRISM_RESEARCH_ROOT, else the checkout
 # containing this directory (pre-split layout), else a sibling clone beside the emulators repository.
+RESEARCH=""
+for cand in "$PRISM_RESEARCH_ROOT" "$HERE/../.." "$HERE/../../../prism-research" "$HERE/../../../bionz-x-research"; do
+  [ -n "$cand" ] && [ -f "$cand/tools/research/a6700_run.py" ] && { RESEARCH="$(cd "$cand" && pwd)"; break; }
+  [ -n "$PRISM_RESEARCH_ROOT" ] && break
+done
 if [ -z "$PLUGIN_OUT" ]; then
-  RESEARCH=""
-  for cand in "$PRISM_RESEARCH_ROOT" "$HERE/../.." "$HERE/../../../prism-research" "$HERE/../../../bionz-x-research"; do
-    [ -n "$cand" ] && [ -f "$cand/tools/research/a6700_run.py" ] && { RESEARCH="$cand"; break; }
-    [ -n "$PRISM_RESEARCH_ROOT" ] && break
-  done
   [ -n "$RESEARCH" ] || { echo "build_qemu.sh: no prism-research checkout found; set PRISM_RESEARCH_ROOT or PLUGIN_OUT" >&2; exit 2; }
   PLUGIN_OUT="$RESEARCH/artifacts/a6700-boot/plugins/$BUILD_ID"
 fi
@@ -84,4 +106,11 @@ for csrc in "$HERE"/tools/*.c; do
     rm -f "$PLUGIN_OUT/.$pname.tmp"; echo "WARNING: plugin build failed: $csrc" >&2
   fi
 done
-echo "QBIN=$SRC/build/qemu-system-aarch64"
+# Snapshot layout drift against the pinned rungs (F-054 follow-up): caught here, not at load time.
+if [ -n "$RESEARCH" ] && [ -f "$RESEARCH/tools/research/a6700_layout.py" ]; then
+  if ! (cd "$RESEARCH" && python3 -m tools.research.a6700_layout check-build "$SRC/$BDIR/qemu-system-aarch64"); then
+    echo "WARNING: snapshot layout check did not pass (see above)" >&2
+    [ "$A6700_LAYOUT_STRICT" = 1 ] && exit 3
+  fi
+fi
+echo "QBIN=$SRC/$BDIR/qemu-system-aarch64"

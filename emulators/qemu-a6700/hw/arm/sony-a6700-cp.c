@@ -51,6 +51,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
+#include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
@@ -3777,7 +3778,6 @@ static bool cp_link_send(CpLinkChardev *l, uint8_t type, const uint8_t *body,
     }
     l->tx_seq++;
     a6700_runctl_event_g("link-tx", A6700_RC_PROGRESS);
-    a6700_tbbarrier_note_tx();          /* P-003b: this epoch had link traffic */
     if (l->txq_len) {
         cp_link_txq_drain(l);
     }
@@ -6653,63 +6653,63 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
 
     object_class_property_add_str(oc, "cp-image", cp_get_image, cp_set_image);
     object_class_property_set_description(oc, "cp-image",
-                                          "Flat CP image loaded and entered at 0x00108000");
+                                          "[param] Flat CP image loaded and entered at 0x00108000");
     object_class_property_add(oc, "cp-cores", "uint32", cp_get_cores, cp_set_cores,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-cores",
-                                          "Number of CP cores, 1..4 (default 4)");
+                                          "[param] Number of CP cores, 1..4 (default 4)");
     object_class_property_add_str(oc, "tomco", cp_get_tomco, cp_set_tomco);
     object_class_property_set_description(oc, "tomco",
-                                          "File loaded at PA 0x00100000 before reset "
+                                          "[param] File loaded at PA 0x00100000 before reset "
                                           "(default: none)");
     object_class_property_add_str(oc, "backup", cp_get_backup, cp_set_backup);
     object_class_property_set_description(oc, "backup",
-                                          "Backup.bin loaded at PA 0x04000000 "
+                                          "[param] Backup.bin loaded at PA 0x04000000 "
                                           "before reset (default: none)");
     object_class_property_add_bool(oc, "cp-loader", cp_get_loader, cp_set_loader);
     object_class_property_set_description(oc, "cp-loader",
-                                          "Map the 0xFE000000/0xFE800000 loader windows "
+                                          "[stand-in] Map the 0xFE000000/0xFE800000 loader windows "
                                           "as 5 MiB RAM each (default: off, fail-closed)");
     object_class_property_add_bool(oc, "cp-loader-exec", cp_get_loader_exec,
                                    cp_set_loader_exec);
     object_class_property_set_description(oc, "cp-loader-exec",
-                                          "Reset cortex-a53 cores at 0xFE049000 in EL3 with "
+                                          "[stand-in] Reset cortex-a53 cores at 0xFE049000 in EL3 with "
                                           "EL2, map 0x8_00000000 over the first 256 MiB of "
                                           "DRAM and let the loader eret to 0x00108000 "
                                           "(requires cp-loader=on; the loader releases "
                                           "cp-cores 2..4 through 0xFE005000; default: off)");
     object_class_property_add_str(oc, "cp-pcie-ep", cp_get_pcie_ep, cp_set_pcie_ep);
     object_class_property_set_description(oc, "cp-pcie-ep",
-                                          "Answer JUMP (0x504D554A) on reads of PA "
+                                          "[param] Answer JUMP (0x504D554A) on reads of PA "
                                           "0x00107F00 while it holds STBY (0x59425453); "
                                           "'respond' enables it (requires cp-loader-exec=on; "
                                           "default: off)");
     object_class_property_add_str(oc, "cp-preload", cp_get_preload, cp_set_preload);
     object_class_property_set_description(oc, "cp-preload",
-                                          "Semicolon-separated ADDR=PATH reset-time blobs "
+                                          "[param] Semicolon-separated ADDR=PATH reset-time blobs "
                                           "inside mapped RAM (default: none)");
     object_class_property_add_bool(oc, "mmio-stop", cp_get_mmio_stop,
                                    cp_set_mmio_stop);
     object_class_property_set_description(oc, "mmio-stop",
-                                          "Exit 2 on the first unmapped access (default: on); "
+                                          "[stand-in] Exit 2 on the first unmapped access (default: on); "
                                           "off logs the first 64 distinct addresses and "
                                           "returns 0 (diagnostic only)");
     object_class_property_add_str(oc, "log-level", cp_get_log_level, cp_set_log_level);
     object_class_property_set_description(oc, "log-level",
-                                          "summary (default): high-frequency diagnostic lines "
+                                          "[diagnostic] summary (default): high-frequency diagnostic lines "
                                           "(MMIO-TRACE) are written for the first 64 per "
                                           "(op, addr, pc), later ones are counted and summarised "
                                           "at exit; full: every line, as before");
     object_class_property_add_bool(oc, "mmio-trace", cp_get_mmio_trace,
                                    cp_set_mmio_trace);
     object_class_property_set_description(oc, "mmio-trace",
-                                          "Log every catch-all access to stderr as an "
+                                          "[diagnostic] Log every catch-all access to stderr as an "
                                           "MMIO-TRACE line (default: off); logging only, the "
                                           "access result is unchanged");
     object_class_property_add_bool(oc, "cp-timer-irq", cp_get_timer_irq,
                                    cp_set_timer_irq);
     object_class_property_set_description(oc, "cp-timer-irq",
-                                          "Raise the PBL timer compare-match IRQ: the "
+                                          "[model] Raise the PBL timer compare-match IRQ: the "
                                           "a6700-timer compare event on GIC INTIDs 413..416 "
                                           "(channels 0..3, the image's static INTNO table at "
                                           "0x00E8CB04) instead of plain storage with no "
@@ -6717,14 +6717,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-dma-window", cp_get_dma_window,
                                    cp_set_dma_window);
     object_class_property_set_description(oc, "cp-dma-window",
-                                          "Map the two PL330/DMA330 controller pages "
+                                          "[model] Map the two PL330/DMA330 controller pages "
                                           "0xF1056000/0xF1057000 (4 KiB each) as plain "
                                           "storage, reset 0 = idle, no command execution "
                                           "and no completion IRQ (default: on (E9605), =off for a control, fail-closed)");
     object_class_property_add_bool(oc, "cp-aif-window", cp_get_aif_window,
                                    cp_set_aif_window);
     object_class_property_set_description(oc, "cp-aif-window",
-                                          "Map the AIF/AIC port register page 0xF3411000 "
+                                          "[model] Map the AIF/AIC port register page 0xF3411000 "
                                           "(4 KiB, port rows 6/16/30/32) as plain storage, "
                                           "reset 0, no status bit, no clock gate and no "
                                           "transfer; the other port pages stay unmapped "
@@ -6732,7 +6732,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-aif-window2", cp_get_aif_window2,
                                    cp_set_aif_window2);
     object_class_property_set_description(oc, "cp-aif-window2",
-                                          "Map the AIF/AIC port register page 0xF3511000 "
+                                          "[model] Map the AIF/AIC port register page 0xF3511000 "
                                           "(4 KiB, port rows 7/17/31/33, the CAM1 copy of "
                                           "the 0xF3411000 page) as plain storage, reset 0, "
                                           "no status bit, no clock gate and no transfer; "
@@ -6741,14 +6741,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-vph-window", cp_get_vph_window,
                                    cp_set_vph_window);
     object_class_property_set_description(oc, "cp-vph-window",
-                                          "[A] Map the first VPH page 0xF42A0000 (4 KiB) as "
+                                          "[model] [A] Map the first VPH page 0xF42A0000 (4 KiB) as "
                                           "plain storage, reset 0, no status bit, no "
                                           "interrupt, no side effect; a placeholder, not a "
                                           "hardware contract (default: on (E9605), =off for a control, fail-closed)");
     object_class_property_add(oc, "cp-aif-family", "uint32", cp_get_aif_family,
                               cp_set_aif_family, NULL, NULL);
     object_class_property_set_description(oc, "cp-aif-family",
-                                          "Map the first N (0..9) pages of the measured "
+                                          "[param] Map the first N (0..9) pages of the measured "
                                           "remaining AIF/AIC port order 0xF3C11000, "
                                           "0xF3822000, 0xF3922000, 0xF3C22000, "
                                           "0xF3832000, 0xF3932000, 0xF3C32000, "
@@ -6760,7 +6760,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-f348-window", cp_get_f348_window,
                                    cp_set_f348_window);
     object_class_property_set_description(oc, "cp-f348-window",
-                                          "Map exactly the four measured 4 KiB "
+                                          "[model] Map exactly the four measured 4 KiB "
                                           "sub-pages of the CamCore IIF/SGC "
                                           "group 0xF3480000, 0xF3481000, "
                                           "0xF3483000, 0xF3485000 as plain "
@@ -6773,7 +6773,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-zpd-window", cp_get_zpd_window,
                                    cp_set_zpd_window);
     object_class_property_set_description(oc, "cp-zpd-window",
-                                          "Map exactly the one measured ZPD "
+                                          "[model] Map exactly the one measured ZPD "
                                           "CamCore 4 KiB page 0xF5800000 "
                                           "(E9260) as plain storage, reset 0; "
                                           "the +0x904 status/ack word reads 0 "
@@ -6784,7 +6784,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-camtdl-window", cp_get_camtdl_window,
                                    cp_set_camtdl_window);
     object_class_property_set_description(oc, "cp-camtdl-window",
-                                          "Map exactly the one measured CamTdl "
+                                          "[model] Map exactly the one measured CamTdl "
                                           "control 4 KiB page 0xF3400000 "
                                           "(E9262) as plain storage, reset 0, "
                                           "writes read back, no exception word "
@@ -6796,7 +6796,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                               cp_get_tdlaif_ports, cp_set_tdlaif_ports,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-tdlaif-ports",
-                                          "Map the first N (0..3) pages of the "
+                                          "[param] Map the first N (0..3) pages of the "
                                           "measured TDL group AIF order "
                                           "0xF3A2E000, 0xF3A2F000, 0xF3A58000 "
                                           "(E9264, E9277) as plain 4 KiB "
@@ -6815,7 +6815,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                               cp_get_camtdl_ports, cp_set_camtdl_ports,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-camtdl-ports",
-                                          "Map the first N (0..5) pages of the "
+                                          "[param] Map the first N (0..5) pages of the "
                                           "measured AIC port family order "
                                           "0xF382E000, 0xF382F000, "
                                           "0xF3858000, 0xF40A0000, "
@@ -6831,7 +6831,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                               cp_get_rdcl0_groups, cp_set_rdcl0_groups,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-rdcl0-groups",
-                                          "Map the first N (0..2) RdcL0 groups "
+                                          "[param] Map the first N (0..2) RdcL0 groups "
                                           "(E9291): group 0 at 0xF3410000 "
                                           "(CAM0) and group 1 at 0xF3510000 "
                                           "(CAM1), each as exactly two 4 KiB "
@@ -6842,39 +6842,39 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(default: 0/none)");
     object_class_property_add_bool(oc, "cp-hs-latch", cp_get_gap_hs_latch, cp_set_gap_hs_latch);
     object_class_property_set_description(oc, "cp-hs-latch",
-        "E9599: HS page 0xF48081E0 latch strobe self-clears at once (fn 0xA46F5A spin); default: on (E9605), =off for a control");
+        "[model] E9599: HS page 0xF48081E0 latch strobe self-clears at once (fn 0xA46F5A spin); default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-prc-ports", cp_get_gap_prc_ports, cp_set_gap_prc_ports);
     object_class_property_set_description(oc, "cp-prc-ports",
-        "E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
+        "[model] E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
         "clears when the stop bit 30 is written; default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-scu-cmd", cp_get_gap_scu_cmd, cp_set_gap_scu_cmd);
     object_class_property_set_description(oc, "cp-scu-cmd",
-        "E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "
+        "[model] E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "
         "go write +0xF50 bit 0 (fn 0xBEF642); default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-adc-irq", cp_get_gap_adc_irq, cp_set_gap_adc_irq);
     object_class_property_set_description(oc, "cp-adc-irq",
-        "E9599: ADC0/1 start (+0x04 bit 0) completes at once, status +0x0C bit 0, clear bit 4, "
+        "[model] E9599: ADC0/1 start (+0x04 bit 0) completes at once, status +0x0C bit 0, clear bit 4, "
         "enable bit 8, level IRQ INTID 452/453; default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-ospi-model", cp_get_ospi_model,
                                    cp_set_ospi_model);
     object_class_property_set_description(oc, "cp-ospi-model",
-                                          "Model the OctalSPI controller at 0xF1054000: "
+                                          "[model] Model the OctalSPI controller at 0xF1054000: "
                                           "CONFIG bit 31 idle reads 1, the read-back "
                                           "verified words are plain storage, other offsets "
                                           "stay fail-closed; default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-dma330", cp_get_dma330, cp_set_dma330);
     object_class_property_set_description(oc, "cp-dma330",
-                                          "E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
+                                          "[stand-in] E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
                                           "with the image's INTIDs (replaces cp-dma-window); "
                                           "default: off");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
     object_class_property_set_description(oc, "cp-jpeg",
-                                          "E9470: CP hardware JPEG codec, decode path (units "
+                                          "[model] E9470: CP hardware JPEG codec, decode path (units "
                                           "0xF55A0000 + n*0x10000, INTID 0x8E + n, enable page "
                                           "0xF300B000); fail-closed; default: on (E9605), =off for a control");
     object_class_property_add_str(oc, "cp-gpe", cp_get_gpe, cp_set_gpe);
     object_class_property_set_description(oc, "cp-gpe",
-                                          "E9502: CP GPE units 0xF5500000/0xF5510000: fifo = "
+                                          "[param] E9502: CP GPE units 0xF5500000/0xF5510000: fifo = "
                                           "E9206 FIFO accounting (free counts +0x0/+0x60, "
                                           "commands NOT executed, no status/IRQ); E9503: sync "
                                           "= fifo + PE-unit/SP sync completion, status "
@@ -6882,25 +6882,25 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "default: sync (E9605); cp-gpe=off for a control");
     object_class_property_add_bool(oc, "adam-stub", cp_get_adam_stub, cp_set_adam_stub);
     object_class_property_set_description(oc, "adam-stub",
-                                          "E9428/E9423 s5: fail-closed Adam contract (GPIO "
+                                          "[stand-in] E9428/E9423 s5: fail-closed Adam contract (GPIO "
                                           "P8.4/P9.7/P9.4, STIG config registers, direct "
                                           "window); needs cp-ospi-model, cp-ospi-flash, "
                                           "cp-dma330; default: off");
     object_class_property_add_str(oc, "adam-stub-status", cp_get_adam_stub_status,
                                   cp_set_adam_stub_status);
     object_class_property_set_description(oc, "adam-stub-status",
-                                          "E9428: declared [A] status script for Adam "
+                                          "[param] E9428: declared [A] status script for Adam "
                                           "0x0101B004 (lines 'boot polls value'); without it "
                                           "a status read refuses");
     object_class_property_add(oc, "adam-stub-rdy-ns", "uint32", cp_get_adam_rdy_ns,
                               cp_set_adam_rdy_ns, NULL, NULL);
     object_class_property_set_description(oc, "adam-stub-rdy-ns",
-                                          "E9428 [A]: virtual ns from P8.4 rise to P9.7 "
+                                          "[param] E9428 [A]: virtual ns from P8.4 rise to P9.7 "
                                           "(default 1000000)");
     object_class_property_add_bool(oc, "cp-mtg-recv-tick", cp_get_mtg_recv_tick,
                                    cp_set_mtg_recv_tick);
     object_class_property_set_description(oc, "cp-mtg-recv-tick",
-                                          "E9551: MTG RECV sync tick on CP INTID 0xFB (GIC "
+                                          "[model] E9551: MTG RECV sync tick on CP INTID 0xFB (GIC "
                                           "input line 219): while bit 31 of 0xF5410A30 is set, "
                                           "one edge pulse per ((reg & 0x3FFFFF) + 1) clocks of "
                                           "27 MHz [A] and 0xF54115BC[23:0] += 1 per tick; the "
@@ -6908,14 +6908,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "reply (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-mtg-status", cp_get_mtg_status, cp_set_mtg_status);
     object_class_property_set_description(oc, "cp-mtg-status",
-                                          "E9607 [A]: MTG status bit 28 of 0xF5410800 (read by "
+                                          "[model] E9607 [A]: MTG status bit 28 of 0xF5410800 (read by "
                                           "0xB7F510(0x1C) in the class-5 sync notify, E9606) reads "
                                           "1 while the MTG RECV sync is enabled (bit 31 of "
                                           "0xF5410A30); read side only, no other bit changed "
                                           "(default: on (E9605 policy), =off for a control)");
     object_class_property_add_bool(oc, "cp-vph-sync", cp_get_vph_sync, cp_set_vph_sync);
     object_class_property_set_description(oc, "cp-vph-sync",
-                                          "E9598: VPH vertical sync: while bit 31 of MTG VPH_PNL "
+                                          "[model] E9598: VPH vertical sync: while bit 31 of MTG VPH_PNL "
                                           "0xF54109A0 is set, one pulse per ((reg & 0x3FFFFFF) + 1) "
                                           "clocks of 27 MHz [A] on event input 24/25 [A] of the "
                                           "unit-2 event router 0xF4850000 (INTID 0x29) plus the "
@@ -6924,7 +6924,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
-                                          "E9551 PROBE stand-in [A], not a device model: fixed "
+                                          "[param] E9551 PROBE stand-in [A], not a device model: fixed "
                                           "tick period in ns from the first run instant even if "
                                           "the guest never sets bit 31 of 0xF5410A30; needs "
                                           "cp-mtg-recv-tick=on (0 = derive from the register, "
@@ -6932,7 +6932,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add(oc, "cp-evr-diag-pulse", "int32", cp_get_evr_diag_pulse,
                               cp_set_evr_diag_pulse, NULL, NULL);
     object_class_property_set_description(oc, "cp-evr-diag-pulse",
-                                          "E9634 DIAGNOSTIC STAND-IN, NOT A HARDWARE MODEL: pulse "
+                                          "[diagnostic] E9634 DIAGNOSTIC STAND-IN, NOT A HARDWARE MODEL: pulse "
                                           "unit-2 event input N (0..31) of 0xF4850000 through the "
                                           "cp-vph-sync status path, every cp-evr-diag-period-ns; "
                                           "needs cp-vph-sync=on and a period; the source of a real "
@@ -6941,47 +6941,47 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add(oc, "cp-evr-diag-period-ns", "uint32", cp_get_evr_diag_period_ns,
                               cp_set_evr_diag_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-evr-diag-period-ns",
-                                          "E9634 DIAGNOSTIC STAND-IN: pulse period in ns for "
+                                          "[diagnostic] E9634 DIAGNOSTIC STAND-IN: pulse period in ns for "
                                           "cp-evr-diag-pulse (100000..1000000000; 0 = off, "
                                           "default)");
     object_class_property_add(oc, "cp-rr-slice-ns", "uint32", cp_get_rr_slice_ns,
                               cp_set_rr_slice_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-rr-slice-ns",
-                                          "E9432: no-op virtual timer grid that bounds "
+                                          "[param] E9432: no-op virtual timer grid that bounds "
                                           "-icount round-robin slices so all cores start "
                                           "together (0 = off, default)");
     object_class_property_add_bool(oc, "cp-ospi-flash", cp_get_ospi_flash,
                                    cp_set_ospi_flash);
     object_class_property_set_description(oc, "cp-ospi-flash",
-                                          "E9356: opt-in flash device behind the "
+                                          "[stand-in] E9356: opt-in flash device behind the "
                                           "OctalSPI model (needs cp-ospi-model=on and "
                                           "cp-ospi-flash-image): STIG command engine at "
                                           "+0x90, RDSR result, PHY-ready at +0xBC; default: off");
     object_class_property_add_str(oc, "cp-pc-sample-window", cp_get_pc_sample_window,
                                   cp_set_pc_sample_window);
     object_class_property_set_description(oc, "cp-pc-sample-window",
-                                          "E9369 log only: START:END guest ns sampled every 1 ms");
+                                          "[diagnostic] E9369 log only: START:END guest ns sampled every 1 ms");
     object_class_property_add_str(oc, "cp-pc-sample-probe", cp_get_pc_sample_probe,
                                   cp_set_pc_sample_probe);
     object_class_property_set_description(oc, "cp-pc-sample-probe",
-                                          "E9364 log only: semicolon list of guest addresses whose words are printed at each cp-pc-sample tick");
+                                          "[diagnostic] E9364 log only: semicolon list of guest addresses whose words are printed at each cp-pc-sample tick");
     object_class_property_add_bool(oc, "cp-dram-window", cp_get_dram_ext, cp_set_dram_ext);
     object_class_property_set_description(oc, "cp-dram-window",
-                                          "E9358 opt-in: back PA [0x10000000, 0x80000000) as RAM "
+                                          "[model] E9358 opt-in: back PA [0x10000000, 0x80000000) as RAM "
                                           "(window table row 1); default: on (E9605), =off for a control");
     object_class_property_add_bool(oc, "cp-pc-sample", cp_get_pc_sample, cp_set_pc_sample);
     object_class_property_set_description(oc, "cp-pc-sample",
-                                          "E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
+                                          "[diagnostic] E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
                                           "of each CPU every 0.5 s of guest time; default: off");
     object_class_property_add_str(oc, "cp-ospi-flash-image", cp_get_ospi_flash_image,
                                   cp_set_ospi_flash_image);
     object_class_property_set_description(oc, "cp-ospi-flash-image",
-                                          "path to the constructed NOR image "
+                                          "[param] path to the constructed NOR image "
                                           "(tools/research/a6700_nor_image.py)");
     object_class_property_add_bool(oc, "cp-dmac-model", cp_get_dmac_model,
                                    cp_set_dmac_model);
     object_class_property_set_description(oc, "cp-dmac-model",
-                                          "Replace the plain-storage PCIe DMAC "
+                                          "[model] Replace the plain-storage PCIe DMAC "
                                           "window 0xF6780000 with the E9239 "
                                           "C1-C16 contract: measured register "
                                           "set (0x1200 bytes), W1C never "
@@ -6994,14 +6994,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-link-bell-out",
                                    cp_get_link_bell_out, cp_set_link_bell_out);
     object_class_property_set_description(oc, "cp-link-bell-out",
-                                          "M5c: every level change of the CP "
+                                          "[model] M5c: every level change of the CP "
                                           "doorbell latch P18.3 (ch 0) / P18.2 "
                                           "(ch 1) sends one BELL frame to the AP; "
                                           "needs cp-link (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-peer-pull",
                                    cp_get_link_peer_pull, cp_set_link_peer_pull);
     object_class_property_set_description(oc, "cp-link-peer-pull",
-                                          "M6a (E9422 4): a bank-B list whose "
+                                          "[model] M6a (E9422 4): a bank-B list whose "
                                           "kind-9 (src, len) equals an AP request "
                                           "slot the link applied into the CP ring "
                                           "is served by READ_REQ space AP_DRAM; "
@@ -7012,7 +7012,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                    cp_get_link_peer_pull_split,
                                    cp_set_link_peer_pull_split);
     object_class_property_set_description(oc, "cp-link-peer-pull-split",
-                                          "E9465: with cp-link-peer-pull, an AP "
+                                          "[model] E9465: with cp-link-peer-pull, an AP "
                                           "request slot of len 0xFF9..0x1000 (the "
                                           "guest send-core bound) is recorded and "
                                           "pulled as READ_REQ chunks of at most "
@@ -7022,7 +7022,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-link-dram-write",
                                    cp_get_link_dram_write, cp_set_link_dram_write);
     object_class_property_set_description(oc, "cp-link-dram-write",
-                                          "E9594: with cp-link, an AP WRITE of space "
+                                          "[model] E9594: with cp-link, an AP WRITE of space "
                                           "CP_DRAM (the data of an AP icdt bank-A queue-5 "
                                           "list), one part inside 0x1B800000..0x3FFFFFFF and "
                                           "backed by RAM (cp-dram-window), is written into "
@@ -7031,17 +7031,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-link-snap", cp_get_link_snap, cp_set_link_snap);
     object_class_property_set_description(oc, "cp-link-snap",
-                                          "E9413: with cp-link, the link endpoint is in "
+                                          "[harness] E9413: with cp-link, the link endpoint is in "
                                           "vmstate and a snapshot is allowed only while the "
                                           "link is quiescent (each save checks; default: off, "
                                           "cp-link blocks snapshots)");
     object_class_property_add_str(oc, "cp-link-status", cp_get_link_status, NULL);
     object_class_property_set_description(oc, "cp-link-status",
-                                          "Read-only JSON: link endpoint state (sequence "
+                                          "[harness] Read-only JSON: link endpoint state (sequence "
                                           "numbers, buffers, quiescence) for the harness");
     object_class_property_add_str(oc, "cp-link", cp_get_link, cp_set_link);
     object_class_property_set_description(oc, "cp-link",
-                                          "Chardev id of the typed CP<->AP link "
+                                          "[harness] Chardev id of the typed CP<->AP link "
                                           "peer (default: empty/off). Frames are "
                                           "HELLO (role CP), WRITE, "
                                           "READ_REQ/READ_RESP, BELL and ERROR over a "

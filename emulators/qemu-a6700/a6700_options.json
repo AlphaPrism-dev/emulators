@@ -1,0 +1,653 @@
+{
+ "groups": [
+  "model",
+  "stand-in",
+  "diagnostic",
+  "param",
+  "harness"
+ ],
+ "machines": {
+  "sony-a6700": {
+   "adc-complete": {
+    "group": "model",
+    "type": "bool"
+   },
+   "adc-released": {
+    "group": "param",
+    "type": "uint16"
+   },
+   "ap-keys": {
+    "group": "param",
+    "type": "str"
+   },
+   "ap-send-trace": {
+    "group": "diagnostic",
+    "type": "bool"
+   },
+   "ap-send-trace-dst": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "ap-send-trace-dst-w0": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "cp-adf-016a-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-async": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img401c": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img4022": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img4023": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img4028": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img4043": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img404e": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img4070": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img4084": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img409c": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-img40fb": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-probe-0327-zero": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-probe-0329-zero": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-so10": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-so10-vdf": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-st5": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-st5-freq10": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-st6": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-st7": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-status-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc0165-zero": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc0330": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc033f": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc9004": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc9004-4037": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc909a": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc909a-0127": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc909c": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-svc9284": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-adf-vdf020b": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-capid-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-capidtbl-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-dmatx": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-dmm-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-front-key": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-front-media": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-hdmi-probe-zero": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-icdt-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-img-set-ack": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-img-set-dispres0": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-link-bell": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-bell-ch1-pin": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-bell-latch": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-bell-pulse": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-defer-all": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-icdt-dma": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-pull": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-pull-defer": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-serve-pull": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-serve-pull-split": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-snap": {
+    "group": "harness",
+    "type": "bool"
+   },
+   "cp-link-status": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-opt-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-osd-bound": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-osd-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-peer": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-peer-stage": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-seq-probe-ackall": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-seq-probe-zero-sync": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-seq-reply": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-stub": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-udate": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-vdf-timecode": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "crypt-window-wait": {
+    "group": "model",
+    "type": "bool"
+   },
+   "display-scanout": {
+    "group": "diagnostic",
+    "type": "bool"
+   },
+   "dwc3-gadget": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "dwc3-hwparams": {
+    "group": "param",
+    "type": "str"
+   },
+   "gpe-draw": {
+    "group": "model",
+    "type": "bool"
+   },
+   "gpe-draw-spc": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "gpe-execute": {
+    "group": "model",
+    "type": "bool"
+   },
+   "gpio-key-idle-high": {
+    "group": "model",
+    "type": "bool"
+   },
+   "gpio-model": {
+    "group": "model",
+    "type": "bool"
+   },
+   "gpio-reset-high": {
+    "group": "param",
+    "type": "str"
+   },
+   "hwtimer-irq": {
+    "group": "model",
+    "type": "bool"
+   },
+   "ldec": {
+    "group": "model",
+    "type": "bool"
+   },
+   "log-level": {
+    "group": "diagnostic",
+    "type": "str"
+   },
+   "pcie-ep": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-link-gen3": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "pcie-rtsta-w1c": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "pciedma": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pciedma-irq-mask": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pciedma-strict": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pl330-dmaend-flush": {
+    "group": "model",
+    "type": "bool"
+   },
+   "scanout-base": {
+    "group": "diagnostic",
+    "type": "uint64"
+   },
+   "scanout-console": {
+    "group": "diagnostic",
+    "type": "bool"
+   },
+   "scanout-dir": {
+    "group": "diagnostic",
+    "type": "str"
+   },
+   "scanout-format": {
+    "group": "diagnostic",
+    "type": "str"
+   },
+   "scanout-height": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "scanout-max-frames": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "scanout-stride": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "scanout-width": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "sd-card-detect": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "sd-slot": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "sfifo-complete": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sysv-clock": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sysv-tick-ns": {
+    "group": "param",
+    "type": "uint64"
+   }
+  },
+  "sony-a6700-cp": {
+   "adam-stub": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "adam-stub-rdy-ns": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "adam-stub-status": {
+    "group": "param",
+    "type": "str"
+   },
+   "backup": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-adc-irq": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-aif-family": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-aif-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-aif-window2": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-camtdl-ports": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-camtdl-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-cores": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-dma-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-dma330": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-dmac-model": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-dram-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-evr-diag-period-ns": {
+    "group": "diagnostic",
+    "type": "uint32"
+   },
+   "cp-evr-diag-pulse": {
+    "group": "diagnostic",
+    "type": "int32"
+   },
+   "cp-f348-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-gpe": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-hs-latch": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-image": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-jpeg": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-link-bell-out": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-dram-write": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-peer-pull": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-peer-pull-split": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-snap": {
+    "group": "harness",
+    "type": "bool"
+   },
+   "cp-link-status": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-loader": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-loader-exec": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-mtg-recv-period-ns": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-mtg-recv-tick": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-mtg-status": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-ospi-flash": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-ospi-flash-image": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-ospi-model": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-pc-sample": {
+    "group": "diagnostic",
+    "type": "bool"
+   },
+   "cp-pc-sample-probe": {
+    "group": "diagnostic",
+    "type": "str"
+   },
+   "cp-pc-sample-window": {
+    "group": "diagnostic",
+    "type": "str"
+   },
+   "cp-pcie-ep": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-prc-ports": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-preload": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-rdcl0-groups": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-rr-slice-ns": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-scu-cmd": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-tdlaif-ports": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-timer-irq": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vph-sync": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vph-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-zpd-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "log-level": {
+    "group": "diagnostic",
+    "type": "str"
+   },
+   "mmio-stop": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "mmio-trace": {
+    "group": "diagnostic",
+    "type": "bool"
+   },
+   "tomco": {
+    "group": "param",
+    "type": "str"
+   }
+  }
+ },
+ "schema": "a6700-options",
+ "schema_version": 1
+}
