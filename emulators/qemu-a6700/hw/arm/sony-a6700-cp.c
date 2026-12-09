@@ -656,6 +656,8 @@ typedef struct SonyA6700CpState {
     uint32_t rr_slice_ns;    /* E9432: icount round-robin slice grid, 0 = off */
     bool mtg_recv_tick;      /* E9551: MTG RECV tick -> INTID 0xFB (derived from 0xF5410A30) */
     uint32_t mtg_recv_period_ns; /* E9551 PROBE [A]: fixed tick period, 0 = off */
+    int evr_diag_input;      /* E9634 DIAGNOSTIC STAND-IN: unit-2 input pulsed via cp-vph-sync, -1 = off */
+    uint32_t evr_diag_period_ns; /* E9634 DIAGNOSTIC STAND-IN: pulse period (required with the input) */
     bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
     uint32_t cp_cores;
@@ -2184,8 +2186,12 @@ static void cp_vphs_note_gic(CpVphSync *m, const char *why, int64_t now)
     }
 }
 
-/* One sync pulse on event input @in of unit 2. */
-static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
+/*
+ * The shared unit-2 status path of an event input @in (E9598; also used by the E9634 diagnostic
+ * pulse): set the status bit of every enabled channel that selects @in, then refresh the level
+ * lines.  Returns the channel mask that was set.
+ */
+static uint32_t cp_vphs_set_status(CpVphSync *m, uint32_t in)
 {
     uint32_t hit = 0;
     int ch;
@@ -2198,6 +2204,14 @@ static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
     }
     m->u2[0x04 >> 2] |= hit;
     cp_vphs_update_lines(m);
+    return hit;
+}
+
+/* One sync pulse on event input @in of unit 2. */
+static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
+{
+    uint32_t hit = cp_vphs_set_status(m, in);
+
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
         char gv[160];
 
@@ -2424,6 +2438,81 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
     error_printf("sony-a6700-cp: cp-vph-sync=on (E9598): MTG VPH_PNL 0xF54109A0 (27 MHz [A]) -> "
                  "unit-2 event input 24/25 [A] -> INTID 0x29; unit-2 one-shot timers (1 us "
                  "[I]) -> INTID 0x2A; no other register or reply\n");
+}
+
+/*
+ * E9634 cp-evr-diag-pulse=<input> with cp-evr-diag-period-ns=<ns>: DIAGNOSTIC STAND-IN, NOT A
+ * HARDWARE MODEL.  Default off (-1); no default, preset or rung sets it.  It pulses one unit-2
+ * event input with a fixed period, through the cp-vph-sync status path (cp_vphs_set_status: the
+ * armed channels that select the input get their status bit, INTID 0x29 follows the level, the
+ * firmware clears the bit by writing +0x08).  The source of a real pulse is unknown ([U], E9626),
+ * so the period and the input are the experimenter's, and no result obtained with it is fidelity.
+ * The blob "cp-evr-diag" exists only with the option on, so the default vmstate is unchanged.
+ */
+typedef struct CpEvrDiag {
+    CpVphSync *vph;            /* keep: shared unit-2 status path */
+    QEMUTimer *timer;          /* keep */
+    uint32_t input;
+    uint32_t period_ns;
+    uint32_t pulses;
+    int64_t next_ns;           /* absolute deadline of the next pulse */
+} CpEvrDiag;
+
+static void cp_evr_diag_tick(void *opaque)
+{
+    CpEvrDiag *d = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t hit;
+
+    hit = cp_vphs_set_status(d->vph, d->input);
+    d->pulses++;
+    if (d->pulses <= 3 || d->pulses % 1000 == 0) {
+        char gv[160];
+
+        cp_vphs_gic_view(d->vph, CP_FRC2_INTID, gv, sizeof(gv));
+        error_printf("a6700-cp-evr-diag [DIAGNOSTIC STAND-IN]: pulse %u at %" PRId64 " ns -> "
+                     "unit 2 input %u: channels 0x%x set, status 0x%x enable 0x%x; INTID 0x29 "
+                     "%s\n", d->pulses, now, d->input, hit, d->vph->u2[0x04 >> 2],
+                     d->vph->u2[0x10 >> 2], gv);
+    }
+    d->next_ns += d->period_ns;
+    if (d->next_ns <= now) {
+        d->next_ns = now + d->period_ns;
+    }
+    timer_mod(d->timer, d->next_ns);
+}
+
+static void cp_evr_diag_vm_state(void *opaque, bool running, RunState state)
+{
+    CpEvrDiag *d = opaque;
+
+    if (!running || timer_pending(d->timer)) {
+        return;
+    }
+    d->next_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + d->period_ns;
+    timer_mod(d->timer, d->next_ns);
+    error_printf("a6700-cp-evr-diag [DIAGNOSTIC STAND-IN]: unit 2 input %u pulsed every %u ns "
+                 "from %" PRId64 " ns (pulses so far %u)\n", d->input, d->period_ns,
+                 d->next_ns, d->pulses);
+}
+
+static void cp_evr_diag_create(CpVphSync *vph, uint32_t input, uint32_t period_ns)
+{
+    CpEvrDiag *d = g_new0(CpEvrDiag, 1);
+    A6700SnapBlob *b;
+
+    d->vph = vph;
+    d->input = input;
+    d->period_ns = period_ns;
+    d->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_evr_diag_tick, d);
+    b = a6700_snap_register("cp-evr-diag", 0, d, sizeof(*d));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpEvrDiag, vph));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpEvrDiag, timer));
+    a6700_snap_timer(b, d->timer);
+    qemu_add_vm_change_state_handler(cp_evr_diag_vm_state, d);
+    error_printf("sony-a6700-cp: cp-evr-diag-pulse=%u DIAGNOSTIC STAND-IN (E9634, not a hardware "
+                 "model): unit-2 event input %u pulsed every %u ns through the cp-vph-sync status "
+                 "path; default off, never set by a preset\n", input, input, period_ns);
 }
 
 /*
@@ -5177,6 +5266,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         if (s->mtg_recv_tick) {
             cp_mtg_recv_create(container_of(pipe_mr, CpRegs, mr), gic, s->mtg_recv_period_ns);
         }
+        if (s->evr_diag_input >= 0 && (!s->vph_sync || !s->evr_diag_period_ns)) {
+            error_report("sony-a6700-cp: cp-evr-diag-pulse (DIAGNOSTIC STAND-IN) needs "
+                         "cp-vph-sync=on (its status path) and cp-evr-diag-period-ns");
+            exit(1);
+        }
         if (s->vph_sync) {
             if (!s->vph_window) {
                 error_report("sony-a6700-cp: cp-vph-sync needs cp-vph-window=on (the sync ISRs "
@@ -5405,6 +5499,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
         if (s->vph_sync) {
             cp_vph_sync_create(cp_vph_sync_pending_pipe, container_of(u2_mr, CpRegs, mr), gic);
+            if (s->evr_diag_input >= 0) {
+                cp_evr_diag_create(cp_vphs, (uint32_t)s->evr_diag_input, s->evr_diag_period_ns);
+            }
         }
     }
     cp_create_regs(sysmem, "cp-dev-f493", 0xF4930000, 0x1000, false);
@@ -6412,6 +6509,51 @@ static void cp_set_mtg_recv_period_ns(Object *obj, Visitor *v, const char *name,
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_period_ns = n;
 }
 
+/* E9634 DIAGNOSTIC STAND-IN options (default off): unit-2 input -1 (off) or 0..31. */
+static void cp_get_evr_diag_pulse(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    int32_t n = SONY_A6700_CP_MACHINE(obj)->evr_diag_input;
+
+    visit_type_int32(v, name, &n, errp);
+}
+
+static void cp_set_evr_diag_pulse(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    int32_t n;
+
+    if (!visit_type_int32(v, name, &n, errp)) {
+        return;
+    }
+    if (n < -1 || n > 31) {
+        error_setg(errp, "cp-evr-diag-pulse must be -1 (off) or a unit-2 event input 0..31");
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->evr_diag_input = n;
+}
+
+static void cp_get_evr_diag_period_ns(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->evr_diag_period_ns, errp);
+}
+
+static void cp_set_evr_diag_period_ns(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
+    uint32_t n;
+
+    if (!visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n != 0 && (n < 100000 || n > 1000000000)) {
+        error_setg(errp, "cp-evr-diag-period-ns must be 0 (off) or 100000..1000000000");
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->evr_diag_period_ns = n;
+}
+
 /* E9432 cp-rr-slice-ns */
 static void cp_get_rr_slice_ns(Object *obj, Visitor *v, const char *name, void *opaque,
                                Error **errp)
@@ -6486,6 +6628,8 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull_split = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write = true;
+    /* E9634 DIAGNOSTIC STAND-IN, default off (-1): cp-evr-diag-pulse, cp-evr-diag-period-ns. */
+    SONY_A6700_CP_MACHINE(obj)->evr_diag_input = -1;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
@@ -6783,6 +6927,21 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "tick period in ns from the first run instant even if "
                                           "the guest never sets bit 31 of 0xF5410A30; needs "
                                           "cp-mtg-recv-tick=on (0 = derive from the register, "
+                                          "default)");
+    object_class_property_add(oc, "cp-evr-diag-pulse", "int32", cp_get_evr_diag_pulse,
+                              cp_set_evr_diag_pulse, NULL, NULL);
+    object_class_property_set_description(oc, "cp-evr-diag-pulse",
+                                          "E9634 DIAGNOSTIC STAND-IN, NOT A HARDWARE MODEL: pulse "
+                                          "unit-2 event input N (0..31) of 0xF4850000 through the "
+                                          "cp-vph-sync status path, every cp-evr-diag-period-ns; "
+                                          "needs cp-vph-sync=on and a period; the source of a real "
+                                          "pulse is unknown [U] (E9626); -1 = off (default, never "
+                                          "set by a preset)");
+    object_class_property_add(oc, "cp-evr-diag-period-ns", "uint32", cp_get_evr_diag_period_ns,
+                              cp_set_evr_diag_period_ns, NULL, NULL);
+    object_class_property_set_description(oc, "cp-evr-diag-period-ns",
+                                          "E9634 DIAGNOSTIC STAND-IN: pulse period in ns for "
+                                          "cp-evr-diag-pulse (100000..1000000000; 0 = off, "
                                           "default)");
     object_class_property_add(oc, "cp-rr-slice-ns", "uint32", cp_get_rr_slice_ns,
                               cp_set_rr_slice_ns, NULL, NULL);
