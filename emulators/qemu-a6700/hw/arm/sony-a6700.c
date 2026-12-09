@@ -15042,6 +15042,9 @@ static void a6700_link_bell_wire(void *opaque, int n, int level)
     link->ops->bell(link->opaque, w->ch);
 }
 
+/* F-149: the wires, for the exit counters line (log only, never guest-visible). */
+static A6700LinkBellWire *a6700_link_bell_wires[2];
+
 static void a6700_link_bell_connect(DeviceState *gpio, A6700LinkChardev *l)
 {
     unsigned ch;
@@ -15051,6 +15054,7 @@ static void a6700_link_bell_connect(DeviceState *gpio, A6700LinkChardev *l)
 
         w->l = l;
         w->ch = ch;
+        a6700_link_bell_wires[ch] = w;
         if (l->snap) {
             /* E9413: the last level decides whether the next change is a toggle */
             a6700_snap_keep(a6700_snap_register("a6700-link-bell-wire", ch, w, sizeof(*w)),
@@ -15061,6 +15065,34 @@ static void a6700_link_bell_connect(DeviceState *gpio, A6700LinkChardev *l)
                                     qemu_allocate_irq(a6700_link_bell_wire, w,
                                                       0));
     }
+}
+
+/*
+ * F-149: exact doorbell counters once at exit.  The throttled lines in the log
+ * ("bell pulse" for n <= 50 or n % 100 == 0, "raised" for bells <= 32 or % 100)
+ * are not event counts.  Log only: nothing here changes guest-visible state.
+ * "pulses" restarts at 0 in each process; the other CP counters live in the
+ * snapshot-saved stub and the link and are cumulative from the rung's first run.
+ */
+static Notifier a6700_cp_counters_notifier;
+static A6700CpStub *a6700_cp_counters_stub;
+static A6700LinkChardev *a6700_cp_counters_link;
+
+static void a6700_cp_counters_exit(Notifier *n, void *data)
+{
+    A6700CpStub *s = a6700_cp_counters_stub;
+    A6700LinkChardev *l = a6700_cp_counters_link;
+    A6700LinkBellWire *w0 = a6700_link_bell_wires[0];
+    A6700LinkBellWire *w1 = a6700_link_bell_wires[1];
+
+    error_printf("a6700-cp-counters: pulses %u raises %u latched %u "
+                 "reraised %u latch_clear %u bell_in %u bell_out %u "
+                 "bell_out_dropped %u (pulses: this process only; others: "
+                 "cumulative incl. restored snapshot)\n",
+                 a6700_cp_bell_pulses, s->bells, s->bells_latched,
+                 s->bells_reraised, s->bells_latch_clear, l->bells_in,
+                 (w0 ? w0->sent : 0) + (w1 ? w1->sent : 0),
+                 (w0 ? w0->dropped : 0) + (w1 ? w1->dropped : 0));
 }
 
 /*
@@ -18644,6 +18676,10 @@ static void sony_a6700_init(MachineState *machine)
                          "word is set\n");
         }
         ms->cp_link_dev = a6700_link_chardev_create(ms->cp_link, cp_state);
+        a6700_cp_counters_stub = cp_state;
+        a6700_cp_counters_link = ms->cp_link_dev;
+        a6700_cp_counters_notifier.notify = a6700_cp_counters_exit;
+        qemu_add_exit_notifier(&a6700_cp_counters_notifier);
         if (ms->cp_link_snap) {
             /* E9413: endpoint in vmstate; each save is refused unless the link is quiescent */
             a6700_link_snap_register(ms->cp_link_dev);
