@@ -1863,7 +1863,12 @@ typedef struct CpRegs {
  * readiness callbacks wait for (E9519, E9550).  Contract derived in E9550 section 6:
  *   [I] source enable = bit 31 of 0xF5410A30 (MTG_REG_SYN_RECV_PERIOD, written by 0xB82856(1)),
  *   [I] period = ((reg & 0x3FFFFF) + 1) clocks, re-read at every tick,
- *   [A] clock = 27 MHz (exact match of the 10-row period table to 29.97 .. 11.988 Hz),
+ *   [I] clock = 54 MHz (E9648): the 10-row period table in cpapp-b.bin decodes at 54 MHz to
+ *       exactly the named rate family 60/59.94/50/48/47.952/30/29.97/25/24/23.976 Hz and the
+ *       HFR rows to 240/200/120/100 PSEUDO (CHG_CLK enum, SP_CHANGE_HFR240); at 27 MHz the top
+ *       five rows would be unnamed 15..11.988 Hz and 240P/200P could not be generated at all.
+ *       Corroboration: owner ~60 Hz panel, 48 kHz audio at 59.94 Hz ticks (E9647 five-sequence).
+ *       Was 27 MHz [A] before E9648,
  *   [I] frame counter 0xF54115BC[23:0] += 1 per tick (read back by the ISR 0x1E396C),
  *   [I] one-shot pulse, no acknowledge register (the ISR writes none),
  *   [A] edge trigger: the firmware never programs ICFGR for INTID 251 (E9550 2.3), the INTNO
@@ -1888,7 +1893,9 @@ typedef struct CpRegs {
 #define CP_MTG_COUNT_OFF        0x15BC      /* channel-7 frame counter [I] */
 #define CP_MTG_INTID            251
 #define CP_MTG_SPI              (CP_MTG_INTID - 32)
-#define CP_MTG_CLK_HZ           27000000ULL /* [A] */
+#define CP_MTG_CLK_HZ           54000000ULL /* [I] E9648: was 27 MHz [A]; period-table
+                                             * names, owner ~60 Hz panel, 48 kHz audio at
+                                             * 59.94 Hz ticks (e9647 note) */
 #define CP_MTG_HOLD_NS          1000000LL   /* [A] pulse width, bell precedent */
 
 typedef struct CpMtgRecv {
@@ -2058,7 +2065,8 @@ static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_pe
     cp_mtg = m;
     qemu_add_vm_change_state_handler(cp_mtg_vm_state, m);
     error_printf("sony-a6700-cp: cp-mtg-recv-tick=on (E9551): MTG RECV tick -> INTID %d (GIC "
-                 "input line %d), period from 0xF5410A30 (27 MHz [A]), counter 0xF54115BC%s\n",
+                 "input line %d), period from 0xF5410A30 (54 MHz [I], E9648), counter "
+                 "0xF54115BC%s\n",
                  CP_MTG_INTID, CP_MTG_SPI,
                  probe_period_ns ? "; PROBE fixed period (assumption [A], not a device model)"
                                  : "");
@@ -2084,9 +2092,10 @@ static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_pe
  *       0x7957C4(slot 0x14 = unit 2 channel 0, delay 0x104A/0x1388 + r0, mode 1); 8 steps of
  *       0x104A = 33.36 ms = one 29.97 Hz frame, so the delay unit is 1 us [I].
  *   [O] MTG VPH_PNL (cp-pipe +0x9A0): bit 31 on/off (0xB8179C), bits 25:0 period (0xB817FC); the
- *       cold run writes 0x800DBF23 = 900,900 + 1 clocks = exactly one 29.97 Hz frame at 27 MHz.
+ *       cold run writes 0x800DBF23 = 900,900 + 1 clocks = exactly one 59.94 Hz frame at 54 MHz
+ *       [I, E9648; read as 29.97 Hz at 27 MHz [A] before E9648].
  *   [A] the VPH_PNL generator is the source of the sync event: while bit 31 is set one pulse per
- *       ((reg & 0x3FFFFFF) + 1) clocks of 27 MHz drives event input 24 (NTSC family) or 25 (PAL,
+ *       ((reg & 0x3FFFFFF) + 1) clocks of 54 MHz [I, E9648] drives event input 24 (NTSC family) or 25 (PAL,
  *       period within 1 Hz of 25/50 Hz) of unit 2; VPH_LINE (+0x9A8) is only logged.
  *   [A] the pulse sets the status bit of every channel of unit 2 whose input select equals the
  *       event, whose input control word (+0x60+4i) is non-zero and whose enable bit (+0x10) is set;
@@ -2101,7 +2110,9 @@ static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_pe
 #define CP_VPHS_PNLWIN_OFF      0x9A4
 #define CP_VPHS_LINE_OFF        0x9A8
 #define CP_VPHS_LINEWIN_OFF     0x9AC
-#define CP_VPHS_CLK_HZ          27000000ULL /* [A] */
+#define CP_VPHS_CLK_HZ          54000000ULL /* [I] E9648: was 27 MHz [A]; period-table
+                                             * names, owner ~60 Hz panel, 48 kHz audio at
+                                             * 59.94 Hz ticks (e9647 note) */
 #define CP_FRC2_BASE            0xF4850000ULL
 #define CP_FRC2_INTID           0x29        /* INT_NO_FRC2 */
 #define CP_RTG2_INTID           0x2A        /* INT_NO_RTG2 */
@@ -2530,7 +2541,8 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
     a6700_snap_timer(b, m->rtg_timer);
     cp_vphs = m;
     qemu_add_vm_change_state_handler(cp_vphs_vm_state, m);
-    error_printf("sony-a6700-cp: cp-vph-sync=on (E9598): MTG VPH_PNL 0xF54109A0 (27 MHz [A]) -> "
+    error_printf("sony-a6700-cp: cp-vph-sync=on (E9598): MTG VPH_PNL 0xF54109A0 (54 MHz [I], "
+                 "E9648) -> "
                  "unit-2 event input 24/25 [A] -> INTID 0x29; unit-2 one-shot timers (1 us "
                  "[I]) -> INTID 0x2A; no other register or reply\n");
 }
@@ -7045,7 +7057,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[model] E9551: MTG RECV sync tick on CP INTID 0xFB (GIC "
                                           "input line 219): while bit 31 of 0xF5410A30 is set, "
                                           "one edge pulse per ((reg & 0x3FFFFF) + 1) clocks of "
-                                          "27 MHz [A] and 0xF54115BC[23:0] += 1 per tick; the "
+                                          "54 MHz [I, E9648] and 0xF54115BC[23:0] += 1 per tick; the "
                                           "GIC input is set to edge [A]; no other register or "
                                           "reply (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-mtg-status", cp_get_mtg_status, cp_set_mtg_status);
@@ -7059,7 +7071,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-vph-sync",
                                           "[model] E9598: VPH vertical sync: while bit 31 of MTG VPH_PNL "
                                           "0xF54109A0 is set, one pulse per ((reg & 0x3FFFFFF) + 1) "
-                                          "clocks of 27 MHz [A] on event input 24/25 [A] of the "
+                                          "clocks of 54 MHz [I, E9648] on event input 24/25 [A] of the "
                                           "unit-2 event router 0xF4850000 (INTID 0x29) plus the "
                                           "unit-2 one-shot timers (INTID 0x2A); needs "
                                           "cp-vph-window=on (default: on (E9605), =off for a control)");
