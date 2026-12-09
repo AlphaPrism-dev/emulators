@@ -13288,8 +13288,8 @@ static bool a6700_pciedma_dmatx_issue(A6700Pciedma *s, unsigned bank,
             error_printf(" [kind %u len 0x%x src 0x%" PRIx64 " dst 0x%"
                          PRIx64 "]", e[i].kind, e[i].len, e[i].src, e[i].dst);
         }
-        error_printf(" (ctransfers %u bytes 0x%" PRIx64 ")\n",
-                     cp->ctransfers, cp->ctransfer_bytes);
+        error_printf(" (ctransfers %u bytes 0x%" PRIx64 ") epoch=%" PRIu64 "\n",
+                     cp->ctransfers, cp->ctransfer_bytes, a6700_bar_epoch());
         for (b = 0; b < shown; b++) {
             snprintf(hex + b * 3, 4, "%02x ", cp->dmatx_shadow[b]);
         }
@@ -13300,9 +13300,9 @@ static bool a6700_pciedma_dmatx_issue(A6700Pciedma *s, unsigned bank,
     } else if (cp->ctransfers <= 64 || cp->ctransfers % 100 == 0) {
         error_printf("a6700-pciedma: cp-dmatx route bank A q=%u: entries=%u "
                      "bytes=0x%" PRIx64 " dst=0x%" PRIx64
-                     " (ctransfers %u bytes 0x%" PRIx64 ")\n",
+                     " (ctransfers %u bytes 0x%" PRIx64 ") epoch=%" PRIu64 "\n",
                      q, nent, copied, cp->dmatx_ext_addr, cp->ctransfers,
-                     cp->ctransfer_bytes);
+                     cp->ctransfer_bytes, a6700_bar_epoch());
     }
     return true;
 }
@@ -14256,8 +14256,9 @@ static void a6700_serve_pull_note(A6700Pciedma *s, uint64_t slot_pa,
     a6700_serve_pull.req[i].slot_pa = slot_pa;
     error_printf("a6700-serve-pull: AP request #%u published at CP ring 0x%"
                  PRIx64 ": AP DRAM 0x%" PRIx64 " len 0x%x dst 0x%08x src "
-                 "0x%08x\n", a6700_serve_pull.nreq - 1, slot_pa, addr, len,
-                 ldl_le_p(slot + 12), ldl_le_p(slot + 16));
+                 "0x%08x epoch=%" PRIu64 "\n", a6700_serve_pull.nreq - 1, slot_pa,
+                 addr, len, ldl_le_p(slot + 12), ldl_le_p(slot + 16),
+                 a6700_bar_epoch());
 }
 
 /* Answer one CP READ_REQ in space AP_DRAM (validated body in p). */
@@ -15401,8 +15402,9 @@ static bool a6700_pciedma_link_issue(A6700Pciedma *s, unsigned bank,
             goto refuse;
         }
         error_printf("a6700-pciedma: link route bank A q=%u cmd=0x%x: A1 AP "
-                     "send -> CP ring %s window page %u slot %d\n", q, cmd,
-                     high ? "HIGH" : "LOW", pg0, slot);
+                     "send -> CP ring %s window page %u slot %d epoch=%" PRIu64
+                     "\n", q, cmd, high ? "HIGH" : "LOW", pg0, slot,
+                     a6700_bar_epoch());
         if (a6700_serve_pull.on && high) {
             uint8_t sl[0x20];
 
