@@ -162,6 +162,10 @@ errors; with them it loads.
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0        # tarball SHA-256 22c07560...3896
 # parallel agents: clone and build a private tree, then run with the printed QBIN=...
 sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-10.0.0 ~/qemu-a6700-build/<agent-id>
+# freeze the result as <build root>/bins/<id>-<sha8>/ with a tree.json manifest (F-113)
+A6700_BIN_ID=<id> sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-11.1.4 ~/qemu-a6700-build/<tree>
+# one TCG plugin (tools/<name>.c) without rebuilding QEMU: the single plugin build entry point (F-112)
+bash emulators/qemu-a6700/build_plugin.sh /path/to/qemu-tree <name> <out dir>
 sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-10.0.0/build /path/to/kernel-dir 30 /path/to/emmc.img
 # opt-in GPE command model (executes the C-FIFO register writes and the PE-unit sync)
 GPE_EXECUTE=1 EXTRA_QEMU="-device loader,file=/path/to/av-cam.bin,addr=0x401000000,force-raw=on" \
@@ -294,3 +298,24 @@ of the camera and not a licence to redistribute Sony's firmware.
 `artifacts/a6700-boot/snap/save_snapshot.sh <tag> '<uart-marker-regex>' [smp]` cold-boots on a qcow2 overlay of `emmc.img` (never modified) and runs `savevm <tag>` when the marker appears.
 `artifacts/a6700-boot/run_from_snapshot.sh <rundir> <tag> [smp]` resumes via `-loadvm` on a private overlay copy, stops on the crash markers or a UART stall like `run_until_crash.sh`.
 Rebuilding `qemu-system-aarch64` or changing machine flags/SMP invalidates snapshots: re-run `save_snapshot.sh`. Needs `qemu-img` (brew qemu, only for `qemu-img`).
+
+## Option groups and snapshot subsections (P-004 E1, E2)
+
+Every machine property has its group as the first token of its description; `options_manifest.py`
+writes them to `a6700_options.json` (`--check` in the tests): `[model]` (verified hardware models,
+default on), `[stand-in]` (opt-in, listed explicitly), `[diagnostic]` (log-only, outside the machine
+identity and the rebind token lists), `[param]` and `[harness]`.
+
+- `models=verified` (default) keeps the verified models on; `models=none` switches every `[model]`
+  bool that the command line did not set off. An explicit `name=on/off` always wins, in any order,
+  so old commands stay valid. A model whose prerequisite is switched off by `models=none` still
+  refuses an explicit `=on` (for example `cp-vph-pnl-frame` needs `cp-vph-sync`).
+- At machine-init-done each machine prints one line, `a6700-options: {...}` (schema
+  `a6700-effective-options`: `models`, `model_on/off`, `stand_in_on/off`, `diagnostic_on`,
+  `harness_set`, `params`); the harness copies it into `harness.json`.
+- State that exists only with an opt-in or stand-in option goes in its own blob registered only with
+  that option, or in a vmstate subsection with a `needed` callback, never in an existing whole-struct
+  section (F-054). `a6700-layout.h` reports `needed` per vmsd; `a6700_layout check-build` (run by
+  `build_qemu.sh`) compares the binary with every pinned rung's recorded layout. Known leftovers that
+  cannot move without breaking the pinned rungs: the cp-peer, ap-send-trace, cp-link-pull and E9417
+  fields inside `A6700Pciedma`, and the `pcie_rtsta_w1c`/`pcie_link_gen3` mirrors in `A6700Regs`.

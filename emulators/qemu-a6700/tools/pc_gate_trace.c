@@ -14,6 +14,9 @@
  *                                                 Ghidra image offset, e.g. appFw: ELF VA =
  *                                                 Ghidra - 0x100000); SIGHEX is the file
  *                                                 bytes at ELFVA (8..32 bytes, hex, no spaces)
+ *                  A rel gate may name its module: mod=NAME (rootfs file name, F-088; checked
+ *                  against the rootfs by a6700_gate_run before launch). HIT and GATE lines of such a
+ *                  gate end with " mod=NAME"; gates without it log byte-identical lines.
  *                  Any gate line may end with the optional token stop=target or stop=fault
  *                  (default: none, log only). On the FIRST verified hit of such a gate the plugin
  *                  reports a run-control event (below). Gate lines without it behave as before.
@@ -152,7 +155,11 @@ typedef struct Gate {
     int after_gate;          /* resolved index, -1 none */
     uint64_t armed_hits;     /* hits seen while armed */
     uint64_t dumped;         /* dumps done */
+    char mod[48];            /* mod=NAME (F-088), "" none */
 } Gate;
+
+/* a6700_gate_run passes mod= through only to builds that carry this marker (older builds refuse it). */
+__attribute__((used)) static const char mod_key_marker[] = "a6700-pc-gate-mod-key-v1";
 
 #define MAX_TKEY 6
 
@@ -173,6 +180,26 @@ static bool want_icount = true;
 static qemu_plugin_u64 icount;
 static uint64_t seq;
 static struct timespec t0;
+
+/*
+ * P-003 item 5: the log is block-buffered (OUT_BUF bytes) and flushed at most every
+ * FLUSH_EVERY_NS of wall time from the hit path, at every EVENT (stop) line and at exit, instead of
+ * one fflush per printed hit (+11 % gated run time).  The bytes written are unchanged; only a reader
+ * tailing the file live sees them up to FLUSH_EVERY_NS later.
+ */
+#define OUT_BUF (1u << 20)
+#define FLUSH_EVERY_NS 1000000000ull
+static uint64_t last_flush_ns;
+static uint64_t wall_ns(void);
+
+static void flush_maybe(void)
+{
+    uint64_t now = wall_ns();
+    if (now - last_flush_ns >= FLUSH_EVERY_NS) {
+        fflush(out);
+        last_flush_ns = now;
+    }
+}
 
 static uint64_t wall_ns(void)
 {
@@ -381,7 +408,7 @@ static void dump_gate(Gate *g, uint64_t hit, uint64_t modbase, unsigned cpu)
                        &unused);
         }
     }
-    fflush(out);
+    flush_maybe();
 }
 
 static void cb_site(unsigned int cpu, void *udata)
@@ -444,9 +471,9 @@ static void cb_site(unsigned int cpu, void *udata)
         fmt_hex(b, sizeof b, base, g->rel);
         fmt_dec(i, sizeof i, ic);
         fprintf(out, "HIT name=%s hits=%" PRIu64 " seq=%" PRIu64 " vcpu=%u pc=0x%" PRIx64
-                " base=%s icount=%s wall_ns=%" PRIu64 "\n",
-                g->name, h, sq, cpu, s->pc, b, i, wall_ns());
-        fflush(out);
+                " base=%s icount=%s wall_ns=%" PRIu64 "%s%s\n",
+                g->name, h, sq, cpu, s->pc, b, i, wall_ns(), g->mod[0] ? " mod=" : "", g->mod);
+        flush_maybe();
     }
     if (dump_now) {
         dump_gate(g, h, base, cpu);
@@ -520,10 +547,10 @@ static void plugin_exit A6700_EXIT_CB_PARAMS(p)
         fprintf(out, "GATE name=%s kind=%s va=0x%" PRIx64 " hits=%" PRIu64
                 " first_vcpu=%d first_pc=0x%" PRIx64 " first_base=%s last_base=%s base_changes=%" PRIu64
                 " first_icount=%s last_icount=%s first_seq=%" PRIu64 " last_seq=%" PRIu64
-                " sig_miss=%" PRIu64 "\n",
+                " sig_miss=%" PRIu64 "%s%s\n",
                 g->name, g->rel ? "rel" : "abs", g->va, g->hits, g->hits ? g->first_vcpu : -1,
                 g->first_pc, fb, lb, g->base_changes, fi, li, g->first_seq, g->last_seq,
-                g->sig_miss);
+                g->sig_miss, g->mod[0] ? " mod=" : "", g->mod);
     }
     char t[24];
     fmt_dec(t, sizeof t, cur_icount());
@@ -625,7 +652,7 @@ static int load_gates(const char *path)
         n = nt > 3 ? 3 : nt;
         /* tokens after the address: one signature (rel) plus optional stop=/regs=/deref=/deref2= */
         const char *stop = NULL, *regs = NULL, *deref = NULL, *deref2 = NULL;
-        const char *skip = NULL, *after = NULL, *maxd = NULL;
+        const char *skip = NULL, *after = NULL, *maxd = NULL, *mod = NULL;
         bool tkey = false;
         for (int i = 3; i < nt; i++) {
             if (!strncmp(tok[i], "stop=", 5)) stop = tok[i];
@@ -636,6 +663,7 @@ static int load_gates(const char *path)
             else if (!strncmp(tok[i], "regs=", 5)) regs = tok[i] + 5;
             else if (!strncmp(tok[i], "deref2=", 7)) deref2 = tok[i] + 7;
             else if (!strncmp(tok[i], "deref=", 6)) deref = tok[i] + 6;
+            else if (!strncmp(tok[i], "mod=", 4)) mod = tok[i] + 4;
             else if (!sig[0]) { snprintf(sig, sizeof sig, "%s", tok[i]); n = 4; }
             else {
                 fprintf(stderr, "pc_gate_trace: unexpected token %s\n", tok[i]);
@@ -667,6 +695,14 @@ static int load_gates(const char *path)
         g->after_gate = -1;
         g->max_dump = DUMP_HITS;
         g->tkey = tkey;
+        if (mod) {
+            if (strcmp(kind, "rel") || !mod[0] || strlen(mod) >= sizeof g->mod) {
+                fprintf(stderr, "pc_gate_trace: mod= is for rel gates (1..47 characters): %s\n", name);
+                fclose(f);
+                return -1;
+            }
+            snprintf(g->mod, sizeof g->mod, "%s", mod);
+        }
         if (skip || after || maxd) {
             g->windowed = true;
             if (skip) g->skip = strtoull(skip, NULL, 0);
@@ -736,6 +772,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         if (!strcmp(k, "out")) {
             out = fopen(v, "w");
             if (!out) return -1;
+            setvbuf(out, NULL, _IOFBF, OUT_BUF);
         } else if (!strcmp(k, "gates")) {
             gates_path = v;
         } else if (!strcmp(k, "reglist")) {

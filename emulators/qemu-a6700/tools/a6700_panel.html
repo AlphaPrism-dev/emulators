@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ILCE-6700 panel</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --fg: #1c1c1a; --muted: #6b6b66; --panel: #ffffff; --line: #d9d9d3;
+    --accent: #2f6fb3; --warn: #a6571a; --ok: #2e7d4f; --bad: #b3261e; --screen: #000;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #161614; --fg: #ecece8; --muted: #9a9a93; --panel: #22221f; --line: #3a3a35;
+      --accent: #6aa6e6; --warn: #e0a06a; --ok: #6cc08f; --bad: #ef8a83; --screen: #000;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #161614; --fg: #ecece8; --muted: #9a9a93; --panel: #22221f; --line: #3a3a35;
+    --accent: #6aa6e6; --warn: #e0a06a; --ok: #6cc08f; --bad: #ef8a83;
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.4 system-ui, sans-serif; }
+  header { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex;
+           flex-wrap: wrap; gap: 12px; align-items: baseline; }
+  header h1 { font-size: 16px; margin: 0; }
+  .banner { background: var(--warn); color: #fff; padding: 6px 16px; font-weight: 600; }
+  main { display: grid; grid-template-columns: minmax(0, 660px) minmax(260px, 1fr); gap: 16px;
+         padding: 16px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+            padding: 12px; min-width: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+       margin: 0 0 8px; }
+  #screen { display: block; width: 100%; max-width: 640px; height: auto; aspect-ratio: 4 / 3;
+            background: var(--screen); image-rendering: pixelated; }
+  #screen-empty { color: var(--muted); padding: 40px 0; text-align: center; }
+  .meta { color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 6px; }
+  label { display: block; margin: 8px 0 2px; color: var(--muted); font-size: 12px; }
+  input[type=text], input[type=number], select {
+    width: 100%; box-sizing: border-box; padding: 6px; font: inherit; color: var(--fg);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--bg); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .keys button { padding: 8px 4px; font-size: 12px; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 13px; }
+  .kv b { font-weight: 600; color: var(--muted); font-weight: 500; }
+  pre { white-space: pre-wrap; word-break: break-all; margin: 4px 0 10px; font-size: 12px;
+        background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px;
+        max-height: 180px; overflow: auto; }
+  .err { color: var(--bad); margin-top: 6px; min-height: 1em; }
+  .ok { color: var(--ok); }
+</style>
+</head>
+<body>
+<div class="banner">INTERACTIVE PANEL. Not evidence: no stop claim, rung or record comes from this page. Evidence runs stay with observer-free a6700_run / a6700_cosim.sh (E9211).</div>
+<header>
+  <h1>ILCE-6700 panel</h1>
+  <span id="run-state" class="meta">loading...</span>
+</header>
+
+<main>
+  <section>
+    <h2>Screen (display-scanout tap)</h2>
+    <img id="screen" alt="emulated screen" hidden>
+    <div id="screen-empty">No frame yet. Start a run with the tap on, then wait for the first GPE draw.</div>
+    <div class="meta" id="frame-meta"></div>
+    <div class="row">
+      <button id="shot">Save PNG</button>
+      <span class="note">Frames are the last tapped window per guest GPE draw, not per displayed frame. The view stops at scanout-max-frames.</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Run control (co-sim)</h2>
+    <label for="name">Run name (A-Z a-z 0-9 _ -)</label>
+    <input type="text" id="name" value="panel1" maxlength="40">
+    <label for="budget">Budget (guest seconds)</label>
+    <input type="number" id="budget" value="45" min="1" max="7200">
+    <label for="rung">Start from pair rung (optional; cannot be combined with the tap)</label>
+    <select id="rung"><option value="">cold start</option></select>
+    <label for="stop">Stop at epoch (optional)</label>
+    <input type="number" id="stop" min="1" placeholder="none">
+    <label for="keys">ap-keys schedule file (optional, launch-time only)</label>
+    <input type="text" id="keys" placeholder="absolute path under the repository keys folder or the run root">
+    <div class="row">
+      <label style="margin:0"><input type="checkbox" id="scanout" checked> display-scanout tap</label>
+    </div>
+    <div class="row">
+      <button id="start" class="primary">Start run</button>
+      <button id="stop-run">Stop run (SIGTERM runner)</button>
+    </div>
+    <div class="err" id="run-err"></div>
+
+    <h2 style="margin-top:16px">Attach to an existing run</h2>
+    <div class="row">
+      <input type="text" id="attach-name" placeholder="run name (cosim-NAME)" style="flex:1">
+      <button id="attach">Attach</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Keys (no live input)</h2>
+    <div class="keys" id="keypad"></div>
+    <div class="note">The ILCE-6700 has no QMP key device. Hardware keys are the ap-keys launch schedule (E9448), read once at machine init. Use the ap-keys field above.</div>
+  </section>
+
+  <section>
+    <h2>Status</h2>
+    <div class="kv" id="status-kv"></div>
+  </section>
+
+  <section style="grid-column: 1 / -1">
+    <h2>Logs</h2>
+    <div class="row"><button id="refresh-log">Refresh now</button><span class="note" id="log-note"></span></div>
+    <h2 style="margin-top:12px">Harness log (tail)</h2>
+    <pre id="harness-log">-</pre>
+    <h2>UART tails</h2>
+    <pre id="uart-log">-</pre>
+  </section>
+</main>
+
+<script>
+(() => {
+  const HDR = { "X-A6700-Panel": "1", "Content-Type": "application/json" };
+  const KEYS = ["MENU", "Fn", "C1", "C2", "C3", "C4", "UP", "DOWN", "LEFT", "RIGHT", "CENTER",
+                "PLAY", "SHUTTER-HALF", "SHUTTER-FULL", "POWER", "MOVIE"];
+  const NO_KEYS = "No live key input (E9448): hardware keys are the ap-keys launch schedule.";
+  const $ = (id) => document.getElementById(id);
+  let fps = 3, frameUrl = null, lastDraw = null;
+
+  function fmtErr(e) { return typeof e === "string" ? e : (e && e.error) || String(e); }
+
+  async function api(method, path, body) {
+    const opts = { method, headers: method === "POST" ? HDR : {} };
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    const r = await fetch(path, opts);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(fmtErr(j));
+    return j;
+  }
+
+  // keys: shown disabled with the reason (no live key path exists in the model)
+  for (const k of KEYS) {
+    const b = document.createElement("button");
+    b.textContent = k; b.disabled = true; b.title = NO_KEYS;
+    $("keypad").appendChild(b);
+  }
+
+  async function pollFrame() {
+    try {
+      const r = await fetch("/frame.png", { cache: "no-store" });
+      if (r.ok) {
+        const draw = r.headers.get("X-A6700-Draw");
+        const blob = await r.blob();
+        if (frameUrl) URL.revokeObjectURL(frameUrl);
+        frameUrl = URL.createObjectURL(blob);
+        $("screen").src = frameUrl; $("screen").hidden = false; $("screen-empty").hidden = true;
+        if (draw !== lastDraw) { lastDraw = draw; }
+        $("frame-meta").textContent = "draw #" + draw + " (guest " +
+          (Number(r.headers.get("X-A6700-Guest-Ns") || 0) / 1e9).toFixed(3) + " s)";
+      }
+    } catch (e) { /* next tick */ }
+    setTimeout(pollFrame, Math.max(200, 1000 / fps));
+  }
+
+  async function pollStatus() {
+    try {
+      const s = await api("GET", "/status");
+      fps = s.fps || fps;
+      const run = s.run;
+      $("run-state").textContent = run ? ("run " + run.name + (run.alive ? " running" : " ended")) : "no active run";
+      $("run-state").className = "meta " + (run && run.alive ? "ok" : "");
+      const rows = {
+        "epoch": s.epoch == null ? "-" : s.epoch,
+        "run dir": run ? run.run_dir : "-",
+        "budget (guest s)": run ? run.budget : "-",
+        "uptime (s)": run ? run.uptime_s : "-",
+        "rung": run && run.rung ? run.rung : "cold",
+        "AP options": run && run.ap_standins && run.ap_standins.length ? run.ap_standins.join(" ") : "-",
+        "last launcher rc": s.last_rc == null ? "-" : s.last_rc,
+        "frame": s.frame ? ("draw " + s.frame.draw + (s.frame.all_zero ? " (all zero)" : "")) : "-",
+      };
+      $("status-kv").innerHTML = Object.entries(rows).map(
+        ([k, v]) => "<b>" + k + "</b><span>" + String(v).replace(/[<&]/g, c => c === "<" ? "&lt;" : "&amp;") + "</span>").join("");
+    } catch (e) { $("run-state").textContent = "panel error: " + fmtErr(e); }
+    setTimeout(pollStatus, 1500);
+  }
+
+  async function refreshLog() {
+    try {
+      const l = await api("GET", "/log?lines=40");
+      $("harness-log").textContent = l.harness ? l.harness.join("\n") : "no active run";
+      const uart = [];
+      for (const [side, files] of Object.entries(l.uart || {})) {
+        files.forEach((lines, i) => uart.push("== " + side + " uart " + i + "\n" + lines.join("\n")));
+      }
+      $("uart-log").textContent = uart.length ? uart.join("\n\n") : "-";
+      $("log-note").textContent = "updated " + new Date().toLocaleTimeString();
+    } catch (e) { $("log-note").textContent = fmtErr(e); }
+  }
+
+  async function loadRungs() {
+    try {
+      const r = await api("GET", "/rungs");
+      const sel = $("rung");
+      for (const g of r.rungs) {
+        const o = document.createElement("option");
+        o.value = g.tag;
+        o.textContent = g.tag + " (epoch " + g.epoch + ", qemu " + g.qemu_sha12 + ")" + (g.pinned ? " [pinned]" : "");
+        sel.appendChild(o);
+      }
+    } catch (e) { $("run-err").textContent = "rungs: " + fmtErr(e); }
+  }
+
+  function syncScanout() {
+    const rung = $("rung").value;
+    $("scanout").disabled = !!rung;
+    if (rung) $("scanout").checked = false;
+  }
+
+  function body() {
+    const b = { name: $("name").value.trim(), budget: Number($("budget").value),
+                scanout: $("scanout").checked, rung: $("rung").value || "" };
+    if ($("stop").value) b.stop_at_epoch = Number($("stop").value);
+    if ($("keys").value.trim()) b.ap_keys = $("keys").value.trim();
+    return b;
+  }
+
+  $("rung").addEventListener("change", syncScanout);
+  $("start").addEventListener("click", async () => {
+    $("run-err").textContent = "";
+    try { const r = await api("POST", "/run/start", body()); $("run-err").className = "err ok"; $("run-err").textContent = "started " + r.started; }
+    catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
+  });
+  $("stop-run").addEventListener("click", async () => {
+    try { const r = await api("POST", "/run/stop", {}); $("run-err").className = "err ok";
+          $("run-err").textContent = "SIGTERM to " + (r.stopped || []).length + " runner(s)"; }
+    catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
+  });
+  $("attach").addEventListener("click", async () => {
+    try { await api("POST", "/run/attach", { name: $("attach-name").value.trim() }); $("run-err").className = "err ok";
+          $("run-err").textContent = "attached"; }
+    catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
+  });
+  $("shot").addEventListener("click", async () => {
+    try { const r = await api("POST", "/emu/screenshot", {}); $("log-note").textContent = "saved " + r.saved; }
+    catch (e) { $("log-note").textContent = fmtErr(e); }
+  });
+  $("refresh-log").addEventListener("click", refreshLog);
+
+  loadRungs(); pollStatus(); pollFrame(); refreshLog(); setInterval(refreshLog, 4000);
+})();
+</script>
+</body>
+</html>

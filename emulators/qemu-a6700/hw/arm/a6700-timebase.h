@@ -60,6 +60,8 @@ typedef struct A6700Timebase {
     uint64_t snap_quantum_ns;  /* E9413: quantum_ns as written to / read from a snapshot */
 } A6700Timebase;
 
+#include "a6700-tbbarrier.h"   /* P-003b opt-in direct epoch barrier (run-time switch, off) */
+
 /* E9413: a lockstep snapshot is valid only with the clock exactly at the last boundary. */
 static int a6700_timebase_pre_save(void *opaque)
 {
@@ -124,7 +126,13 @@ static void a6700_timebase_poll_done(Notifier *n, void *data)
         return;
     }
     if (qemu_vmstop_requested(&r)) {
-        vm_stop(r);
+        bool boundary = a6700_timebase_boundary_pending;
+
+        a6700_timebase_boundary_pending = false;
+        if (!a6700_tbbarrier_boundary(r, boundary,
+                                      a6700_bar.tb ? ((A6700Timebase *)a6700_bar.tb)->epoch : 0)) {
+            vm_stop(r);
+        }
     }
 }
 
@@ -145,6 +153,7 @@ static void a6700_timebase_fire(void *opaque)
      * (M1 run m1-v1: 0.5..400 us overshoot, nonzero AP/CP skew).  Also mark every
      * vCPU stopped now (BQL held), so cpu_can_run() is false when it re-enters.
      */
+    a6700_timebase_boundary_pending = true;
     qemu_system_vmstop_request_prepare();
     qemu_system_vmstop_request(RUN_STATE_PAUSED);
     CPU_FOREACH(cpu) {
@@ -163,6 +172,7 @@ static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     tb->next_ns = (now / (int64_t)tb->quantum_ns + 1) * (int64_t)tb->quantum_ns;
+    a6700_bar.tb = tb;
     tb->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_timebase_fire, tb);
     timer_mod(tb->timer, tb->next_ns);
     main_loop_poll_add_notifier(&a6700_timebase_poll_notifier);
@@ -177,6 +187,7 @@ static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
  * state type that has an `A6700Timebase tb` member.  `pfx` names the functions.
  */
 #define A6700_TIMEBASE_DEFINE_PROPS(pfx, StateType)                                  \
+A6700_TBBARRIER_DEFINE_PROPS(pfx)                                                    \
 static void pfx##_tb_get_quantum(Object *obj, Visitor *v, const char *name,         \
                                  void *opaque, Error **errp)                         \
 {                                                                                    \
@@ -220,6 +231,7 @@ static void pfx##_tb_class_props(ObjectClass *oc)                               
                               pfx##_tb_get_vclock, NULL, NULL, NULL);                \
     object_class_property_set_description(oc, "vclock-ns",                           \
         "Read-only: QEMU_CLOCK_VIRTUAL in ns (the AP/CP skew source)");              \
+    pfx##_bar_class_props(oc);                                                       \
 }
 
 #endif /* A6700_TIMEBASE_H */
