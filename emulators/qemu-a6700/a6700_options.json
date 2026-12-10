@@ -420,6 +420,10 @@
     "group": "model",
     "type": "bool"
    },
+   "sysv-camv-irq": {
+    "group": "model",
+    "type": "bool"
+   },
    "sysv-clock": {
     "group": "model",
     "type": "bool"

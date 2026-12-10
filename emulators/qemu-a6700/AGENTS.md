@@ -156,5 +156,10 @@ a contract change or a retraction; preserve failed receipts.
   repeated proof, and is integrated default ON at once (with `=off`). Revert when the emulator matures.
 - A defaulted option whose prerequisite is absent stays inert (one log line); an explicit `=on` still refuses.
 - Rungs saved before a flip load through their `layout-rebind.json`.
+- Keep a model change layout-neutral where it can be (E9771, friction F-206): an output that is derived from
+  saved state (an extra interrupt line) needs no new struct field and no new qdev property; either one changes
+  the layout identity and every pinned rung refuses. New saved state goes into a subsection with `needed`. A
+  new default-on option is still "not inert" for older rungs: load them with the rung's binary hash declared
+  (`A6700_REBIND_QEMU=<rung qemu sha256>`), then save and pin a new rung.
 - Option groups (`a6700_options.json`), `models=verified|none`, the `a6700-options:` start line and the
   subsection rule for opt-in state (E2): README.md "Option groups and snapshot subsections".

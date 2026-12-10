@@ -5699,6 +5699,7 @@ enum {
     CP_DEFON_PEER_PULL_SPLIT = 1u << 2,
     CP_DEFON_DRAM_WRITE = 1u << 3,
     CP_DEFON_VPH_SYNC = 1u << 4,
+    CP_DEFON_VPH_PNL_FRAME = 1u << 5,
 };
 
 static void cp_defon_resolve(SonyA6700CpState *s)
@@ -5721,6 +5722,9 @@ static void cp_defon_resolve(SonyA6700CpState *s)
                   CP_DEFON_PEER_PULL_SPLIT, "cp-link-peer-pull-split");
     CP_DEFON_DROP(!link, cp_link_dram_write, CP_DEFON_DRAM_WRITE, "cp-link-dram-write");
     CP_DEFON_DROP(!s->vph_window, vph_sync, CP_DEFON_VPH_SYNC, "cp-vph-sync");
+    /* After cp-vph-sync: the frame counter rides on its VPH_PNL pulse; a diagnostic pulse on input 15 owns it. */
+    CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VPF_INPUT, vph_pnl_frame,
+                  CP_DEFON_VPH_PNL_FRAME, "cp-vph-pnl-frame");
 #undef CP_DEFON_DROP
     if (inert->len) {
         error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, "
@@ -7192,6 +7196,7 @@ static bool cp_get_vph_pnl_frame(Object *obj, Error **errp)
 static void cp_set_vph_pnl_frame(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = value;
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_PNL_FRAME;
 }
 
 /* E9770 cp-mtg-ref-tick (opt-in until verified) */
@@ -7373,6 +7378,10 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
     SONY_A6700_CP_MACHINE(obj)->mtg_status = true;
+    /* Owner decision 2026-12-10: hardware models are integrated default on (=off is the control). */
+    SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = true;
+    SONY_A6700_CP_MACHINE(obj)->camv_sync = true;
+    SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick = true;
     SONY_A6700_CP_MACHINE(obj)->vph_sync = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = true;
@@ -7677,7 +7686,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "MTG VFC2 0xF5411484[23:0] by 1 (while VFC_EN 0xF5411404 "
                                           "bit 2 is set) and pulses unit-2 router input 15 "
                                           "(sys-event 0); needs cp-vph-sync=on; refused with "
-                                          "cp-evr-diag-pulse=15 (default: off until verified)");
+                                          "an explicit cp-evr-diag-pulse=15 (default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
     object_class_property_set_description(oc, "cp-camv-sync",
                                           "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
@@ -7686,7 +7695,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "pulses input 22 of the unit-0 event router 0xF4830000 "
                                           "(INTID 0x25) with the unit counter in the channel latch; "
                                           "the unit-0 timers compare against that counter (INTID "
-                                          "0x26) (default: off until verified)");
+                                          "0x26) (default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-mtg-ref-tick", cp_get_mtg_ref_tick,
                                    cp_set_mtg_ref_tick);
     object_class_property_set_description(oc, "cp-mtg-ref-tick",
@@ -7694,8 +7703,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0xF5410008 / REF_24 0xF541000C hold a period, INTID 0xCA / "
                                           "0xCD pulse every half frame period (54 MHz clocks [I]) and "
                                           "the selected reference advances MTG VFC9 0xF541164C[23:0] "
-                                          "by 1 (while VFC_EN bit 9 is set) (default: off until "
-                                          "verified)");
+                                          "by 1 (while VFC_EN bit 9 is set) (default: on, =off "
+                                          "for a control)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
