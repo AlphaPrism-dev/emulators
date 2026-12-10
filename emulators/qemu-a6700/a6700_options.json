@@ -566,6 +566,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-mtg-ref-tick": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-mtg-status": {
     "group": "model",
     "type": "bool"

@@ -662,6 +662,7 @@ typedef struct SonyA6700CpState {
     bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
     bool vph_pnl_frame;      /* E9644: VPH_PNL frame -> MTG VFC2 0xF5411484 += 1 and unit-2 input 15 */
     bool camv_sync;          /* E9767: camera V -> MTG VFC0 0xF5411414 += 1, unit-0 input 22 and unit-0 timers */
+    bool mtg_ref_tick;       /* E9770: MTG REF_HD / REF_24 -> INTID 0xCA / 0xCD, VFC9 0xF541164C += 1 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
@@ -2877,6 +2878,233 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
 }
 
 /*
+ * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
+ * INT_NO_MTG_REF_HD_X2 (INTID 0xCA) and INT_NO_MTG_REF_24_X2 (INTID 0xCD), the sources of SYS_EVENT
+ * class 7 (event ids 7 and 8).  Contract (prism-research evidence E9770, cpapp-b.bin and the MMIO
+ * table of run e9768-k1):
+ *   [O] the firmware names the registers in its debug printers: MTG_REG_REF_DET +0x004,
+ *       MTG_REG_REF_HD +0x008, MTG_REG_REF_24 +0x00C, MTG_REG_REF_SD +0x010.
+ *   [O] the retail init (0x671C5E -> 0xB7B534 -> 0xB7B5FA) writes REF_HD = 1,801,799 / 1,799,999 /
+ *       2,159,999 by video system and REF_24 = 2,252,249 / 2,249,999; run e9768-k1 holds
+ *       REF_HD = 0x1B7E47 and REF_24 = 0x225DD9.  At 54 MHz these are the frame periods of 29.97 /
+ *       30 / 25 Hz and 23.976 / 24 Hz, so the register is (frame period in clocks) - 1.
+ *   [O] the ISR 0x1E396C takes the expected class-7 period from table 0xD02BE8: 16,666 us for
+ *       REF_HD (60 Hz family), 20,000 us (50 Hz), 20,833 us for REF_24.  That is half the frame
+ *       period above (900,900 clocks of 54 MHz = 16,683 us; 1,080,000 = 20,000; 1,126,125 =
+ *       20,854): the "X2" of the interrupt names.
+ *   [I] so INTID 0xCA fires every ((REF_HD & 0x3FFFFFF) + 1) / 2 clocks of 54 MHz and INTID 0xCD
+ *       every ((REF_24 & 0x3FFFFFF) + 1) / 2 clocks, re-read at every tick.
+ *   [O] the ISR reads VFC counter 9 (table 0xD02AFC row {9, 7, 8}: 0xF5411648 SUB, +4 MAIN_L) and
+ *       expects MAIN_L[23:0] to advance by 1 per event (mismatch counter 0x16E74D4 + 4 * class).
+ *   [A] VFC9 counts the reference that VFC_CONTROL bits 10:8 select ("sync_sel_refv", 0xB7A350):
+ *       2 = REF_24, every other value = REF_HD; counted only while VFC_EN bit 9 is set.  The
+ *       firmware writes 0 or 2 there (0x671D32); the meaning of the values is not named.
+ *   [A] a reference runs while its period register is not zero.  No enable bit was found: the
+ *       REF_DET fields ("sel", "auto_status", "freerun") are not decoded and are not used here.
+ *       Whether the real block free-runs or follows an external reference input is [U].
+ *   [A] one-shot pulse, edge trigger, as for INTID 251 (cp-mtg-recv-tick): the ISR acknowledges no
+ *       register.
+ * Nothing else is created: REF_SD, the SYN_REFHD generator +0x840, every status word and all memory
+ * stay as they are, and there is no reply.  The blob "cp-mtg-ref" exists only with the option on.
+ */
+#define CP_REF_HD_OFF           0x008       /* MTG_REG_REF_HD */
+#define CP_REF_24_OFF           0x00C       /* MTG_REG_REF_24 */
+#define CP_REF_VFC_CTRL_OFF     0x1400      /* MTG_REG_VFC_CONTROL */
+#define CP_REF_VFC_EN_OFF       0x1404      /* MTG_REG_VFC_EN */
+#define CP_REF_CNT_OFF          0x164C      /* MTG VFC9 MAIN_L */
+#define CP_REF_NSRC             2
+
+static const struct {
+    const char *name;
+    hwaddr off;
+    int intid;
+} cp_ref_src[CP_REF_NSRC] = {
+    { "REF_HD_X2", CP_REF_HD_OFF, 0xCA },
+    { "REF_24_X2", CP_REF_24_OFF, 0xCD },
+};
+
+typedef struct CpMtgRef {
+    uint32_t *pipe_r;                       /* cp-pipe storage words (keep) */
+    GICState *gic;                          /* edge flag of the two INTIDs (keep) */
+    qemu_irq irq[CP_REF_NSRC];              /* (keep) */
+    QEMUTimer *tick_timer[CP_REF_NSRC];     /* (keep) */
+    QEMUTimer *lower_timer[CP_REF_NSRC];    /* (keep) */
+    int64_t next_ns[CP_REF_NSRC];           /* absolute deadline of the armed tick */
+    uint32_t last_period_ns[CP_REF_NSRC];
+    uint32_t ticks[CP_REF_NSRC];
+    uint32_t counted;
+} CpMtgRef;
+
+static CpMtgRef *cp_ref;
+
+static uint32_t cp_ref_period_ns(const CpMtgRef *m, int i)
+{
+    uint64_t clocks = ((uint64_t)(m->pipe_r[cp_ref_src[i].off >> 2] & 0x3FFFFFF) + 1) / 2;
+
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_MTG_CLK_HZ);
+}
+
+static bool cp_ref_enabled(const CpMtgRef *m, int i)
+{
+    return (m->pipe_r[cp_ref_src[i].off >> 2] & 0x3FFFFFF) > 1;
+}
+
+static void cp_ref_arm(CpMtgRef *m, int i, int64_t now)
+{
+    m->last_period_ns[i] = cp_ref_period_ns(m, i);
+    m->next_ns[i] = now + m->last_period_ns[i];
+    timer_mod(m->tick_timer[i], m->next_ns[i]);
+}
+
+static void cp_ref_tick(CpMtgRef *m, int i)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t *cnt = &m->pipe_r[CP_REF_CNT_OFF >> 2];
+    uint32_t sel = (m->pipe_r[CP_REF_VFC_CTRL_OFF >> 2] >> 8) & 7;
+    bool mine = (sel == 2) == (i == 1);
+    bool en = m->pipe_r[CP_REF_VFC_EN_OFF >> 2] & BIT(9);
+    int intid = cp_ref_src[i].intid;
+
+    if (!cp_ref_enabled(m, i)) {
+        return;                 /* period cleared between arm and expiry: no tick, no re-arm */
+    }
+    m->last_period_ns[i] = cp_ref_period_ns(m, i);
+    m->ticks[i]++;
+    if (mine && en) {
+        *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+        m->counted++;
+    }
+    qemu_set_irq(m->irq[i], 1);
+    timer_mod(m->lower_timer[i], now + MIN(CP_MTG_HOLD_NS, (int64_t)m->last_period_ns[i] / 2));
+    if (m->ticks[i] <= 8 || m->ticks[i] % 100 == 0) {
+        const gic_irq_state *st = &m->gic->irq_state[intid];
+
+        error_printf("a6700-cp-mtg-ref: %s tick %u at %" PRId64 " ns, period %u ns (reg 0x%08x): "
+                     "VFC_CONTROL 0x%08x (refv sel %u) VFC_EN 0x%03x, VFC9 MAIN_L 0x%08x%s -> "
+                     "INTID 0x%X: gic enabled=0x%x pending=0x%x active=0x%x edge=%d\n",
+                     cp_ref_src[i].name, m->ticks[i], now, m->last_period_ns[i],
+                     m->pipe_r[cp_ref_src[i].off >> 2], m->pipe_r[CP_REF_VFC_CTRL_OFF >> 2], sel,
+                     m->pipe_r[CP_REF_VFC_EN_OFF >> 2] & 0x3FF, *cnt,
+                     !mine ? " (not the selected reference: not counted)"
+                           : en ? "" : " (VFC_EN bit 9 clear: not counted)",
+                     intid, st->enabled, st->pending, st->active, st->edge_trigger);
+    }
+    m->next_ns[i] += m->last_period_ns[i];
+    if (m->next_ns[i] <= now) {
+        m->next_ns[i] = now + m->last_period_ns[i];
+    }
+    timer_mod(m->tick_timer[i], m->next_ns[i]);
+}
+
+static void cp_ref_tick_hd(void *opaque)
+{
+    cp_ref_tick(opaque, 0);
+}
+
+static void cp_ref_tick_24(void *opaque)
+{
+    cp_ref_tick(opaque, 1);
+}
+
+static void cp_ref_lower_hd(void *opaque)
+{
+    qemu_set_irq(((CpMtgRef *)opaque)->irq[0], 0);
+}
+
+static void cp_ref_lower_24(void *opaque)
+{
+    qemu_set_irq(((CpMtgRef *)opaque)->irq[1], 0);
+}
+
+/* Called from cp_regs_write after the store; only the two period words matter. */
+static void cp_ref_written(const CpRegs *r, hwaddr word)
+{
+    CpMtgRef *m = cp_ref;
+    int i;
+
+    if (!m || r->base != CP_MTG_PIPE_BASE) {
+        return;
+    }
+    for (i = 0; i < CP_REF_NSRC; i++) {
+        if (word != cp_ref_src[i].off) {
+            continue;
+        }
+        if (cp_ref_enabled(m, i)) {
+            if (!timer_pending(m->tick_timer[i])) {
+                cp_ref_arm(m, i, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                error_printf("a6700-cp-mtg-ref: guest wrote %s period (reg 0x%08x): tick every %u "
+                             "ns from %" PRId64 " ns\n", cp_ref_src[i].name,
+                             m->pipe_r[word >> 2], m->last_period_ns[i], m->next_ns[i]);
+            }
+        } else if (timer_pending(m->tick_timer[i])) {
+            timer_del(m->tick_timer[i]);
+            timer_del(m->lower_timer[i]);
+            qemu_set_irq(m->irq[i], 0);
+            error_printf("a6700-cp-mtg-ref: guest cleared the %s period: tick stopped\n",
+                         cp_ref_src[i].name);
+        }
+    }
+}
+
+/* Run start (cold, rung load or resume): GIC inputs to edge, timers re-derived when not pending. */
+static void cp_ref_vm_state(void *opaque, bool running, RunState state)
+{
+    CpMtgRef *m = opaque;
+    int i;
+
+    if (!running) {
+        return;
+    }
+    for (i = 0; i < CP_REF_NSRC; i++) {
+        int intid = cp_ref_src[i].intid;
+
+        if (!m->gic->irq_state[intid].edge_trigger) {
+            m->gic->irq_state[intid].edge_trigger = true;
+            error_printf("a6700-cp-mtg-ref: [A] GIC INTID 0x%X set to edge trigger\n", intid);
+        }
+        if (!timer_pending(m->tick_timer[i]) && cp_ref_enabled(m, i)) {
+            cp_ref_arm(m, i, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            error_printf("a6700-cp-mtg-ref: run start: %s period found set (reg 0x%08x): tick "
+                         "every %u ns from %" PRId64 " ns; gic enabled=0x%x\n", cp_ref_src[i].name,
+                         m->pipe_r[cp_ref_src[i].off >> 2], m->last_period_ns[i], m->next_ns[i],
+                         m->gic->irq_state[intid].enabled);
+        }
+    }
+}
+
+static void cp_mtg_ref_create(CpRegs *pipe, DeviceState *gic)
+{
+    CpMtgRef *m = g_new0(CpMtgRef, 1);
+    A6700SnapBlob *b;
+    int i;
+
+    m->pipe_r = pipe->r;
+    m->gic = ARM_GIC_COMMON(gic);
+    m->tick_timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_tick_hd, m);
+    m->tick_timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_tick_24, m);
+    m->lower_timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_lower_hd, m);
+    m->lower_timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_lower_24, m);
+    b = a6700_snap_register("cp-mtg-ref", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, pipe_r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, gic));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, tick_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, lower_timer));
+    for (i = 0; i < CP_REF_NSRC; i++) {
+        m->irq[i] = qdev_get_gpio_in(gic, cp_ref_src[i].intid - 32);
+        a6700_snap_timer(b, m->tick_timer[i]);
+        a6700_snap_timer(b, m->lower_timer[i]);
+    }
+    cp_ref = m;
+    qemu_add_vm_change_state_handler(cp_ref_vm_state, m);
+    error_printf("sony-a6700-cp: cp-mtg-ref-tick=on (E9770): MTG REF_HD 0xF5410008 / REF_24 "
+                 "0xF541000C, half the frame period in 54 MHz clocks [I] -> INTID 0xCA / 0xCD "
+                 "(edge [A]); VFC9 0xF541164C[23:0] += 1 on the selected reference [A]; free-running "
+                 "while the period is set [A]; no other register or reply; opt-in until "
+                 "verified\n");
+}
+
+/*
  * E9634 cp-evr-diag-pulse=<input> with cp-evr-diag-period-ns=<ns>: DIAGNOSTIC STAND-IN, NOT A
  * HARDWARE MODEL.  Default off (-1); no default, preset or rung sets it.  It pulses one unit-2
  * event input with a fixed period, through the cp-vph-sync status path (cp_vphs_set_status: the
@@ -3112,6 +3340,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
+        cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         return;
     }
     switch (word & 0xC) {
@@ -5755,6 +5984,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         if (s->camv_sync) {
             cp_camv_pending_pipe = container_of(pipe_mr, CpRegs, mr);
         }
+        if (s->mtg_ref_tick) {  /* E9770 (opt-in until verified) */
+            cp_mtg_ref_create(container_of(pipe_mr, CpRegs, mr), gic);
+        }
     }
     /*
      * [A] Watchdog at 0xF1052000 (ctrl +0x0, timeout +0x4, counter +0x8, key +0xC,
@@ -6962,6 +7194,17 @@ static void cp_set_vph_pnl_frame(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = value;
 }
 
+/* E9770 cp-mtg-ref-tick (opt-in until verified) */
+static bool cp_get_mtg_ref_tick(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick;
+}
+
+static void cp_set_mtg_ref_tick(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick = value;
+}
+
 /* E9767 cp-camv-sync (opt-in until verified) */
 static bool cp_get_camv_sync(Object *obj, Error **errp)
 {
@@ -7444,6 +7687,15 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(INTID 0x25) with the unit counter in the channel latch; "
                                           "the unit-0 timers compare against that counter (INTID "
                                           "0x26) (default: off until verified)");
+    object_class_property_add_bool(oc, "cp-mtg-ref-tick", cp_get_mtg_ref_tick,
+                                   cp_set_mtg_ref_tick);
+    object_class_property_set_description(oc, "cp-mtg-ref-tick",
+                                          "[model] E9770: MTG reference V: while MTG_REG_REF_HD "
+                                          "0xF5410008 / REF_24 0xF541000C hold a period, INTID 0xCA / "
+                                          "0xCD pulse every half frame period (54 MHz clocks [I]) and "
+                                          "the selected reference advances MTG VFC9 0xF541164C[23:0] "
+                                          "by 1 (while VFC_EN bit 9 is set) (default: off until "
+                                          "verified)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
