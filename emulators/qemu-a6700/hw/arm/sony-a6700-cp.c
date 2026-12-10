@@ -2877,6 +2877,10 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
                  "opt-in until verified\n", CP_CAMV_INPUT);
 }
 
+/* E9772 cp-lens-detect-open: defined with its contract next to the property accessors. */
+#define CP_LENS_DETECT_RESET_HIGH "17.21"
+static bool cp_lens_detect_open;
+
 /*
  * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
  * INT_NO_MTG_REF_HD_X2 (INTID 0xCA) and INT_NO_MTG_REF_24_X2 (INTID 0xCD), the sources of SYS_EVENT
@@ -6457,9 +6461,18 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
         qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
     }
-    if (s->adam_stub) {
-        /* E9428 [A]: Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset: no error */
-        qdev_prop_set_string(gpio, "reset-high", "9.4");
+    {
+        /*
+         * reset-high list: E9428 [A] Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset (no
+         * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
+         */
+        g_autofree char *high = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
+                                                s->adam_stub && cp_lens_detect_open ? "," : "",
+                                                cp_lens_detect_open ?
+                                                CP_LENS_DETECT_RESET_HIGH : "");
+        if (*high) {
+            qdev_prop_set_string(gpio, "reset-high", high);
+        }
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
@@ -7199,6 +7212,31 @@ static void cp_set_vph_pnl_frame(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_PNL_FRAME;
 }
 
+/*
+ * E9772 cp-lens-detect-open (default on): the lens-detect line reads 1 from reset, the level of a
+ * body with no lens on the mount.  Contract (prism-research evidence E9772, cpapp-b.bin):
+ *   - LIF reads the line through 0xA2CA9E: GPIO read 0xBDB09A(port, pin) of the pair stored at
+ *     0x1939BE4 / 0x1939BE8, inverted; 1 = lens on the mount (active low [O static]).
+ *   - The pair comes from Backup ids 0x00F90AA4 / 0x00F90AA5 (init 0xA2C8AE); the camera's own
+ *     values (map B) are port 17, pin 21 [O].
+ *   - With the line low and no lens model, LIF powers the lens, gets no answer and parks in state
+ *     0xF1 (detach retry); the capture status byte that gates the mode-sequencer command 0x23 of
+ *     module 3 then stays 0.
+ * [A] No lens is modelled, so the mount is empty; the pad then reads high (pull-up [I]).
+ * File-scope so that the machine state layout is unchanged (emulators AGENTS.md section 10).
+ */
+static bool cp_lens_detect_open = true;
+
+static bool cp_get_lens_detect_open(Object *obj, Error **errp)
+{
+    return cp_lens_detect_open;
+}
+
+static void cp_set_lens_detect_open(Object *obj, bool value, Error **errp)
+{
+    cp_lens_detect_open = value;
+}
+
 /* E9770 cp-mtg-ref-tick (opt-in until verified) */
 static bool cp_get_mtg_ref_tick(Object *obj, Error **errp)
 {
@@ -7705,6 +7743,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "the selected reference advances MTG VFC9 0xF541164C[23:0] "
                                           "by 1 (while VFC_EN bit 9 is set) (default: on, =off "
                                           "for a control)");
+    object_class_property_add_bool(oc, "cp-lens-detect-open", cp_get_lens_detect_open,
+                                   cp_set_lens_detect_open);
+    object_class_property_set_description(oc, "cp-lens-detect-open",
+                                          "[model] E9772: the lens-detect line P17.21 (Backup ids "
+                                          "0xF90AA4 / 0xF90AA5, read inverted by LIF 0xA2CA9E) reads 1 "
+                                          "from reset: empty mount, no lens is modelled (default: on, "
+                                          "=off for a control)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",

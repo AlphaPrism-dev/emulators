@@ -526,6 +526,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-lens-detect-open": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-link": {
     "group": "harness",
     "type": "str"
