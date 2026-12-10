@@ -152,6 +152,8 @@ a contract change or a retraction; preserve failed receipts.
   `cp-ospi-model`, `cp-vph-*`, `cp-hs-latch`, ...) are default ON; `=off` is the flag-off control (E9211 applies).
 - Stand-ins, host-made replies, PROBE/LOOKAHEAD, debug/trace, boot-mode alternatives (`cp-loader*`, `cp-dma330`)
   and input-bound options stay opt-in, default off. Classification: `tests/test_a6700_default_on.py`.
+- Early-phase rule (owner decision 2026-12-10): a new hardware model needs one firmware-derived contract, not
+  repeated proof, and is integrated default ON at once (with `=off`). Revert when the emulator matures.
 - A defaulted option whose prerequisite is absent stays inert (one log line); an explicit `=on` still refuses.
 - Rungs saved before a flip load through their `layout-rebind.json`.
 - Option groups (`a6700_options.json`), `models=verified|none`, the `a6700-options:` start line and the
