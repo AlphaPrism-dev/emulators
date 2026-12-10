@@ -2565,16 +2565,31 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
  *   [O] MTG camera generators, named by the firmware's debug command table: CAMLV +0x878, CAM0_1
  *       +0x888, CAM0_2 +0x898, CAM1_1 +0x8A8, CAM1_2 +0x8B8, DMYCAMLV/0/1 +0x8C8/+0x8D8/+0x8E8;
  *       bit 31 = on (0xB7FD66 for CAM0_1), period field bits 25:0 (0xB7FDC6).  All eight hold
- *       0x800DBF23 at rungs e9590 and f085-e81501 (900,900 clocks = 59.94 Hz at 54 MHz).
+ *       0x800DBF23 at rungs e9590 and f085-e81501 (900,900 clocks).
+ *   [O] the firmware's own period of the CamV event is 33,366 us: the SyncTask timing record
+ *       (pointer at 0x16A3CF4, rung e9590) holds +0x2C = 33366, +0x30 = 8341, +0x34 = 4170, CamV
+ *       0x4CAB38 expects the int_HS count 7 at each event ("FW: HS jump" otherwise) and int_HS
+ *       0x4D0458 re-arms itself 7 times at +0x34 = 4170 us.  Run e9767-c2 delivered the event
+ *       every 16,683 us and the firmware took the "HS jump" branch 304 times in 304 events.
+ *   [I] so one event on input 22 = 900,900 clocks of 27 MHz (33,366.67 us).  The 54 MHz reading
+ *       of E9648 for VPH_PNL / RECV is not changed here; whether the camera generators run on
+ *       half that clock or input 22 sees every second period is [U].
  *   [A] input 22 of unit 0 is the V sync of the CAM0_1 generator.  The firmware does not name the
  *       wiring between the MTG outputs and the unit inputs; every camera generator carries the
  *       same period here, so the choice sets the phase only.
  *   [I] VFC counter 0 counts camera V (VFC_CONTROL bit 0 is "sync_sel_camv", 0xB846E2; the CamV
  *       handler samples counter 0), so one camera V = VFC0 MAIN_L[23:0] += 1 while VFC_EN bit 0
  *       is set, before the input pulse (same form as cp-vph-pnl-frame for VFC2).
- *   [A] the channel latch +0x20+4k stays 0 and the one-shot value is a delay in 1 us steps from
- *       the write, as in cp-vph-sync; an absolute compare against the unit counter +0xE0 (which
- *       stays plain storage) is not excluded [U].
+ *   [O] the latch and the one-shot value share one time base: the event stub 0x7956F6 passes the
+ *       channel latch (0x2710E0: +0x20+4k) to the handler, the timer stub 0x795A4E passes the
+ *       armed value, and the firmware arms latch + k * interval (CamV 0x4CB164, int_HS 0x4D0528:
+ *       0x7957C4(1, base + interval, 1, ..)).  Run e9767-c1 armed timer 1 with 4170, 8340, 12510
+ *       in one frame, so the value is a compare value, not a delay from the write.
+ *   [A] that time base is the unit counter +0xE0 (read by 0x7955DE), free-running in 1 us steps
+ *       [I] from 0 at the first run start of this model; an input event stores the counter in the
+ *       latch of each channel it sets; a timer expires when the counter equals its value (a value
+ *       already passed waits for the 32-bit wrap).  Whether the hardware restarts the counter at an
+ *       input event is [U]; the firmware arithmetic above holds in both cases.
  * Nothing else is created: inputs other than 22, unit 1, every other register and all memory stay
  * as they are, and there is no reply.  The blob "cp-camv-sync" exists only with the option on.
  */
@@ -2585,6 +2600,7 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
 #define CP_FRC0_INTID           0x25        /* INT_NO_FRC0 */
 #define CP_RTG0_INTID           0x26        /* INT_NO_RTG0 */
 #define CP_CAMV_INPUT           22
+#define CP_CAMV_CLK_HZ          27000000ULL /* [I] E9767: 900,900 clocks = 33,366 us */
 
 typedef struct CpCamV {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
@@ -2595,6 +2611,8 @@ typedef struct CpCamV {
     QEMUTimer *rtg_timer;       /* earliest of the 10 one-shot deadlines (keep) */
     int64_t rtg_deadline[CP_RTG_NCH];
     int64_t next_ns;            /* absolute deadline of the armed pulse */
+    int64_t origin_ns;          /* virtual time at which the unit-0 counter read 0 */
+    bool origin_set;
     uint32_t ticks;
     uint32_t counted;
     uint32_t rtg_fires;
@@ -2608,12 +2626,22 @@ static uint32_t cp_camv_period_ns(const CpCamV *m)
 {
     uint64_t clocks = (uint64_t)(m->pipe_r[CP_CAMV_GEN_OFF >> 2] & 0x3FFFFFF) + 1;
 
-    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_VPHS_CLK_HZ);
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_CAMV_CLK_HZ);
 }
 
 static bool cp_camv_enabled(const CpCamV *m)
 {
     return m->pipe_r[CP_CAMV_GEN_OFF >> 2] & BIT(31);
+}
+
+/* Unit-0 counter +0xE0 [A]: 1 us steps from the model's first run start. */
+static uint32_t cp_camv_counter(CpCamV *m, int64_t now)
+{
+    if (!m->origin_set) {
+        m->origin_set = true;
+        m->origin_ns = now;
+    }
+    return (uint32_t)((now - m->origin_ns) / 1000);
 }
 
 /* Level lines of unit 0 from the register words. */
@@ -2655,6 +2683,7 @@ static void cp_camv_tick(void *opaque)
         if ((m->u0[0x10 >> 2] & BIT(ch)) && m->u0[(0x40 >> 2) + ch] == CP_CAMV_INPUT &&
             m->u0[(0x60 >> 2) + CP_CAMV_INPUT] != 0) {
             hit |= BIT(ch);
+            m->u0[(0x20 >> 2) + ch] = cp_camv_counter(m, now);     /* channel latch */
         }
     }
     m->u0[0x04 >> 2] |= hit;
@@ -2756,19 +2785,37 @@ static void cp_camv_written(const CpRegs *r, hwaddr word)
     } else if (word >= 0x110 && word < 0x110 + 8 * CP_RTG_NCH && !((word - 0x110) & 7)) {
         int ch = (word - 0x110) >> 3;
         uint32_t mode = m->u0[word >> 2];
-        uint32_t delay_us = m->u0[(word + 4) >> 2];
+        uint32_t value = m->u0[(word + 4) >> 2];
 
         if (mode) {
-            m->rtg_deadline[ch] = now + (int64_t)delay_us * 1000;
-            if (m->rtg_fires < 12) {
-                error_printf("a6700-cp-camv-sync: unit 0 timer %d started: mode %u, %u us\n",
-                             ch, mode, delay_us);
+            uint32_t cnt = cp_camv_counter(m, now);
+            uint32_t delta = value - cnt;       /* compare match, modulo 2^32 us */
+
+            m->rtg_deadline[ch] = m->origin_ns +
+                                  ((now - m->origin_ns) / 1000 + delta) * 1000;
+            if (m->rtg_deadline[ch] <= 0) {
+                m->rtg_deadline[ch] = 1;        /* 0 means "not armed" */
+            }
+            if (m->rtg_fires < 12 || delta > 0x7FFFFFFFu) {
+                error_printf("a6700-cp-camv-sync: unit 0 timer %d started: mode %u, compare %u, "
+                             "counter %u (%s%u us)\n", ch, mode, value, cnt,
+                             delta > 0x7FFFFFFFu ? "already passed by " : "in ",
+                             delta > 0x7FFFFFFFu ? (uint32_t)-delta : delta);
             }
         } else {
             m->rtg_deadline[ch] = 0;
         }
         cp_camv_rtg_rearm(m);
     }
+}
+
+/* Called from cp_regs_read: the live unit-0 counter. */
+static uint32_t cp_camv_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_camv || r->base != CP_FRC0_BASE || word != 0xE0) {
+        return v;
+    }
+    return cp_camv_counter(cp_camv, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 static void cp_camv_vm_state(void *opaque, bool running, RunState state)
@@ -2779,6 +2826,7 @@ static void cp_camv_vm_state(void *opaque, bool running, RunState state)
     if (!running) {
         return;
     }
+    cp_camv_counter(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));  /* sets the origin once */
     if (!logged) {
         logged = true;
         error_printf("a6700-cp-camv-sync: run start: MTG CAM0_1 0x%08x, VFC_CONTROL 0x%08x VFC_EN "
@@ -2821,9 +2869,10 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
     a6700_snap_timer(b, m->rtg_timer);
     cp_camv = m;
     qemu_add_vm_change_state_handler(cp_camv_vm_state, m);
-    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (54 MHz [I]) -> "
+    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (27 MHz [I]) -> "
                  "VFC0 0xF5411414[23:0] += 1 [I] and unit-0 event input %u [A] -> INTID 0x25; "
-                 "unit-0 one-shot timers (1 us [I]) -> INTID 0x26; no other register or reply; "
+                 "unit-0 counter +0xE0 (1 us [I], free-running [A]), channel latch and compare "
+                 "timers -> INTID 0x26; no other register or reply; "
                  "opt-in until verified\n", CP_CAMV_INPUT);
 }
 
@@ -3039,6 +3088,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
         v |= BIT(24);
     }
     v = cp_mtg_status_derive(s, off & ~3ULL, v);    /* E9607: no-op unless cp-mtg-status=on */
+    v = cp_camv_counter_read(s, off & ~3ULL, v);    /* E9767: no-op unless cp-camv-sync=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -7388,10 +7438,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
     object_class_property_set_description(oc, "cp-camv-sync",
                                           "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
-                                          "0xF5410888 is set, each period advances MTG VFC0 "
+                                          "0xF5410888 is set, each period (27 MHz clocks [I]) advances MTG VFC0 "
                                           "0xF5411414[23:0] by 1 (while VFC_EN bit 0 is set) and "
                                           "pulses input 22 of the unit-0 event router 0xF4830000 "
-                                          "(INTID 0x25), plus the unit-0 one-shot timers (INTID "
+                                          "(INTID 0x25) with the unit counter in the channel latch; "
+                                          "the unit-0 timers compare against that counter (INTID "
                                           "0x26) (default: off until verified)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
