@@ -2603,7 +2603,7 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
 #define CP_FRC0_INTID           0x25        /* INT_NO_FRC0 */
 #define CP_RTG0_INTID           0x26        /* INT_NO_RTG0 */
 #define CP_CAMV_INPUT           22
-#define CP_CAMV_CLK_HZ          27000000ULL /* [I] E9767: 900,900 clocks = 33,366 us */
+#define CP_CAMV_CLK_HZ          27000000ULL /* E9794: 27 MHz anchored - firmware camera V record 33366 us = 900,900 / 27e6 (FUN_00b0b746 / FUN_00b0b682); E9648's 54 MHz reading is for VPH_PNL/RECV */
 
 typedef struct CpCamV {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
