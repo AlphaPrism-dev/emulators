@@ -603,6 +603,7 @@ static const hwaddr cp_camtdl_ports_bases[CP_CAMTDL_PORTS_PAGES] = {
 
 /* The cp-link transport device (implemented after the DMAC model below). */
 typedef struct CpLinkChardev CpLinkChardev;
+typedef struct CpDmac CpDmac;   /* E9813 forward ref (the model itself is below) */
 
 typedef struct SonyA6700CpState {
     MachineState parent_obj;
@@ -661,7 +662,24 @@ typedef struct SonyA6700CpState {
     uint32_t evr_diag_period_ns; /* E9634 DIAGNOSTIC STAND-IN: pulse period (required with the input) */
     bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
     bool vph_pnl_frame;      /* E9644: VPH_PNL frame -> MTG VFC2 0xF5411484 += 1 and unit-2 input 15 */
+    bool vph_line_frame;     /* E9797: VPH_LINE frame -> MTG VFC3 0xF54114BC += 1 and unit-2 input 16 */
+    bool camv_sync;          /* E9767: camera V -> MTG VFC0 0xF5411414 += 1, unit-0 input 22 and unit-0 timers */
+    bool mtg_ref_tick;       /* E9770: MTG REF_HD / REF_24 -> INTID 0xCA / 0xCD, VFC9 0xF541164C += 1 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
+    uint32_t front_media_ms;   /* E9789 co-sim front media contract: fire time (guest ms after CP init), 0 = off */
+    bool front_media_fired;    /* E9789: contract one-shot latch */
+    uint32_t standin_wake_ms;      /* E9813 standin-wake-cmd: fire time (guest ms after init), 0 = off */
+    bool standin_wake_fired;       /* E9813: one-shot latch */
+    uint32_t standin_wake_slot_pa; /* E9815: 0 = compute the slot from the live ring tail (default);
+                                    * non-zero = legacy E9813 fixed-PA diagnostic placement */
+    uint32_t standin_wake_body_off;/* E9813: peer-shadow offset of the 20-byte body (default 0x1E000) */
+    uint32_t standin_wake_bell_ch; /* E9813: BELL channel, 0 = INTID 290, 1 = INTID 289 */
+    CpDmac *cp_dmac_ref;           /* E9813: the DMAC model (peer-shadow owner), set at init */
+    qemu_irq standin_wake_irq;     /* E9813: the doorbell GIC line of the chosen channel */
+    QEMUTimer *standin_wake_hold;  /* E9813: 1 ms doorbell hold timer */
+    uint32_t standin_wake_ms2;     /* E9817 standin-wake-cmd2: second fire time (guest ms after init), 0 = off */
+    bool standin_wake_fired2;      /* E9817: one-shot latch for the second fire */
+    const char *standin_wake_tag;  /* E9817: log tag of the current fire ("E9815"/"E9817"), NULL = E9815 */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
     A6700Runctl rc;          /* run controller (plan P1), off by default */
@@ -2327,6 +2345,98 @@ static void cp_vpf_create(CpVphSync *vph)
                  CP_VPF_INPUT);
 }
 
+/*
+ * E9797 cp-vph-line-frame=on (default on): the MTG VPH_LINE frame event as seen by the SYS_EVENT
+ * path -- the symmetric twin of cp-vph-pnl-frame (E9644/E9793) for VPH_LINE rather than VPH_PNL.
+ * Contract (prism-research notes e9773 section 33, evidence E9795, derived from cpapp-b.bin):
+ *   [O] VFC3 counter at 0xF54114B8: reader 0x52CE54 case 3 returns MAIN_L 0xF54114BC & 0xFFFFFF
+ *       (layout 0x410 + 0x38*(k&3) + 0x100*(k>>2), +4 = MAIN_L, E9644).  VFC_EN 0xF5411404 bit 3
+ *       = counter 3 (setter 0xB8485C); boot init 0x671C5E enables counters 0, 9, 7, 2 and 3.
+ *   [O] sys-event 1 is unit-2 router input 16 (router record 0x16E7088, channel 5; E9779/E9795);
+ *       the unit-2 enable word 0x7D has bit 5 set, so input 16 is armed at boot.
+ *   [I] counter 3 counts VPH_LINE frames: the MTG test 0x1A25E0 case 0x24C pairs counter 3 with the
+ *       VPH_LINE enable 0xB818B2(1); the VPH_LINE period/enable register is 0xF54109A8.
+ *   [I] hence one VPH_LINE frame = counter 3 MAIN_L[23:0] += 1 (while VFC_EN bit 3 is set) and one
+ *       pulse on unit-2 input 16 (sys-event 1), at the VPH_LINE pulse rate.
+ *   [A] VPH_LINE shares the VPH_PNL period word (0x800DBF23, 900900 clocks of 54 MHz), so the frame
+ *       rides on the cp-vph-sync tick (same rate) and is gated on the VPH_LINE enable (bit 31 of
+ *       0xF54109A8) itself; a VPH_LINE pulse while VPH_PNL is disabled would need a separate timer,
+ *       and the firmware enables both together, so the shared tick is exact for this contract.
+ * No other register, status bit or reply.  The blob "cp-vph-line-frame" exists only with the option
+ * on, so every rung saved without it still loads.
+ */
+#define CP_VLF_CNT_OFF           0x14BC      /* MTG_REG_VFC3_MAIN_L */
+#define CP_VLF_VFC               3
+#define CP_VLF_INPUT             16          /* unit-2 router input of sys-event 1 */
+
+typedef struct CpVphLineFrame {
+    CpVphSync *vph;             /* keep: shared unit-2 status path and cp-pipe words */
+    uint32_t frames;
+    uint32_t counted;
+} CpVphLineFrame;
+
+static CpVphLineFrame *cp_vph_line;
+
+static void cp_vlf_frame(CpVphLineFrame *f, int64_t now)
+{
+    uint32_t *pipe = f->vph->pipe_r;
+    uint32_t *cnt = &pipe[CP_VLF_CNT_OFF >> 2];
+    bool line_en = pipe[CP_VPHS_LINE_OFF >> 2] & BIT(31);
+    bool en = pipe[CP_VPF_EN_OFF >> 2] & BIT(CP_VLF_VFC);
+    uint32_t hit;
+
+    if (!line_en) {
+        return;                 /* VPH_LINE disabled (bit 31 of 0xF54109A8 clear): no frame */
+    }
+    f->frames++;
+    if (en) {
+        *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+        f->counted++;
+    }
+    hit = cp_vphs_set_status(f->vph, CP_VLF_INPUT);
+    if (f->frames <= 8 || f->frames % 100 == 0) {
+        error_printf("a6700-cp-vph-line-frame: frame %u at %" PRId64 " ns: VFC_EN 0x%03x, "
+                     "VFC3 MAIN_L 0x%08x%s -> unit 2 input %u: channels 0x%x set, status 0x%x\n",
+                     f->frames, now, pipe[CP_VPF_EN_OFF >> 2] & 0x3FF, *cnt,
+                     en ? "" : " (VFC_EN bit 3 clear: not counted)", CP_VLF_INPUT, hit,
+                     f->vph->u2[0x04 >> 2]);
+    }
+}
+
+static void cp_vlf_vm_state(void *opaque, bool running, RunState state)
+{
+    CpVphLineFrame *f = opaque;
+    uint32_t *pipe = f->vph->pipe_r;
+    static bool logged;
+
+    if (!running || logged) {
+        return;
+    }
+    logged = true;
+    error_printf("a6700-cp-vph-line-frame: run start: VFC_EN 0x%08x VFC3 SUB 0x%08x MAIN_L "
+                 "0x%08x MAIN_H 0x%08x; VPH_LINE 0xF54109A8=0x%08x; unit 2 input %u flag 0x%x, "
+                 "channel 5 select 0x%x, enable 0x%x; frames so far %u\n",
+                 pipe[0x1404 >> 2], pipe[0x14B8 >> 2], pipe[0x14BC >> 2], pipe[0x14C0 >> 2],
+                 pipe[CP_VPHS_LINE_OFF >> 2], CP_VLF_INPUT,
+                 f->vph->u2[(0x60 >> 2) + CP_VLF_INPUT], f->vph->u2[(0x40 >> 2) + 5],
+                 f->vph->u2[0x10 >> 2], f->frames);
+}
+
+static void cp_vlf_create(CpVphSync *vph)
+{
+    CpVphLineFrame *f = g_new0(CpVphLineFrame, 1);
+    A6700SnapBlob *b;
+
+    f->vph = vph;
+    b = a6700_snap_register("cp-vph-line-frame", 0, f, sizeof(*f));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphLineFrame, vph));
+    cp_vph_line = f;
+    qemu_add_vm_change_state_handler(cp_vlf_vm_state, f);
+    error_printf("sony-a6700-cp: cp-vph-line-frame=on (E9797): each cp-vph-sync tick also advances "
+                 "MTG VFC3 0xF54114BC[23:0] (while VPH_LINE 0xF54109A8 bit 31 and VFC_EN 0xF5411404 "
+                 "bit 3 are set) and pulses unit-2 router input %u (sys-event 1)\n", CP_VLF_INPUT);
+}
+
 static void cp_vphs_arm(CpVphSync *m, int64_t now)
 {
     m->last_period_ns = cp_vphs_period_ns(m);
@@ -2348,6 +2458,9 @@ static void cp_vphs_tick(void *opaque)
     cp_vphs_event(m, cp_vphs_input(m->last_period_ns), now);
     if (cp_vpf) {
         cp_vpf_frame(cp_vpf, now);          /* E9644: no-op unless cp-vph-pnl-frame=on */
+    }
+    if (cp_vph_line) {
+        cp_vlf_frame(cp_vph_line, now);     /* E9797: no-op unless cp-vph-line-frame=on */
     }
     m->next_ns += m->last_period_ns;
     if (m->next_ns <= now) {
@@ -2545,6 +2658,565 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
                  "E9648) -> "
                  "unit-2 event input 24/25 [A] -> INTID 0x29; unit-2 one-shot timers (1 us "
                  "[I]) -> INTID 0x2A; no other register or reply\n");
+}
+
+/*
+ * E9767 cp-camv-sync=on (opt-in, default off until verified): the camera V sync that the CP's
+ * per-frame handlers (SyncTask.cpp: CamV -> VD_Pre / HS_Main) run on.  Contract (prism-research
+ * evidence E9767, derived from cpapp-b.bin and the rung register words):
+ *   [O] "Liro Start" 0x4AAF3C registers the CamV handler 0x4CAB38 with 0x795736(slot 0, event
+ *       0x16, flag 1) at 0x4AB5CE: unit 0 (0xF4830000), channel 0, input 22.  Rung e9590 holds
+ *       +0x40 = 0x16, +0xB8 = 1 (input 22 control), +0x10 = 0x29, +0x0C = 0, status 0; the handler
+ *       never ran up to epoch 81501 (its once-byte 0x1A679DB is 0).
+ *   [O] unit 0 is the same block as unit 2 (table 0xD4E3EC, same driver 0x7958BE / 0x795926):
+ *       INT_NO_FRC0 = INTID 0x25, INT_NO_RTG0 = INTID 0x26 (name table 0xE8CB98); register
+ *       contract as in the cp-vph-sync comment above.
+ *   [O] the CamV handler reads MTG VFC counter 0 first (0xB0B81E -> 0x52CE54(0): 0xF5411410 SUB,
+ *       +4 MAIN_L, +8 MAIN_H), registers VD_Pre 0x4CB524 / HS_Main 0x4CDF60 and arms unit-0
+ *       one-shot timers 0 and 1 (0x7957C4 at 0x4CB16A / 0x4CB1FA).
+ *   [O] MTG camera generators, named by the firmware's debug command table: CAMLV +0x878, CAM0_1
+ *       +0x888, CAM0_2 +0x898, CAM1_1 +0x8A8, CAM1_2 +0x8B8, DMYCAMLV/0/1 +0x8C8/+0x8D8/+0x8E8;
+ *       bit 31 = on (0xB7FD66 for CAM0_1), period field bits 25:0 (0xB7FDC6).  All eight hold
+ *       0x800DBF23 at rungs e9590 and f085-e81501 (900,900 clocks).
+ *   [O] the firmware's own period of the CamV event is 33,366 us: the SyncTask timing record
+ *       (pointer at 0x16A3CF4, rung e9590) holds +0x2C = 33366, +0x30 = 8341, +0x34 = 4170, CamV
+ *       0x4CAB38 expects the int_HS count 7 at each event ("FW: HS jump" otherwise) and int_HS
+ *       0x4D0458 re-arms itself 7 times at +0x34 = 4170 us.  Run e9767-c2 delivered the event
+ *       every 16,683 us and the firmware took the "HS jump" branch 304 times in 304 events.
+ *   [I] so one event on input 22 = 900,900 clocks of 27 MHz (33,366.67 us).  The 54 MHz reading
+ *       of E9648 for VPH_PNL / RECV is not changed here; whether the camera generators run on
+ *       half that clock or input 22 sees every second period is [U].
+ *   [A] input 22 of unit 0 is the V sync of the CAM0_1 generator.  The firmware does not name the
+ *       wiring between the MTG outputs and the unit inputs; every camera generator carries the
+ *       same period here, so the choice sets the phase only.
+ *   [I] VFC counter 0 counts camera V (VFC_CONTROL bit 0 is "sync_sel_camv", 0xB846E2; the CamV
+ *       handler samples counter 0), so one camera V = VFC0 MAIN_L[23:0] += 1 while VFC_EN bit 0
+ *       is set, before the input pulse (same form as cp-vph-pnl-frame for VFC2).
+ *   [O] the latch and the one-shot value share one time base: the event stub 0x7956F6 passes the
+ *       channel latch (0x2710E0: +0x20+4k) to the handler, the timer stub 0x795A4E passes the
+ *       armed value, and the firmware arms latch + k * interval (CamV 0x4CB164, int_HS 0x4D0528:
+ *       0x7957C4(1, base + interval, 1, ..)).  Run e9767-c1 armed timer 1 with 4170, 8340, 12510
+ *       in one frame, so the value is a compare value, not a delay from the write.
+ *   [A] that time base is the unit counter +0xE0 (read by 0x7955DE), free-running in 1 us steps
+ *       [I] from 0 at the first run start of this model; an input event stores the counter in the
+ *       latch of each channel it sets; a timer expires when the counter equals its value (a value
+ *       already passed waits for the 32-bit wrap).  Whether the hardware restarts the counter at an
+ *       input event is [U]; the firmware arithmetic above holds in both cases.
+ * Nothing else is created: inputs other than 22, unit 1, every other register and all memory stay
+ * as they are, and there is no reply.  The blob "cp-camv-sync" exists only with the option on.
+ */
+#define CP_CAMV_GEN_OFF         0x888       /* MTG CAM0_1 period/enable */
+#define CP_CAMV_VFC_EN_OFF      0x1404      /* MTG_REG_VFC_EN */
+#define CP_CAMV_CNT_OFF         0x1414      /* MTG_REG_VFC0_MAIN_L */
+#define CP_FRC0_BASE            0xF4830000ULL
+#define CP_FRC0_INTID           0x25        /* INT_NO_FRC0 */
+#define CP_RTG0_INTID           0x26        /* INT_NO_RTG0 */
+#define CP_CAMV_INPUT           22
+#define CP_CAMV_CLK_HZ          27000000ULL /* E9794: 27 MHz anchored - firmware camera V record 33366 us = 900,900 / 27e6 (FUN_00b0b746 / FUN_00b0b682); E9648's 54 MHz reading is for VPH_PNL/RECV */
+
+typedef struct CpCamV {
+    uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
+    uint32_t *u0;               /* cp-dev-f483 storage words (keep) */
+    qemu_irq irq_frc;           /* GIC input 37 - 32 (keep) */
+    qemu_irq irq_rtg;           /* GIC input 38 - 32 (keep) */
+    QEMUTimer *tick_timer;      /* camera V pulse (keep) */
+    QEMUTimer *rtg_timer;       /* earliest of the 10 one-shot deadlines (keep) */
+    int64_t rtg_deadline[CP_RTG_NCH];
+    int64_t next_ns;            /* absolute deadline of the armed pulse */
+    int64_t origin_ns;          /* virtual time at which the unit-0 counter read 0 */
+    bool origin_set;
+    uint32_t ticks;
+    uint32_t counted;
+    uint32_t rtg_fires;
+    uint32_t last_period_ns;
+} CpCamV;
+
+static CpCamV *cp_camv;
+static CpRegs *cp_camv_pending_pipe;
+
+static uint32_t cp_camv_period_ns(const CpCamV *m)
+{
+    uint64_t clocks = (uint64_t)(m->pipe_r[CP_CAMV_GEN_OFF >> 2] & 0x3FFFFFF) + 1;
+
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_CAMV_CLK_HZ);
+}
+
+static bool cp_camv_enabled(const CpCamV *m)
+{
+    return m->pipe_r[CP_CAMV_GEN_OFF >> 2] & BIT(31);
+}
+
+/* Unit-0 counter +0xE0 [A]: 1 us steps from the model's first run start. */
+static uint32_t cp_camv_counter(CpCamV *m, int64_t now)
+{
+    if (!m->origin_set) {
+        m->origin_set = true;
+        m->origin_ns = now;
+    }
+    return (uint32_t)((now - m->origin_ns) / 1000);
+}
+
+/* Level lines of unit 0 from the register words. */
+static void cp_camv_update_lines(CpCamV *m)
+{
+    uint32_t frc = m->u0[0x04 >> 2] & m->u0[0x10 >> 2] & ~m->u0[0x0C >> 2] & 0xFF;
+    uint32_t rtg = m->u0[0xF4 >> 2] & m->u0[0xF8 >> 2] & 0x3FF;
+
+    qemu_set_irq(m->irq_frc, frc != 0);
+    qemu_set_irq(m->irq_rtg, rtg != 0);
+}
+
+static void cp_camv_arm(CpCamV *m, int64_t now)
+{
+    m->last_period_ns = cp_camv_period_ns(m);
+    m->next_ns = now + m->last_period_ns;
+    timer_mod(m->tick_timer, m->next_ns);
+}
+
+static void cp_camv_tick(void *opaque)
+{
+    CpCamV *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t *cnt = &m->pipe_r[CP_CAMV_CNT_OFF >> 2];
+    bool en = m->pipe_r[CP_CAMV_VFC_EN_OFF >> 2] & BIT(0);
+    uint32_t hit = 0;
+    int ch;
+
+    if (!cp_camv_enabled(m)) {
+        return;                 /* disabled between arm and expiry: no pulse, no re-arm */
+    }
+    m->last_period_ns = cp_camv_period_ns(m);
+    m->ticks++;
+    if (en) {
+        *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+        m->counted++;
+    }
+    for (ch = 0; ch < 8; ch++) {
+        if ((m->u0[0x10 >> 2] & BIT(ch)) && m->u0[(0x40 >> 2) + ch] == CP_CAMV_INPUT &&
+            m->u0[(0x60 >> 2) + CP_CAMV_INPUT] != 0) {
+            hit |= BIT(ch);
+            m->u0[(0x20 >> 2) + ch] = cp_camv_counter(m, now);     /* channel latch */
+        }
+    }
+    m->u0[0x04 >> 2] |= hit;
+    cp_camv_update_lines(m);
+    if (m->ticks <= 8 || m->ticks % 100 == 0) {
+        error_printf("a6700-cp-camv-sync: camera V %u at %" PRId64 " ns, period %u ns (MTG CAM0_1 "
+                     "0x%08x): VFC_EN 0x%03x, VFC0 MAIN_L 0x%08x%s -> unit 0 input %u: channels "
+                     "0x%x set, status 0x%x enable 0x%x mask 0x%x\n", m->ticks, now,
+                     m->last_period_ns, m->pipe_r[CP_CAMV_GEN_OFF >> 2],
+                     m->pipe_r[CP_CAMV_VFC_EN_OFF >> 2] & 0x3FF, *cnt,
+                     en ? "" : " (VFC_EN bit 0 clear: not counted)", CP_CAMV_INPUT, hit,
+                     m->u0[0x04 >> 2], m->u0[0x10 >> 2], m->u0[0x0C >> 2]);
+    }
+    m->next_ns += m->last_period_ns;
+    if (m->next_ns <= now) {
+        m->next_ns = now + m->last_period_ns;
+    }
+    timer_mod(m->tick_timer, m->next_ns);
+}
+
+static void cp_camv_rtg_rearm(CpCamV *m)
+{
+    int64_t next = 0;
+    int ch;
+
+    for (ch = 0; ch < CP_RTG_NCH; ch++) {
+        if (m->rtg_deadline[ch] && (!next || m->rtg_deadline[ch] < next)) {
+            next = m->rtg_deadline[ch];
+        }
+    }
+    if (next) {
+        timer_mod(m->rtg_timer, next);
+    } else {
+        timer_del(m->rtg_timer);
+    }
+}
+
+static void cp_camv_rtg_fire(void *opaque)
+{
+    CpCamV *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int ch;
+
+    for (ch = 0; ch < CP_RTG_NCH; ch++) {
+        if (!m->rtg_deadline[ch] || m->rtg_deadline[ch] > now) {
+            continue;
+        }
+        m->rtg_deadline[ch] = 0;
+        m->u0[0xF4 >> 2] |= BIT(ch);
+        m->rtg_fires++;
+        if (m->rtg_fires <= 12 || m->rtg_fires % 200 == 0) {
+            error_printf("a6700-cp-camv-sync: unit 0 timer %d expired (#%u) at %" PRId64
+                         " ns, status 0x%x enable 0x%x\n", ch, m->rtg_fires, now,
+                         m->u0[0xF4 >> 2], m->u0[0xF8 >> 2]);
+        }
+    }
+    cp_camv_update_lines(m);
+    cp_camv_rtg_rearm(m);
+}
+
+/* Called from cp_regs_write after the store (any CpRegs). */
+static void cp_camv_written(const CpRegs *r, hwaddr word)
+{
+    CpCamV *m = cp_camv;
+    int64_t now;
+
+    if (!m) {
+        return;
+    }
+    if (r->base == CP_MTG_PIPE_BASE) {
+        if (word != CP_CAMV_GEN_OFF) {
+            return;
+        }
+        if (cp_camv_enabled(m)) {
+            if (!timer_pending(m->tick_timer)) {
+                cp_camv_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                error_printf("a6700-cp-camv-sync: MTG CAM0_1 enabled (reg 0x%08x): camera V every "
+                             "%u ns from %" PRId64 " ns\n", m->pipe_r[CP_CAMV_GEN_OFF >> 2],
+                             m->last_period_ns, m->next_ns);
+            }
+        } else if (timer_pending(m->tick_timer)) {
+            timer_del(m->tick_timer);
+            error_printf("a6700-cp-camv-sync: MTG CAM0_1 disabled: camera V stopped\n");
+        }
+        return;
+    }
+    if (r->base != CP_FRC0_BASE) {
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (word == 0x08) {                     /* status clear, write 1 to clear */
+        m->u0[0x04 >> 2] &= ~m->u0[0x08 >> 2];
+        cp_camv_update_lines(m);
+    } else if (word == 0x0C || word == 0x10 || word == 0xF8) {
+        cp_camv_update_lines(m);
+    } else if (word == 0xFC) {              /* timer status clear, write 1 to clear */
+        m->u0[0xF4 >> 2] &= ~m->u0[0xFC >> 2];
+        cp_camv_update_lines(m);
+    } else if (word >= 0x110 && word < 0x110 + 8 * CP_RTG_NCH && !((word - 0x110) & 7)) {
+        int ch = (word - 0x110) >> 3;
+        uint32_t mode = m->u0[word >> 2];
+        uint32_t value = m->u0[(word + 4) >> 2];
+
+        if (mode) {
+            uint32_t cnt = cp_camv_counter(m, now);
+            uint32_t delta = value - cnt;       /* compare match, modulo 2^32 us */
+
+            m->rtg_deadline[ch] = m->origin_ns +
+                                  ((now - m->origin_ns) / 1000 + delta) * 1000;
+            if (m->rtg_deadline[ch] <= 0) {
+                m->rtg_deadline[ch] = 1;        /* 0 means "not armed" */
+            }
+            if (m->rtg_fires < 12 || delta > 0x7FFFFFFFu) {
+                error_printf("a6700-cp-camv-sync: unit 0 timer %d started: mode %u, compare %u, "
+                             "counter %u (%s%u us)\n", ch, mode, value, cnt,
+                             delta > 0x7FFFFFFFu ? "already passed by " : "in ",
+                             delta > 0x7FFFFFFFu ? (uint32_t)-delta : delta);
+            }
+        } else {
+            m->rtg_deadline[ch] = 0;
+        }
+        cp_camv_rtg_rearm(m);
+    }
+}
+
+/* Called from cp_regs_read: the live unit-0 counter. */
+static uint32_t cp_camv_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_camv || r->base != CP_FRC0_BASE || word != 0xE0) {
+        return v;
+    }
+    return cp_camv_counter(cp_camv, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+static void cp_camv_vm_state(void *opaque, bool running, RunState state)
+{
+    CpCamV *m = opaque;
+    static bool logged;
+
+    if (!running) {
+        return;
+    }
+    cp_camv_counter(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));  /* sets the origin once */
+    if (!logged) {
+        logged = true;
+        error_printf("a6700-cp-camv-sync: run start: MTG CAM0_1 0x%08x, VFC_CONTROL 0x%08x VFC_EN "
+                     "0x%08x VFC0 MAIN_L 0x%08x; unit 0 channel 0 select 0x%x, input %u control "
+                     "0x%x, enable 0x%x mask 0x%x status 0x%x timer status 0x%x; camera V so far "
+                     "%u, pulse timer %s\n", m->pipe_r[CP_CAMV_GEN_OFF >> 2],
+                     m->pipe_r[0x1400 >> 2], m->pipe_r[CP_CAMV_VFC_EN_OFF >> 2],
+                     m->pipe_r[CP_CAMV_CNT_OFF >> 2], m->u0[0x40 >> 2], CP_CAMV_INPUT,
+                     m->u0[(0x60 >> 2) + CP_CAMV_INPUT], m->u0[0x10 >> 2], m->u0[0x0C >> 2],
+                     m->u0[0x04 >> 2], m->u0[0xF4 >> 2], m->ticks,
+                     timer_pending(m->tick_timer) ? "pending" : "not pending");
+    }
+    if (!timer_pending(m->tick_timer) && cp_camv_enabled(m)) {
+        cp_camv_arm(m, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        error_printf("a6700-cp-camv-sync: enable (bit 31) found set at run/resume start: camera V "
+                     "every %u ns from %" PRId64 " ns\n", m->last_period_ns, m->next_ns);
+    }
+    cp_camv_update_lines(m);
+}
+
+static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
+{
+    CpCamV *m = g_new0(CpCamV, 1);
+    A6700SnapBlob *b;
+
+    m->pipe_r = pipe->r;
+    m->u0 = u0->r;
+    m->irq_frc = qdev_get_gpio_in(gic, CP_FRC0_INTID - 32);
+    m->irq_rtg = qdev_get_gpio_in(gic, CP_RTG0_INTID - 32);
+    m->tick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_camv_tick, m);
+    m->rtg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_camv_rtg_fire, m);
+    b = a6700_snap_register("cp-camv-sync", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, pipe_r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, u0));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, irq_frc));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, irq_rtg));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, tick_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, rtg_timer));
+    a6700_snap_timer(b, m->tick_timer);
+    a6700_snap_timer(b, m->rtg_timer);
+    cp_camv = m;
+    qemu_add_vm_change_state_handler(cp_camv_vm_state, m);
+    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (27 MHz [I]) -> "
+                 "VFC0 0xF5411414[23:0] += 1 [I] and unit-0 event input %u [A] -> INTID 0x25; "
+                 "unit-0 counter +0xE0 (1 us [I], free-running [A]), channel latch and compare "
+                 "timers -> INTID 0x26; no other register or reply; "
+                 "opt-in until verified\n", CP_CAMV_INPUT);
+}
+
+/* E9772 cp-lens-detect-open: defined with its contract next to the property accessors. */
+#define CP_LENS_DETECT_RESET_HIGH "17.21"
+static bool cp_lens_detect_open;
+
+/*
+ * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
+ * INT_NO_MTG_REF_HD_X2 (INTID 0xCA) and INT_NO_MTG_REF_24_X2 (INTID 0xCD), the sources of SYS_EVENT
+ * class 7 (event ids 7 and 8).  Contract (prism-research evidence E9770, cpapp-b.bin and the MMIO
+ * table of run e9768-k1):
+ *   [O] the firmware names the registers in its debug printers: MTG_REG_REF_DET +0x004,
+ *       MTG_REG_REF_HD +0x008, MTG_REG_REF_24 +0x00C, MTG_REG_REF_SD +0x010.
+ *   [O] the retail init (0x671C5E -> 0xB7B534 -> 0xB7B5FA) writes REF_HD = 1,801,799 / 1,799,999 /
+ *       2,159,999 by video system and REF_24 = 2,252,249 / 2,249,999; run e9768-k1 holds
+ *       REF_HD = 0x1B7E47 and REF_24 = 0x225DD9.  At 54 MHz these are the frame periods of 29.97 /
+ *       30 / 25 Hz and 23.976 / 24 Hz, so the register is (frame period in clocks) - 1.
+ *   [O] the ISR 0x1E396C takes the expected class-7 period from table 0xD02BE8: 16,666 us for
+ *       REF_HD (60 Hz family), 20,000 us (50 Hz), 20,833 us for REF_24.  That is half the frame
+ *       period above (900,900 clocks of 54 MHz = 16,683 us; 1,080,000 = 20,000; 1,126,125 =
+ *       20,854): the "X2" of the interrupt names.
+ *   [I] so INTID 0xCA fires every ((REF_HD & 0x3FFFFFF) + 1) / 2 clocks of 54 MHz and INTID 0xCD
+ *       every ((REF_24 & 0x3FFFFFF) + 1) / 2 clocks, re-read at every tick.
+ *   [O] the ISR reads VFC counter 9 (table 0xD02AFC row {9, 7, 8}: 0xF5411648 SUB, +4 MAIN_L) and
+ *       expects MAIN_L[23:0] to advance by 1 per event (mismatch counter 0x16E74D4 + 4 * class).
+ *   [A] VFC9 counts the reference that VFC_CONTROL bits 10:8 select ("sync_sel_refv", 0xB7A350):
+ *       2 = REF_24, every other value = REF_HD; counted only while VFC_EN bit 9 is set.  The
+ *       firmware writes 0 or 2 there (0x671D32); the meaning of the values is not named.
+ *   [A] a reference runs while its period register is not zero.  No enable bit was found: the
+ *       REF_DET fields ("sel", "auto_status", "freerun") are not decoded and are not used here.
+ *       Whether the real block free-runs or follows an external reference input is [U].
+ *   [A] one-shot pulse, edge trigger, as for INTID 251 (cp-mtg-recv-tick): the ISR acknowledges no
+ *       register.
+ * Nothing else is created: REF_SD, the SYN_REFHD generator +0x840, every status word and all memory
+ * stay as they are, and there is no reply.  The blob "cp-mtg-ref" exists only with the option on.
+ */
+#define CP_REF_HD_OFF           0x008       /* MTG_REG_REF_HD */
+#define CP_REF_24_OFF           0x00C       /* MTG_REG_REF_24 */
+#define CP_REF_VFC_CTRL_OFF     0x1400      /* MTG_REG_VFC_CONTROL */
+#define CP_REF_VFC_EN_OFF       0x1404      /* MTG_REG_VFC_EN */
+#define CP_REF_CNT_OFF          0x164C      /* MTG VFC9 MAIN_L */
+#define CP_REF_NSRC             2
+
+static const struct {
+    const char *name;
+    hwaddr off;
+    int intid;
+} cp_ref_src[CP_REF_NSRC] = {
+    { "REF_HD_X2", CP_REF_HD_OFF, 0xCA },
+    { "REF_24_X2", CP_REF_24_OFF, 0xCD },
+};
+
+typedef struct CpMtgRef {
+    uint32_t *pipe_r;                       /* cp-pipe storage words (keep) */
+    GICState *gic;                          /* edge flag of the two INTIDs (keep) */
+    qemu_irq irq[CP_REF_NSRC];              /* (keep) */
+    QEMUTimer *tick_timer[CP_REF_NSRC];     /* (keep) */
+    QEMUTimer *lower_timer[CP_REF_NSRC];    /* (keep) */
+    int64_t next_ns[CP_REF_NSRC];           /* absolute deadline of the armed tick */
+    uint32_t last_period_ns[CP_REF_NSRC];
+    uint32_t ticks[CP_REF_NSRC];
+    uint32_t counted;
+} CpMtgRef;
+
+static CpMtgRef *cp_ref;
+
+static uint32_t cp_ref_period_ns(const CpMtgRef *m, int i)
+{
+    uint64_t clocks = ((uint64_t)(m->pipe_r[cp_ref_src[i].off >> 2] & 0x3FFFFFF) + 1) / 2;
+
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_MTG_CLK_HZ);
+}
+
+static bool cp_ref_enabled(const CpMtgRef *m, int i)
+{
+    return (m->pipe_r[cp_ref_src[i].off >> 2] & 0x3FFFFFF) > 1;
+}
+
+static void cp_ref_arm(CpMtgRef *m, int i, int64_t now)
+{
+    m->last_period_ns[i] = cp_ref_period_ns(m, i);
+    m->next_ns[i] = now + m->last_period_ns[i];
+    timer_mod(m->tick_timer[i], m->next_ns[i]);
+}
+
+static void cp_ref_tick(CpMtgRef *m, int i)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t *cnt = &m->pipe_r[CP_REF_CNT_OFF >> 2];
+    uint32_t sel = (m->pipe_r[CP_REF_VFC_CTRL_OFF >> 2] >> 8) & 7;
+    bool mine = (sel == 2) == (i == 1);
+    bool en = m->pipe_r[CP_REF_VFC_EN_OFF >> 2] & BIT(9);
+    int intid = cp_ref_src[i].intid;
+
+    if (!cp_ref_enabled(m, i)) {
+        return;                 /* period cleared between arm and expiry: no tick, no re-arm */
+    }
+    m->last_period_ns[i] = cp_ref_period_ns(m, i);
+    m->ticks[i]++;
+    if (mine && en) {
+        *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+        m->counted++;
+    }
+    qemu_set_irq(m->irq[i], 1);
+    timer_mod(m->lower_timer[i], now + MIN(CP_MTG_HOLD_NS, (int64_t)m->last_period_ns[i] / 2));
+    if (m->ticks[i] <= 8 || m->ticks[i] % 100 == 0) {
+        const gic_irq_state *st = &m->gic->irq_state[intid];
+
+        error_printf("a6700-cp-mtg-ref: %s tick %u at %" PRId64 " ns, period %u ns (reg 0x%08x): "
+                     "VFC_CONTROL 0x%08x (refv sel %u) VFC_EN 0x%03x, VFC9 MAIN_L 0x%08x%s -> "
+                     "INTID 0x%X: gic enabled=0x%x pending=0x%x active=0x%x edge=%d\n",
+                     cp_ref_src[i].name, m->ticks[i], now, m->last_period_ns[i],
+                     m->pipe_r[cp_ref_src[i].off >> 2], m->pipe_r[CP_REF_VFC_CTRL_OFF >> 2], sel,
+                     m->pipe_r[CP_REF_VFC_EN_OFF >> 2] & 0x3FF, *cnt,
+                     !mine ? " (not the selected reference: not counted)"
+                           : en ? "" : " (VFC_EN bit 9 clear: not counted)",
+                     intid, st->enabled, st->pending, st->active, st->edge_trigger);
+    }
+    m->next_ns[i] += m->last_period_ns[i];
+    if (m->next_ns[i] <= now) {
+        m->next_ns[i] = now + m->last_period_ns[i];
+    }
+    timer_mod(m->tick_timer[i], m->next_ns[i]);
+}
+
+static void cp_ref_tick_hd(void *opaque)
+{
+    cp_ref_tick(opaque, 0);
+}
+
+static void cp_ref_tick_24(void *opaque)
+{
+    cp_ref_tick(opaque, 1);
+}
+
+static void cp_ref_lower_hd(void *opaque)
+{
+    qemu_set_irq(((CpMtgRef *)opaque)->irq[0], 0);
+}
+
+static void cp_ref_lower_24(void *opaque)
+{
+    qemu_set_irq(((CpMtgRef *)opaque)->irq[1], 0);
+}
+
+/* Called from cp_regs_write after the store; only the two period words matter. */
+static void cp_ref_written(const CpRegs *r, hwaddr word)
+{
+    CpMtgRef *m = cp_ref;
+    int i;
+
+    if (!m || r->base != CP_MTG_PIPE_BASE) {
+        return;
+    }
+    for (i = 0; i < CP_REF_NSRC; i++) {
+        if (word != cp_ref_src[i].off) {
+            continue;
+        }
+        if (cp_ref_enabled(m, i)) {
+            if (!timer_pending(m->tick_timer[i])) {
+                cp_ref_arm(m, i, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                error_printf("a6700-cp-mtg-ref: guest wrote %s period (reg 0x%08x): tick every %u "
+                             "ns from %" PRId64 " ns\n", cp_ref_src[i].name,
+                             m->pipe_r[word >> 2], m->last_period_ns[i], m->next_ns[i]);
+            }
+        } else if (timer_pending(m->tick_timer[i])) {
+            timer_del(m->tick_timer[i]);
+            timer_del(m->lower_timer[i]);
+            qemu_set_irq(m->irq[i], 0);
+            error_printf("a6700-cp-mtg-ref: guest cleared the %s period: tick stopped\n",
+                         cp_ref_src[i].name);
+        }
+    }
+}
+
+/* Run start (cold, rung load or resume): GIC inputs to edge, timers re-derived when not pending. */
+static void cp_ref_vm_state(void *opaque, bool running, RunState state)
+{
+    CpMtgRef *m = opaque;
+    int i;
+
+    if (!running) {
+        return;
+    }
+    for (i = 0; i < CP_REF_NSRC; i++) {
+        int intid = cp_ref_src[i].intid;
+
+        if (!m->gic->irq_state[intid].edge_trigger) {
+            m->gic->irq_state[intid].edge_trigger = true;
+            error_printf("a6700-cp-mtg-ref: [A] GIC INTID 0x%X set to edge trigger\n", intid);
+        }
+        if (!timer_pending(m->tick_timer[i]) && cp_ref_enabled(m, i)) {
+            cp_ref_arm(m, i, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            error_printf("a6700-cp-mtg-ref: run start: %s period found set (reg 0x%08x): tick "
+                         "every %u ns from %" PRId64 " ns; gic enabled=0x%x\n", cp_ref_src[i].name,
+                         m->pipe_r[cp_ref_src[i].off >> 2], m->last_period_ns[i], m->next_ns[i],
+                         m->gic->irq_state[intid].enabled);
+        }
+    }
+}
+
+static void cp_mtg_ref_create(CpRegs *pipe, DeviceState *gic)
+{
+    CpMtgRef *m = g_new0(CpMtgRef, 1);
+    A6700SnapBlob *b;
+    int i;
+
+    m->pipe_r = pipe->r;
+    m->gic = ARM_GIC_COMMON(gic);
+    m->tick_timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_tick_hd, m);
+    m->tick_timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_tick_24, m);
+    m->lower_timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_lower_hd, m);
+    m->lower_timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_ref_lower_24, m);
+    b = a6700_snap_register("cp-mtg-ref", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, pipe_r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, gic));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, tick_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpMtgRef, lower_timer));
+    for (i = 0; i < CP_REF_NSRC; i++) {
+        m->irq[i] = qdev_get_gpio_in(gic, cp_ref_src[i].intid - 32);
+        a6700_snap_timer(b, m->tick_timer[i]);
+        a6700_snap_timer(b, m->lower_timer[i]);
+    }
+    cp_ref = m;
+    qemu_add_vm_change_state_handler(cp_ref_vm_state, m);
+    error_printf("sony-a6700-cp: cp-mtg-ref-tick=on (E9770): MTG REF_HD 0xF5410008 / REF_24 "
+                 "0xF541000C, half the frame period in 54 MHz clocks [I] -> INTID 0xCA / 0xCD "
+                 "(edge [A]); VFC9 0xF541164C[23:0] += 1 on the selected reference [A]; free-running "
+                 "while the period is set [A]; no other register or reply; opt-in until "
+                 "verified\n");
 }
 
 /*
@@ -2759,6 +3431,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
         v |= BIT(24);
     }
     v = cp_mtg_status_derive(s, off & ~3ULL, v);    /* E9607: no-op unless cp-mtg-status=on */
+    v = cp_camv_counter_read(s, off & ~3ULL, v);    /* E9767: no-op unless cp-camv-sync=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -2781,6 +3454,8 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         s->r[word >> 2] = v;
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
+        cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
+        cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         return;
     }
     switch (word & 0xC) {
@@ -5139,6 +5814,8 @@ enum {
     CP_DEFON_PEER_PULL_SPLIT = 1u << 2,
     CP_DEFON_DRAM_WRITE = 1u << 3,
     CP_DEFON_VPH_SYNC = 1u << 4,
+    CP_DEFON_VPH_PNL_FRAME = 1u << 5,
+    CP_DEFON_VPH_LINE_FRAME = 1u << 6,
 };
 
 static void cp_defon_resolve(SonyA6700CpState *s)
@@ -5161,6 +5838,12 @@ static void cp_defon_resolve(SonyA6700CpState *s)
                   CP_DEFON_PEER_PULL_SPLIT, "cp-link-peer-pull-split");
     CP_DEFON_DROP(!link, cp_link_dram_write, CP_DEFON_DRAM_WRITE, "cp-link-dram-write");
     CP_DEFON_DROP(!s->vph_window, vph_sync, CP_DEFON_VPH_SYNC, "cp-vph-sync");
+    /* After cp-vph-sync: the frame counter rides on its VPH_PNL pulse; a diagnostic pulse on input 15 owns it. */
+    CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VPF_INPUT, vph_pnl_frame,
+                  CP_DEFON_VPH_PNL_FRAME, "cp-vph-pnl-frame");
+    /* After cp-vph-sync: the VPH_LINE frame counter rides on the same tick, gated on its own enable. */
+    CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VLF_INPUT, vph_line_frame,
+                  CP_DEFON_VPH_LINE_FRAME, "cp-vph-line-frame");
 #undef CP_DEFON_DROP
     if (inert->len) {
         error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, "
@@ -5170,6 +5853,234 @@ static void cp_defon_resolve(SonyA6700CpState *s)
 }
 
 static void sony_a6700_cp_init_body(MachineState *machine);
+
+/*
+ * E9789 co-sim front media contract. Models the CP-side front-board media
+ * input edge that real hardware gives the board monitor when a card is
+ * present at power-on. At guest front_media_ms after CP init the machine
+ * writes the bytes an hardware input writer would leave behind:
+ *   slot 6 of the front event slots (0x16B2150 + 6*0x10, E9787/E9788):
+ *     +0x00 pending = 1, +0x03 route-B guard = 1, +0x0D event state = 1;
+ *   route-B media buffer 0x10BA3B0 + 0x10..0x13 = {EnFlag RM2, rm1,
+ *   rm2 port_state 1, rm3} (E9453 field names, same values as the AP-side
+ *   LOOKAHEAD stand-in {02 00 00 02 00 02 00} notify).
+ * From there everything is real firmware: Board_Monitor_Task 0xBFC908 ->
+ * Board_Dispatch_Route_B 0xBFC644 -> Front_Media_Event_Handler 0xBFABAA ->
+ * Front_Media_Notify_Send 0xBFACAC -> AP qid 0x8028017C. The arming setter
+ * and the input-state writer are [U] in cpapp-b.bin (E9788), so this
+ * contract stands in for the hardware side only; it never fabricates
+ * AP-side behaviour and is not an AP-issued command.
+ */
+static void cp_front_media_fire(void *opaque)
+{
+    SonyA6700CpState *s = opaque;
+    uint8_t one = 1;
+    static const uint8_t media[4] = { 0x02, 0x00, 0x02, 0x00 };
+
+    if (s->front_media_fired) {
+        return;
+    }
+    s->front_media_fired = true;
+    address_space_rw(&address_space_memory, 0x16B21B0,
+                     MEMTXATTRS_UNSPECIFIED, &one, 1, true);
+    address_space_rw(&address_space_memory, 0x16B21B3,
+                     MEMTXATTRS_UNSPECIFIED, &one, 1, true);
+    address_space_rw(&address_space_memory, 0x16B21BD,
+                     MEMTXATTRS_UNSPECIFIED, &one, 1, true);
+    address_space_rw(&address_space_memory, 0x10BA3C0,
+                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)media, sizeof(media), true);
+    error_printf("a6700-cp: front media contract (E9789): slot 6 armed "
+                 "(pending 0x16B21B0=1, route-B guard 0x16B21B3=1, event state "
+                 "0x16B21BD=1) and media fields {02 00 02 00} (EnFlag RM2, rm2 "
+                 "port_state 1) at 0x10BA3C0; firmware path 0xBFC908 -> "
+                 "0xBFC644 -> 0xBFABAA -> 0xBFACAC -> AP qid 0x8028017C\n");
+}
+
+/*
+ * E9813 standin-wake-cmd: OPT-IN STAND-IN, NOT A HARDWARE MODEL, NOT FIRMWARE
+ * BEHAVIOUR.  Default off; no preset or rung sets it.  The daemon-wake
+ * producer is proven absent from this firmware generation (E9810/E9812,
+ * claim C9422), and playbook section 2c item 4 sanctions an opt-in stand-in:
+ * at guest standin_wake_ms after init the model fabricates ONE AP command
+ * slot on the CP ring, exactly in the shape the live E9572 receipts show for
+ * real AP requests:
+ *   - the 20-byte body {word0 = 1, 0, 0, 0, 0} into the model peer shadow at
+ *     standin_wake_body_off (word0 = 1 is the CA display-wake id: dispatcher
+ *     case 1 -> wake slot 0x731F68, E9809);
+ *   - a 32-byte slot in guest DRAM at the position the consumer scan
+ *     computes (E9815): the live ring tail at page+0x2004 is read, n =
+ *     tail+1 is taken (tail >= 62 and the wrap edge are refused, E9240
+ *     rule 5), and the descriptor is placed at HIGH_head + (((n<<2) &
+ *     0x7FFFE0) | (n&7)) << 5 - the slot formula of the scan 0xBD25AE,
+ *     verified against the E9572 AP-write log (f(51/52/53) = the logged
+ *     0x3f83860/880/8a0).  The descriptor is {+0 u64 = 0x8_03F8xxxx peer
+ *     operand of the body (C15 form, so the bank-B list reads the shadow
+ *     locally, no READ_REQ), +8 u32 len = 0x14, +0xC u32 dst = 0x901502C7
+ *     (board command queue), +0x10 u32 src = 0 ([A], the wake family does
+ *     not reply), byte +20 = 1 (slot flag)};
+ *   - the tail word at page+0x2004 advanced to n and the flag at page
+ *     +0x3CE8 published 1 - the AP producer shape of E9240 section 5.4.
+ *     Slot first, then tail/flag: the consumer only acts after the
+ *     doorbell, so the burst order cannot race;
+ *   - the BELL line (INTID 290 ch 0 / 289 ch 1), the same notification a
+ *     real slot write raises.
+ * Everything after that is guest code: ISR -> ring scan -> DMAC bank-B local
+ * shadow read -> receive thread 0x55F42C alloc+post -> dispatcher 0x234768
+ * case 1 -> wake slot 0x731F68 -> Display_Info_Msg_Send 0x73218C -> queue
+ * 0x902804B6 -> Board_Daemon_Task 0x58FD94 wakes through its own osal path.
+ * The message format is [O] from the receiver decodes (E9801/E9802/E9809,
+ * E9572 receipts); the trigger and timing are [A].  A rung saved with this
+ * option on belongs to a stand-in lineage and no claim about firmware
+ * behaviour may rest on it alone.
+ */
+static void cp_standin_wake_bell_lower(void *opaque)
+{
+    qemu_set_irq(*(qemu_irq *)opaque, 0);
+}
+
+static void cp_standin_wake_fire(void *opaque)
+{
+    SonyA6700CpState *s = opaque;
+    CpDmac *dmac = s->cp_dmac_ref;
+    uint32_t body[5] = { 1, 0, 0, 0, 0 };
+    uint64_t operand = (8ULL << 32) | (CP_LINK_RING_BASE + s->standin_wake_body_off);
+    uint8_t slot[32];
+    uint64_t slot_pa;
+    uint32_t head = 0, tail = 0, n = 0, flag = 1;
+    const char *tag = s->standin_wake_tag ? s->standin_wake_tag : "E9815";
+
+    if (s->standin_wake_fired) {
+        return;
+    }
+    s->standin_wake_fired = true;
+    if (!dmac || !dmac->peer) {
+        error_printf("a6700-cp: standin-wake-cmd FIRED but the DMAC shadow is "
+                     "missing; nothing was written\n");
+        return;
+    }
+    memcpy(dmac->peer + s->standin_wake_body_off, body, sizeof(body));
+    memset(slot, 0, sizeof(slot));
+    stn_le_p(slot, 8, operand);
+    stl_le_p(slot + 8, 0x14);
+    stl_le_p(slot + 12, 0x901502C7);
+    stl_le_p(slot + 16, 0);
+    slot[20] = 1;
+
+    if (s->standin_wake_slot_pa) {
+        /* Legacy E9813 diagnostic placement: fixed PA, the tail is NOT
+         * advanced and the flag is NOT published, so delivery cannot
+         * succeed (the E9813 negative result); kept only to reproduce the
+         * E9813 receipt shape. */
+        address_space_rw(&address_space_memory, s->standin_wake_slot_pa,
+                         MEMTXATTRS_UNSPECIFIED, slot, sizeof(slot), true);
+        if (s->standin_wake_irq) {
+            qemu_set_irq(s->standin_wake_irq, 1);
+            timer_mod(s->standin_wake_hold,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      CP_LINK_BELL_HOLD_NS);
+        }
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN, E9813 legacy "
+                     "diagnostic]: slot at fixed CP PA 0x%x, tail not "
+                     "advanced, delivery cannot succeed (E9813)\n",
+                     s->standin_wake_slot_pa);
+        return;
+    }
+
+    /* E9815: ring idx 0 is tail-driven (E9240 section 5.4).  The consumer
+     * scan 0xBD25AE reads head = [page+0x2000], tail = [page+0x2004] and
+     * computes slot = HIGH_head + (((n<<2) & 0x7FFFE0) | (n&7)) << 5 with
+     * n = head+1; the producer advances the tail and writes the slot at
+     * the new tail index.  Read the live words and place exactly where
+     * the scan looks. */
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x2000,
+                     MEMTXATTRS_UNSPECIFIED, &head, sizeof(head), false);
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x2004,
+                     MEMTXATTRS_UNSPECIFIED, &tail, sizeof(tail), false);
+    if (head != tail) {
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN]: ring idx 0 is "
+                     "not idle at fire time (head %u != tail %u); injecting "
+                     "at the producer position anyway\n", head, tail);
+    }
+    if (tail >= 62) {
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN]: live tail %u is "
+                     "outside the protocol range 0..61; refusing (E9240 "
+                     "rule 5: a jumping tail is refused, not wrapped)\n",
+                     tail);
+        return;
+    }
+    n = tail + 1;
+    if (n >= 62) {
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN]: ring wrap edge "
+                     "(tail %u -> n %u; f(0) would hit the head word); "
+                     "refusing\n", tail, n);
+        return;
+    }
+    slot_pa = (uint64_t)CP_LINK_RING_BASE + 0x2000 +
+              (((((uint32_t)n << 2) & 0x7FFFE0u) | (n & 7u)) << 5);
+    address_space_rw(&address_space_memory, slot_pa,
+                     MEMTXATTRS_UNSPECIFIED, slot, sizeof(slot), true);
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x2004,
+                     MEMTXATTRS_UNSPECIFIED, &n, sizeof(n), true);
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x3CE8,
+                     MEMTXATTRS_UNSPECIFIED, &flag, sizeof(flag), true);
+    /* The same GIC line a BELL raises, held 1 ms like the link endpoint
+     * (edge- and level-configured inputs both see exactly one event). */
+    if (s->standin_wake_irq) {
+        qemu_set_irq(s->standin_wake_irq, 1);
+        timer_mod(s->standin_wake_hold, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  CP_LINK_BELL_HOLD_NS);
+    }
+    error_printf("a6700-cp: standin-wake-cmd [STAND-IN, %s]: live tail %u "
+                 "-> n %u, slot at CP PA 0x%" PRIx64 " {len 0x14, dst "
+                 "0x901502C7, src 0, flag 1}, tail advanced to %u, flag "
+                 "+0x3CE8 published, body {1,0,0,0,0} at shadow off 0x%x "
+                 "(operand 0x%" PRIx64 "), doorbell %s raised; expected "
+                 "guest path: scan f(%u) -> receive thread -> dispatcher "
+                 "case 1 -> wake slot 0x731F68 -> B6 -> daemon 0x58FD94\n",
+                 tag, tail, n, slot_pa, n, s->standin_wake_body_off, operand,
+                 s->standin_wake_irq ? "line" : "MISSING (no GIC line)", n);
+}
+
+/*
+ * E9817 standin-wake-cmd2: SECOND opt-in stand-in fire.  At guest
+ * standin_wake_ms2 the model re-arms the wake-guard byte pair the B7
+ * receiver 0x731962 writes on a successful poll ([0x01A17846] = 1 and
+ * [0x01A17847] = 1, E9816 decode [O]) and then re-enters the E9815
+ * tail-driven producer for ONE more slot.  The vcom peer that would post
+ * B7 on real hardware is absent in co-sim (E9811/E9812), so the re-arm
+ * forces the state the missing producer would produce (playbook section
+ * 2c item 1's forcing, inside the item 4 stand-in lineage): timing is
+ * [A], format is [O].  Requires standin-wake-cmd (the first fire) and
+ * compute mode (slot PA 0); rejected at init otherwise.  A rung saved
+ * with this option on is stand-in lineage.
+ */
+static void cp_standin_wake_fire2(void *opaque)
+{
+    SonyA6700CpState *s = opaque;
+    uint8_t one = 1;
+
+    if (s->standin_wake_fired2) {
+        return;
+    }
+    s->standin_wake_fired2 = true;
+    /* Byte writes exactly like the receiver's strb #1 (E9816 decode);
+     * CP bus PA, verified by the E9809 rung read. */
+    address_space_rw(&address_space_memory, 0x01A17846,
+                     MEMTXATTRS_UNSPECIFIED, &one, sizeof(one), true);
+    address_space_rw(&address_space_memory, 0x01A17847,
+                     MEMTXATTRS_UNSPECIFIED, &one, sizeof(one), true);
+    error_printf("a6700-cp: standin-wake-cmd2 [STAND-IN, E9817]: guard "
+                 "0x01A17846/0x01A17847 re-armed to 1 (the B7 receiver "
+                 "0x731962 success shape, E9816 decode), firing the "
+                 "second ring slot\n");
+    /* Re-enter the E9815 producer verbatim: clear its one-shot latch.
+     * Legacy fixed-PA mode is rejected at init with cmd2, so the
+     * re-entry always takes the compute path. */
+    s->standin_wake_fired = false;
+    s->standin_wake_tag = "E9817";
+    cp_standin_wake_fire(s);
+    s->standin_wake_tag = NULL;
+}
 
 static void sony_a6700_cp_init(MachineState *machine)
 {
@@ -5413,6 +6324,16 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                          "unit-2 input %d; use one", CP_VPF_INPUT, CP_VPF_INPUT);
             exit(1);
         }
+        if (s->vph_line_frame && !s->vph_sync) {
+            error_report("sony-a6700-cp: cp-vph-line-frame needs cp-vph-sync=on (its tick and "
+                         "unit-2 status path)");
+            exit(1);
+        }
+        if (s->vph_line_frame && s->evr_diag_input == CP_VLF_INPUT) {
+            error_report("sony-a6700-cp: cp-vph-line-frame and cp-evr-diag-pulse=%d both drive "
+                         "unit-2 input %d; use one", CP_VLF_INPUT, CP_VLF_INPUT);
+            exit(1);
+        }
         if (s->vph_sync) {
             if (!s->vph_window) {
                 error_report("sony-a6700-cp: cp-vph-sync needs cp-vph-window=on (the sync ISRs "
@@ -5420,6 +6341,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                 exit(1);
             }
             cp_vph_sync_pending_pipe = container_of(pipe_mr, CpRegs, mr);
+        }
+        if (s->camv_sync) {
+            cp_camv_pending_pipe = container_of(pipe_mr, CpRegs, mr);
+        }
+        if (s->mtg_ref_tick) {  /* E9770 (opt-in until verified) */
+            cp_mtg_ref_create(container_of(pipe_mr, CpRegs, mr), gic);
         }
     }
     /*
@@ -5445,6 +6372,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     cp_create_regs(sysmem, "cp-pcie-phy", 0xF11C0000, 0x40000, false);
     if (s->dmac_model) {
         dmac = cp_create_dmac_model(sysmem, qdev_get_gpio_in(gic, CP_DMAC_SPI));
+        SONY_A6700_CP_MACHINE(machine)->cp_dmac_ref = dmac;
     } else {
         cp_create_regs(sysmem, "cp-pcie-dmac", 0xF6780000, 0x1000, false);
     }
@@ -5634,7 +6562,13 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_gap_adc_line[0] = qdev_get_gpio_in(gic, 452 - 32);
         cp_gap_adc_line[1] = qdev_get_gpio_in(gic, 453 - 32);
     }
-    cp_create_regs(sysmem, "cp-dev-f483", 0xF4830000, 0x1000, false);
+    {
+        MemoryRegion *u0_mr = cp_create_regs(sysmem, "cp-dev-f483", CP_FRC0_BASE, 0x1000, false);
+
+        if (s->camv_sync) {     /* E9767 (opt-in until verified) */
+            cp_camv_create(cp_camv_pending_pipe, container_of(u0_mr, CpRegs, mr), gic);
+        }
+    }
     cp_create_regs(sysmem, "cp-dev-f484", 0xF4840000, 0x1000, false);
     {
         MemoryRegion *u2_mr = cp_create_regs(sysmem, "cp-dev-f485", CP_FRC2_BASE, 0x1000, false);
@@ -5646,6 +6580,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             }
             if (s->vph_pnl_frame) {
                 cp_vpf_create(cp_vphs);
+            }
+            if (s->vph_line_frame) {
+                cp_vlf_create(cp_vphs);
             }
         }
     }
@@ -5881,9 +6818,18 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
         qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
     }
-    if (s->adam_stub) {
-        /* E9428 [A]: Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset: no error */
-        qdev_prop_set_string(gpio, "reset-high", "9.4");
+    {
+        /*
+         * reset-high list: E9428 [A] Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset (no
+         * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
+         */
+        g_autofree char *high = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
+                                                s->adam_stub && cp_lens_detect_open ? "," : "",
+                                                cp_lens_detect_open ?
+                                                CP_LENS_DETECT_RESET_HIGH : "");
+        if (*high) {
+            qdev_prop_set_string(gpio, "reset-high", high);
+        }
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
@@ -6009,6 +6955,100 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         g_free(name);
     }
     g_ptr_array_free(preloads, true);
+
+    /* E9789 co-sim front media contract: one-shot arm at guest ms. */
+    if (s->front_media_ms) {
+        QEMUTimer *fm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           cp_front_media_fire, s);
+        timer_mod(fm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->front_media_ms * 1000000LL);
+    }
+
+    /* E9813 standin-wake-cmd: one-shot fabricated AP command slot at guest ms.
+     * E9815: slot PA 0 (default) = computed from the live ring tail at fire
+     * time; non-zero = legacy fixed-PA diagnostic placement. */
+    if (s->standin_wake_ms) {
+        if (!s->dmac_model || !s->cp_dmac_ref) {
+            error_report("sony-a6700-cp: standin-wake-cmd (STAND-IN) needs "
+                         "cp-dmac-model=on (the peer shadow is the body source)"
+                         );
+            exit(1);
+        }
+        if (s->standin_wake_slot_pa) {
+            uint32_t page_off =
+                (s->standin_wake_slot_pa - 0x03F80000ULL) & 0x1FFFFULL;
+            if (page_off < 0x2020U || page_off >= 0x3CE0U) {
+                error_report("sony-a6700-cp: standin-wake-cmd-slot-pa 0x%x is "
+                             "outside a ring-page HIGH window (0x2020..0x3CDF); "
+                             "the slot flag contract needs that window",
+                             s->standin_wake_slot_pa);
+                exit(1);
+            }
+        }
+        if (s->standin_wake_body_off >= CP_DMAC_PEER_SIZE ||
+            s->standin_wake_bell_ch > 1) {
+            error_report("sony-a6700-cp: standin-wake-cmd body-off 0x%x or "
+                         "bell-ch %u out of range (shadow is 0x%x bytes, ch "
+                         "is 0..1)", s->standin_wake_body_off,
+                         s->standin_wake_bell_ch, CP_DMAC_PEER_SIZE);
+            exit(1);
+        }
+        s->standin_wake_irq = qdev_get_gpio_in(gic,
+            s->standin_wake_bell_ch ? CP_LINK_SPI_CH1 : CP_LINK_SPI_CH0);
+        s->standin_wake_hold = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            cp_standin_wake_bell_lower,
+                                            &s->standin_wake_irq);
+        QEMUTimer *sw_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           cp_standin_wake_fire, s);
+        timer_mod(sw_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->standin_wake_ms * 1000000LL);
+        error_printf("sony-a6700-cp: standin-wake-cmd=%u [STAND-IN, E9815, not "
+                     "a hardware model]: one fabricated AP command slot at "
+                     "guest ms %u (%s, body shadow off 0x%x, BELL ch %u); "
+                     "default off, never set by a preset\n",
+                     s->standin_wake_ms, s->standin_wake_ms,
+                     s->standin_wake_slot_pa ? "legacy fixed slot PA"
+                                             : "slot computed from the live ring tail (E9240 5.4)",
+                     s->standin_wake_body_off, s->standin_wake_bell_ch);
+    }
+
+    /* E9817 standin-wake-cmd2: second fire (guard re-arm + one more slot).
+     * Requires the first fire and compute mode; the shared BELL/hold setup
+     * of the first block above covers both fires (the two fire times are
+     * validated apart, so the 1 ms hold timer cannot overlap). */
+    if (s->standin_wake_ms2) {
+        if (!s->standin_wake_ms) {
+            error_report("sony-a6700-cp: standin-wake-cmd2 (STAND-IN) needs "
+                         "standin-wake-cmd set to the first fire time");
+            exit(1);
+        }
+        if (s->standin_wake_slot_pa) {
+            error_report("sony-a6700-cp: standin-wake-cmd2 (STAND-IN) needs "
+                         "compute mode (standin-wake-cmd-slot-pa 0); the "
+                         "legacy fixed-PA diagnostic cannot deliver");
+            exit(1);
+        }
+        if (s->standin_wake_ms2 <= s->standin_wake_ms) {
+            error_report("sony-a6700-cp: standin-wake-cmd2 (%u) must be "
+                         "after standin-wake-cmd (%u): the guard re-arm "
+                         "only makes sense after the first wake consumed "
+                         "the guard", s->standin_wake_ms2,
+                         s->standin_wake_ms);
+            exit(1);
+        }
+        QEMUTimer *sw2_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            cp_standin_wake_fire2, s);
+        timer_mod(sw2_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->standin_wake_ms2 * 1000000LL);
+        error_printf("sony-a6700-cp: standin-wake-cmd2=%u [STAND-IN, E9817, "
+                     "not a hardware model]: at guest ms %u the machine "
+                     "re-arms the wake guard 0x01A17846/47 to 1 (the B7 "
+                     "receiver 0x731962 success shape, E9816 decode) and "
+                     "fires ONE more tail-driven slot; the vcom peer that "
+                     "would post B7 is absent in co-sim (E9811); default "
+                     "off, never set by a preset\n",
+                     s->standin_wake_ms2, s->standin_wake_ms2);
+    }
 }
 
 static char *cp_get_image(Object *obj, Error **errp)
@@ -6489,6 +7529,107 @@ static char *cp_get_link_status(Object *obj, Error **errp)
     return cp_link_status_json(SONY_A6700_CP_MACHINE(obj)->cp_link_dev);
 }
 
+static void cp_get_standin_wake(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_ms,
+                      errp);
+}
+
+static void cp_set_standin_wake(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = value;
+}
+
+static void cp_get_standin_wake_ms2(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2,
+                      errp);
+}
+
+static void cp_set_standin_wake_ms2(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2 = value;
+}
+
+static void cp_get_standin_wake_slot_pa(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa,
+                      errp);
+}
+
+static void cp_set_standin_wake_slot_pa(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = value;
+}
+
+static void cp_get_standin_wake_body_off(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off,
+                      errp);
+}
+
+static void cp_set_standin_wake_body_off(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = value;
+}
+
+static void cp_get_standin_wake_bell_ch(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch,
+                      errp);
+}
+
+static void cp_set_standin_wake_bell_ch(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = value;
+}
+
 static void cp_get_cores(Object *obj, Visitor *v, const char *name, void *opaque,
                          Error **errp)
 {
@@ -6509,6 +7650,24 @@ static void cp_set_cores(Object *obj, Visitor *v, const char *name, void *opaque
         return;
     }
     s->cp_cores = n;
+}
+
+static void cp_get_front_media(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->front_media_ms, errp);
+}
+
+static void cp_set_front_media(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    s->front_media_ms = value;
 }
 
 /* E9428 cp-dma330 / adam-stub / adam-stub-status / adam-stub-rdy-ns */
@@ -6620,6 +7779,66 @@ static bool cp_get_vph_pnl_frame(Object *obj, Error **errp)
 static void cp_set_vph_pnl_frame(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = value;
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_PNL_FRAME;
+}
+
+/* E9797 cp-vph-line-frame (default on) */
+static bool cp_get_vph_line_frame(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_line_frame;
+}
+
+static void cp_set_vph_line_frame(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_line_frame = value;
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_LINE_FRAME;
+}
+
+/*
+ * E9772 cp-lens-detect-open (default on): the lens-detect line reads 1 from reset, the level of a
+ * body with no lens on the mount.  Contract (prism-research evidence E9772, cpapp-b.bin):
+ *   - LIF reads the line through 0xA2CA9E: GPIO read 0xBDB09A(port, pin) of the pair stored at
+ *     0x1939BE4 / 0x1939BE8, inverted; 1 = lens on the mount (active low [O static]).
+ *   - The pair comes from Backup ids 0x00F90AA4 / 0x00F90AA5 (init 0xA2C8AE); the camera's own
+ *     values (map B) are port 17, pin 21 [O].
+ *   - With the line low and no lens model, LIF powers the lens, gets no answer and parks in state
+ *     0xF1 (detach retry); the capture status byte that gates the mode-sequencer command 0x23 of
+ *     module 3 then stays 0.
+ * [A] No lens is modelled, so the mount is empty; the pad then reads high (pull-up [I]).
+ * File-scope so that the machine state layout is unchanged (emulators AGENTS.md section 10).
+ */
+static bool cp_lens_detect_open = true;
+
+static bool cp_get_lens_detect_open(Object *obj, Error **errp)
+{
+    return cp_lens_detect_open;
+}
+
+static void cp_set_lens_detect_open(Object *obj, bool value, Error **errp)
+{
+    cp_lens_detect_open = value;
+}
+
+/* E9770 cp-mtg-ref-tick (opt-in until verified) */
+static bool cp_get_mtg_ref_tick(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick;
+}
+
+static void cp_set_mtg_ref_tick(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick = value;
+}
+
+/* E9767 cp-camv-sync (opt-in until verified) */
+static bool cp_get_camv_sync(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->camv_sync;
+}
+
+static void cp_set_camv_sync(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->camv_sync = value;
 }
 
 /* E9551 cp-mtg-recv-tick / cp-mtg-recv-period-ns */
@@ -6779,6 +7998,11 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
     SONY_A6700_CP_MACHINE(obj)->mtg_status = true;
+    /* Owner decision 2026-12-10: hardware models are integrated default on (=off is the control). */
+    SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = true;
+    SONY_A6700_CP_MACHINE(obj)->vph_line_frame = true;
+    SONY_A6700_CP_MACHINE(obj)->camv_sync = true;
+    SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick = true;
     SONY_A6700_CP_MACHINE(obj)->vph_sync = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_peer_pull = true;
@@ -6786,6 +8010,12 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write = true;
     /* E9634 DIAGNOSTIC STAND-IN, default off (-1): cp-evr-diag-pulse, cp-evr-diag-period-ns. */
     SONY_A6700_CP_MACHINE(obj)->evr_diag_input = -1;
+    /* E9813 STAND-IN, default off (0 ms); no preset or rung sets it. */
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = 0;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2 = 0;   /* E9817: second fire, default off */
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0;   /* E9815: 0 = compute from the live tail */
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
@@ -7083,7 +8313,40 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "MTG VFC2 0xF5411484[23:0] by 1 (while VFC_EN 0xF5411404 "
                                           "bit 2 is set) and pulses unit-2 router input 15 "
                                           "(sys-event 0); needs cp-vph-sync=on; refused with "
-                                          "cp-evr-diag-pulse=15 (default: off until verified)");
+                                          "an explicit cp-evr-diag-pulse=15 (default: on, =off for a control)");
+    object_class_property_add_bool(oc, "cp-vph-line-frame", cp_get_vph_line_frame,
+                                   cp_set_vph_line_frame);
+    object_class_property_set_description(oc, "cp-vph-line-frame",
+                                          "[model] E9797: each cp-vph-sync tick also advances "
+                                          "MTG VFC3 0xF54114BC[23:0] by 1 (while VPH_LINE "
+                                          "0xF54109A8 bit 31 and VFC_EN 0xF5411404 bit 3 are set) "
+                                          "and pulses unit-2 router input 16 (sys-event 1); needs "
+                                          "cp-vph-sync=on (default: on, =off for a control)");
+    object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
+    object_class_property_set_description(oc, "cp-camv-sync",
+                                          "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
+                                          "0xF5410888 is set, each period (27 MHz clocks [I]) advances MTG VFC0 "
+                                          "0xF5411414[23:0] by 1 (while VFC_EN bit 0 is set) and "
+                                          "pulses input 22 of the unit-0 event router 0xF4830000 "
+                                          "(INTID 0x25) with the unit counter in the channel latch; "
+                                          "the unit-0 timers compare against that counter (INTID "
+                                          "0x26) (default: on, =off for a control)");
+    object_class_property_add_bool(oc, "cp-mtg-ref-tick", cp_get_mtg_ref_tick,
+                                   cp_set_mtg_ref_tick);
+    object_class_property_set_description(oc, "cp-mtg-ref-tick",
+                                          "[model] E9770: MTG reference V: while MTG_REG_REF_HD "
+                                          "0xF5410008 / REF_24 0xF541000C hold a period, INTID 0xCA / "
+                                          "0xCD pulse every half frame period (54 MHz clocks [I]) and "
+                                          "the selected reference advances MTG VFC9 0xF541164C[23:0] "
+                                          "by 1 (while VFC_EN bit 9 is set) (default: on, =off "
+                                          "for a control)");
+    object_class_property_add_bool(oc, "cp-lens-detect-open", cp_get_lens_detect_open,
+                                   cp_set_lens_detect_open);
+    object_class_property_set_description(oc, "cp-lens-detect-open",
+                                          "[model] E9772: the lens-detect line P17.21 (Backup ids "
+                                          "0xF90AA4 / 0xF90AA5, read inverted by LIF 0xA2CA9E) reads 1 "
+                                          "from reset: empty mount, no lens is modelled (default: on, "
+                                          "=off for a control)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
@@ -7223,6 +8486,68 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     sony_a6700_cp_tb_class_props(oc);
     sony_a6700_cp_rc_class_props(oc);
     sony_a6700_cp_uart_tap_class_props(oc);
+    object_class_property_add(oc, "cp-front-media", "uint32", cp_get_front_media,
+                              cp_set_front_media, NULL, NULL);
+    object_class_property_add(oc, "standin-wake-cmd", "uint32",
+                              cp_get_standin_wake, cp_set_standin_wake,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd",
+                                          "[stand-in] E9813: OPT-IN, NOT A HARDWARE MODEL. At "
+                                          "this many guest ms after init the machine fabricates ONE AP "
+                                          "command slot (body {1,0,0,0,0} in the peer shadow, 32-byte "
+                                          "slot {peer-operand, len 0x14, dst 0x901502C7, src 0, flag "
+                                          "1} at the tail-driven slot position computed from the live "
+                                          "ring tail, tail advanced, flag +0x3CE8 published, BELL "
+                                          "raised - E9240 section 5.4 producer shape, E9815) so the "
+                                          "guest's own receive/dispatch/wake path re-fires the daemon "
+                                          "wake; the producer is proven absent in this generation "
+                                          "(E9812). Message format [O], trigger/timing [A]; a rung "
+                                          "saved with it on is stand-in lineage (default: 0 = off)");
+    object_class_property_add(oc, "standin-wake-cmd2", "uint32",
+                              cp_get_standin_wake_ms2,
+                              cp_set_standin_wake_ms2, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd2",
+                                          "[stand-in] E9817: OPT-IN, NOT A HARDWARE MODEL. At "
+                                          "this many guest ms after init (must be after "
+                                          "standin-wake-cmd, compute mode only) the machine re-arms "
+                                          "the wake-guard pair 0x01A17846/0x01A17847 to 1 - the B7 "
+                                          "receiver 0x731962 success shape (E9816 decode) - and "
+                                          "fires ONE more tail-driven slot like standin-wake-cmd, "
+                                          "because the vcom peer that would post B7 is absent in "
+                                          "co-sim (E9811); the second daemon wake can then reach "
+                                          "table[1] Board_Monitor_Task (state machine: table[0] "
+                                          "returns state 1 by default, E9816). Format [O], timing "
+                                          "[A]; a rung saved with it on is stand-in lineage "
+                                          "(default: 0 = off)");
+    object_class_property_add(oc, "standin-wake-cmd-slot-pa", "uint32",
+                              cp_get_standin_wake_slot_pa,
+                              cp_set_standin_wake_slot_pa, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd-slot-pa",
+                                          "[stand-in] E9815: 0 (default) = compute the slot from the "
+                                          "live ring tail (E9240 section 5.4 tail-driven protocol); "
+                                          "non-zero = legacy E9813 fixed-PA diagnostic placement "
+                                          "(0x2020..0x3CDF page offset, tail NOT advanced, delivery "
+                                          "cannot succeed)");
+    object_class_property_add(oc, "standin-wake-cmd-body-off", "uint32",
+                              cp_get_standin_wake_body_off,
+                              cp_set_standin_wake_body_off, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd-body-off",
+                                          "[stand-in] E9813: peer-shadow offset of the 20-byte "
+                                          "command body (default 0x1E000)");
+    object_class_property_add(oc, "standin-wake-cmd-bell-ch", "uint32",
+                              cp_get_standin_wake_bell_ch,
+                              cp_set_standin_wake_bell_ch, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd-bell-ch",
+                                          "[stand-in] E9813: BELL channel of the notification "
+                                          "(0 = INTID 290, 1 = INTID 289; default 0)");
+    object_class_property_set_description(oc, "cp-front-media",
+                                          "[param] E9789 co-sim front media: guest ms after CP "
+                                          "init at which the machine arms front event slot 6 "
+                                          "(pending/route-B guard/event state at 0x16B21B0/B3/BD) "
+                                          "and writes the media fields {EnFlag RM2, rm2 port_state "
+                                          "1} to the route-B buffer 0x10BA3C0; the real firmware "
+                                          "then runs 0xBFC908 -> 0xBFC644 -> 0xBFABAA -> "
+                                          "0xBFACAC -> AP qid 0x8028017C (default: 0 = off)");
     a6700_opts_class_init(oc);      /* P-004 E1: explicit-set tracking and models= (after every property) */
 }
 

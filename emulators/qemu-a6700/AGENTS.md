@@ -70,7 +70,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   free, no gdb single-stepping over hot breakpoints: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
 - Build in your own tree, never the shared one (parallel ninja runs corrupt it). QEMU 11.1.4 is the
   default (`bins/current`, E9460); 10.0.0 trees are frozen. Rerun `sh emulators/qemu-a6700/build_qemu.sh
-  ~/qemu-a6700-build/qemu-11.1.4 <private dir>`; a copied tree needs a fresh `build/` (its build.ninja
+  ~/qemu-a6700-build/qemu-11.1.4 <private dir>` (the pristine tree may sit under `q11.1.4/`); a copied tree needs a fresh `build/` (its build.ninja
   points at the donor's sources, E9605). Run with `QBIN=<path>`. Confirm a new property
   (`strings $QBIN | rg '<name>'`); a run against an old binary is no receipt for new code.
 - Record the exact command, QEMU SHA-256, machine options and `summary.json` per run. Preserve
@@ -152,7 +152,13 @@ a contract change or a retraction; preserve failed receipts.
   `cp-ospi-model`, `cp-vph-*`, `cp-hs-latch`, ...) are default ON; `=off` is the flag-off control (E9211 applies).
 - Stand-ins, host-made replies, PROBE/LOOKAHEAD, debug/trace, boot-mode alternatives (`cp-loader*`, `cp-dma330`)
   and input-bound options stay opt-in, default off. Classification: `tests/test_a6700_default_on.py`.
+- Early-phase rule (owner decision 2026-12-10): a new hardware model needs one firmware-derived contract, not
+  repeated proof, and is integrated default ON at once (with `=off`). Revert when the emulator matures.
 - A defaulted option whose prerequisite is absent stays inert (one log line); an explicit `=on` still refuses.
 - Rungs saved before a flip load through their `layout-rebind.json`.
+- Keep a model change layout-neutral (E9771, F-206): output derived from saved state needs no new struct
+  field or qdev property (either one makes every pinned rung refuse); use a file-scope variable. A new
+  default-on option is still "not inert" for older rungs: load them with
+  `A6700_REBIND_QEMU=<rung qemu sha256>`, then save and pin a new rung.
 - Option groups (`a6700_options.json`), `models=verified|none`, the `a6700-options:` start line and the
   subsection rule for opt-in state (E2): README.md "Option groups and snapshot subsections".

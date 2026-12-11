@@ -3807,12 +3807,27 @@ static DeviceState *a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic,
  * Not modelled: the 0xF3400000 clock/reset block, 0xF3410000 (no occurrence in
  * av-cam, vmlinux or the DTB), GPIO port 17, FUSB gpioint, USB, display scanout,
  * and INTID 70 (+0x34 is plain storage).
+ *
+ * Camera V line on INTID 32 (`sysv-camv-irq`, default on, `=off` is the control; E9771):
+ * [O] av-cam's handler table (0xffffffc001bd8e08, 0x20-byte records {intno, 0,
+ *     handler, type}) binds interrupt 0x20 to 0xffffffc0011b651c. That handler
+ *     reads +0x00, returns unless bit 8 is set, writes +0x00 = bit 8 (W1C),
+ *     clears +0x08 bit 8 (`+0x08 &= 0x31`), masks interrupt 0x20 and sends
+ *     {3, 0x80C2019F, 4} to the CP SYS_EVENT queue 0x928C0786 (0xffffffc0011b6574).
+ *     The first INTID 69 call arms it: W1C +0x00 bit 8, unmask interrupt 0x20,
+ *     set +0x08 bit 8, log ENA_CAMV_INT.
+ * [I] Interrupt 0x20 (INTID 32, SPI 0) is the level `+0x00 bit 8 AND +0x08 bit 8`
+ *     of this block; the firmware calls it the camera V interrupt.
+ * [A] The model sets +0x00 bit 8 on its own tick. On the camera the camera V
+ *     source and its phase against the CP are not known.
  */
 #define A6700_SYSV_BASE        0xF3402000ULL
 #define A6700_SYSV_SIZE        0x1000
 #define A6700_SYSV_REGS        (A6700_SYSV_SIZE / 4)
 #define A6700_SYSV_INTID       69
 #define A6700_SYSV_GIC_INPUT   (A6700_SYSV_INTID - 32)
+#define A6700_SYSV_CAMV_INTID  32                /* [I] camera V line, opt-in */
+#define A6700_SYSV_CAMV_GIC_INPUT (A6700_SYSV_CAMV_INTID - 32)
 #define A6700_SYSV_TICK_NS_DEFAULT 16666667ULL   /* [A] placeholder, not a6700 rate */
 #define A6700_SYSV_STATUS_BIT  (1u << 8)         /* +0x00, W1C */
 #define A6700_SYSV_ENABLE_BIT  (1u << 8)         /* +0x08 */
@@ -3835,11 +3850,24 @@ struct A6700SysvState {
     uint32_t regs[A6700_SYSV_REGS];
 };
 
+/*
+ * The camera V line (INTID 32). It is derived from status and enable only, so it
+ * needs no saved state. It is kept outside A6700SysvState and outside the qdev
+ * properties on purpose: the struct and the property list are part of the
+ * snapshot layout identity, and the pinned rungs must keep loading. The machine
+ * has one SYSV block; NULL means sysv-camv-irq=off.
+ */
+static qemu_irq a6700_sysv_camv_line;
+
 static void a6700_sysv_update_irq(A6700SysvState *s)
 {
-    qemu_set_irq(s->irq,
-                 (s->status & A6700_SYSV_STATUS_BIT) &&
-                 (s->enable & A6700_SYSV_ENABLE_BIT));
+    int level = (s->status & A6700_SYSV_STATUS_BIT) &&
+                (s->enable & A6700_SYSV_ENABLE_BIT);
+
+    qemu_set_irq(s->irq, level);
+    if (a6700_sysv_camv_line) {
+        qemu_set_irq(a6700_sysv_camv_line, level);
+    }
 }
 
 static void a6700_sysv_arm(A6700SysvState *s)
@@ -4035,12 +4063,14 @@ static void a6700_sysv_register(void)
 
 type_init(a6700_sysv_register);
 
-static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns)
+static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns, bool camv_irq)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_SYSV);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
     qdev_prop_set_uint64(dev, "tick-ns", tick_ns);
+    /* Set before realize: reset and post_load already drive the line. Off leaves INTID 32 without a source. */
+    a6700_sysv_camv_line = camv_irq ? qdev_get_gpio_in(gic, A6700_SYSV_CAMV_GIC_INPUT) : NULL;
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map_overlap(sbd, 0, A6700_SYSV_BASE, 1);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, A6700_SYSV_GIC_INPUT));
@@ -4572,6 +4602,7 @@ typedef struct SonyA6700MachineState {
     bool hwtimer_irq;
     bool adc_complete;
     bool sysv_clock;
+    bool sysv_camv_irq;
     uint64_t sysv_tick_ns;
     uint16_t adc_released;
     bool gpio_model;
@@ -16194,6 +16225,20 @@ static void sony_a6700_set_sysv_clock(Object *obj, bool value, Error **errp)
     s->sysv_clock = value;
 }
 
+static bool sony_a6700_get_sysv_camv_irq(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->sysv_camv_irq;
+}
+
+static void sony_a6700_set_sysv_camv_irq(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->sysv_camv_irq = value;
+}
+
 static void sony_a6700_get_sysv_tick_ns(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -17682,6 +17727,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->hwtimer_irq = true;
     s->adc_complete = true;
     s->sysv_clock = true;
+    s->sysv_camv_irq = true;    /* E9771; inert without sysv-clock */
     s->gpio_model = true;
     s->gpio_key_idle_high = true;
     s->crypt_window_wait = true;
@@ -18379,7 +18425,7 @@ static void sony_a6700_init(MachineState *machine)
         if (!tick_ns) {
             tick_ns = A6700_SYSV_TICK_NS_DEFAULT;
         }
-        a6700_create_sysv(gic, tick_ns);
+        a6700_create_sysv(gic, tick_ns, ms->sysv_camv_irq);
     }
     a6700_create_timer(gic, ms->hwtimer_irq);
     if (ms->adc_complete) {
@@ -19178,6 +19224,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[model] Model the 0xF3402000 SYSV frame-clock block and its "
                                           "INTID 69 (SPI 37) level IRQ (default: on (E9605), =off for a control: the "
                                           "a6700-f2 catch-all keeps reading zero)");
+    object_class_property_add_bool(oc, "sysv-camv-irq",
+                                   sony_a6700_get_sysv_camv_irq,
+                                   sony_a6700_set_sysv_camv_irq);
+    object_class_property_set_description(oc, "sysv-camv-irq",
+                                          "[model] Drive INTID 32 (camera V interrupt of av-cam, handler "
+                                          "0xffffffc0011b651c) as the level SYSV +0x00 bit 8 AND +0x08 bit 8; "
+                                          "inert without sysv-clock (default: on (E9771), =off for a control)");
     object_class_property_add(oc, "sysv-tick-ns", "uint64",
                               sony_a6700_get_sysv_tick_ns,
                               sony_a6700_set_sysv_tick_ns, NULL, NULL);
