@@ -8096,7 +8096,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add(oc, "cp-front-media", "uint32", cp_get_front_media,
                               cp_set_front_media, NULL, NULL);
     object_class_property_set_description(oc, "cp-front-media",
-                                          "[contract] E9789 co-sim front media: guest ms after CP "
+                                          "[param] E9789 co-sim front media: guest ms after CP "
                                           "init at which the machine arms front event slot 6 "
                                           "(pending/route-B guard/event state at 0x16B21B0/B3/BD) "
                                           "and writes the media fields {EnFlag RM2, rm2 port_state "

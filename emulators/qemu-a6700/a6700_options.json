@@ -510,6 +510,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-front-media": {
+    "group": "param",
+    "type": "uint32"
+   },
    "cp-gpe": {
     "group": "param",
     "type": "str"
@@ -635,6 +639,10 @@
     "type": "uint32"
    },
    "cp-timer-irq": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vph-line-frame": {
     "group": "model",
     "type": "bool"
    },
