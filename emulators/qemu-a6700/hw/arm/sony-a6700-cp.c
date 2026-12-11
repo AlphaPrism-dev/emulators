@@ -603,6 +603,7 @@ static const hwaddr cp_camtdl_ports_bases[CP_CAMTDL_PORTS_PAGES] = {
 
 /* The cp-link transport device (implemented after the DMAC model below). */
 typedef struct CpLinkChardev CpLinkChardev;
+typedef struct CpDmac CpDmac;   /* E9813 forward ref (the model itself is below) */
 
 typedef struct SonyA6700CpState {
     MachineState parent_obj;
@@ -667,6 +668,14 @@ typedef struct SonyA6700CpState {
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
     uint32_t front_media_ms;   /* E9789 co-sim front media contract: fire time (guest ms after CP init), 0 = off */
     bool front_media_fired;    /* E9789: contract one-shot latch */
+    uint32_t standin_wake_ms;      /* E9813 standin-wake-cmd: fire time (guest ms after init), 0 = off */
+    bool standin_wake_fired;       /* E9813: one-shot latch */
+    uint32_t standin_wake_slot_pa; /* E9813: ring-page HIGH-window slot PA (default 0x03F82420) */
+    uint32_t standin_wake_body_off;/* E9813: peer-shadow offset of the 20-byte body (default 0x1E000) */
+    uint32_t standin_wake_bell_ch; /* E9813: BELL channel, 0 = INTID 290, 1 = INTID 289 */
+    CpDmac *cp_dmac_ref;           /* E9813: the DMAC model (peer-shadow owner), set at init */
+    qemu_irq standin_wake_irq;     /* E9813: the doorbell GIC line of the chosen channel */
+    QEMUTimer *standin_wake_hold;  /* E9813: 1 ms doorbell hold timer */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
     A6700Runctl rc;          /* run controller (plan P1), off by default */
@@ -5883,6 +5892,81 @@ static void cp_front_media_fire(void *opaque)
                  "0xBFC644 -> 0xBFABAA -> 0xBFACAC -> AP qid 0x8028017C\n");
 }
 
+/*
+ * E9813 standin-wake-cmd: OPT-IN STAND-IN, NOT A HARDWARE MODEL, NOT FIRMWARE
+ * BEHAVIOUR.  Default off; no preset or rung sets it.  The daemon-wake
+ * producer is proven absent from this firmware generation (E9810/E9812,
+ * claim C9422), and playbook section 2c item 4 sanctions an opt-in stand-in:
+ * at guest standin_wake_ms after init the model fabricates ONE AP command
+ * slot on the CP ring, exactly in the shape the live E9572 receipts show for
+ * real AP requests:
+ *   - the 20-byte body {word0 = 1, 0, 0, 0, 0} into the model peer shadow at
+ *     standin_wake_body_off (word0 = 1 is the CA display-wake id: dispatcher
+ *     case 1 -> wake slot 0x731F68, E9809);
+ *   - a 32-byte slot at standin_wake_slot_pa in guest DRAM:
+ *     {+0 u64 = 0x8_03F8xxxx peer operand of the body (C15 form, so the
+ *     bank-B list reads the shadow locally, no READ_REQ), +8 u32 len = 0x14,
+ *     +0xC u32 dst = 0x901502C7 (board command queue), +0x10 u32 src = 0
+ *     ([A], the wake family does not reply), byte +20 = 1 (slot flag)};
+ *   - the BELL line (INTID 290 ch 0 / 289 ch 1), the same notification a
+ *     real slot write raises.
+ * Everything after that is guest code: ISR -> ring scan -> DMAC bank-B local
+ * shadow read -> receive thread 0x55F42C alloc+post -> dispatcher 0x234768
+ * case 1 -> wake slot 0x731F68 -> Display_Info_Msg_Send 0x73218C -> queue
+ * 0x902804B6 -> Board_Daemon_Task 0x58FD94 wakes through its own osal path.
+ * The message format is [O] from the receiver decodes (E9801/E9802/E9809,
+ * E9572 receipts); the trigger and timing are [A].  A rung saved with this
+ * option on belongs to a stand-in lineage and no claim about firmware
+ * behaviour may rest on it alone.
+ */
+static void cp_standin_wake_bell_lower(void *opaque)
+{
+    qemu_set_irq(*(qemu_irq *)opaque, 0);
+}
+
+static void cp_standin_wake_fire(void *opaque)
+{
+    SonyA6700CpState *s = opaque;
+    CpDmac *dmac = s->cp_dmac_ref;
+    uint32_t body[5] = { 1, 0, 0, 0, 0 };
+    uint64_t operand = (8ULL << 32) | (CP_LINK_RING_BASE + s->standin_wake_body_off);
+    uint8_t slot[32];
+
+    if (s->standin_wake_fired) {
+        return;
+    }
+    s->standin_wake_fired = true;
+    if (!dmac || !dmac->peer) {
+        error_printf("a6700-cp: standin-wake-cmd FIRED but the DMAC shadow is "
+                     "missing; nothing was written\n");
+        return;
+    }
+    memcpy(dmac->peer + s->standin_wake_body_off, body, sizeof(body));
+    memset(slot, 0, sizeof(slot));
+    stn_le_p(slot, 8, operand);
+    stl_le_p(slot + 8, 0x14);
+    stl_le_p(slot + 12, 0x901502C7);
+    stl_le_p(slot + 16, 0);
+    slot[20] = 1;
+    address_space_rw(&address_space_memory, s->standin_wake_slot_pa,
+                     MEMTXATTRS_UNSPECIFIED, slot, sizeof(slot), true);
+    /* The same GIC line a BELL raises, held 1 ms like the link endpoint
+     * (edge- and level-configured inputs both see exactly one event). */
+    if (s->standin_wake_irq) {
+        qemu_set_irq(s->standin_wake_irq, 1);
+        timer_mod(s->standin_wake_hold, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  CP_LINK_BELL_HOLD_NS);
+    }
+    error_printf("a6700-cp: standin-wake-cmd [STAND-IN, E9813]: body {1,0,0,0,0} "
+                 "at shadow off 0x%x (operand 0x%" PRIx64 "), slot at CP PA "
+                 "0x%" PRIx64 " {len 0x14, dst 0x901502C7, src 0, flag 1}, "
+                 "doorbell line %s raised; expected guest path: ring scan -> "
+                 "receive thread -> dispatcher case 1 -> wake slot 0x731F68 -> "
+                 "B6 -> daemon 0x58FD94\n", s->standin_wake_body_off, operand,
+                 (uint64_t)s->standin_wake_slot_pa,
+                 s->standin_wake_irq ? "direct" : "MISSING (no GIC line)");
+}
+
 static void sony_a6700_cp_init(MachineState *machine)
 {
     a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
@@ -6173,6 +6257,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     cp_create_regs(sysmem, "cp-pcie-phy", 0xF11C0000, 0x40000, false);
     if (s->dmac_model) {
         dmac = cp_create_dmac_model(sysmem, qdev_get_gpio_in(gic, CP_DMAC_SPI));
+        SONY_A6700_CP_MACHINE(machine)->cp_dmac_ref = dmac;
     } else {
         cp_create_regs(sysmem, "cp-pcie-dmac", 0xF6780000, 0x1000, false);
     }
@@ -6763,6 +6848,48 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         timer_mod(fm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                          (int64_t)s->front_media_ms * 1000000LL);
     }
+
+    /* E9813 standin-wake-cmd: one-shot fabricated AP command slot at guest ms. */
+    if (s->standin_wake_ms) {
+        uint32_t page_off = (s->standin_wake_slot_pa - 0x03F80000ULL) & 0x1FFFFULL;
+        if (!s->dmac_model || !s->cp_dmac_ref) {
+            error_report("sony-a6700-cp: standin-wake-cmd (STAND-IN) needs "
+                         "cp-dmac-model=on (the peer shadow is the body source)"
+                         );
+            exit(1);
+        }
+        if (page_off < 0x2020U || page_off >= 0x3CE0U) {
+            error_report("sony-a6700-cp: standin-wake-cmd-slot-pa 0x%x is "
+                         "outside a ring-page HIGH window (0x2020..0x3CDF); "
+                         "the slot flag contract needs that window",
+                         s->standin_wake_slot_pa);
+            exit(1);
+        }
+        if (s->standin_wake_body_off >= CP_DMAC_PEER_SIZE ||
+            s->standin_wake_bell_ch > 1) {
+            error_report("sony-a6700-cp: standin-wake-cmd body-off 0x%x or "
+                         "bell-ch %u out of range (shadow is 0x%x bytes, ch "
+                         "is 0..1)", s->standin_wake_body_off,
+                         s->standin_wake_bell_ch, CP_DMAC_PEER_SIZE);
+            exit(1);
+        }
+        s->standin_wake_irq = qdev_get_gpio_in(gic,
+            s->standin_wake_bell_ch ? CP_LINK_SPI_CH1 : CP_LINK_SPI_CH0);
+        s->standin_wake_hold = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            cp_standin_wake_bell_lower,
+                                            &s->standin_wake_irq);
+        QEMUTimer *sw_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           cp_standin_wake_fire, s);
+        timer_mod(sw_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->standin_wake_ms * 1000000LL);
+        error_printf("sony-a6700-cp: standin-wake-cmd=%u [STAND-IN, E9813, not "
+                     "a hardware model]: one fabricated AP command slot at "
+                     "guest ms %u (slot PA 0x%x, body shadow off 0x%x, BELL "
+                     "ch %u); default off, never set by a preset\n",
+                     s->standin_wake_ms, s->standin_wake_ms,
+                     s->standin_wake_slot_pa, s->standin_wake_body_off,
+                     s->standin_wake_bell_ch);
+    }
 }
 
 static char *cp_get_image(Object *obj, Error **errp)
@@ -7243,6 +7370,88 @@ static char *cp_get_link_status(Object *obj, Error **errp)
     return cp_link_status_json(SONY_A6700_CP_MACHINE(obj)->cp_link_dev);
 }
 
+static void cp_get_standin_wake(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_ms,
+                      errp);
+}
+
+static void cp_set_standin_wake(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = value;
+}
+
+static void cp_get_standin_wake_slot_pa(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa,
+                      errp);
+}
+
+static void cp_set_standin_wake_slot_pa(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = value;
+}
+
+static void cp_get_standin_wake_body_off(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off,
+                      errp);
+}
+
+static void cp_set_standin_wake_body_off(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = value;
+}
+
+static void cp_get_standin_wake_bell_ch(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch,
+                      errp);
+}
+
+static void cp_set_standin_wake_bell_ch(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = value;
+}
+
 static void cp_get_cores(Object *obj, Visitor *v, const char *name, void *opaque,
                          Error **errp)
 {
@@ -7623,6 +7832,11 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_link_dram_write = true;
     /* E9634 DIAGNOSTIC STAND-IN, default off (-1): cp-evr-diag-pulse, cp-evr-diag-period-ns. */
     SONY_A6700_CP_MACHINE(obj)->evr_diag_input = -1;
+    /* E9813 STAND-IN, default off (0 ms); no preset or rung sets it. */
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = 0;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0x03F82420;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
@@ -8095,6 +8309,38 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     sony_a6700_cp_uart_tap_class_props(oc);
     object_class_property_add(oc, "cp-front-media", "uint32", cp_get_front_media,
                               cp_set_front_media, NULL, NULL);
+    object_class_property_add(oc, "standin-wake-cmd", "uint32",
+                              cp_get_standin_wake, cp_set_standin_wake,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd",
+                                          "[stand-in] E9813: OPT-IN, NOT A HARDWARE MODEL. At "
+                                          "this many guest ms after init the machine fabricates ONE AP "
+                                          "command slot (body {1,0,0,0,0} in the peer shadow, 32-byte "
+                                          "slot {peer-operand, len 0x14, dst 0x901502C7, src 0, flag "
+                                          "1} in the ring HIGH window, BELL raised) so the guest's "
+                                          "own receive/dispatch/wake path re-fires the daemon wake; "
+                                          "the producer is proven absent in this generation (E9812). "
+                                          "Message format [O], trigger/timing [A]; a rung saved with "
+                                          "it on is stand-in lineage (default: 0 = off)");
+    object_class_property_add(oc, "standin-wake-cmd-slot-pa", "uint32",
+                              cp_get_standin_wake_slot_pa,
+                              cp_set_standin_wake_slot_pa, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd-slot-pa",
+                                          "[stand-in] E9813: ring-page HIGH-window slot PA of the "
+                                          "fabricated command (0x2020..0x3CDF page offset; default "
+                                          "0x03F82420)");
+    object_class_property_add(oc, "standin-wake-cmd-body-off", "uint32",
+                              cp_get_standin_wake_body_off,
+                              cp_set_standin_wake_body_off, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd-body-off",
+                                          "[stand-in] E9813: peer-shadow offset of the 20-byte "
+                                          "command body (default 0x1E000)");
+    object_class_property_add(oc, "standin-wake-cmd-bell-ch", "uint32",
+                              cp_get_standin_wake_bell_ch,
+                              cp_set_standin_wake_bell_ch, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd-bell-ch",
+                                          "[stand-in] E9813: BELL channel of the notification "
+                                          "(0 = INTID 290, 1 = INTID 289; default 0)");
     object_class_property_set_description(oc, "cp-front-media",
                                           "[param] E9789 co-sim front media: guest ms after CP "
                                           "init at which the machine arms front event slot 6 "
