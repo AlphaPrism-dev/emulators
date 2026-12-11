@@ -664,6 +664,8 @@ typedef struct SonyA6700CpState {
     bool camv_sync;          /* E9767: camera V -> MTG VFC0 0xF5411414 += 1, unit-0 input 22 and unit-0 timers */
     bool mtg_ref_tick;       /* E9770: MTG REF_HD / REF_24 -> INTID 0xCA / 0xCD, VFC9 0xF541164C += 1 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
+    uint32_t front_media_ms;   /* E9789 co-sim front media contract: fire time (guest ms after CP init), 0 = off */
+    bool front_media_fired;    /* E9789: contract one-shot latch */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
     A6700Runctl rc;          /* run controller (plan P1), off by default */
@@ -5739,6 +5741,48 @@ static void cp_defon_resolve(SonyA6700CpState *s)
 
 static void sony_a6700_cp_init_body(MachineState *machine);
 
+/*
+ * E9789 co-sim front media contract. Models the CP-side front-board media
+ * input edge that real hardware gives the board monitor when a card is
+ * present at power-on. At guest front_media_ms after CP init the machine
+ * writes the bytes an hardware input writer would leave behind:
+ *   slot 6 of the front event slots (0x16B2150 + 6*0x10, E9787/E9788):
+ *     +0x00 pending = 1, +0x03 route-B guard = 1, +0x0D event state = 1;
+ *   route-B media buffer 0x10BA3B0 + 0x10..0x13 = {EnFlag RM2, rm1,
+ *   rm2 port_state 1, rm3} (E9453 field names, same values as the AP-side
+ *   LOOKAHEAD stand-in {02 00 00 02 00 02 00} notify).
+ * From there everything is real firmware: Board_Monitor_Task 0xBFC908 ->
+ * Board_Dispatch_Route_B 0xBFC644 -> Front_Media_Event_Handler 0xBFABAA ->
+ * Front_Media_Notify_Send 0xBFACAC -> AP qid 0x8028017C. The arming setter
+ * and the input-state writer are [U] in cpapp-b.bin (E9788), so this
+ * contract stands in for the hardware side only; it never fabricates
+ * AP-side behaviour and is not an AP-issued command.
+ */
+static void cp_front_media_fire(void *opaque)
+{
+    SonyA6700CpState *s = opaque;
+    uint8_t one = 1;
+    static const uint8_t media[4] = { 0x02, 0x00, 0x02, 0x00 };
+
+    if (s->front_media_fired) {
+        return;
+    }
+    s->front_media_fired = true;
+    address_space_rw(&address_space_memory, 0x16B21B0,
+                     MEMTXATTRS_UNSPECIFIED, &one, 1, true);
+    address_space_rw(&address_space_memory, 0x16B21B3,
+                     MEMTXATTRS_UNSPECIFIED, &one, 1, true);
+    address_space_rw(&address_space_memory, 0x16B21BD,
+                     MEMTXATTRS_UNSPECIFIED, &one, 1, true);
+    address_space_rw(&address_space_memory, 0x10BA3C0,
+                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)media, sizeof(media), true);
+    error_printf("a6700-cp: front media contract (E9789): slot 6 armed "
+                 "(pending 0x16B21B0=1, route-B guard 0x16B21B3=1, event state "
+                 "0x16B21BD=1) and media fields {02 00 02 00} (EnFlag RM2, rm2 "
+                 "port_state 1) at 0x10BA3C0; firmware path 0xBFC908 -> "
+                 "0xBFC644 -> 0xBFABAA -> 0xBFACAC -> AP qid 0x8028017C\n");
+}
+
 static void sony_a6700_cp_init(MachineState *machine)
 {
     a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
@@ -6598,6 +6642,14 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         g_free(name);
     }
     g_ptr_array_free(preloads, true);
+
+    /* E9789 co-sim front media contract: one-shot arm at guest ms. */
+    if (s->front_media_ms) {
+        QEMUTimer *fm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           cp_front_media_fire, s);
+        timer_mod(fm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->front_media_ms * 1000000LL);
+    }
 }
 
 static char *cp_get_image(Object *obj, Error **errp)
@@ -7098,6 +7150,24 @@ static void cp_set_cores(Object *obj, Visitor *v, const char *name, void *opaque
         return;
     }
     s->cp_cores = n;
+}
+
+static void cp_get_front_media(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->front_media_ms, errp);
+}
+
+static void cp_set_front_media(Object *obj, Visitor *v, const char *name, void *opaque,
+                               Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    s->front_media_ms = value;
 }
 
 /* E9428 cp-dma330 / adam-stub / adam-stub-status / adam-stub-rdy-ns */
@@ -7889,6 +7959,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     sony_a6700_cp_tb_class_props(oc);
     sony_a6700_cp_rc_class_props(oc);
     sony_a6700_cp_uart_tap_class_props(oc);
+    object_class_property_add(oc, "cp-front-media", "uint32", cp_get_front_media,
+                              cp_set_front_media, NULL, NULL);
+    object_class_property_set_description(oc, "cp-front-media",
+                                          "[contract] E9789 co-sim front media: guest ms after CP "
+                                          "init at which the machine arms front event slot 6 "
+                                          "(pending/route-B guard/event state at 0x16B21B0/B3/BD) "
+                                          "and writes the media fields {EnFlag RM2, rm2 port_state "
+                                          "1} to the route-B buffer 0x10BA3C0; the real firmware "
+                                          "then runs 0xBFC908 -> 0xBFC644 -> 0xBFABAA -> "
+                                          "0xBFACAC -> AP qid 0x8028017C (default: 0 = off)");
     a6700_opts_class_init(oc);      /* P-004 E1: explicit-set tracking and models= (after every property) */
 }
 
