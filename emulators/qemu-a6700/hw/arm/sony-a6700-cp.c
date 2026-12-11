@@ -677,6 +677,9 @@ typedef struct SonyA6700CpState {
     CpDmac *cp_dmac_ref;           /* E9813: the DMAC model (peer-shadow owner), set at init */
     qemu_irq standin_wake_irq;     /* E9813: the doorbell GIC line of the chosen channel */
     QEMUTimer *standin_wake_hold;  /* E9813: 1 ms doorbell hold timer */
+    uint32_t standin_wake_ms2;     /* E9817 standin-wake-cmd2: second fire time (guest ms after init), 0 = off */
+    bool standin_wake_fired2;      /* E9817: one-shot latch for the second fire */
+    const char *standin_wake_tag;  /* E9817: log tag of the current fire ("E9815"/"E9817"), NULL = E9815 */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
     A6700Runctl rc;          /* run controller (plan P1), off by default */
@@ -5944,6 +5947,7 @@ static void cp_standin_wake_fire(void *opaque)
     uint8_t slot[32];
     uint64_t slot_pa;
     uint32_t head = 0, tail = 0, n = 0, flag = 1;
+    const char *tag = s->standin_wake_tag ? s->standin_wake_tag : "E9815";
 
     if (s->standin_wake_fired) {
         return;
@@ -6026,15 +6030,56 @@ static void cp_standin_wake_fire(void *opaque)
         timer_mod(s->standin_wake_hold, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   CP_LINK_BELL_HOLD_NS);
     }
-    error_printf("a6700-cp: standin-wake-cmd [STAND-IN, E9815]: live tail %u "
+    error_printf("a6700-cp: standin-wake-cmd [STAND-IN, %s]: live tail %u "
                  "-> n %u, slot at CP PA 0x%" PRIx64 " {len 0x14, dst "
                  "0x901502C7, src 0, flag 1}, tail advanced to %u, flag "
                  "+0x3CE8 published, body {1,0,0,0,0} at shadow off 0x%x "
                  "(operand 0x%" PRIx64 "), doorbell %s raised; expected "
                  "guest path: scan f(%u) -> receive thread -> dispatcher "
                  "case 1 -> wake slot 0x731F68 -> B6 -> daemon 0x58FD94\n",
-                 tail, n, slot_pa, n, s->standin_wake_body_off, operand,
+                 tag, tail, n, slot_pa, n, s->standin_wake_body_off, operand,
                  s->standin_wake_irq ? "line" : "MISSING (no GIC line)", n);
+}
+
+/*
+ * E9817 standin-wake-cmd2: SECOND opt-in stand-in fire.  At guest
+ * standin_wake_ms2 the model re-arms the wake-guard byte pair the B7
+ * receiver 0x731962 writes on a successful poll ([0x01A17846] = 1 and
+ * [0x01A17847] = 1, E9816 decode [O]) and then re-enters the E9815
+ * tail-driven producer for ONE more slot.  The vcom peer that would post
+ * B7 on real hardware is absent in co-sim (E9811/E9812), so the re-arm
+ * forces the state the missing producer would produce (playbook section
+ * 2c item 1's forcing, inside the item 4 stand-in lineage): timing is
+ * [A], format is [O].  Requires standin-wake-cmd (the first fire) and
+ * compute mode (slot PA 0); rejected at init otherwise.  A rung saved
+ * with this option on is stand-in lineage.
+ */
+static void cp_standin_wake_fire2(void *opaque)
+{
+    SonyA6700CpState *s = opaque;
+    uint8_t one = 1;
+
+    if (s->standin_wake_fired2) {
+        return;
+    }
+    s->standin_wake_fired2 = true;
+    /* Byte writes exactly like the receiver's strb #1 (E9816 decode);
+     * CP bus PA, verified by the E9809 rung read. */
+    address_space_rw(&address_space_memory, 0x01A17846,
+                     MEMTXATTRS_UNSPECIFIED, &one, sizeof(one), true);
+    address_space_rw(&address_space_memory, 0x01A17847,
+                     MEMTXATTRS_UNSPECIFIED, &one, sizeof(one), true);
+    error_printf("a6700-cp: standin-wake-cmd2 [STAND-IN, E9817]: guard "
+                 "0x01A17846/0x01A17847 re-armed to 1 (the B7 receiver "
+                 "0x731962 success shape, E9816 decode), firing the "
+                 "second ring slot\n");
+    /* Re-enter the E9815 producer verbatim: clear its one-shot latch.
+     * Legacy fixed-PA mode is rejected at init with cmd2, so the
+     * re-entry always takes the compute path. */
+    s->standin_wake_fired = false;
+    s->standin_wake_tag = "E9817";
+    cp_standin_wake_fire(s);
+    s->standin_wake_tag = NULL;
 }
 
 static void sony_a6700_cp_init(MachineState *machine)
@@ -6966,6 +7011,44 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                                              : "slot computed from the live ring tail (E9240 5.4)",
                      s->standin_wake_body_off, s->standin_wake_bell_ch);
     }
+
+    /* E9817 standin-wake-cmd2: second fire (guard re-arm + one more slot).
+     * Requires the first fire and compute mode; the shared BELL/hold setup
+     * of the first block above covers both fires (the two fire times are
+     * validated apart, so the 1 ms hold timer cannot overlap). */
+    if (s->standin_wake_ms2) {
+        if (!s->standin_wake_ms) {
+            error_report("sony-a6700-cp: standin-wake-cmd2 (STAND-IN) needs "
+                         "standin-wake-cmd set to the first fire time");
+            exit(1);
+        }
+        if (s->standin_wake_slot_pa) {
+            error_report("sony-a6700-cp: standin-wake-cmd2 (STAND-IN) needs "
+                         "compute mode (standin-wake-cmd-slot-pa 0); the "
+                         "legacy fixed-PA diagnostic cannot deliver");
+            exit(1);
+        }
+        if (s->standin_wake_ms2 <= s->standin_wake_ms) {
+            error_report("sony-a6700-cp: standin-wake-cmd2 (%u) must be "
+                         "after standin-wake-cmd (%u): the guard re-arm "
+                         "only makes sense after the first wake consumed "
+                         "the guard", s->standin_wake_ms2,
+                         s->standin_wake_ms);
+            exit(1);
+        }
+        QEMUTimer *sw2_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            cp_standin_wake_fire2, s);
+        timer_mod(sw2_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->standin_wake_ms2 * 1000000LL);
+        error_printf("sony-a6700-cp: standin-wake-cmd2=%u [STAND-IN, E9817, "
+                     "not a hardware model]: at guest ms %u the machine "
+                     "re-arms the wake guard 0x01A17846/47 to 1 (the B7 "
+                     "receiver 0x731962 success shape, E9816 decode) and "
+                     "fires ONE more tail-driven slot; the vcom peer that "
+                     "would post B7 is absent in co-sim (E9811); default "
+                     "off, never set by a preset\n",
+                     s->standin_wake_ms2, s->standin_wake_ms2);
+    }
 }
 
 static char *cp_get_image(Object *obj, Error **errp)
@@ -7465,6 +7548,25 @@ static void cp_set_standin_wake(Object *obj, Visitor *v, const char *name,
     SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = value;
 }
 
+static void cp_get_standin_wake_ms2(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2,
+                      errp);
+}
+
+static void cp_set_standin_wake_ms2(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    visit_type_uint32(v, name, &value, errp);
+    if (errp && *errp) {
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2 = value;
+}
+
 static void cp_get_standin_wake_slot_pa(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -7910,6 +8012,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->evr_diag_input = -1;
     /* E9813 STAND-IN, default off (0 ms); no preset or rung sets it. */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = 0;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2 = 0;   /* E9817: second fire, default off */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0;   /* E9815: 0 = compute from the live tail */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
     SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
@@ -8400,6 +8503,22 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "wake; the producer is proven absent in this generation "
                                           "(E9812). Message format [O], trigger/timing [A]; a rung "
                                           "saved with it on is stand-in lineage (default: 0 = off)");
+    object_class_property_add(oc, "standin-wake-cmd2", "uint32",
+                              cp_get_standin_wake_ms2,
+                              cp_set_standin_wake_ms2, NULL, NULL);
+    object_class_property_set_description(oc, "standin-wake-cmd2",
+                                          "[stand-in] E9817: OPT-IN, NOT A HARDWARE MODEL. At "
+                                          "this many guest ms after init (must be after "
+                                          "standin-wake-cmd, compute mode only) the machine re-arms "
+                                          "the wake-guard pair 0x01A17846/0x01A17847 to 1 - the B7 "
+                                          "receiver 0x731962 success shape (E9816 decode) - and "
+                                          "fires ONE more tail-driven slot like standin-wake-cmd, "
+                                          "because the vcom peer that would post B7 is absent in "
+                                          "co-sim (E9811); the second daemon wake can then reach "
+                                          "table[1] Board_Monitor_Task (state machine: table[0] "
+                                          "returns state 1 by default, E9816). Format [O], timing "
+                                          "[A]; a rung saved with it on is stand-in lineage "
+                                          "(default: 0 = off)");
     object_class_property_add(oc, "standin-wake-cmd-slot-pa", "uint32",
                               cp_get_standin_wake_slot_pa,
                               cp_set_standin_wake_slot_pa, NULL, NULL);
