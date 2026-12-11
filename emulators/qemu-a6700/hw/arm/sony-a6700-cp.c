@@ -670,7 +670,8 @@ typedef struct SonyA6700CpState {
     bool front_media_fired;    /* E9789: contract one-shot latch */
     uint32_t standin_wake_ms;      /* E9813 standin-wake-cmd: fire time (guest ms after init), 0 = off */
     bool standin_wake_fired;       /* E9813: one-shot latch */
-    uint32_t standin_wake_slot_pa; /* E9813: ring-page HIGH-window slot PA (default 0x03F82420) */
+    uint32_t standin_wake_slot_pa; /* E9815: 0 = compute the slot from the live ring tail (default);
+                                    * non-zero = legacy E9813 fixed-PA diagnostic placement */
     uint32_t standin_wake_body_off;/* E9813: peer-shadow offset of the 20-byte body (default 0x1E000) */
     uint32_t standin_wake_bell_ch; /* E9813: BELL channel, 0 = INTID 290, 1 = INTID 289 */
     CpDmac *cp_dmac_ref;           /* E9813: the DMAC model (peer-shadow owner), set at init */
@@ -5903,11 +5904,21 @@ static void cp_front_media_fire(void *opaque)
  *   - the 20-byte body {word0 = 1, 0, 0, 0, 0} into the model peer shadow at
  *     standin_wake_body_off (word0 = 1 is the CA display-wake id: dispatcher
  *     case 1 -> wake slot 0x731F68, E9809);
- *   - a 32-byte slot at standin_wake_slot_pa in guest DRAM:
- *     {+0 u64 = 0x8_03F8xxxx peer operand of the body (C15 form, so the
- *     bank-B list reads the shadow locally, no READ_REQ), +8 u32 len = 0x14,
- *     +0xC u32 dst = 0x901502C7 (board command queue), +0x10 u32 src = 0
- *     ([A], the wake family does not reply), byte +20 = 1 (slot flag)};
+ *   - a 32-byte slot in guest DRAM at the position the consumer scan
+ *     computes (E9815): the live ring tail at page+0x2004 is read, n =
+ *     tail+1 is taken (tail >= 62 and the wrap edge are refused, E9240
+ *     rule 5), and the descriptor is placed at HIGH_head + (((n<<2) &
+ *     0x7FFFE0) | (n&7)) << 5 - the slot formula of the scan 0xBD25AE,
+ *     verified against the E9572 AP-write log (f(51/52/53) = the logged
+ *     0x3f83860/880/8a0).  The descriptor is {+0 u64 = 0x8_03F8xxxx peer
+ *     operand of the body (C15 form, so the bank-B list reads the shadow
+ *     locally, no READ_REQ), +8 u32 len = 0x14, +0xC u32 dst = 0x901502C7
+ *     (board command queue), +0x10 u32 src = 0 ([A], the wake family does
+ *     not reply), byte +20 = 1 (slot flag)};
+ *   - the tail word at page+0x2004 advanced to n and the flag at page
+ *     +0x3CE8 published 1 - the AP producer shape of E9240 section 5.4.
+ *     Slot first, then tail/flag: the consumer only acts after the
+ *     doorbell, so the burst order cannot race;
  *   - the BELL line (INTID 290 ch 0 / 289 ch 1), the same notification a
  *     real slot write raises.
  * Everything after that is guest code: ISR -> ring scan -> DMAC bank-B local
@@ -5931,6 +5942,8 @@ static void cp_standin_wake_fire(void *opaque)
     uint32_t body[5] = { 1, 0, 0, 0, 0 };
     uint64_t operand = (8ULL << 32) | (CP_LINK_RING_BASE + s->standin_wake_body_off);
     uint8_t slot[32];
+    uint64_t slot_pa;
+    uint32_t head = 0, tail = 0, n = 0, flag = 1;
 
     if (s->standin_wake_fired) {
         return;
@@ -5948,8 +5961,64 @@ static void cp_standin_wake_fire(void *opaque)
     stl_le_p(slot + 12, 0x901502C7);
     stl_le_p(slot + 16, 0);
     slot[20] = 1;
-    address_space_rw(&address_space_memory, s->standin_wake_slot_pa,
+
+    if (s->standin_wake_slot_pa) {
+        /* Legacy E9813 diagnostic placement: fixed PA, the tail is NOT
+         * advanced and the flag is NOT published, so delivery cannot
+         * succeed (the E9813 negative result); kept only to reproduce the
+         * E9813 receipt shape. */
+        address_space_rw(&address_space_memory, s->standin_wake_slot_pa,
+                         MEMTXATTRS_UNSPECIFIED, slot, sizeof(slot), true);
+        if (s->standin_wake_irq) {
+            qemu_set_irq(s->standin_wake_irq, 1);
+            timer_mod(s->standin_wake_hold,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      CP_LINK_BELL_HOLD_NS);
+        }
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN, E9813 legacy "
+                     "diagnostic]: slot at fixed CP PA 0x%x, tail not "
+                     "advanced, delivery cannot succeed (E9813)\n",
+                     s->standin_wake_slot_pa);
+        return;
+    }
+
+    /* E9815: ring idx 0 is tail-driven (E9240 section 5.4).  The consumer
+     * scan 0xBD25AE reads head = [page+0x2000], tail = [page+0x2004] and
+     * computes slot = HIGH_head + (((n<<2) & 0x7FFFE0) | (n&7)) << 5 with
+     * n = head+1; the producer advances the tail and writes the slot at
+     * the new tail index.  Read the live words and place exactly where
+     * the scan looks. */
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x2000,
+                     MEMTXATTRS_UNSPECIFIED, &head, sizeof(head), false);
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x2004,
+                     MEMTXATTRS_UNSPECIFIED, &tail, sizeof(tail), false);
+    if (head != tail) {
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN]: ring idx 0 is "
+                     "not idle at fire time (head %u != tail %u); injecting "
+                     "at the producer position anyway\n", head, tail);
+    }
+    if (tail >= 62) {
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN]: live tail %u is "
+                     "outside the protocol range 0..61; refusing (E9240 "
+                     "rule 5: a jumping tail is refused, not wrapped)\n",
+                     tail);
+        return;
+    }
+    n = tail + 1;
+    if (n >= 62) {
+        error_printf("a6700-cp: standin-wake-cmd [STAND-IN]: ring wrap edge "
+                     "(tail %u -> n %u; f(0) would hit the head word); "
+                     "refusing\n", tail, n);
+        return;
+    }
+    slot_pa = (uint64_t)CP_LINK_RING_BASE + 0x2000 +
+              (((((uint32_t)n << 2) & 0x7FFFE0u) | (n & 7u)) << 5);
+    address_space_rw(&address_space_memory, slot_pa,
                      MEMTXATTRS_UNSPECIFIED, slot, sizeof(slot), true);
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x2004,
+                     MEMTXATTRS_UNSPECIFIED, &n, sizeof(n), true);
+    address_space_rw(&address_space_memory, CP_LINK_RING_BASE + 0x3CE8,
+                     MEMTXATTRS_UNSPECIFIED, &flag, sizeof(flag), true);
     /* The same GIC line a BELL raises, held 1 ms like the link endpoint
      * (edge- and level-configured inputs both see exactly one event). */
     if (s->standin_wake_irq) {
@@ -5957,14 +6026,15 @@ static void cp_standin_wake_fire(void *opaque)
         timer_mod(s->standin_wake_hold, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   CP_LINK_BELL_HOLD_NS);
     }
-    error_printf("a6700-cp: standin-wake-cmd [STAND-IN, E9813]: body {1,0,0,0,0} "
-                 "at shadow off 0x%x (operand 0x%" PRIx64 "), slot at CP PA "
-                 "0x%" PRIx64 " {len 0x14, dst 0x901502C7, src 0, flag 1}, "
-                 "doorbell line %s raised; expected guest path: ring scan -> "
-                 "receive thread -> dispatcher case 1 -> wake slot 0x731F68 -> "
-                 "B6 -> daemon 0x58FD94\n", s->standin_wake_body_off, operand,
-                 (uint64_t)s->standin_wake_slot_pa,
-                 s->standin_wake_irq ? "direct" : "MISSING (no GIC line)");
+    error_printf("a6700-cp: standin-wake-cmd [STAND-IN, E9815]: live tail %u "
+                 "-> n %u, slot at CP PA 0x%" PRIx64 " {len 0x14, dst "
+                 "0x901502C7, src 0, flag 1}, tail advanced to %u, flag "
+                 "+0x3CE8 published, body {1,0,0,0,0} at shadow off 0x%x "
+                 "(operand 0x%" PRIx64 "), doorbell %s raised; expected "
+                 "guest path: scan f(%u) -> receive thread -> dispatcher "
+                 "case 1 -> wake slot 0x731F68 -> B6 -> daemon 0x58FD94\n",
+                 tail, n, slot_pa, n, s->standin_wake_body_off, operand,
+                 s->standin_wake_irq ? "line" : "MISSING (no GIC line)", n);
 }
 
 static void sony_a6700_cp_init(MachineState *machine)
@@ -6849,21 +6919,26 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                          (int64_t)s->front_media_ms * 1000000LL);
     }
 
-    /* E9813 standin-wake-cmd: one-shot fabricated AP command slot at guest ms. */
+    /* E9813 standin-wake-cmd: one-shot fabricated AP command slot at guest ms.
+     * E9815: slot PA 0 (default) = computed from the live ring tail at fire
+     * time; non-zero = legacy fixed-PA diagnostic placement. */
     if (s->standin_wake_ms) {
-        uint32_t page_off = (s->standin_wake_slot_pa - 0x03F80000ULL) & 0x1FFFFULL;
         if (!s->dmac_model || !s->cp_dmac_ref) {
             error_report("sony-a6700-cp: standin-wake-cmd (STAND-IN) needs "
                          "cp-dmac-model=on (the peer shadow is the body source)"
                          );
             exit(1);
         }
-        if (page_off < 0x2020U || page_off >= 0x3CE0U) {
-            error_report("sony-a6700-cp: standin-wake-cmd-slot-pa 0x%x is "
-                         "outside a ring-page HIGH window (0x2020..0x3CDF); "
-                         "the slot flag contract needs that window",
-                         s->standin_wake_slot_pa);
-            exit(1);
+        if (s->standin_wake_slot_pa) {
+            uint32_t page_off =
+                (s->standin_wake_slot_pa - 0x03F80000ULL) & 0x1FFFFULL;
+            if (page_off < 0x2020U || page_off >= 0x3CE0U) {
+                error_report("sony-a6700-cp: standin-wake-cmd-slot-pa 0x%x is "
+                             "outside a ring-page HIGH window (0x2020..0x3CDF); "
+                             "the slot flag contract needs that window",
+                             s->standin_wake_slot_pa);
+                exit(1);
+            }
         }
         if (s->standin_wake_body_off >= CP_DMAC_PEER_SIZE ||
             s->standin_wake_bell_ch > 1) {
@@ -6882,13 +6957,14 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                                            cp_standin_wake_fire, s);
         timer_mod(sw_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                          (int64_t)s->standin_wake_ms * 1000000LL);
-        error_printf("sony-a6700-cp: standin-wake-cmd=%u [STAND-IN, E9813, not "
+        error_printf("sony-a6700-cp: standin-wake-cmd=%u [STAND-IN, E9815, not "
                      "a hardware model]: one fabricated AP command slot at "
-                     "guest ms %u (slot PA 0x%x, body shadow off 0x%x, BELL "
-                     "ch %u); default off, never set by a preset\n",
+                     "guest ms %u (%s, body shadow off 0x%x, BELL ch %u); "
+                     "default off, never set by a preset\n",
                      s->standin_wake_ms, s->standin_wake_ms,
-                     s->standin_wake_slot_pa, s->standin_wake_body_off,
-                     s->standin_wake_bell_ch);
+                     s->standin_wake_slot_pa ? "legacy fixed slot PA"
+                                             : "slot computed from the live ring tail (E9240 5.4)",
+                     s->standin_wake_body_off, s->standin_wake_bell_ch);
     }
 }
 
@@ -7834,7 +7910,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->evr_diag_input = -1;
     /* E9813 STAND-IN, default off (0 ms); no preset or rung sets it. */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = 0;
-    SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0x03F82420;
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0;   /* E9815: 0 = compute from the live tail */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
     SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
 }
@@ -8317,18 +8393,22 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "this many guest ms after init the machine fabricates ONE AP "
                                           "command slot (body {1,0,0,0,0} in the peer shadow, 32-byte "
                                           "slot {peer-operand, len 0x14, dst 0x901502C7, src 0, flag "
-                                          "1} in the ring HIGH window, BELL raised) so the guest's "
-                                          "own receive/dispatch/wake path re-fires the daemon wake; "
-                                          "the producer is proven absent in this generation (E9812). "
-                                          "Message format [O], trigger/timing [A]; a rung saved with "
-                                          "it on is stand-in lineage (default: 0 = off)");
+                                          "1} at the tail-driven slot position computed from the live "
+                                          "ring tail, tail advanced, flag +0x3CE8 published, BELL "
+                                          "raised - E9240 section 5.4 producer shape, E9815) so the "
+                                          "guest's own receive/dispatch/wake path re-fires the daemon "
+                                          "wake; the producer is proven absent in this generation "
+                                          "(E9812). Message format [O], trigger/timing [A]; a rung "
+                                          "saved with it on is stand-in lineage (default: 0 = off)");
     object_class_property_add(oc, "standin-wake-cmd-slot-pa", "uint32",
                               cp_get_standin_wake_slot_pa,
                               cp_set_standin_wake_slot_pa, NULL, NULL);
     object_class_property_set_description(oc, "standin-wake-cmd-slot-pa",
-                                          "[stand-in] E9813: ring-page HIGH-window slot PA of the "
-                                          "fabricated command (0x2020..0x3CDF page offset; default "
-                                          "0x03F82420)");
+                                          "[stand-in] E9815: 0 (default) = compute the slot from the "
+                                          "live ring tail (E9240 section 5.4 tail-driven protocol); "
+                                          "non-zero = legacy E9813 fixed-PA diagnostic placement "
+                                          "(0x2020..0x3CDF page offset, tail NOT advanced, delivery "
+                                          "cannot succeed)");
     object_class_property_add(oc, "standin-wake-cmd-body-off", "uint32",
                               cp_get_standin_wake_body_off,
                               cp_set_standin_wake_body_off, NULL, NULL);
