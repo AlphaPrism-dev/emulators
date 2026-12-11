@@ -661,6 +661,7 @@ typedef struct SonyA6700CpState {
     uint32_t evr_diag_period_ns; /* E9634 DIAGNOSTIC STAND-IN: pulse period (required with the input) */
     bool vph_sync;           /* E9598: VPH sync via unit-2 event input + timers from MTG VPH_PNL 0xF54109A0 */
     bool vph_pnl_frame;      /* E9644: VPH_PNL frame -> MTG VFC2 0xF5411484 += 1 and unit-2 input 15 */
+    bool vph_line_frame;     /* E9797: VPH_LINE frame -> MTG VFC3 0xF54114BC += 1 and unit-2 input 16 */
     bool camv_sync;          /* E9767: camera V -> MTG VFC0 0xF5411414 += 1, unit-0 input 22 and unit-0 timers */
     bool mtg_ref_tick;       /* E9770: MTG REF_HD / REF_24 -> INTID 0xCA / 0xCD, VFC9 0xF541164C += 1 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
@@ -2331,6 +2332,98 @@ static void cp_vpf_create(CpVphSync *vph)
                  CP_VPF_INPUT);
 }
 
+/*
+ * E9797 cp-vph-line-frame=on (default on): the MTG VPH_LINE frame event as seen by the SYS_EVENT
+ * path -- the symmetric twin of cp-vph-pnl-frame (E9644/E9793) for VPH_LINE rather than VPH_PNL.
+ * Contract (prism-research notes e9773 section 33, evidence E9795, derived from cpapp-b.bin):
+ *   [O] VFC3 counter at 0xF54114B8: reader 0x52CE54 case 3 returns MAIN_L 0xF54114BC & 0xFFFFFF
+ *       (layout 0x410 + 0x38*(k&3) + 0x100*(k>>2), +4 = MAIN_L, E9644).  VFC_EN 0xF5411404 bit 3
+ *       = counter 3 (setter 0xB8485C); boot init 0x671C5E enables counters 0, 9, 7, 2 and 3.
+ *   [O] sys-event 1 is unit-2 router input 16 (router record 0x16E7088, channel 5; E9779/E9795);
+ *       the unit-2 enable word 0x7D has bit 5 set, so input 16 is armed at boot.
+ *   [I] counter 3 counts VPH_LINE frames: the MTG test 0x1A25E0 case 0x24C pairs counter 3 with the
+ *       VPH_LINE enable 0xB818B2(1); the VPH_LINE period/enable register is 0xF54109A8.
+ *   [I] hence one VPH_LINE frame = counter 3 MAIN_L[23:0] += 1 (while VFC_EN bit 3 is set) and one
+ *       pulse on unit-2 input 16 (sys-event 1), at the VPH_LINE pulse rate.
+ *   [A] VPH_LINE shares the VPH_PNL period word (0x800DBF23, 900900 clocks of 54 MHz), so the frame
+ *       rides on the cp-vph-sync tick (same rate) and is gated on the VPH_LINE enable (bit 31 of
+ *       0xF54109A8) itself; a VPH_LINE pulse while VPH_PNL is disabled would need a separate timer,
+ *       and the firmware enables both together, so the shared tick is exact for this contract.
+ * No other register, status bit or reply.  The blob "cp-vph-line-frame" exists only with the option
+ * on, so every rung saved without it still loads.
+ */
+#define CP_VLF_CNT_OFF           0x14BC      /* MTG_REG_VFC3_MAIN_L */
+#define CP_VLF_VFC               3
+#define CP_VLF_INPUT             16          /* unit-2 router input of sys-event 1 */
+
+typedef struct CpVphLineFrame {
+    CpVphSync *vph;             /* keep: shared unit-2 status path and cp-pipe words */
+    uint32_t frames;
+    uint32_t counted;
+} CpVphLineFrame;
+
+static CpVphLineFrame *cp_vph_line;
+
+static void cp_vlf_frame(CpVphLineFrame *f, int64_t now)
+{
+    uint32_t *pipe = f->vph->pipe_r;
+    uint32_t *cnt = &pipe[CP_VLF_CNT_OFF >> 2];
+    bool line_en = pipe[CP_VPHS_LINE_OFF >> 2] & BIT(31);
+    bool en = pipe[CP_VPF_EN_OFF >> 2] & BIT(CP_VLF_VFC);
+    uint32_t hit;
+
+    if (!line_en) {
+        return;                 /* VPH_LINE disabled (bit 31 of 0xF54109A8 clear): no frame */
+    }
+    f->frames++;
+    if (en) {
+        *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
+        f->counted++;
+    }
+    hit = cp_vphs_set_status(f->vph, CP_VLF_INPUT);
+    if (f->frames <= 8 || f->frames % 100 == 0) {
+        error_printf("a6700-cp-vph-line-frame: frame %u at %" PRId64 " ns: VFC_EN 0x%03x, "
+                     "VFC3 MAIN_L 0x%08x%s -> unit 2 input %u: channels 0x%x set, status 0x%x\n",
+                     f->frames, now, pipe[CP_VPF_EN_OFF >> 2] & 0x3FF, *cnt,
+                     en ? "" : " (VFC_EN bit 3 clear: not counted)", CP_VLF_INPUT, hit,
+                     f->vph->u2[0x04 >> 2]);
+    }
+}
+
+static void cp_vlf_vm_state(void *opaque, bool running, RunState state)
+{
+    CpVphLineFrame *f = opaque;
+    uint32_t *pipe = f->vph->pipe_r;
+    static bool logged;
+
+    if (!running || logged) {
+        return;
+    }
+    logged = true;
+    error_printf("a6700-cp-vph-line-frame: run start: VFC_EN 0x%08x VFC3 SUB 0x%08x MAIN_L "
+                 "0x%08x MAIN_H 0x%08x; VPH_LINE 0xF54109A8=0x%08x; unit 2 input %u flag 0x%x, "
+                 "channel 5 select 0x%x, enable 0x%x; frames so far %u\n",
+                 pipe[0x1404 >> 2], pipe[0x14B8 >> 2], pipe[0x14BC >> 2], pipe[0x14C0 >> 2],
+                 pipe[CP_VPHS_LINE_OFF >> 2], CP_VLF_INPUT,
+                 f->vph->u2[(0x60 >> 2) + CP_VLF_INPUT], f->vph->u2[(0x40 >> 2) + 5],
+                 f->vph->u2[0x10 >> 2], f->frames);
+}
+
+static void cp_vlf_create(CpVphSync *vph)
+{
+    CpVphLineFrame *f = g_new0(CpVphLineFrame, 1);
+    A6700SnapBlob *b;
+
+    f->vph = vph;
+    b = a6700_snap_register("cp-vph-line-frame", 0, f, sizeof(*f));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVphLineFrame, vph));
+    cp_vph_line = f;
+    qemu_add_vm_change_state_handler(cp_vlf_vm_state, f);
+    error_printf("sony-a6700-cp: cp-vph-line-frame=on (E9797): each cp-vph-sync tick also advances "
+                 "MTG VFC3 0xF54114BC[23:0] (while VPH_LINE 0xF54109A8 bit 31 and VFC_EN 0xF5411404 "
+                 "bit 3 are set) and pulses unit-2 router input %u (sys-event 1)\n", CP_VLF_INPUT);
+}
+
 static void cp_vphs_arm(CpVphSync *m, int64_t now)
 {
     m->last_period_ns = cp_vphs_period_ns(m);
@@ -2352,6 +2445,9 @@ static void cp_vphs_tick(void *opaque)
     cp_vphs_event(m, cp_vphs_input(m->last_period_ns), now);
     if (cp_vpf) {
         cp_vpf_frame(cp_vpf, now);          /* E9644: no-op unless cp-vph-pnl-frame=on */
+    }
+    if (cp_vph_line) {
+        cp_vlf_frame(cp_vph_line, now);     /* E9797: no-op unless cp-vph-line-frame=on */
     }
     m->next_ns += m->last_period_ns;
     if (m->next_ns <= now) {
@@ -5706,6 +5802,7 @@ enum {
     CP_DEFON_DRAM_WRITE = 1u << 3,
     CP_DEFON_VPH_SYNC = 1u << 4,
     CP_DEFON_VPH_PNL_FRAME = 1u << 5,
+    CP_DEFON_VPH_LINE_FRAME = 1u << 6,
 };
 
 static void cp_defon_resolve(SonyA6700CpState *s)
@@ -5731,6 +5828,9 @@ static void cp_defon_resolve(SonyA6700CpState *s)
     /* After cp-vph-sync: the frame counter rides on its VPH_PNL pulse; a diagnostic pulse on input 15 owns it. */
     CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VPF_INPUT, vph_pnl_frame,
                   CP_DEFON_VPH_PNL_FRAME, "cp-vph-pnl-frame");
+    /* After cp-vph-sync: the VPH_LINE frame counter rides on the same tick, gated on its own enable. */
+    CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VLF_INPUT, vph_line_frame,
+                  CP_DEFON_VPH_LINE_FRAME, "cp-vph-line-frame");
 #undef CP_DEFON_DROP
     if (inert->len) {
         error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, "
@@ -6025,6 +6125,16 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                          "unit-2 input %d; use one", CP_VPF_INPUT, CP_VPF_INPUT);
             exit(1);
         }
+        if (s->vph_line_frame && !s->vph_sync) {
+            error_report("sony-a6700-cp: cp-vph-line-frame needs cp-vph-sync=on (its tick and "
+                         "unit-2 status path)");
+            exit(1);
+        }
+        if (s->vph_line_frame && s->evr_diag_input == CP_VLF_INPUT) {
+            error_report("sony-a6700-cp: cp-vph-line-frame and cp-evr-diag-pulse=%d both drive "
+                         "unit-2 input %d; use one", CP_VLF_INPUT, CP_VLF_INPUT);
+            exit(1);
+        }
         if (s->vph_sync) {
             if (!s->vph_window) {
                 error_report("sony-a6700-cp: cp-vph-sync needs cp-vph-window=on (the sync ISRs "
@@ -6270,6 +6380,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             }
             if (s->vph_pnl_frame) {
                 cp_vpf_create(cp_vphs);
+            }
+            if (s->vph_line_frame) {
+                cp_vlf_create(cp_vphs);
             }
         }
     }
@@ -7282,6 +7395,18 @@ static void cp_set_vph_pnl_frame(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_PNL_FRAME;
 }
 
+/* E9797 cp-vph-line-frame (default on) */
+static bool cp_get_vph_line_frame(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_line_frame;
+}
+
+static void cp_set_vph_line_frame(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_line_frame = value;
+    SONY_A6700_CP_MACHINE(obj)->defon_explicit |= CP_DEFON_VPH_LINE_FRAME;
+}
+
 /*
  * E9772 cp-lens-detect-open (default on): the lens-detect line reads 1 from reset, the level of a
  * body with no lens on the mount.  Contract (prism-research evidence E9772, cpapp-b.bin):
@@ -7488,6 +7613,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->mtg_status = true;
     /* Owner decision 2026-12-10: hardware models are integrated default on (=off is the control). */
     SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = true;
+    SONY_A6700_CP_MACHINE(obj)->vph_line_frame = true;
     SONY_A6700_CP_MACHINE(obj)->camv_sync = true;
     SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick = true;
     SONY_A6700_CP_MACHINE(obj)->vph_sync = true;
@@ -7795,6 +7921,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "bit 2 is set) and pulses unit-2 router input 15 "
                                           "(sys-event 0); needs cp-vph-sync=on; refused with "
                                           "an explicit cp-evr-diag-pulse=15 (default: on, =off for a control)");
+    object_class_property_add_bool(oc, "cp-vph-line-frame", cp_get_vph_line_frame,
+                                   cp_set_vph_line_frame);
+    object_class_property_set_description(oc, "cp-vph-line-frame",
+                                          "[model] E9797: each cp-vph-sync tick also advances "
+                                          "MTG VFC3 0xF54114BC[23:0] by 1 (while VPH_LINE "
+                                          "0xF54109A8 bit 31 and VFC_EN 0xF5411404 bit 3 are set) "
+                                          "and pulses unit-2 router input 16 (sys-event 1); needs "
+                                          "cp-vph-sync=on (default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
     object_class_property_set_description(oc, "cp-camv-sync",
                                           "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
