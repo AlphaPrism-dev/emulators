@@ -638,6 +638,7 @@ typedef struct SonyA6700CpState {
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
     bool cp_adc;             /* E9870 cp-adc: PBL ADC units 0xF1040000/0xF1041000 */
     bool cp_tpu;             /* E9870 cp-tpu: PBL TPU counters 0xF100F000/0xF1010000 */
+    bool cp_disp_latch;      /* E9882 cp-disp-latch: display clock latch status +0x0B0 of 0xF1250000 */
     bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
     bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
     bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
@@ -4129,6 +4130,41 @@ static uint32_t cp_tpu_read(const CpRegs *r, hwaddr word, uint32_t v)
 }
 
 /*
+ * E9882 cp-disp-latch (default on, =off restores plain storage): status register +0x0B0 of the CP display
+ * output block 0xF1250000 (INVENTORY C26, contract f1250000-disp-panel.md).  Firmware contract [O]
+ * (cpapp-b.bin, mode change 0x0072494E): write +0x004 := 1 (0x00724C26), then poll +0x0B0 bit 0
+ * (up to 10 reads, 0x140 ticks apart; timeout returns 1), then +0x0B0 bit 2 (up to 10 reads, 13 ticks
+ * apart; timeout returns 2); both pass: returns 0 and the mode-change callback gets status 0.  Latch
+ * wait 0x007248EA tests (+0x0B0 & m) == m with m = {0x14, 0x94, 0xA94}[+0x0A4 & 3 (0..2)] ([O] mask
+ * choice, 0x0016EF4AC = +0x0A4 & 3 at 0x007249C4); apply-busy wait 0x00724DB2 needs bit 0 clear.
+ * Model [A]: the ready bits m always read set; bit 0 reads 1 once for the first +0x0B0 read after a
+ * write of +0x004 with bit 0 set, then 0 (accepted pulse).  State: the stored +0x0B0 word of the
+ * existing cp-store-f125 page (bit 0 = pending), so the snapshot layout is unchanged.  No interrupt.
+ */
+static bool cp_disp_latch_on;
+static uint64_t cp_disp_latch_pulses;
+
+static uint32_t cp_disp_latch_read(CpRegs *r, hwaddr word, uint32_t v)
+{
+    static const uint32_t ready[3] = { 0x14, 0x94, 0xA94 };
+
+    if (!cp_disp_latch_on || r->base != 0xF1250000ULL || word != 0xB0) {
+        return v;
+    }
+    v = ready[MIN(r->r[0xA4 >> 2] & 3, 2)] | (r->r[0xB0 >> 2] & 1);
+    r->r[0xB0 >> 2] &= ~1u;     /* accepted pulse is consumed by the read */
+    return v;
+}
+
+static void cp_disp_latch_written(CpRegs *r, hwaddr word)
+{
+    if (cp_disp_latch_on && r->base == 0xF1250000ULL && word == 0x04 && (r->r[1] & 1)) {
+        r->r[0xB0 >> 2] |= 1;
+        cp_disp_latch_pulses++;
+    }
+}
+
+/*
  * E9870 cp-idt-sa (OPT-IN, default off): the IDT SA block 0xF3590000 (INTIDs 0x6C..0x72) plus the
  * APB RAM page 0xF3591000 (plain storage).  Source: PORT of the "null SA" skeleton of
  * qemu-a6400/qemu-overlay/hw/misc/cxd90014_sa.c (a5000 lineage, independent same-family reference,
@@ -4464,6 +4500,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_vphu2_counter_read(s, off & ~3ULL, v);   /* E9866: no-op unless cp-vph-u2-compare=on */
     v = cp_adc_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-adc=on */
     v = cp_tpu_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-tpu=on */
+    v = cp_disp_latch_read(s, off & ~3ULL, v);      /* E9882: no-op unless cp-disp-latch=on */
     v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
@@ -4490,6 +4527,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
         cp_adc_written(s, word);    /* E9870: no-op unless cp-adc=on */
+        cp_disp_latch_written(s, word); /* E9882: no-op unless cp-disp-latch=on */
         cp_sa_written(s, word);     /* E9870: no-op unless cp-idt-sa=on */
         cp_evr1_written(s, word);   /* E9870: no-op unless cp-evsel-u1=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
@@ -7644,6 +7682,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, "cp-idt-sa-apb", CP_SA_BASE + 0x1000, 0x1000, false);
         cp_sa_create(sa_mr, gic);
     }
+    if (s->cp_disp_latch) {
+        cp_disp_latch_on = true;
+        error_printf("sony-a6700-cp: cp-disp-latch=on (E9882): 0xF1250000 +0x0B0 ready bits {0x14,0x94,0xA94} by +0x0A4&3, "
+                     "bit 0 reads 1 once after a +0x004 bit 0 write [A]; no interrupt; needs cp-reg-store for the page\n");
+    }
     if (s->cp_tpu) {
         cp_tpu_on = true;
         cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
@@ -8897,6 +8940,16 @@ static void cp_set_cp_idt_sa(Object *obj, bool value, Error **errp)
 }
 
 /* E9870 cp-tpu */
+static bool cp_get_cp_disp_latch(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_disp_latch;
+}
+
+static void cp_set_cp_disp_latch(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_disp_latch = value;
+}
+
 static bool cp_get_cp_tpu(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->cp_tpu;
@@ -9277,6 +9330,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_adc = true;
     SONY_A6700_CP_MACHINE(obj)->cp_tpu = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_disp_latch = true;       /* E9882 */
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = true;
     SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
@@ -9671,6 +9725,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "(needs +0x000 bit 0) and completes after 100 us [A] with factor bit 0 and no result "
         "data (fabricates a completion without a DSP, interrupt behaviour unconfirmed); a6700 "
         "differences: seven banks, +0x00C command, no core id at +0x0F0 (default: off)");
+    object_class_property_add_bool(oc, "cp-disp-latch", cp_get_cp_disp_latch, cp_set_cp_disp_latch);
+    object_class_property_set_description(oc, "cp-disp-latch",
+        "[model] E9882: display output block 0xF1250000 status +0x0B0: ready bits {0x14,0x94,0xA94} chosen "
+        "by +0x0A4&3 [O], bit 0 reads 1 once after a write of +0x004 with bit 0 set (mode change "
+        "0x0072494E polls bit 0 then bit 2, 10 reads each; cp-reg-store left it at 0 so every mode change "
+        "timed out) [A]; layout-neutral, no interrupt (default: on, =off restores plain storage)");
     object_class_property_add_bool(oc, "cp-tpu", cp_get_cp_tpu, cp_set_cp_tpu);
     object_class_property_set_description(oc, "cp-tpu",
         "[model] E9870: PBL TPU counter units 0xF100F000/0xF1010000 (pbl_tpu_get_data reads +0x14, "

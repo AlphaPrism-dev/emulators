@@ -686,6 +686,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-disp-latch": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-tpu": {
     "group": "model",
     "type": "bool"
