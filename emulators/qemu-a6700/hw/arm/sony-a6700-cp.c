@@ -636,6 +636,7 @@ typedef struct SonyA6700CpState {
     bool gap_adc_irq;        /* E9599 cp-adc-irq */
     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
+    bool cp_adc;             /* E9870 cp-adc: PBL ADC units 0xF1040000/0xF1041000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
@@ -3777,6 +3778,189 @@ static uint32_t cp_mtg_status_derive(const CpRegs *r, hwaddr word, uint32_t v)
     return v;
 }
 
+/*
+ * E9870 cp-adc (default on, =off restores the cp-adc-irq gap path): the two CP PBL ADC units
+ * 0xF1040000 / 0xF1041000 (INVENTORY C16), INTID 452 / 453.
+ * Source: PORT of the AP machine's a6700-pbl-adc model (sony-a6700.c, built from the same
+ * firmware accessors) and of the independent same-IP-family reference
+ * qemu-a6400/qemu-overlay/hw/misc/cxd90014_adc.c (a5000 lineage).  Not vendor truth.
+ * [O] CP accessors (cpapp-b.bin 0xBD8A9E..0xBD8C00, 16-bit RMW on 0xF1040000 + (ch << 12) + off):
+ *   +0x00 channel mask, +0x04 start (RMW |= 1, 0xBD8B7E), +0x08 mode (&3), +0x0C status/ack/enable
+ *   (bit 0 read by 0xBD8BD0 and the ISR 0xBD8EA6, bit 4 set by 0xBD8BE0, bit 8 enable 0xBD8B26),
+ *   +0x10 bit 0 busy (0xBD8BA0) and bit 8 (0xBD8BB0), +0x14 + 4 * port 16-bit result (0xBD8BC0),
+ *   +0x44/+0x48/+0x4C/+0x50 plain config.
+ * Carried over: start latches the result of every port in the +0x00 mask, busy (+0x10 bit 0) for
+ * the latency, then done (+0x0C bit 0, read-only); +0x0C bit 4 is an ack strobe that clears done
+ * and is not stored (sibling, as the earlier cp-adc-irq model); level IRQ = done AND +0x0C bit 8
+ * (sibling and cp-adc-irq; the AP model ignores the enable bit); continuous mode (+0x08 & 3 == 2
+ * with +0x04 bit 0 kept) re-converts every 10 ms [I, sibling only].  +0x04 bit 0 is kept as
+ * written (AP and sibling), not self-cleared as the earlier gap model did.
+ * a6700-specific: base/stride 0x1000, INTID 452 + unit.  [A] 1 us latency (AP model; sibling 50 us),
+ * [A] results read 0x3FF (released, 10-bit full scale; AP model `adc-released` default and a6400
+ * E0526) for every port: no key or dial level is injected (no key presses are fabricated).
+ * Other registers stay the plain storage of the cp-adc0/1 windows.  State: blob "cp-adc" with the
+ * option on only.
+ */
+#define CP_ADC_BASE             0xF1040000ULL
+#define CP_ADC_INTID0           452
+#define CP_ADC_NPORT            12
+#define CP_ADC_RELEASED         0x3FF
+#define CP_ADC_LATENCY_NS       1000
+#define CP_ADC_CONT_NS          (10 * 1000 * 1000)
+
+typedef struct CpAdc {
+    CpRegs *regs[2];            /* keep */
+    qemu_irq irq[2];            /* keep */
+    QEMUTimer *timer[2];        /* keep */
+    uint16_t result[2][CP_ADC_NPORT];
+    uint8_t busy[2];
+    uint8_t done[2];
+    uint32_t starts[2];
+    uint32_t completes[2];
+} CpAdc;
+
+static CpAdc *cp_adc;
+static const unsigned cp_adc_unit_id[2] = { 0, 1 };
+
+static void cp_adc_update_line(CpAdc *m, unsigned u)
+{
+    qemu_set_irq(m->irq[u], m->done[u] && (m->regs[u]->r[0x0C >> 2] & BIT(8)));
+}
+
+static void cp_adc_latch(CpAdc *m, unsigned u)
+{
+    uint32_t mask = m->regs[u]->r[0] & 0xFFF;
+
+    for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
+        if (mask & BIT(p)) {
+            m->result[u][p] = CP_ADC_RELEASED;      /* [A] released, no key injected */
+        }
+    }
+}
+
+static void cp_adc_fire(void *opaque)
+{
+    unsigned u = *(const unsigned *)opaque;
+    CpAdc *m = cp_adc;
+    uint32_t *r = m->regs[u]->r;
+
+    m->busy[u] = 0;
+    m->done[u] = 1;
+    m->completes[u]++;
+    cp_adc_update_line(m, u);
+    if (m->completes[u] <= 8 || m->completes[u] % 1000 == 0) {
+        error_printf("a6700-cp-adc: unit %u scan %u complete at %" PRId64 " ns: mask 0x%x mode "
+                     "%u, done=1, +0x0C 0x%x -> INTID %u %s\n", u, m->completes[u],
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), r[0] & 0xFFF, r[0x08 >> 2] & 3,
+                     r[0x0C >> 2], CP_ADC_INTID0 + u,
+                     (r[0x0C >> 2] & BIT(8)) ? "raised" : "not raised (+0x0C bit 8 clear)");
+    }
+    if ((r[0x08 >> 2] & 3) == 2 && (r[0x04 >> 2] & 1)) {    /* continuous [I, sibling] */
+        cp_adc_latch(m, u);
+        m->busy[u] = 1;
+        timer_mod(m->timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADC_CONT_NS);
+    }
+}
+
+/* Called from cp_regs_read (any CpRegs). */
+static uint32_t cp_adc_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    CpAdc *m = cp_adc;
+    unsigned u;
+
+    if (!m || (r->base != CP_ADC_BASE && r->base != CP_ADC_BASE + 0x1000)) {
+        return v;
+    }
+    u = (r->base >> 12) & 1;
+    if (word == 0x0C) {
+        return (v & ~1u) | m->done[u];
+    }
+    if (word == 0x10) {
+        return (v & ~1u) | m->busy[u];
+    }
+    if (word >= 0x14 && word < 0x14 + 4 * CP_ADC_NPORT) {
+        return m->result[u][(word - 0x14) >> 2];            /* low half only */
+    }
+    return v;
+}
+
+/* Called from cp_regs_write after the store (any CpRegs). */
+static void cp_adc_written(CpRegs *r, hwaddr word)
+{
+    CpAdc *m = cp_adc;
+    unsigned u;
+
+    if (!m || (r->base != CP_ADC_BASE && r->base != CP_ADC_BASE + 0x1000)) {
+        return;
+    }
+    u = (r->base >> 12) & 1;
+    switch (word) {
+    case 0x04:
+        if (r->r[0x04 >> 2] & 1) {
+            cp_adc_latch(m, u);
+            m->busy[u] = 1;
+            m->starts[u]++;
+            timer_mod(m->timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADC_LATENCY_NS);
+            if (m->starts[u] <= 8 || m->starts[u] % 1000 == 0) {
+                error_printf("a6700-cp-adc: unit %u start %u: mask 0x%x mode %u, results latched "
+                             "0x%x (released [A])\n", u, m->starts[u], r->r[0] & 0xFFF,
+                             r->r[0x08 >> 2] & 3, CP_ADC_RELEASED);
+            }
+        }
+        break;
+    case 0x0C:
+        if (r->r[0x0C >> 2] & BIT(4)) {
+            m->done[u] = 0;
+        }
+        r->r[0x0C >> 2] &= ~0x11u;                  /* ack is a strobe, done is read-only */
+        cp_adc_update_line(m, u);
+        break;
+    case 0x10:
+        r->r[0x10 >> 2] &= ~1u;                     /* busy is read-only */
+        break;
+    default:
+        break;
+    }
+}
+
+static void cp_adc_exit(Notifier *n, void *data)
+{
+    for (unsigned u = 0; u < 2; u++) {
+        error_printf("a6700-cp-adc: unit %u scans started %u completed %u\n", u,
+                     cp_adc->starts[u], cp_adc->completes[u]);
+    }
+}
+
+static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic)
+{
+    static Notifier exit_notifier;
+    CpAdc *m = g_new0(CpAdc, 1);
+    A6700SnapBlob *b;
+
+    m->regs[0] = container_of(mr0, CpRegs, mr);
+    m->regs[1] = container_of(mr1, CpRegs, mr);
+    for (unsigned u = 0; u < 2; u++) {
+        m->irq[u] = qdev_get_gpio_in(gic, CP_ADC_INTID0 + u - 32);
+        m->timer[u] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_adc_fire, (void *)&cp_adc_unit_id[u]);
+        for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
+            m->result[u][p] = CP_ADC_RELEASED;
+        }
+    }
+    b = a6700_snap_register("cp-adc", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpAdc, regs));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpAdc, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpAdc, timer));
+    a6700_snap_timer(b, m->timer[0]);
+    a6700_snap_timer(b, m->timer[1]);
+    cp_adc = m;
+    exit_notifier.notify = cp_adc_exit;
+    qemu_add_exit_notifier(&exit_notifier);
+    error_printf("sony-a6700-cp: cp-adc=on (E9870): PBL ADC 0xF1040000 / 0xF1041000, INTID 452 / "
+                 "453 (level = done AND +0x0C bit 8), start latches 12 results at 0x%x [A "
+                 "released, no key injected], latency %d ns [A]; replaces cp-adc-irq\n",
+                 CP_ADC_RELEASED, CP_ADC_LATENCY_NS);
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -3788,6 +3972,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_mtg_status_derive(s, off & ~3ULL, v);    /* E9607: no-op unless cp-mtg-status=on */
     v = cp_camv_counter_read(s, off & ~3ULL, v);    /* E9767: no-op unless cp-camv-sync=on */
     v = cp_vphu2_counter_read(s, off & ~3ULL, v);   /* E9866: no-op unless cp-vph-u2-compare=on */
+    v = cp_adc_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-adc=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -3811,6 +3996,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
+        cp_adc_written(s, word);    /* E9870: no-op unless cp-adc=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         return;
@@ -6916,17 +7102,26 @@ static void sony_a6700_cp_init_body(MachineState *machine)
      * only hardware sets will spin. Each block is one 4 KiB page until an
      * access proves a larger extent.
      */
-    cp_create_regs(sysmem, "cp-adc0", 0xF1040000, 0x1000, false);
-    cp_create_regs(sysmem, "cp-adc1", 0xF1041000, 0x1000, false);
+    {
+        MemoryRegion *adc0 = cp_create_regs(sysmem, "cp-adc0", 0xF1040000, 0x1000, false);
+        MemoryRegion *adc1 = cp_create_regs(sysmem, "cp-adc1", 0xF1041000, 0x1000, false);
+
+        if (s->cp_adc) {        /* E9870: supersedes the cp-adc-irq gap path */
+            cp_adc_create(adc0, adc1, gic);
+            if (s->gap_adc_irq) {
+                error_printf("sony-a6700-cp: cp-adc=on supersedes cp-adc-irq (E9870)\n");
+            }
+        }
+    }
     /* E9599 opt-ins (default off); see the comment above cp_gap_write() */
     cp_gap_hs_latch = s->gap_hs_latch;
     cp_gap_scu_cmd = s->gap_scu_cmd;
     cp_gap_prc_ports = s->gap_prc_ports;
-    cp_gap_adc_irq = s->gap_adc_irq;
+    cp_gap_adc_irq = s->gap_adc_irq && !s->cp_adc;
     if (s->gap_prc_ports) {
         cp_create_regs(sysmem, "cp-prc-ports", 0xF35A1000, 0x1000, false);
     }
-    if (s->gap_adc_irq) {
+    if (cp_gap_adc_irq) {
         cp_gap_adc_line[0] = qdev_get_gpio_in(gic, 452 - 32);
         cp_gap_adc_line[1] = qdev_get_gpio_in(gic, 453 - 32);
     }
@@ -8098,6 +8293,17 @@ static void cp_set_dma330(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->dma330 = value;
 }
 
+/* E9870 cp-adc */
+static bool cp_get_cp_adc(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_adc;
+}
+
+static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_adc = value;
+}
+
 /* E9863 cp-vph-ext-window */
 static bool cp_get_vph_ext_window(Object *obj, Error **errp)
 {
@@ -8455,6 +8661,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->aif_window2 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_adc = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0x00;         /* E9865 [A] */
@@ -8800,6 +9007,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "slice design (8 x 4170 us, E9794); the PAL case "
                                           "(input 25, 40 ms) is not separately derived; needs "
                                           "cp-vph-sync=on (default: on, =off for a control)");
+    object_class_property_add_bool(oc, "cp-adc", cp_get_cp_adc, cp_set_cp_adc);
+    object_class_property_set_description(oc, "cp-adc",
+        "[model] E9870: CP PBL ADC units 0xF1040000/0xF1041000 (INTID 452/453), a port of the AP "
+        "a6700-pbl-adc model and of the sibling qemu-a6400 cxd90014_adc.c (same IP family, not "
+        "vendor truth): +0x04 bit 0 start latches the 12 results (+0x14 + 4*port) of the +0x00 "
+        "mask, busy +0x10 bit 0 for the latency, then done +0x0C bit 0 (read-only); +0x0C bit 4 "
+        "ack strobe (not stored); level IRQ = done AND +0x0C bit 8; continuous mode +0x08 == 2 "
+        "re-converts every 10 ms [I, sibling]; a6700-specific: 0x1000 stride, INTID 452+unit; "
+        "[A] 1 us latency, [A] results read 0x3FF (released) for every port, no key or dial level "
+        "injected; supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
     object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
                                    cp_set_sio_window);
     object_class_property_set_description(oc, "cp-sio-window",

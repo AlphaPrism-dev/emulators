@@ -454,6 +454,10 @@
     "group": "param",
     "type": "str"
    },
+   "cp-adc": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-adc-irq": {
     "group": "model",
     "type": "bool"
