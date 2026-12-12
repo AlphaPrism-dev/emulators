@@ -642,6 +642,7 @@ typedef struct SonyA6700CpState {
     bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
     bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
+    bool cp_sio_peer_bonobo; /* E9873 cp-sio-peer-bonobo (stand-in, opt-in): Bonobo H8 peer on SIO channel 4 (needs cp-sio-xfer) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
     bool vph_sync_frame;     /* E9866 cp-vph-sync-frame: inputs 24/25 fire every second VPH_PNL tick */
@@ -2855,6 +2856,105 @@ static void cp_siox_rearm(CpSioX *m)
     }
 }
 
+/*
+ * E9873 cp-sio-peer-bonobo=on (stand-in, opt-in, default off; needs cp-sio-xfer=on): a software peer for the
+ * CP's Bonobo (Renesas H8 IS/lens MCU) link on SIO channel 4 (0xF1009000).  The peer is NOT firmware-derived
+ * hardware: no H8 image is available, so every reply rule below is what the CP's own reply parsers require
+ * (notes e9873/bonobo-peer-protocol.md; offline replay of the real 0xA50318 / 0xA50490 code in Unicorn):
+ *   [O] the CP sends frames 0x11E16E0 -> window B+0x100 (LE words, 0xBDBDFA), completion reads the same bytes
+ *       back as RX (0xBDBEB2): full duplex, byte i of the TX frame is replaced by byte i of the reply.
+ *   [I] frame kinds (byte 1; byte 0 = 0x39): 0x0E header (8 B), 0x0F data (`39 0F ah al ch cl` + 4*(ch<<8|cl)
+ *       data bytes + 2 check bytes), 0x0D trailer / command (`39 0D 00 cmd arg 00 chk chk`, 8 B).
+ *   [I] reply handler 0xA50490 (download): reads RX bytes 3,4,5 only: byte 3 low nibble must be 0, W = b4<<8|b5
+ *       is the peer's running 16-bit word sum (even byte << 8 + odd byte) of the data it received; the CP keeps
+ *       W of the previous packet in [0x1A0A7F4] and after the last packet requires [0x1A0A7F4] == [0x1A0A7F0]
+ *       (its own sum of the same words, 0xA50610).  Handler 0xA50922 (command ack): RX byte 3 must equal
+ *       cmd << 4 (mod 0x80) where cmd is TX byte 3.
+ *   [A] the sum answered at transfer k covers the data of transfers < k only (full duplex lag), a header (0x0E)
+ *       clears it, the odd-byte offset [0x1A6235B] (0 in every rung) is not known to the peer, check bytes of
+ *       the frames are not verified, no NAK is ever returned, all other RX bytes keep the idle level.
+ * Every other channel and every frame that does not parse keeps the absent-peer idle fill.  State: the blob
+ * "cp-sio-peer-bonobo" only with the option on.
+ */
+#define CP_SIOP_CH              4
+#define CP_SIOP_LOG_FIRST       64
+
+typedef struct CpSioPeer {
+    Notifier exit_notifier;     /* keep */
+    uint32_t sum;               /* running word sum of the data frames since the last header */
+    uint32_t frames[4];         /* [0] 0x0E header, [1] 0x0F data, [2] 0x0D trailer/command, [3] other (idle fill) */
+    uint32_t naks;              /* always 0: the peer never NAKs */
+    uint32_t last_w;
+    uint32_t cmd_frames;        /* 0x0D frames with a non-zero command byte */
+    uint32_t logged;
+} CpSioPeer;
+
+static CpSioPeer *cp_siop;
+
+/* TX frame w[0..len) -> reply written over w (first len bytes); false = not a frame, idle fill instead */
+static bool cp_siop_exchange(CpSioPeer *p, uint8_t *w, unsigned len, uint8_t idle)
+{
+    uint8_t tx[256];
+    unsigned i, cnt;
+    uint32_t pend = 0, W;
+    bool log;
+
+    if (len < 8 || len > sizeof(tx) || w[0] != 0x39) {
+        p->frames[3]++;
+        return false;
+    }
+    memcpy(tx, w, len);
+    switch (tx[1]) {
+    case 0x0E:
+        p->sum = 0;
+        p->frames[0]++;
+        break;
+    case 0x0F:
+        cnt = ((tx[4] << 8) | tx[5]) * 4;
+        if (cnt + 8 > len) {
+            p->frames[3]++;
+            return false;
+        }
+        for (i = 0; i < cnt; i++) {
+            pend += (i & 1) ? tx[6 + i] : (uint32_t)tx[6 + i] << 8;
+        }
+        p->frames[1]++;
+        break;
+    case 0x0D:
+        p->frames[2]++;
+        if (tx[3]) {
+            p->cmd_frames++;
+        }
+        break;
+    default:
+        p->frames[3]++;
+        return false;
+    }
+    W = p->sum & 0xFFFF;
+    memset(w, idle, len);
+    w[3] = (tx[1] == 0x0D) ? (uint8_t)(tx[3] << 4) : idle & 0xF0;
+    w[4] = W >> 8;
+    w[5] = W & 0xFF;
+    p->sum = (p->sum + pend) & 0xFFFF;                 /* counted for LATER replies only */
+    p->last_w = W;
+    log = p->logged < CP_SIOP_LOG_FIRST;
+    if (log) {
+        p->logged++;
+        error_printf("a6700-cp-sio-peer: frame %u: %02x %02x %02x %02x %02x %02x len %u -> W 0x%04x "
+                     "rx3 0x%02x\n", p->logged, tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], len, W, w[3]);
+    }
+    return true;
+}
+
+static void cp_siop_exit(Notifier *n, void *data)
+{
+    CpSioPeer *p = cp_siop;
+
+    error_printf("a6700-cp-sio-peer: exit: frames header %u data %u trailer %u (cmd!=0: %u) other %u, "
+                 "NAKs %u, final sum 0x%04x, last W 0x%04x\n", p->frames[0], p->frames[1], p->frames[2],
+                 p->cmd_frames, p->frames[3], p->naks, p->sum & 0xFFFF, p->last_w);
+}
+
 static void cp_siox_fire(void *opaque)
 {
     CpSioX *m = opaque;
@@ -2871,7 +2971,10 @@ static void cp_siox_fire(void *opaque)
         m->deadline[ch] = 0;
         m->busy[ch] = 0;
         len = (b[0x0C >> 2] >> 24) + 1;                 /* 1..256 bytes, window B+0x100..0x1FF */
-        memset((uint8_t *)&b[0x100 >> 2], m->idle, len);
+        if (!(cp_siop && ch == CP_SIOP_CH &&
+              cp_siop_exchange(cp_siop, (uint8_t *)&b[0x100 >> 2], len, m->idle))) {
+            memset((uint8_t *)&b[0x100 >> 2], m->idle, len);
+        }
         /* B+0 bit 25 and B+4 bit 31 are not touched: both read 0 as the firmware left them */
         m->done[ch] = 1;
         m->completed[ch]++;
@@ -3018,6 +3121,22 @@ static void cp_siox_create(CpRegs *win, DeviceState *gic, uint32_t idle)
                  "(100 us fallback), completion fills the first len bytes of B+0x100 with 0x%02x "
                  "[A idle level] and raises INTID 444+ch while B+0x10 bit 24 is set; ack self-clear "
                  "[A], 8 bits per byte [A], no peer attached\n", m->idle);
+}
+
+static void cp_siop_create(void)
+{
+    CpSioPeer *p = g_new0(CpSioPeer, 1);
+    A6700SnapBlob *b = a6700_snap_register("cp-sio-peer-bonobo", 0, p, sizeof(*p));
+
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioPeer, exit_notifier));
+    cp_siop = p;
+    p->exit_notifier.notify = cp_siop_exit;
+    qemu_add_exit_notifier(&p->exit_notifier);
+    error_printf("sony-a6700-cp: cp-sio-peer-bonobo=on (E9873, stand-in): SIO channel 4 answers the Bonobo "
+                 "download frames (0x0E header / 0x0F data / 0x0D trailer-command) with the running word sum "
+                 "of the data received in earlier transfers in RX bytes 4,5 and cmd<<4 in byte 3 of 0x0D "
+                 "frames [A, rules from the CP parsers 0xA50490/0xA50922, not H8 firmware]; other channels "
+                 "and unparsable frames keep the idle fill\n");
 }
 
 /*
@@ -7649,6 +7768,10 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, "cp-dma0", CP_DMA0_BASE, CP_DMA_PAGE, false);
         cp_create_regs(sysmem, "cp-dma1", CP_DMA1_BASE, CP_DMA_PAGE, false);
     }
+    if (s->cp_sio_peer_bonobo && !s->cp_sio_xfer) {
+        error_report("sony-a6700-cp: cp-sio-peer-bonobo needs cp-sio-xfer=on (the block completion it answers)");
+        exit(1);
+    }
     if (s->cp_sio_xfer && !s->cp_sio_window) {
         error_report("sony-a6700-cp: cp-sio-xfer needs cp-sio-window=on (the register storage)");
         exit(1);
@@ -7667,6 +7790,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
         if (s->cp_sio_xfer) {   /* E9865 */
             cp_siox_create(container_of(sio_mr, CpRegs, mr), gic, s->cp_sio_idle);
+        }
+        if (s->cp_sio_peer_bonobo) {   /* E9873 */
+            cp_siop_create();
         }
         error_printf("sony-a6700-cp: cp-sio-window=on (E9848): SIO register window "
                      "0xF1005000..0xF100B000 (6 blocks stride 0x1000, C13) as plain "
@@ -8818,6 +8944,17 @@ static void cp_set_sio_idle(Object *obj, Visitor *v, const char *name, void *opa
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = n;
 }
 
+/* E9873 cp-sio-peer-bonobo */
+static bool cp_get_sio_peer_bonobo(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_sio_peer_bonobo;
+}
+
+static void cp_set_sio_peer_bonobo(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_peer_bonobo = value;
+}
+
 static bool cp_get_vph_u2_compare(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->vph_u2_compare;
@@ -9452,6 +9589,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "it. Firmware-derived controller contract (E9862/E9865); "
                                           "bus idle level [A], ack self-clear [A], 8 bits per byte "
                                           "[A], no peer attached (default: off)");
+    object_class_property_add_bool(oc, "cp-sio-peer-bonobo", cp_get_sio_peer_bonobo,
+                                   cp_set_sio_peer_bonobo);
+    object_class_property_set_description(oc, "cp-sio-peer-bonobo",
+                                          "[stand-in] E9873: software peer for the Bonobo (H8) download "
+                                          "link on SIO channel 4 (needs cp-sio-xfer=on): replies to the "
+                                          "0x0E/0x0F/0x0D frames with the running 16-bit word sum of the "
+                                          "data received earlier (RX bytes 4,5) and cmd<<4 in byte 3 of "
+                                          "0x0D frames, the values the CP reply parsers 0xA50490 and "
+                                          "0xA50922 accept [A: not firmware-derived hardware]; other "
+                                          "channels and unparsable frames keep the idle fill "
+                                          "(default: off)");
     object_class_property_add(oc, "cp-sio-idle", "uint32", cp_get_sio_idle, cp_set_sio_idle,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-sio-idle",

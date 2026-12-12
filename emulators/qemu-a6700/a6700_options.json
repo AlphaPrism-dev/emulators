@@ -658,6 +658,10 @@
     "group": "param",
     "type": "uint32"
    },
+   "cp-sio-peer-bonobo": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "cp-sio-window": {
     "group": "model",
     "type": "bool"
