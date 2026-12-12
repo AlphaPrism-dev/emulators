@@ -638,6 +638,7 @@ typedef struct SonyA6700CpState {
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
     bool cp_adc;             /* E9870 cp-adc: PBL ADC units 0xF1040000/0xF1041000 */
     bool cp_tpu;             /* E9870 cp-tpu: PBL TPU counters 0xF100F000/0xF1010000 */
+    bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
@@ -4006,6 +4007,160 @@ static uint32_t cp_tpu_read(const CpRegs *r, hwaddr word, uint32_t v)
     return out;
 }
 
+/*
+ * E9870 cp-idt-sa (OPT-IN, default off): the IDT SA block 0xF3590000 (INTIDs 0x6C..0x72) plus the
+ * APB RAM page 0xF3591000 (plain storage).  Source: PORT of the "null SA" skeleton of
+ * qemu-a6400/qemu-overlay/hw/misc/cxd90014_sa.c (a5000 lineage, independent same-family reference,
+ * not vendor truth; its a6400 ZMA/DGI JPEG, movie and audio HLE paths are NOT carried over).
+ * Carried over: per interrupt source a status byte at X+0x00 reads 0, a factor byte X+0x04 that is
+ * write-1-to-clear (the ISR stubs 0x00798944.. write the value they read back, the arm step
+ * writes 0xFF), a mask byte X+0x08, level IRQ = (factor & mask) != 0; SA->host result words
+ * X+0x20..X+0x2C read 0; +0x080/+0x084 read 0 [A, sibling +0x084/+0x088]; +0x000 bit 0 is the
+ * run enable; a job start while it is set completes after 100 us [A, sibling delay] by setting
+ * factor bit 0 of the source and clearing the start bit, no result data.  All other words are
+ * plain storage (mailboxes +0x110/+0x150 included).
+ * a6700-specific [O, contracts/f3590000-idt-sa-and-apb-ram.md]: SEVEN banks X = 0x100, 0x140,
+ * 0x200, 0x300, 0x400, 0x500, 0x600 (the sibling has three) with INTIDs 0x6C + n; the job
+ * command register is +0x00C (bit 0 starts job A on bank 0x100, bit 16 job B on bank 0x140, other
+ * bits only stored [U]), NOT the sibling's +0x004 GO (+0x004 is the SA enable here and is only
+ * stored); no core ID string at +0x0F0 (reads 0).
+ * [A] job completion raises factor bit 0 of banks 0x100 / 0x140 (sibling "finished" factor), [A]
+ * writes are whole words (the stubs use `str`; a byte write would clear the other factor bits
+ * because the stored word is merged before the hook).  Opt-in because the interrupt behaviour is
+ * not confirmed against the a6700 firmware: completing a job with no DSP fabricates a completion.
+ * State: blob "cp-idt-sa" with the option on only.
+ */
+#define CP_SA_BASE              0xF3590000ULL
+#define CP_SA_INTID0            0x6C
+#define CP_SA_NBANK             7
+#define CP_SA_DELAY_NS          100000
+
+static const uint16_t cp_sa_bank[CP_SA_NBANK] = { 0x100, 0x140, 0x200, 0x300, 0x400, 0x500, 0x600 };
+
+typedef struct CpSa {
+    CpRegs *regs;               /* keep */
+    qemu_irq irq[CP_SA_NBANK];  /* keep */
+    QEMUTimer *timer[2];        /* keep */
+    uint8_t factor[CP_SA_NBANK];
+    uint8_t running[2];
+    uint8_t pad[7];
+    uint32_t starts[2];
+    uint32_t completes[2];
+} CpSa;
+
+static CpSa *cp_sa;
+static const unsigned cp_sa_job_id[2] = { 0, 1 };
+
+static void cp_sa_update(CpSa *m)
+{
+    for (unsigned i = 0; i < CP_SA_NBANK; i++) {
+        uint32_t mask = m->regs->r[(cp_sa_bank[i] + 8) >> 2] & 0xFF;
+
+        m->regs->r[(cp_sa_bank[i] + 4) >> 2] = m->factor[i];
+        qemu_set_irq(m->irq[i], (m->factor[i] & mask) != 0);
+    }
+}
+
+static void cp_sa_fire(void *opaque)
+{
+    unsigned j = *(const unsigned *)opaque;
+    CpSa *m = cp_sa;
+
+    m->running[j] = 0;
+    m->regs->r[0x0C >> 2] &= ~(j ? BIT(16) : BIT(0));
+    m->factor[j] |= 1;
+    m->completes[j]++;
+    cp_sa_update(m);
+    if (m->completes[j] <= 8) {
+        error_printf("a6700-cp-idt-sa: job %c complete #%u at %" PRId64 " ns: factor 0x%02x mask "
+                     "0x%02x -> INTID 0x%x (no result data)\n", 'A' + j, m->completes[j],
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), m->factor[j],
+                     m->regs->r[(cp_sa_bank[j] + 8) >> 2] & 0xFF, CP_SA_INTID0 + j);
+    }
+}
+
+static uint32_t cp_sa_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_sa || r->base != CP_SA_BASE) {
+        return v;
+    }
+    if (word == 0x80 || word == 0x84) {
+        return 0;
+    }
+    for (unsigned i = 0; i < CP_SA_NBANK; i++) {
+        if (word == cp_sa_bank[i] || (word >= cp_sa_bank[i] + 0x20 && word <= cp_sa_bank[i] + 0x2C)) {
+            return 0;       /* status byte, SA->host result words */
+        }
+    }
+    return v;
+}
+
+static void cp_sa_written(CpRegs *r, hwaddr word)
+{
+    CpSa *m = cp_sa;
+
+    if (!m || r->base != CP_SA_BASE) {
+        return;
+    }
+    for (unsigned i = 0; i < CP_SA_NBANK; i++) {
+        if (word == cp_sa_bank[i] + 4u) {                   /* factor: write 1 to clear */
+            m->factor[i] &= ~(r->r[word >> 2] & 0xFF);
+            cp_sa_update(m);
+            return;
+        }
+        if (word == cp_sa_bank[i] + 8u) {                   /* mask byte */
+            r->r[word >> 2] &= 0xFF;
+            cp_sa_update(m);
+            return;
+        }
+    }
+    if (word == 0x0C) {
+        for (unsigned j = 0; j < 2; j++) {
+            if (!(r->r[0x0C >> 2] & (j ? BIT(16) : BIT(0))) || m->running[j]) {
+                continue;
+            }
+            if (r->r[0] & 1) {
+                m->running[j] = 1;
+                m->starts[j]++;
+                timer_mod(m->timer[j], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SA_DELAY_NS);
+                if (m->starts[j] <= 8) {
+                    error_printf("a6700-cp-idt-sa: job %c start #%u: +0x00C 0x%x mailbox 0x%x\n",
+                                 'A' + j, m->starts[j], r->r[0x0C >> 2],
+                                 r->r[(j ? 0x150 : 0x110) >> 2]);
+                }
+            } else {
+                error_printf("a6700-cp-idt-sa: job %c start ignored: +0x000 bit 0 clear\n",
+                             'A' + j);
+            }
+        }
+    }
+}
+
+static void cp_sa_create(MemoryRegion *mr, DeviceState *gic)
+{
+    CpSa *m = g_new0(CpSa, 1);
+    A6700SnapBlob *b;
+
+    m->regs = container_of(mr, CpRegs, mr);
+    for (unsigned i = 0; i < CP_SA_NBANK; i++) {
+        m->irq[i] = qdev_get_gpio_in(gic, CP_SA_INTID0 + i - 32);
+    }
+    for (unsigned j = 0; j < 2; j++) {
+        m->timer[j] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sa_fire, (void *)&cp_sa_job_id[j]);
+    }
+    b = a6700_snap_register("cp-idt-sa", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSa, regs));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSa, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSa, timer));
+    a6700_snap_timer(b, m->timer[0]);
+    a6700_snap_timer(b, m->timer[1]);
+    cp_sa = m;
+    error_printf("sony-a6700-cp: cp-idt-sa=on (E9870, opt-in): IDT SA 0xF3590000 + APB RAM "
+                 "0xF3591000, seven banks, INTIDs 0x6C..0x72 level (factor & mask), factor W1C, "
+                 "+0x00C bit 0/16 job start completes after %d ns [A] with factor bit 0, no "
+                 "result data\n", CP_SA_DELAY_NS);
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -4019,6 +4174,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_vphu2_counter_read(s, off & ~3ULL, v);   /* E9866: no-op unless cp-vph-u2-compare=on */
     v = cp_adc_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-adc=on */
     v = cp_tpu_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-tpu=on */
+    v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -4043,6 +4199,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
         cp_adc_written(s, word);    /* E9870: no-op unless cp-adc=on */
+        cp_sa_written(s, word);     /* E9870: no-op unless cp-idt-sa=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         return;
@@ -7159,6 +7316,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             }
         }
     }
+    if (s->cp_idt_sa) {
+        MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
+
+        cp_create_regs(sysmem, "cp-idt-sa-apb", CP_SA_BASE + 0x1000, 0x1000, false);
+        cp_sa_create(sa_mr, gic);
+    }
     if (s->cp_tpu) {
         cp_tpu_on = true;
         cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
@@ -8359,6 +8522,17 @@ static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_adc = value;
 }
 
+/* E9870 cp-idt-sa */
+static bool cp_get_cp_idt_sa(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_idt_sa;
+}
+
+static void cp_set_cp_idt_sa(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_idt_sa = value;
+}
+
 /* E9870 cp-tpu */
 static bool cp_get_cp_tpu(Object *obj, Error **errp)
 {
@@ -9084,6 +9258,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "re-converts every 10 ms [I, sibling]; a6700-specific: 0x1000 stride, INTID 452+unit; "
         "[A] 1 us latency, [A] results read 0x3FF (released) for every port, no key or dial level "
         "injected; supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
+    object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
+    object_class_property_set_description(oc, "cp-idt-sa",
+        "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000 as storage), INTIDs "
+        "0x6C..0x72, a port of the null-SA skeleton of the sibling qemu-a6400 cxd90014_sa.c (same "
+        "family, not vendor truth): seven banks X = 0x100/0x140/0x200/0x300/0x400/0x500/0x600, "
+        "factor X+0x04 write-1-to-clear, mask X+0x08, level IRQ = factor & mask, X+0x00 and "
+        "X+0x20..0x2C and +0x080/+0x084 read 0 [A]; +0x00C bit 0 / bit 16 starts job A / B "
+        "(needs +0x000 bit 0) and completes after 100 us [A] with factor bit 0 and no result "
+        "data (fabricates a completion without a DSP, interrupt behaviour unconfirmed); a6700 "
+        "differences: seven banks, +0x00C command, no core id at +0x0F0 (default: off)");
     object_class_property_add_bool(oc, "cp-tpu", cp_get_cp_tpu, cp_set_cp_tpu);
     object_class_property_set_description(oc, "cp-tpu",
         "[model] E9870: PBL TPU counter units 0xF100F000/0xF1010000 (pbl_tpu_get_data reads +0x14, "

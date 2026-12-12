@@ -530,6 +530,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-idt-sa": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "cp-image": {
     "group": "param",
     "type": "str"
