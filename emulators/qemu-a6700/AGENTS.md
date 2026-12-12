@@ -76,6 +76,19 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Record the exact command, QEMU SHA-256, machine options and `summary.json` per run. Preserve
   failed runs; never overwrite a run directory.
 
+## Build and run the machine
+
+Canonical commands; full guide: [README.md](README.md) "Build and run". Run discipline: section 2.
+
+```sh
+sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-11.1.4 ~/qemu-a6700-build/<agent-id>  # private tree; run the result with the printed QBIN=
+bash emulators/qemu-a6700/build_plugin.sh /path/to/qemu-tree <name> <out dir>  # one TCG plugin, no QEMU rebuild
+sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-build /path/to/kernel-dir 30 [emmc.img]
+```
+
+- `install_machine.sh <qemu tree>` installs and registers the machine (idempotent; build_qemu.sh calls it).
+- Deterministic builds: `patch_icount_det.py` (E9463); after a ladder build check the `boot-uart` icount (E9431, section 2).
+
 ## 3. Emulator contract rules (`sony-a6700.c`)
 
 Moved to [hw/AGENTS.md](hw/AGENTS.md) under the same section number. It binds like this file for every

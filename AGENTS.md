@@ -12,5 +12,5 @@ QEMU machine models, overlays, patches, and emulator tooling for Sony BIONZ X / 
 
 ## Nested Instruction Files
 Each adds to this file for its subtree; this file wins on conflict.
-- [emulators/qemu-a6700/AGENTS.md](emulators/qemu-a6700/AGENTS.md) — ILCE-6700 (`sony-a6700`) machine: scope and safety, run discipline, testing, hardware models.
+- [emulators/qemu-a6700/AGENTS.md](emulators/qemu-a6700/AGENTS.md) — ILCE-6700 (`sony-a6700`) machine: scope and safety, build and run, run discipline, testing, hardware models.
 - [emulators/qemu-a6700/hw/AGENTS.md](emulators/qemu-a6700/hw/AGENTS.md) — emulator contract rules for the machine and device sources.
