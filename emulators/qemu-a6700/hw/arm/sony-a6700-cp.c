@@ -2911,10 +2911,24 @@ static void cp_siox_written(const CpRegs *r, hwaddr word)
     if (new & BIT(30)) {
         old &= ~BIT(25);
     }
-    b[0] = (new & 0x1FFFFFFFu) | (old & BIT(25));
+    /* bit 29 (start / done latch) is kept: 0x1FFFFFFF alone would erase it, as in the sibling's
+     * "| (v & 0x20000000)" term */
+    b[0] = (new & 0x1FFFFFFFu) | (old & BIT(25)) | (new & BIT(29));
     if (new & BIT(31)) {
         m->done[ch] = 0;
         cp_siox_update_line(m, ch);
+    }
+    {
+        static uint32_t wlog[CP_SIO_NCH];               /* file scope: no saved state */
+        uint32_t st = b[0];
+
+        if (wlog[ch]++ < 32) {
+            error_printf("a6700-cp-sio: ch %u B+0 write 0x%08x stored 0x%08x prev 0x%08x -> %s\n",
+                         ch, new, st, m->prev0[ch],
+                         ((st & BIT(29)) && !(m->prev0[ch] & BIT(29))) ? "start" :
+                         ((m->prev0[ch] & BIT(29)) && !(st & BIT(29))) ? "stop" :
+                         (new & (BIT(31) | BIT(30))) ? "ack" : "none");
+        }
     }
     new = b[0];
     m->prev0[ch] = new;
