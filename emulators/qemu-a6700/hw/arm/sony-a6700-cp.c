@@ -637,7 +637,7 @@ typedef struct SonyA6700CpState {
     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
-    uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0xFF */
+    uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
     bool vph_sync_frame;     /* E9866 cp-vph-sync-frame: inputs 24/25 fire every second VPH_PNL tick */
     bool ospi_flash;
@@ -2779,11 +2779,19 @@ static uint32_t cp_vphu2_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
  * Model: a start (B+0x00 write that sets bit 29 while the stored bit 29 was clear) marks the channel
  * busy and arms a QEMU_CLOCK_VIRTUAL deadline 8 * len * 2 * (div + 1) / 47e6 s (len = (B+0x0C >> 24)
  * + 1, div = B+0x14 >> 24; 100 us when B+0x14 is 0).  At expiry the first len bytes of the data
- * window become the idle level (cp-sio-idle), B+0x00 bit 25 and B+0x04 bit 31 read 0, and INTID
- * 444 + ch is raised while B+0x10 bit 24 is set (level).  A B+0x00 write with bit 31 or 30 (ack) drops
- * the line; a write that clears bit 29 cancels a pending block and drops the line.
- *   [A] bus idle level (no peer exists in any image), [A] the ack is not self-clearing (stored,
- *       reads back set), [A] 8 bits per byte, [A] level interrupt, [U] bit 27 (stored only).
+ * window become the idle level (cp-sio-idle), bit 29 of B+0x00 stays set as the done latch until the
+ * ISR stop 0xBDBD8C (0xBDC36A calls it for every non-error result) clears it, and INTID 444 + ch is
+ * raised while B+0x10 bit 24 is set (level).  Bits 31/30 of B+0x00 are write-only strobes, not
+ * stored: bit 31 drops the line, bit 30 clears the (never set) error bit 25.  A write that clears
+ * bit 29 while a block is pending cancels it.
+ * Independent same-IP-family reference (not vendor truth): qemu-a6400/qemu-overlay/hw/misc/
+ * cxd90014_sio.c (a5000 lineage; E0526/E0527) has the same start/done latch, strobes and 0x01000000
+ * enable.  Differences kept on purpose: the duration is the a6700-firmware divisor formula (the
+ * sibling completes instantly), the line is gated by B+0x10 bit 24 (the sibling raises it
+ * ungated), and a block with no peer fills the window with the idle level (the sibling leaves the
+ * TX bytes, which a7c bring-up 7.10 found to read back as the CPU's own request).
+ *   [A] bus idle level (default 0x00 as the sibling's zero answers), [A] 8 bits per byte, [A] level
+ *       interrupt, [U] bit 27 (stored only).
  * No peer, no status or data besides the above.  State: the blob "cp-sio-xfer" only with the option on.
  */
 #define CP_SIO_BASE             0xF1005000ULL
@@ -2859,8 +2867,7 @@ static void cp_siox_fire(void *opaque)
         m->busy[ch] = 0;
         len = (b[0x0C >> 2] >> 24) + 1;                 /* 1..256 bytes, window B+0x100..0x1FF */
         memset((uint8_t *)&b[0x100 >> 2], m->idle, len);
-        b[0x00] &= ~BIT(25);                            /* no error */
-        b[0x04 >> 2] &= ~BIT(31);                       /* block done status */
+        /* B+0 bit 25 and B+4 bit 31 are not touched: both read 0 as the firmware left them */
         m->done[ch] = 1;
         m->completed[ch]++;
         cp_siox_update_line(m, ch);
@@ -2895,12 +2902,22 @@ static void cp_siox_written(const CpRegs *r, hwaddr word)
         return;
     }
     old = m->prev0[ch];
-    new = b[0];
-    m->prev0[ch] = new;
-    if (new & (BIT(31) | BIT(30))) {                    /* ack drops the line [A] */
+    new = b[0];                                         /* the raw written word */
+    /*
+     * Bits 31/30 are write-only strobes, not stored (sibling cxd90014_sio.c): bit 31 drops the
+     * interrupt, bit 30 clears the error bit 25; the stored word keeps bits 28:0 and the old
+     * error bit.  The model itself never sets bit 25.
+     */
+    if (new & BIT(30)) {
+        old &= ~BIT(25);
+    }
+    b[0] = (new & 0x1FFFFFFFu) | (old & BIT(25));
+    if (new & BIT(31)) {
         m->done[ch] = 0;
         cp_siox_update_line(m, ch);
     }
+    new = b[0];
+    m->prev0[ch] = new;
     if ((old & BIT(29)) && !(new & BIT(29))) {          /* stop */
         if (m->busy[ch]) {
             m->busy[ch] = 0;
@@ -2910,8 +2927,7 @@ static void cp_siox_written(const CpRegs *r, hwaddr word)
             error_printf("a6700-cp-sio: ch %u block cancelled by a bit-29 clear (B+0 0x%08x)\n",
                          ch, new);
         }
-        m->done[ch] = 0;
-        cp_siox_update_line(m, ch);
+        /* the ISR stop 0xBDBD8C of a done block keeps the line: the ack (bit 31) drops it */
     } else if ((new & BIT(29)) && !(old & BIT(29))) {   /* start: the last write of the sequence */
         int64_t ns = CP_SIO_FALLBACK_NS;
         uint32_t len = (b[0x0C >> 2] >> 24) + 1;
@@ -8427,7 +8443,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
-    SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0xFF;         /* E9865 [A] */
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0x00;         /* E9865 [A] */
     SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
     SONY_A6700_CP_MACHINE(obj)->f348_window = true;
     SONY_A6700_CP_MACHINE(obj)->zpd_window = true;
@@ -8746,8 +8762,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-sio-idle",
                                           "[param] E9865: byte the cp-sio-xfer receive data "
                                           "window holds after a block with no peer attached "
-                                          "(0..255; 0xFF floating line, 0x00 the other candidate) "
-                                          "[A] (default: 255)");
+                                          "(0..255; 0x00 default: the sibling a6400/a7c SIO model "
+                                          "answers zeros when no peer exists, E7C bring-up 7.10; "
+                                          "0xFF floating line stays selectable) [A] "
+                                          "(default: 0)");
     object_class_property_add_bool(oc, "cp-vph-u2-compare", cp_get_vph_u2_compare,
                                    cp_set_vph_u2_compare);
     object_class_property_set_description(oc, "cp-vph-u2-compare",
