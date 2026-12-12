@@ -638,6 +638,7 @@ typedef struct SonyA6700CpState {
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0xFF */
+    bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
     bool ospi_flash;
     char *ospi_flash_image;
     bool pc_sample;
@@ -2162,6 +2163,38 @@ typedef struct CpVphSync {
 static CpVphSync *cp_vphs;
 static CpRegs *cp_vph_sync_pending_pipe;
 
+/*
+ * E9866 cp-vph-u2-compare (default on, =off keeps the relative delay): the unit-2 one-shot
+ * timer value is a COMPARE value on a free-running 1 us counter, not a delay from the write
+ * (same contract as cp-camv-sync for unit 0, see the E9767 comment below).
+ *   [O] the sync ISR 0xBC72AA passes the event latch (+0x20+4k) to 0xBC7500, which arms
+ *       0x7957C4(slot 0x14 = unit 2 channel 0, 0x104A + latch, mode 1); the timer callback
+ *       0x54F368 re-arms with its ARGUMENT, the armed value, + 0x104A (4170 us = 33366/8,
+ *       E9794): values latch+4170, +8340, +12510 ... (e9860: 4170, 8340, 12510 within one sync).
+ *   [I] hence the value is compared with the counter whose reading the event stored in the
+ *       latch.  [A] the counter is the unit counter +0xE0, 1 us steps from the model's first
+ *       run start (as unit 0); a value already passed waits for the 32-bit wrap.
+ * With the option off the latch stays 0 and the value is a delay (the earlier behaviour).
+ * The origin lives in the blob "cp-vph-u2-compare", present only with the option on.
+ */
+typedef struct CpVphU2Cmp {
+    int64_t origin_ns;          /* virtual time at which the unit-2 counter read 0 */
+    bool origin_set;
+    uint32_t latched;           /* events that stored a latch */
+    uint32_t started;           /* timer starts computed as compare values */
+} CpVphU2Cmp;
+
+static CpVphU2Cmp *cp_vphu2;
+
+static uint32_t cp_vphu2_counter(int64_t now)
+{
+    if (!cp_vphu2->origin_set) {
+        cp_vphu2->origin_set = true;
+        cp_vphu2->origin_ns = now;
+    }
+    return (uint32_t)((now - cp_vphu2->origin_ns) / 1000);
+}
+
 static uint32_t cp_vphs_period_ns(const CpVphSync *m)
 {
     uint64_t clocks = (uint64_t)(m->pipe_r[CP_VPHS_PNL_OFF >> 2] & 0x3FFFFFF) + 1;
@@ -2248,6 +2281,17 @@ static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
 {
     uint32_t hit = cp_vphs_set_status(m, in);
 
+    if (cp_vphu2) {             /* E9866: the event latches the 1 us counter in each channel set */
+        uint32_t cnt = cp_vphu2_counter(now);
+        int ch;
+
+        for (ch = 0; ch < 8; ch++) {
+            if (hit & BIT(ch)) {
+                m->u2[(0x20 >> 2) + ch] = cnt;
+            }
+        }
+        cp_vphu2->latched++;
+    }
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
         char gv[160];
 
@@ -2538,7 +2582,24 @@ static void cp_vphs_u2_written(CpVphSync *m, hwaddr word)
         uint32_t mode = m->u2[word >> 2];
         uint32_t delay_us = m->u2[(word + 4) >> 2];
 
-        if (mode) {
+        if (mode && cp_vphu2) {             /* E9866: compare value on the 1 us counter */
+            uint32_t cnt = cp_vphu2_counter(now);
+            uint32_t delta = delay_us - cnt;    /* modulo 2^32 us */
+
+            m->rtg_deadline[ch] = cp_vphu2->origin_ns +
+                                  ((now - cp_vphu2->origin_ns) / 1000 + delta) * 1000;
+            if (m->rtg_deadline[ch] <= 0) {
+                m->rtg_deadline[ch] = 1;        /* 0 means "not armed" */
+            }
+            cp_vphu2->started++;
+            cp_vphs_rtg_rearm(m);
+            if (cp_vphu2->started <= 12 || delta > 0x7FFFFFFFu) {
+                error_printf("a6700-cp-vph-sync: unit 2 timer %d started: mode %u, compare %u, "
+                             "counter %u (%s%u us)\n", ch, mode, delay_us, cnt,
+                             delta > 0x7FFFFFFFu ? "already passed by " : "in ",
+                             delta > 0x7FFFFFFFu ? (uint32_t)-delta : delta);
+            }
+        } else if (mode) {
             m->rtg_deadline[ch] = now + (int64_t)delay_us * 1000;
             cp_vphs_rtg_rearm(m);
             if (m->rtg_fires < 12) {
@@ -2603,6 +2664,9 @@ static void cp_vphs_vm_state(void *opaque, bool running, RunState state)
     if (!running) {
         return;
     }
+    if (cp_vphu2) {
+        cp_vphu2_counter(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));    /* sets the origin once */
+    }
     if (!logged) {
         char gv[160];
 
@@ -2663,6 +2727,29 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
                  "E9648) -> "
                  "unit-2 event input 24/25 [A] -> INTID 0x29; unit-2 one-shot timers (1 us "
                  "[I]) -> INTID 0x2A; no other register or reply\n");
+}
+
+/* E9866: enable the two unit-2 timing options (called after cp_vph_sync_create). */
+static void cp_vphu2_create(bool compare)
+{
+    if (compare) {
+        CpVphU2Cmp *c = g_new0(CpVphU2Cmp, 1);
+
+        a6700_snap_register("cp-vph-u2-compare", 0, c, sizeof(*c));
+        cp_vphu2 = c;
+        error_printf("sony-a6700-cp: cp-vph-u2-compare=on (E9866): unit-2 one-shot timer values "
+                     "are compare values on the 1 us counter +0xE0 [A origin at run start]; "
+                     "sync events latch the counter in +0x20+4k\n");
+    }
+}
+
+/* Called from cp_regs_read: the live unit-2 counter (E9866). */
+static uint32_t cp_vphu2_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_vphu2 || r->base != CP_FRC2_BASE || word != 0xE0) {
+        return v;
+    }
+    return cp_vphu2_counter(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 /*
@@ -3658,6 +3745,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     }
     v = cp_mtg_status_derive(s, off & ~3ULL, v);    /* E9607: no-op unless cp-mtg-status=on */
     v = cp_camv_counter_read(s, off & ~3ULL, v);    /* E9767: no-op unless cp-camv-sync=on */
+    v = cp_vphu2_counter_read(s, off & ~3ULL, v);   /* E9866: no-op unless cp-vph-u2-compare=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -6816,6 +6904,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             if (s->evr_diag_input >= 0) {
                 cp_evr_diag_create(cp_vphs, (uint32_t)s->evr_diag_input, s->evr_diag_period_ns);
             }
+            cp_vphu2_create(s->vph_u2_compare);     /* E9866 */
             if (s->vph_pnl_frame) {
                 cp_vpf_create(cp_vphs);
             }
@@ -7978,7 +8067,7 @@ static void cp_set_vph_ext_window(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = value;
 }
 
-/* E9865 cp-sio-xfer, cp-sio-idle */
+/* E9865 cp-sio-xfer, cp-sio-idle; E9866 cp-vph-u2-compare */
 static bool cp_get_sio_xfer(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer;
@@ -8008,6 +8097,16 @@ static void cp_set_sio_idle(Object *obj, Visitor *v, const char *name, void *opa
         return;
     }
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = n;
+}
+
+static bool cp_get_vph_u2_compare(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_u2_compare;
+}
+
+static void cp_set_vph_u2_compare(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = value;
 }
 
 /* E9848 cp-sio-window */
@@ -8304,6 +8403,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->aif_window2 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
+    SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0xFF;         /* E9865 [A] */
     SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
     SONY_A6700_CP_MACHINE(obj)->f348_window = true;
@@ -8625,6 +8725,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "window holds after a block with no peer attached "
                                           "(0..255; 0xFF floating line, 0x00 the other candidate) "
                                           "[A] (default: 255)");
+    object_class_property_add_bool(oc, "cp-vph-u2-compare", cp_get_vph_u2_compare,
+                                   cp_set_vph_u2_compare);
+    object_class_property_set_description(oc, "cp-vph-u2-compare",
+                                          "[model] E9866: the unit-2 one-shot timer value is a "
+                                          "compare value on the free-running 1 us counter (+0xE0, "
+                                          "origin at run start [A]) and the unit-2 sync event "
+                                          "stores the counter in the channel latch (+0x20+4k), as "
+                                          "cp-camv-sync does for unit 0 (the firmware arms "
+                                          "latch+4170, then previous+4170); needs cp-vph-sync=on "
+                                          "(default: on, =off for a control: relative delay)");
     object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
                                    cp_set_sio_window);
     object_class_property_set_description(oc, "cp-sio-window",
