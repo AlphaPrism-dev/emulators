@@ -635,6 +635,7 @@ typedef struct SonyA6700CpState {
     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
     bool gap_adc_irq;        /* E9599 cp-adc-irq */
     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), inert */
+    bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
     bool ospi_flash;
     char *ospi_flash_image;
     bool pc_sample;
@@ -6694,6 +6695,20 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          */
         cp_create_regs(sysmem, "cp-vph-status", CP_VPH_BASE, CP_VPH_PAGE, false);
     }
+    if (s->cp_vph_ext_window) {
+        /*
+         * E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF as plain
+         * read/write storage (one region; its snapshot blob is keyed by base >> 12 =
+         * 0xF42A1, distinct from cp-vph-status 0xF42A0).  Addresses are
+         * firmware-derived (AIC plane read ports 0xF42A1280.., scaler config
+         * 0xF42A6100.., reader config 0xF42AE10C.., E9480/E9481); register
+         * semantics beyond read-back are [U]: no status bit, interrupt or GO.
+         */
+        cp_create_regs(sysmem, "cp-vph-ext", CP_VPH_BASE + 0x1000, 0xF000, false);
+        error_printf("sony-a6700-cp: cp-vph-ext-window=on (E9863): VPH pages "
+                     "0xF42A1000..0xF42AFFFF as plain storage; semantics "
+                     "beyond read-back [U], no status/interrupt/GO\n");
+    }
     if (s->aif_window) {
         /*
          * [A] cp-aif-window: the single AIF/AIC port register page the first
@@ -7720,6 +7735,17 @@ static void cp_set_dma330(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->dma330 = value;
 }
 
+/* E9863 cp-vph-ext-window */
+static bool cp_get_vph_ext_window(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window;
+}
+
+static void cp_set_vph_ext_window(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = value;
+}
+
 /* E9848 cp-sio-window */
 static bool cp_get_sio_window(Object *obj, Error **errp)
 {
@@ -8013,6 +8039,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->aif_window = true;
     SONY_A6700_CP_MACHINE(obj)->aif_window2 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_window = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
     SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
     SONY_A6700_CP_MACHINE(obj)->f348_window = true;
     SONY_A6700_CP_MACHINE(obj)->zpd_window = true;
@@ -8303,6 +8330,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[stand-in] E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
                                           "with the image's INTIDs (replaces cp-dma-window); "
                                           "default: off");
+    object_class_property_add_bool(oc, "cp-vph-ext-window", cp_get_vph_ext_window,
+                                   cp_set_vph_ext_window);
+    object_class_property_set_description(oc, "cp-vph-ext-window",
+                                          "[model] E9863: VPH pages 0xF42A1000..0xF42AFFFF (AIC plane "
+                                          "read ports 0xF42A1280.., scaler config 0xF42A6100.., "
+                                          "reader config 0xF42AE10C..) as plain read/write storage, "
+                                          "reset 0, no status bit, interrupt or GO bookkeeping "
+                                          "[firmware-derived addresses, E9480/E9481; register "
+                                          "semantics beyond read-back unknown] (default: on, =off "
+                                          "for a control)");
     object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
                                    cp_set_sio_window);
     object_class_property_set_description(oc, "cp-sio-window",

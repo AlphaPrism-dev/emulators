@@ -650,6 +650,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-vph-ext-window": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-vph-line-frame": {
     "group": "model",
     "type": "bool"
