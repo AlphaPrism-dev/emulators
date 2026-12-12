@@ -640,6 +640,7 @@ typedef struct SonyA6700CpState {
     bool cp_tpu;             /* E9870 cp-tpu: PBL TPU counters 0xF100F000/0xF1010000 */
     bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
     bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
+    bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
@@ -4162,6 +4163,175 @@ static void cp_sa_create(MemoryRegion *mr, DeviceState *gic)
                  "result data\n", CP_SA_DELAY_NS);
 }
 
+/*
+ * E9870 cp-evsel-u1 (default on, =off restores the plain-storage page): event-router unit 1 at
+ * 0xF4840000, a mirror of the unit-2 model (cp-vph-sync / cp-vph-u2-compare) as far as it is
+ * device behaviour without an event source.  Source: the same register map as the sibling
+ * qemu-a6400/qemu-overlay/hw/misc/cxd90014_evsel.c (independent same-IP reference, not vendor
+ * truth) and the existing unit-2 code.  INTIDs [O, E9598 record above]: INT_NO_FRC1 = 0x27 (event
+ * lines), INT_NO_RTG1 = 0x28 (one-shot timers); not re-verified for unit 1 itself [I].
+ * Implemented: status +0x04 (set by events only), write-1-to-clear +0x08, mask +0x0C, enable
+ * +0x10 (level line INTID 0x27 = status & enable & ~mask & 0xFF, as unit 2), timer status +0xF4,
+ * enable +0xF8, write-1-to-clear +0xFC (level line INTID 0x28 = +0xF4 & +0xF8 & 0x3FF), one-shot
+ * timers k = 0..9: start/mode +0x110+8k (written last; 0 = stop), compare value +0x114+8k on the
+ * free-running 1 us counter +0xE0 (the E9866 unit-2 contract: a value already passed waits for
+ * the 32-bit wrap [A]); +0x20+4k latches, +0x40/+0x60 selects and everything else stay plain
+ * storage.  The counter origin is the run start of this unit [A] (unit 2 uses its own).
+ * NOT modelled: any event source (no synthetic input events), so +0x04 stays 0 unless the guest
+ * writes it; only the firmware's own timer arming produces interrupts.  State: blob "cp-evsel-u1"
+ * with the option on only.
+ */
+#define CP_FRC1_BASE            0xF4840000ULL
+#define CP_FRC1_INTID           0x27
+#define CP_RTG1_INTID           0x28
+
+typedef struct CpEvr1 {
+    CpRegs *regs;               /* keep */
+    qemu_irq irq_frc;           /* keep */
+    qemu_irq irq_rtg;           /* keep */
+    QEMUTimer *timer;           /* earliest of the 10 deadlines (keep) */
+    int64_t deadline[CP_RTG_NCH];
+    int64_t origin_ns;
+    uint32_t origin_set;
+    uint32_t started;
+    uint32_t fires;
+    uint32_t pad;
+} CpEvr1;
+
+static CpEvr1 *cp_evr1;
+
+static uint32_t cp_evr1_counter(CpEvr1 *m, int64_t now)
+{
+    if (!m->origin_set) {
+        m->origin_set = 1;
+        m->origin_ns = now;
+    }
+    return (uint32_t)((now - m->origin_ns) / 1000);
+}
+
+static void cp_evr1_update(CpEvr1 *m)
+{
+    uint32_t *u = m->regs->r;
+
+    qemu_set_irq(m->irq_frc, (u[0x04 >> 2] & u[0x10 >> 2] & ~u[0x0C >> 2] & 0xFF) != 0);
+    qemu_set_irq(m->irq_rtg, (u[0xF4 >> 2] & u[0xF8 >> 2] & 0x3FF) != 0);
+}
+
+static void cp_evr1_rearm(CpEvr1 *m)
+{
+    int64_t next = 0;
+
+    for (unsigned k = 0; k < CP_RTG_NCH; k++) {
+        if (m->deadline[k] && (!next || m->deadline[k] < next)) {
+            next = m->deadline[k];
+        }
+    }
+    if (next) {
+        timer_mod(m->timer, next);
+    } else {
+        timer_del(m->timer);
+    }
+}
+
+static void cp_evr1_fire(void *opaque)
+{
+    CpEvr1 *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned k = 0; k < CP_RTG_NCH; k++) {
+        if (m->deadline[k] && m->deadline[k] <= now) {
+            m->deadline[k] = 0;
+            m->regs->r[0xF4 >> 2] |= BIT(k);
+            if (++m->fires <= 12) {
+                error_printf("a6700-cp-evsel-u1: timer %u expired (#%u) at %" PRId64 " ns, status "
+                             "0x%x enable 0x%x -> INTID 0x28\n", k, m->fires, now,
+                             m->regs->r[0xF4 >> 2], m->regs->r[0xF8 >> 2]);
+            }
+        }
+    }
+    cp_evr1_update(m);
+    cp_evr1_rearm(m);
+}
+
+static uint32_t cp_evr1_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_evr1 || r->base != CP_FRC1_BASE || word != 0xE0) {
+        return v;
+    }
+    return cp_evr1_counter(cp_evr1, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+static void cp_evr1_written(CpRegs *r, hwaddr word)
+{
+    CpEvr1 *m = cp_evr1;
+    uint32_t *u;
+
+    if (!m || r->base != CP_FRC1_BASE) {
+        return;
+    }
+    u = r->r;
+    if (word == 0x08) {
+        u[0x04 >> 2] &= ~u[0x08 >> 2];
+        cp_evr1_update(m);
+    } else if (word == 0x0C || word == 0x10 || word == 0xF8) {
+        cp_evr1_update(m);
+    } else if (word == 0xFC) {
+        u[0xF4 >> 2] &= ~u[0xFC >> 2];
+        cp_evr1_update(m);
+    } else if (word >= 0x110 && word < 0x110 + 8 * CP_RTG_NCH && !((word - 0x110) & 7)) {
+        unsigned k = (word - 0x110) >> 3;
+        uint32_t mode = u[word >> 2];
+        uint32_t cmp = u[(word + 4) >> 2];
+
+        if (mode) {
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            uint32_t cnt = cp_evr1_counter(m, now);
+            uint32_t delta = cmp - cnt;             /* modulo 2^32 us */
+
+            m->deadline[k] = m->origin_ns + ((now - m->origin_ns) / 1000 + delta) * 1000;
+            if (m->deadline[k] <= 0) {
+                m->deadline[k] = 1;
+            }
+            if (++m->started <= 12) {
+                error_printf("a6700-cp-evsel-u1: timer %u started: mode %u, compare %u, counter "
+                             "%u (in %u us)\n", k, mode, cmp, cnt, delta);
+            }
+        } else {
+            m->deadline[k] = 0;
+        }
+        cp_evr1_rearm(m);
+    }
+}
+
+static void cp_evr1_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        cp_evr1_counter(opaque, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));    /* origin once */
+    }
+}
+
+static void cp_evr1_create(MemoryRegion *mr, DeviceState *gic)
+{
+    CpEvr1 *m = g_new0(CpEvr1, 1);
+    A6700SnapBlob *b;
+
+    m->regs = container_of(mr, CpRegs, mr);
+    m->irq_frc = qdev_get_gpio_in(gic, CP_FRC1_INTID - 32);
+    m->irq_rtg = qdev_get_gpio_in(gic, CP_RTG1_INTID - 32);
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_evr1_fire, m);
+    b = a6700_snap_register("cp-evsel-u1", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpEvr1, regs));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpEvr1, irq_frc));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpEvr1, irq_rtg));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpEvr1, timer));
+    a6700_snap_timer(b, m->timer);
+    cp_evr1 = m;
+    qemu_add_vm_change_state_handler(cp_evr1_vm_state, m);
+    error_printf("sony-a6700-cp: cp-evsel-u1=on (E9870): event-router unit 1 0xF4840000, status/"
+                 "clear/enable lines INTID 0x27, one-shot timers (compare values on the 1 us "
+                 "counter +0xE0) INTID 0x28; no event source, no synthetic input events\n");
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -4176,6 +4346,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_adc_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-adc=on */
     v = cp_tpu_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-tpu=on */
     v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
+    v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -4201,6 +4372,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
         cp_adc_written(s, word);    /* E9870: no-op unless cp-adc=on */
         cp_sa_written(s, word);     /* E9870: no-op unless cp-idt-sa=on */
+        cp_evr1_written(s, word);   /* E9870: no-op unless cp-evsel-u1=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         return;
@@ -7381,7 +7553,13 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_camv_create(cp_camv_pending_pipe, container_of(u0_mr, CpRegs, mr), gic);
         }
     }
-    cp_create_regs(sysmem, "cp-dev-f484", 0xF4840000, 0x1000, false);
+    {
+        MemoryRegion *u1_mr = cp_create_regs(sysmem, "cp-dev-f484", 0xF4840000, 0x1000, false);
+
+        if (s->cp_evsel_u1) {   /* E9870 */
+            cp_evr1_create(u1_mr, gic);
+        }
+    }
     {
         MemoryRegion *u2_mr = cp_create_regs(sysmem, "cp-dev-f485", CP_FRC2_BASE, 0x1000, false);
 
@@ -8553,6 +8731,17 @@ static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_adc = value;
 }
 
+/* E9870 cp-evsel-u1 */
+static bool cp_get_cp_evsel_u1(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1;
+}
+
+static void cp_set_cp_evsel_u1(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1 = value;
+}
+
 /* E9870 cp-reg-store */
 static bool cp_get_cp_reg_store(Object *obj, Error **errp)
 {
@@ -8946,6 +9135,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_adc = true;
     SONY_A6700_CP_MACHINE(obj)->cp_tpu = true;
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0x00;         /* E9865 [A] */
@@ -9301,6 +9491,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "re-converts every 10 ms [I, sibling]; a6700-specific: 0x1000 stride, INTID 452+unit; "
         "[A] 1 us latency, [A] results read 0x3FF (released) for every port, no key or dial level "
         "injected; supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
+    object_class_property_add_bool(oc, "cp-evsel-u1", cp_get_cp_evsel_u1, cp_set_cp_evsel_u1);
+    object_class_property_set_description(oc, "cp-evsel-u1",
+        "[model] E9870: event-router unit 1 at 0xF4840000, a mirror of the unit-2 model (same IP "
+        "family as the sibling qemu-a6400 cxd90014_evsel.c, not vendor truth): status +0x04, "
+        "write-1-to-clear +0x08, mask +0x0C, enable +0x10 -> level INTID 0x27 [I], timer status "
+        "+0xF4/enable +0xF8/clear +0xFC -> level INTID 0x28 [I], one-shot timers +0x110+8k as "
+        "compare values on the free-running 1 us counter +0xE0 [A origin at run start]; no event "
+        "source and no synthetic input events (default: on, =off restores the plain-storage page)");
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "

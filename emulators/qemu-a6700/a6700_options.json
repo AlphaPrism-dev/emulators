@@ -514,6 +514,10 @@
     "group": "diagnostic",
     "type": "int32"
    },
+   "cp-evsel-u1": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-f348-window": {
     "group": "model",
     "type": "bool"
