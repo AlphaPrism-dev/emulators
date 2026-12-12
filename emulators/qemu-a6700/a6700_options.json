@@ -236,6 +236,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-link-pull-slots": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-link-serve-pull": {
     "group": "model",
     "type": "bool"

@@ -4675,6 +4675,7 @@ typedef struct SonyA6700MachineState {
     bool cp_link_icdt_dma;      /* E9594: AP bank-A q=5 list data is written into CP DRAM over the link */
     bool cp_link_serve_pull;    /* M6a: answer CP READ_REQ AP_DRAM of own request slots (E9422 4) */
     bool cp_link_serve_pull_split; /* E9465: also 0xFF9..0x1000 slots, served in 0xFF8 chunks */
+    bool cp_link_pull_slots;    /* E9877: slot-keyed fallback table for the pull validator */
     bool cp_link_snap;          /* E9413: pair snapshots of a quiescent link (no blocker) */
     uint32_t defon_explicit;    /* E9605: A6700_DEFON_* bits the command line set explicitly */
     DeviceState *gpio_dev;
@@ -12973,6 +12974,110 @@ static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
 #define A6700_PULL_CP_DRAM_SIZE 0x10000000ULL
 #define A6700_PULL_MAX_LEN      0xFF8U
 
+/*
+ * cp-link-pull-slots=on (E9877; default on): a slot-keyed table of the
+ * CP-announced descriptors.  The 64-entry pull_desc ring evicts descriptors
+ * the AP has not drained yet (gate-e9873-cold: 61 refused pulls whose
+ * descriptors were 160..300 announcements old).  Rule: an announced
+ * descriptor stays valid until the CP rewrites the same 32-byte ring slot
+ * (key = slot AP PA).  The AP ring has A6700_CP_NPAGES pages, each with two
+ * windows of 62 slots (pcieif-ring-protocol.md), so 4 * 2 * 62 = 496 slots
+ * exist; the table has 512 entries and a full table is a logged overflow,
+ * never a silent drop.  File-static (one AP machine per process) with its
+ * own snapshot blob, registered only when the option is on, so the layout of
+ * every existing saved struct is unchanged.
+ */
+#define A6700_PULL_SLOTS_N 512
+static struct {
+    bool on;
+    struct {
+        uint64_t slot_pa;       /* 0 = free */
+        uint64_t addr;
+        uint32_t len;
+        uint32_t write_no;
+    } e[A6700_PULL_SLOTS_N];
+    unsigned used, notes, overflow, fallback_hits, refused;
+    int last;                   /* entry of the last fallback hit (transient) */
+} a6700_pull_slots;
+
+static void a6700_pull_slots_note(uint64_t slot_pa, uint64_t addr, uint32_t len,
+                                  uint32_t write_no)
+{
+    unsigned i;
+
+    for (i = 0; i < A6700_PULL_SLOTS_N; i++) {
+        if (a6700_pull_slots.e[i].slot_pa == slot_pa) {
+            break;
+        }
+    }
+    if (i == A6700_PULL_SLOTS_N) {
+        for (i = 0; i < A6700_PULL_SLOTS_N; i++) {
+            if (a6700_pull_slots.e[i].slot_pa == 0) {
+                break;
+            }
+        }
+        if (i == A6700_PULL_SLOTS_N) {
+            if (a6700_pull_slots.overflow++ < 8) {
+                error_printf("a6700-pull-slots: table full (%u slots), slot "
+                             "AP PA 0x%" PRIx64 " not recorded (overflow #%u)\n",
+                             A6700_PULL_SLOTS_N, slot_pa,
+                             a6700_pull_slots.overflow);
+            }
+            return;
+        }
+        a6700_pull_slots.used++;
+    }
+    a6700_pull_slots.e[i].slot_pa = slot_pa;
+    a6700_pull_slots.e[i].addr = addr;
+    a6700_pull_slots.e[i].len = len;
+    a6700_pull_slots.e[i].write_no = write_no;
+    a6700_pull_slots.notes++;
+}
+
+/*
+ * A slot the CP announced and has not rewritten: a not-pullable rewrite
+ * (len 0 etc.) also invalidates the slot, as the old content is gone.
+ */
+static void a6700_pull_slots_drop(uint64_t slot_pa)
+{
+    unsigned i;
+
+    for (i = 0; i < A6700_PULL_SLOTS_N; i++) {
+        if (a6700_pull_slots.e[i].slot_pa == slot_pa) {
+            a6700_pull_slots.e[i].slot_pa = 0;
+            a6700_pull_slots.used--;
+            return;
+        }
+    }
+}
+
+static Notifier a6700_pull_slots_notifier;
+
+static void a6700_pull_slots_exit(Notifier *n, void *data)
+{
+    error_printf("a6700-pull-slots: exit: fallback_hits %u refused %u slots "
+                 "live %u notes %u overflow %u (this process only)\n",
+                 a6700_pull_slots.fallback_hits, a6700_pull_slots.refused,
+                 a6700_pull_slots.used, a6700_pull_slots.notes,
+                 a6700_pull_slots.overflow);
+}
+
+static int a6700_pull_slots_find(uint64_t src, uint32_t len)
+{
+    unsigned i;
+
+    for (i = 0; i < A6700_PULL_SLOTS_N; i++) {
+        if (a6700_pull_slots.e[i].slot_pa &&
+            src >= a6700_pull_slots.e[i].addr &&
+            len <= a6700_pull_slots.e[i].len &&
+            src - a6700_pull_slots.e[i].addr <=
+                a6700_pull_slots.e[i].len - len) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 /* Record one CP-written 32-byte ring slot as an announced descriptor. */
 static void a6700_pciedma_pull_note(A6700Pciedma *s, uint64_t slot_pa,
                                     const uint8_t *slot, uint32_t write_no)
@@ -12990,7 +13095,13 @@ static void a6700_pciedma_pull_note(A6700Pciedma *s, uint64_t slot_pa,
                      "announces addr 0x%" PRIx64 " len 0x%x: not a "
                      "pullable descriptor, not recorded\n", slot_pa,
                      write_no, addr, len);
+        if (a6700_pull_slots.on) {
+            a6700_pull_slots_drop(slot_pa);
+        }
         return;
+    }
+    if (a6700_pull_slots.on) {
+        a6700_pull_slots_note(slot_pa, addr, len, write_no);
     }
     i = s->pull_desc_n++ % ARRAY_SIZE(s->pull_desc);
     s->pull_desc[i].addr = addr;
@@ -15694,7 +15805,34 @@ static bool a6700_pciedma_link_issue(A6700Pciedma *s, unsigned bank,
                 goto refuse;
             }
             d = a6700_pciedma_pull_find(s, e[0].src, e[0].len);
+            a6700_pull_slots.last = -1;
+            if (d < 0 && a6700_pull_slots.on) {
+                int k = a6700_pull_slots_find(e[0].src, e[0].len);
+
+                if (k >= 0) {
+                    /* ring missed, slot table hit: any value >= 0 is valid below */
+                    a6700_pull_slots.last = k;
+                    a6700_pull_slots.fallback_hits++;
+                    d = 0;
+                    if (a6700_pull_slots.fallback_hits <= 8) {
+                        error_printf("a6700-pull-slots: fallback hit #%u: CP "
+                                     "addr 0x%" PRIx64 " len 0x%x inside slot "
+                                     "AP PA 0x%" PRIx64 " {addr 0x%" PRIx64
+                                     " len 0x%x, CP WRITE #%u} (64-entry ring "
+                                     "missed)\n",
+                                     a6700_pull_slots.fallback_hits,
+                                     e[0].src, e[0].len,
+                                     a6700_pull_slots.e[k].slot_pa,
+                                     a6700_pull_slots.e[k].addr,
+                                     a6700_pull_slots.e[k].len,
+                                     a6700_pull_slots.e[k].write_no);
+                    }
+                }
+            }
             if (d < 0) {
+                if (a6700_pull_slots.on) {
+                    a6700_pull_slots.refused++;
+                }
                 why = "B2: pull src/len is not inside a CP-announced descriptor";
                 goto refuse;
             }
@@ -15731,7 +15869,17 @@ static bool a6700_pciedma_link_issue(A6700Pciedma *s, unsigned bank,
         }
         error_printf("a6700-pciedma: link bank B pull id %u q=%u len 0x%x "
                      "awaiting READ_RESP\n", s->link_pull.id, q, e[0].len);
-        if (s->pull_valid) {
+        if (s->pull_valid && a6700_pull_slots.last >= 0) {
+            error_printf("a6700-pull: REQUEST id %u CP addr 0x%" PRIx64
+                         " len 0x%x dst 0x%" PRIx64 " validated against "
+                         "slot table entry slot AP PA 0x%" PRIx64 "\n",
+                         s->link_pull.id, e[0].src, e[0].len, e[0].dst,
+                         a6700_pull_slots.e[a6700_pull_slots.last].slot_pa);
+            a6700_pull_slots.last = -1;
+            if (s->pull_defer) {
+                s->pull_defer_issue = true;
+            }
+        } else if (s->pull_valid) {
             struct A6700PullDesc *d = &s->pull_desc[s->pull_desc_idx %
                                                ARRAY_SIZE(s->pull_desc)];
 
@@ -16168,6 +16316,7 @@ enum {
     A6700_DEFON_SERVE_PULL_SPLIT = 1u << 10,
     A6700_DEFON_GPE_DRAW_SPC = 1u << 11,    /* E9846: default-on promotion */
     A6700_DEFON_BELL_LINE = 1u << 12,       /* E9864 */
+    A6700_DEFON_PULL_SLOTS = 1u << 13,      /* E9877 */
 };
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
@@ -16203,6 +16352,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      A6700_DEFON_ICDT_DMA, "cp-link-icdt-dma");
     A6700_DEFON_DROP(!ms->cp_link_pull, cp_link_pull_defer,
                      A6700_DEFON_PULL_DEFER, "cp-link-pull-defer");
+    A6700_DEFON_DROP(!ms->cp_link_pull, cp_link_pull_slots,
+                     A6700_DEFON_PULL_SLOTS, "cp-link-pull-slots");
     A6700_DEFON_DROP(!link || !ms->pcie_ep || !ms->pciedma, cp_link_serve_pull,
                      A6700_DEFON_SERVE_PULL, "cp-link-serve-pull");
     A6700_DEFON_DROP(!ms->cp_link_serve_pull, cp_link_serve_pull_split,
@@ -16759,6 +16910,18 @@ static void sony_a6700_set_cp_link_serve_pull_split(Object *obj, bool value,
 {
     ((SonyA6700MachineState *)obj)->defon_explicit |= A6700_DEFON_SERVE_PULL_SPLIT;
     ((SonyA6700MachineState *)obj)->cp_link_serve_pull_split = value;
+}
+
+static bool sony_a6700_get_cp_link_pull_slots(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->cp_link_pull_slots;
+}
+
+static void sony_a6700_set_cp_link_pull_slots(Object *obj, bool value,
+                                              Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->defon_explicit |= A6700_DEFON_PULL_SLOTS;
+    ((SonyA6700MachineState *)obj)->cp_link_pull_slots = value;
 }
 
 static bool sony_a6700_get_cp_link_pull_defer(Object *obj, Error **errp)
@@ -17847,6 +18010,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->cp_link_bell = true;
     s->cp_link_pull = true;
     s->cp_link_pull_defer = true;
+    s->cp_link_pull_slots = true;
     s->cp_link_defer_all = true;
     s->cp_link_bell_latch = true;
     s->cp_link_bell_pulse = true;
@@ -19014,6 +19178,29 @@ static void sony_a6700_init(MachineState *machine)
                                  "bank-B done bit of a validated pull is "
                                  "raised by its READ_RESP, not at issue\n");
                 }
+                if (ms->cp_link_pull_slots && !ms->cp_link_pull) {
+                    error_report("cp-link-pull-slots=on requires "
+                                 "cp-link-pull=on");
+                    exit(1);
+                }
+                if (ms->cp_link_pull_slots) {
+                    a6700_pull_slots.on = true;
+                    a6700_pull_slots.last = -1;
+                    if (ms->cp_link_snap) {
+                        a6700_snap_register("a6700-pull-slots", 0,
+                                            &a6700_pull_slots,
+                                            sizeof(a6700_pull_slots));
+                    }
+                    a6700_pull_slots_notifier.notify = a6700_pull_slots_exit;
+                    qemu_add_exit_notifier(&a6700_pull_slots_notifier);
+                    error_printf("a6700-pull-slots: cp-link-pull-slots=on "
+                                 "(E9877): a CP-announced descriptor stays "
+                                 "valid until the CP rewrites the same ring "
+                                 "slot; the pull validator falls back to this "
+                                 "slot table when the 64-entry ring misses "
+                                 "(%u entries, 496 ring slots exist)\n",
+                                 A6700_PULL_SLOTS_N);
+                }
                 if (ms->cp_link_pull) {
                     error_printf("a6700-pull: cp-link-pull=on: a bank-B pull "
                                  "is allowed only inside a descriptor the CP "
@@ -19557,6 +19744,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[model] With cp-link-pull: the bank-B done bit and IRQ of a "
                                           "validated pull are raised by its READ_RESP instead of "
                                           "at the issue write (default: on (E9605), =off for a control)");
+    object_class_property_add_bool(oc, "cp-link-pull-slots",
+                                   sony_a6700_get_cp_link_pull_slots,
+                                   sony_a6700_set_cp_link_pull_slots);
+    object_class_property_set_description(oc, "cp-link-pull-slots",
+                                          "[model] E9877: with cp-link-pull, a CP-announced descriptor "
+                                          "stays valid until the CP rewrites the same ring slot "
+                                          "(slot-keyed table, fallback when the 64-entry ring "
+                                          "missed; default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-link-serve-pull",
                                    sony_a6700_get_cp_link_serve_pull,
                                    sony_a6700_set_cp_link_serve_pull);
