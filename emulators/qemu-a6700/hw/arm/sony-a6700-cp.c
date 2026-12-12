@@ -8684,6 +8684,12 @@ static char *cp_get_link_status(Object *obj, Error **errp)
     return cp_link_status_json(SONY_A6700_CP_MACHINE(obj)->cp_link_dev);
 }
 
+/* E9880: the whole boundary sample in one qom-get (a6700-timebase.h). */
+static char *cp_get_timebase_boundary(Object *obj, Error **errp)
+{
+    return a6700_timebase_boundary_json(cp_get_link_status(obj, errp));
+}
+
 static void cp_get_standin_wake(Object *obj, Visitor *v, const char *name,
                                 void *opaque, Error **errp)
 {
@@ -9896,6 +9902,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-link-status",
                                           "[harness] Read-only JSON: link endpoint state (sequence "
                                           "numbers, buffers, quiescence) for the harness");
+    object_class_property_add_str(oc, "timebase-boundary", cp_get_timebase_boundary, NULL);
+    object_class_property_set_description(oc, "timebase-boundary",
+                                          "[harness] Read-only JSON (E9880): run state, vclock-ns, "
+                                          "icount and cp-link-status in one qom-get, the "
+                                          "lockstep boundary sample");
     object_class_property_add_str(oc, "cp-link", cp_get_link, cp_set_link);
     object_class_property_set_description(oc, "cp-link",
                                           "[harness] Chardev id of the typed CP<->AP link "

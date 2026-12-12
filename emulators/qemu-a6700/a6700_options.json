@@ -439,6 +439,10 @@
    "sysv-tick-ns": {
     "group": "param",
     "type": "uint64"
+   },
+   "timebase-boundary": {
+    "group": "harness",
+    "type": "str"
    }
   },
   "sony-a6700-cp": {
@@ -757,6 +761,10 @@
    "standin-wake-rewind": {
     "group": "stand-in",
     "type": "bool"
+   },
+   "timebase-boundary": {
+    "group": "harness",
+    "type": "str"
    },
    "tomco": {
     "group": "param",
