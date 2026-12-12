@@ -674,6 +674,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-vph-sync-frame": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-vph-u2-compare": {
     "group": "model",
     "type": "bool"

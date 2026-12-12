@@ -639,6 +639,7 @@ typedef struct SonyA6700CpState {
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0xFF */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
+    bool vph_sync_frame;     /* E9866 cp-vph-sync-frame: inputs 24/25 fire every second VPH_PNL tick */
     bool ospi_flash;
     char *ospi_flash_image;
     bool pc_sample;
@@ -2185,6 +2186,7 @@ typedef struct CpVphU2Cmp {
 } CpVphU2Cmp;
 
 static CpVphU2Cmp *cp_vphu2;
+static bool cp_vphs_sync_frame;     /* E9866 cp-vph-sync-frame, set at creation */
 
 static uint32_t cp_vphu2_counter(int64_t now)
 {
@@ -2504,7 +2506,10 @@ static void cp_vphs_tick(void *opaque)
     m->last_period_ns = cp_vphs_period_ns(m);
     m->ticks++;
     cp_vphs_note_gic(m, "pulse", now);
-    cp_vphs_event(m, cp_vphs_input(m->last_period_ns), now);
+    /* E9866 cp-vph-sync-frame: inputs 24/25 fire on every second tick (one per frame) [I] */
+    if (!cp_vphs_sync_frame || !(m->ticks & 1)) {
+        cp_vphs_event(m, cp_vphs_input(m->last_period_ns), now);
+    }
     if (cp_vpf) {
         cp_vpf_frame(cp_vpf, now);          /* E9644: no-op unless cp-vph-pnl-frame=on */
     }
@@ -2730,8 +2735,9 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
 }
 
 /* E9866: enable the two unit-2 timing options (called after cp_vph_sync_create). */
-static void cp_vphu2_create(bool compare)
+static void cp_vphu2_create(bool compare, bool sync_frame)
 {
+    cp_vphs_sync_frame = sync_frame;
     if (compare) {
         CpVphU2Cmp *c = g_new0(CpVphU2Cmp, 1);
 
@@ -2740,6 +2746,11 @@ static void cp_vphu2_create(bool compare)
         error_printf("sony-a6700-cp: cp-vph-u2-compare=on (E9866): unit-2 one-shot timer values "
                      "are compare values on the 1 us counter +0xE0 [A origin at run start]; "
                      "sync events latch the counter in +0x20+4k\n");
+    }
+    if (sync_frame) {
+        error_printf("sony-a6700-cp: cp-vph-sync-frame=on (E9866): unit-2 inputs 24/25 fire on "
+                     "every second VPH_PNL tick (2:1 [I] from the firmware timer slices; PAL "
+                     "not separately derived); VPH_PNL, VFC2 and input 15 unchanged\n");
     }
 }
 
@@ -6904,7 +6915,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             if (s->evr_diag_input >= 0) {
                 cp_evr_diag_create(cp_vphs, (uint32_t)s->evr_diag_input, s->evr_diag_period_ns);
             }
-            cp_vphu2_create(s->vph_u2_compare);     /* E9866 */
+            cp_vphu2_create(s->vph_u2_compare, s->vph_sync_frame);     /* E9866 */
             if (s->vph_pnl_frame) {
                 cp_vpf_create(cp_vphs);
             }
@@ -8067,7 +8078,7 @@ static void cp_set_vph_ext_window(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = value;
 }
 
-/* E9865 cp-sio-xfer, cp-sio-idle; E9866 cp-vph-u2-compare */
+/* E9865 cp-sio-xfer, cp-sio-idle; E9866 cp-vph-u2-compare, cp-vph-sync-frame */
 static bool cp_get_sio_xfer(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer;
@@ -8107,6 +8118,16 @@ static bool cp_get_vph_u2_compare(Object *obj, Error **errp)
 static void cp_set_vph_u2_compare(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = value;
+}
+
+static bool cp_get_vph_sync_frame(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->vph_sync_frame;
+}
+
+static void cp_set_vph_sync_frame(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = value;
 }
 
 /* E9848 cp-sio-window */
@@ -8404,6 +8425,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->vph_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
+    SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0xFF;         /* E9865 [A] */
     SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
     SONY_A6700_CP_MACHINE(obj)->f348_window = true;
@@ -8735,6 +8757,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "cp-camv-sync does for unit 0 (the firmware arms "
                                           "latch+4170, then previous+4170); needs cp-vph-sync=on "
                                           "(default: on, =off for a control: relative delay)");
+    object_class_property_add_bool(oc, "cp-vph-sync-frame", cp_get_vph_sync_frame,
+                                   cp_set_vph_sync_frame);
+    object_class_property_set_description(oc, "cp-vph-sync-frame",
+                                          "[model] E9866: unit-2 sync inputs 24/25 fire once per "
+                                          "frame, i.e. on every second VPH_PNL tick (33.366 ms; "
+                                          "VPH_PNL, VFC2 and input 15 keep the tick period). The "
+                                          "2:1 relation is inferred [I] from the firmware's timer "
+                                          "slice design (8 x 4170 us, E9794); the PAL case "
+                                          "(input 25, 40 ms) is not separately derived; needs "
+                                          "cp-vph-sync=on (default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
                                    cp_set_sio_window);
     object_class_property_set_description(oc, "cp-sio-window",
