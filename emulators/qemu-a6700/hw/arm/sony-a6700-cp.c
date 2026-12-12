@@ -2769,7 +2769,8 @@ static uint32_t cp_vphu2_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
  * CP GIC has 480 inputs).  Contract (prism-research notes e9865/sio-controller-spec.md, cpapp-b.bin):
  *   [O] the driver starts a block at 0xBDC212 with the LAST write 0xBDBD6C: B+0x00 |= bit 29
  *       (after the acks 0xBDBF4E = bit 31 and 0xBDBF6E = bit 30, config 0xBDBCB4: B+0x0C =
- *       (len - 1) << 24); B+0x10 = 1 (interrupt enable) is written once at open.
+ *       (len - 1) << 24); B+0x10 = 0x01000000 (interrupt enable, bit 24; word write by 0xBDBB40: movne.w r1,#0x1000000;
+ *       str r1,[0xF1005010 + ch*0x1000]) is written once at open.
  *   [O] the ISR 0xBDC36A reads B+0x00 (0xBDBDC8): bit 25 set = error; else bit 29 set and B+0x04
  *       bit 31 clear = block done.  It always acks with 0xBDBF4E; the stop 0xBDBD8C clears bit 29.
  *   [O] the data window B+0x100.. holds the TX bytes (0xBDBDFA) and is read back as RX (0xBDBEB2).
@@ -2779,7 +2780,7 @@ static uint32_t cp_vphu2_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
  * busy and arms a QEMU_CLOCK_VIRTUAL deadline 8 * len * 2 * (div + 1) / 47e6 s (len = (B+0x0C >> 24)
  * + 1, div = B+0x14 >> 24; 100 us when B+0x14 is 0).  At expiry the first len bytes of the data
  * window become the idle level (cp-sio-idle), B+0x00 bit 25 and B+0x04 bit 31 read 0, and INTID
- * 444 + ch is raised while B+0x10 bit 0 is set (level).  A B+0x00 write with bit 31 or 30 (ack) drops
+ * 444 + ch is raised while B+0x10 bit 24 is set (level).  A B+0x00 write with bit 31 or 30 (ack) drops
  * the line; a write that clears bit 29 cancels a pending block and drops the line.
  *   [A] bus idle level (no peer exists in any image), [A] the ack is not self-clearing (stored,
  *       reads back set), [A] 8 bits per byte, [A] level interrupt, [U] bit 27 (stored only).
@@ -2816,7 +2817,7 @@ static uint32_t *cp_siox_blk(CpSioX *m, unsigned ch)
 
 static void cp_siox_update_line(CpSioX *m, unsigned ch)
 {
-    qemu_set_irq(m->irq[ch], m->done[ch] && (cp_siox_blk(m, ch)[0x10 >> 2] & 1));
+    qemu_set_irq(m->irq[ch], m->done[ch] && (cp_siox_blk(m, ch)[0x10 >> 2] & BIT(24)));
 }
 
 static bool cp_siox_log(uint32_t n)
@@ -2868,7 +2869,7 @@ static void cp_siox_fire(void *opaque)
                          "0x%02x, B+0 0x%08x B+4 0x%08x B+0x10 0x%x -> INTID %u %s\n", ch,
                          m->completed[ch], now, len, m->idle, b[0], b[0x04 >> 2],
                          b[0x10 >> 2], CP_SIO_INTID0 + ch,
-                         (b[0x10 >> 2] & 1) ? "raised" : "not raised (B+0x10 bit 0 clear)");
+                         (b[0x10 >> 2] & BIT(24)) ? "raised" : "not raised (B+0x10 bit 24 clear)");
         }
     }
     cp_siox_rearm(m);
@@ -2980,7 +2981,7 @@ static void cp_siox_create(CpRegs *win, DeviceState *gic, uint32_t idle)
     error_printf("sony-a6700-cp: cp-sio-xfer=on (E9865): SIO channels 0..5 at 0xF1005000 + ch * "
                  "0x1000: a B+0 write that sets bit 29 starts a block of 8*len*2*(div+1)/47e6 s "
                  "(100 us fallback), completion fills the first len bytes of B+0x100 with 0x%02x "
-                 "[A idle level] and raises INTID 444+ch while B+0x10 bit 0 is set; ack self-clear "
+                 "[A idle level] and raises INTID 444+ch while B+0x10 bit 24 is set; ack self-clear "
                  "[A], 8 bits per byte [A], no peer attached\n", m->idle);
 }
 
@@ -8735,7 +8736,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "8*len*2*(div+1)/47e6 s (len from B+0x0C, div from "
                                           "B+0x14; 100 us fallback), at expiry the first len bytes "
                                           "of B+0x100.. become the bus idle level (cp-sio-idle) "
-                                          "and GIC INTID 444+ch is raised while B+0x10 bit 0 is "
+                                          "and GIC INTID 444+ch is raised while B+0x10 bit 24 is "
                                           "set; an ack write (bit 31/30) or a bit-29 clear drops "
                                           "it. Firmware-derived controller contract (E9862/E9865); "
                                           "bus idle level [A], ack self-clear [A], 8 bits per byte "
