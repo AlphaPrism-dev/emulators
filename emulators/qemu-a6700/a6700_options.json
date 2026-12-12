@@ -498,6 +498,10 @@
     "group": "param",
     "type": "uint32"
    },
+   "cp-disp-latch": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-dma-window": {
     "group": "model",
     "type": "bool"
@@ -686,11 +690,11 @@
     "group": "model",
     "type": "bool"
    },
-   "cp-disp-latch": {
+   "cp-tpu": {
     "group": "model",
     "type": "bool"
    },
-   "cp-tpu": {
+   "cp-vout-ready": {
     "group": "model",
     "type": "bool"
    },

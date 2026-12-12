@@ -639,6 +639,7 @@ typedef struct SonyA6700CpState {
     bool cp_adc;             /* E9870 cp-adc: PBL ADC units 0xF1040000/0xF1041000 */
     bool cp_tpu;             /* E9870 cp-tpu: PBL TPU counters 0xF100F000/0xF1010000 */
     bool cp_disp_latch;      /* E9882 cp-disp-latch: display clock latch status +0x0B0 of 0xF1250000 */
+    bool cp_vout_ready;      /* E9883 cp-vout-ready: video output units 0xF1246000/0xF1247000 status +0x010 */
     bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
     bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
     bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
@@ -4165,6 +4166,50 @@ static void cp_disp_latch_written(CpRegs *r, hwaddr word)
 }
 
 /*
+ * E9883 cp-vout-ready (default on, =off restores the catch-all): the two video output transmitter units
+ * 0xF1246000 (unit 1) and 0xF1247000 (unit 2), 4 KiB each, plain storage plus one derived status bit.
+ * Firmware contract [O, cpapp-b.bin 0x00724028, the "step 2" of the mode-manager request 0x906607FF issued
+ * by 0x00BAAA98 through 0x0023160C / 0x0072367A]: +0x000 |= 1 (0x0072405E / 0x00724064), a 2-tick delay,
+ * +0x000 |= 2 (0x007240A2 / 0x007240A8), then up to 10 reads of +0x010 (0x007240E2 unit 1, 0x007240E4
+ * unit 2), 10 ticks apart, until bit 0 is set; on success a 0x51-tick delay and +0x00C |= 0x2000000,
+ * return 0; after 10 reads without bit 0 the step returns 4 (log 0x3A3).  The unit-1 poll returns 4 in
+ * every run before E9883 (R10 reads of 0xF1246010 all 0, run gate-e9882-cold; the catch-all reads 0), which
+ * leaves the EVF channel (channel 2, DDS type byte 8) at global state 0x02268F80 = 4 and its channel state
+ * pair at (1, 1), so the vph_dds notification 0x30000001{4} is never posted (F31, E9882 B1).  The disable
+ * path 0x007241B0 clears +0x000 bits 1:0 and +0x00C bit 25.
+ * Model [A]: +0x010 reads 1 when (+0x000 & 3) == 3 (the firmware's enable then reset-release order),
+ * else 0; every other word is plain storage (reads return the last write).  The condition is [A]: no
+ * code tests another +0x010 bit and no source names the PLL lock time (the firmware sleeps between
+ * reads, so a zero-latency ready is not distinguishable).  Sibling models: none (qemu-a6400 overlay and
+ * GPL kernel have no 0xF1246000 / 0xF1247000).  State: the stored +0x000 word of the two pages, so no new
+ * saved state; the pages exist (and are snapshotted) only with the option on.  No interrupt.
+ */
+static bool cp_vout_ready_on;
+static uint64_t cp_vout_ready_polls[2][2];     /* [unit][0 = not ready, 1 = ready] */
+
+static uint32_t cp_vout_ready_read(CpRegs *r, hwaddr word, uint32_t v)
+{
+    unsigned unit;
+
+    if (!cp_vout_ready_on || (r->base != 0xF1246000ULL && r->base != 0xF1247000ULL) || word != 0x10) {
+        return v;
+    }
+    unit = r->base == 0xF1247000ULL;
+    v = (r->r[0] & 3) == 3 ? 1 : 0;
+    cp_vout_ready_polls[unit][v]++;
+    return v;
+}
+
+static void cp_vout_ready_exit(Notifier *n, void *data)
+{
+    error_printf("a6700-cp-vout-ready: +0x010 polls unit 1 ready %" PRIu64 " not-ready %" PRIu64
+                 ", unit 2 ready %" PRIu64 " not-ready %" PRIu64 "\n",
+                 cp_vout_ready_polls[0][1], cp_vout_ready_polls[0][0],
+                 cp_vout_ready_polls[1][1], cp_vout_ready_polls[1][0]);
+    error_printf("a6700-cp-disp-latch: accepted start pulses %" PRIu64 "\n", cp_disp_latch_pulses);
+}
+
+/*
  * E9870 cp-idt-sa (OPT-IN, default off): the IDT SA block 0xF3590000 (INTIDs 0x6C..0x72) plus the
  * APB RAM page 0xF3591000 (plain storage).  Source: PORT of the "null SA" skeleton of
  * qemu-a6400/qemu-overlay/hw/misc/cxd90014_sa.c (a5000 lineage, independent same-family reference,
@@ -4501,6 +4546,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_adc_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-adc=on */
     v = cp_tpu_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-tpu=on */
     v = cp_disp_latch_read(s, off & ~3ULL, v);      /* E9882: no-op unless cp-disp-latch=on */
+    v = cp_vout_ready_read(s, off & ~3ULL, v);      /* E9883: no-op unless cp-vout-ready=on */
     v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
@@ -7687,6 +7733,18 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         error_printf("sony-a6700-cp: cp-disp-latch=on (E9882): 0xF1250000 +0x0B0 ready bits {0x14,0x94,0xA94} by +0x0A4&3, "
                      "bit 0 reads 1 once after a +0x004 bit 0 write [A]; no interrupt; needs cp-reg-store for the page\n");
     }
+    if (s->cp_vout_ready) {
+        static Notifier vout_exit;
+
+        cp_vout_ready_on = true;
+        cp_create_regs(sysmem, "cp-vout1", 0xF1246000, 0x1000, false);
+        cp_create_regs(sysmem, "cp-vout2", 0xF1247000, 0x1000, false);
+        vout_exit.notify = cp_vout_ready_exit;
+        qemu_add_exit_notifier(&vout_exit);
+        error_printf("sony-a6700-cp: cp-vout-ready=on (E9883): video output units 0xF1246000 / 0xF1247000 as "
+                     "plain storage, +0x010 bit 0 reads 1 when (+0x000 & 3) == 3 [A] (poll 0x00724028, 10 reads); "
+                     "no interrupt\n");
+    }
     if (s->cp_tpu) {
         cp_tpu_on = true;
         cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
@@ -8950,6 +9008,16 @@ static void cp_set_cp_disp_latch(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_disp_latch = value;
 }
 
+static bool cp_get_cp_vout_ready(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_vout_ready;
+}
+
+static void cp_set_cp_vout_ready(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_vout_ready = value;
+}
+
 static bool cp_get_cp_tpu(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->cp_tpu;
@@ -9331,6 +9399,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_adc = true;
     SONY_A6700_CP_MACHINE(obj)->cp_tpu = true;
     SONY_A6700_CP_MACHINE(obj)->cp_disp_latch = true;       /* E9882 */
+    SONY_A6700_CP_MACHINE(obj)->cp_vout_ready = true;       /* E9883 */
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = true;
     SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
@@ -9731,6 +9800,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "by +0x0A4&3 [O], bit 0 reads 1 once after a write of +0x004 with bit 0 set (mode change "
         "0x0072494E polls bit 0 then bit 2, 10 reads each; cp-reg-store left it at 0 so every mode change "
         "timed out) [A]; layout-neutral, no interrupt (default: on, =off restores plain storage)");
+    object_class_property_add_bool(oc, "cp-vout-ready", cp_get_cp_vout_ready, cp_set_cp_vout_ready);
+    object_class_property_set_description(oc, "cp-vout-ready",
+        "[model] E9883: video output transmitter units 0xF1246000 / 0xF1247000 as plain storage with status "
+        "+0x010 bit 0 reading 1 when (+0x000 & 3) == 3 [A]; the enable step 0x00724028 (mode-manager step 2, "
+        "request 0x906607FF) polls it 10 times and returned 4 in every earlier run, leaving the EVF channel "
+        "(DDS channel 2) at state (1, 1) [O]; no interrupt (default: on, =off restores the catch-all)");
     object_class_property_add_bool(oc, "cp-tpu", cp_get_cp_tpu, cp_set_cp_tpu);
     object_class_property_set_description(oc, "cp-tpu",
         "[model] E9870: PBL TPU counter units 0xF100F000/0xF1010000 (pbl_tpu_get_data reads +0x14, "
