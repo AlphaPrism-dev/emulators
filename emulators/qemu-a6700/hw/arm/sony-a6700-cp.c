@@ -634,8 +634,10 @@ typedef struct SonyA6700CpState {
     bool gap_prc_ports;      /* E9599 cp-prc-ports */
     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
     bool gap_adc_irq;        /* E9599 cp-adc-irq */
-    bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), inert */
+    bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
+    bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
+    uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0xFF */
     bool ospi_flash;
     char *ospi_flash_image;
     bool pc_sample;
@@ -2664,6 +2666,227 @@ static void cp_vph_sync_create(CpRegs *pipe, CpRegs *u2, DeviceState *gic)
 }
 
 /*
+ * E9865 cp-sio-xfer=on (opt-in, default off; needs cp-sio-window=on): transfer completion of the
+ * six CP SIO controller channels, B = 0xF1005000 + ch * 0x1000, INTID 0x1BC + ch (444..449; the
+ * CP GIC has 480 inputs).  Contract (prism-research notes e9865/sio-controller-spec.md, cpapp-b.bin):
+ *   [O] the driver starts a block at 0xBDC212 with the LAST write 0xBDBD6C: B+0x00 |= bit 29
+ *       (after the acks 0xBDBF4E = bit 31 and 0xBDBF6E = bit 30, config 0xBDBCB4: B+0x0C =
+ *       (len - 1) << 24); B+0x10 = 1 (interrupt enable) is written once at open.
+ *   [O] the ISR 0xBDC36A reads B+0x00 (0xBDBDC8): bit 25 set = error; else bit 29 set and B+0x04
+ *       bit 31 clear = block done.  It always acks with 0xBDBF4E; the stop 0xBDBD8C clears bit 29.
+ *   [O] the data window B+0x100.. holds the TX bytes (0xBDBDFA) and is read back as RX (0xBDBEB2).
+ *   [O] duration: divisor 0xBDBFFA: div = ceil(47e6 / (2 * Hz)) - 1 in B+0x14 bits 31:24, bit time
+ *       2 * (div + 1) / 47e6 s.
+ * Model: a start (B+0x00 write that sets bit 29 while the stored bit 29 was clear) marks the channel
+ * busy and arms a QEMU_CLOCK_VIRTUAL deadline 8 * len * 2 * (div + 1) / 47e6 s (len = (B+0x0C >> 24)
+ * + 1, div = B+0x14 >> 24; 100 us when B+0x14 is 0).  At expiry the first len bytes of the data
+ * window become the idle level (cp-sio-idle), B+0x00 bit 25 and B+0x04 bit 31 read 0, and INTID
+ * 444 + ch is raised while B+0x10 bit 0 is set (level).  A B+0x00 write with bit 31 or 30 (ack) drops
+ * the line; a write that clears bit 29 cancels a pending block and drops the line.
+ *   [A] bus idle level (no peer exists in any image), [A] the ack is not self-clearing (stored,
+ *       reads back set), [A] 8 bits per byte, [A] level interrupt, [U] bit 27 (stored only).
+ * No peer, no status or data besides the above.  State: the blob "cp-sio-xfer" only with the option on.
+ */
+#define CP_SIO_BASE             0xF1005000ULL
+#define CP_SIO_NCH              6
+#define CP_SIO_INTID0           444         /* 0x1BC */
+#define CP_SIO_CLK_HZ           47000000ULL
+#define CP_SIO_FALLBACK_NS      100000
+
+typedef struct CpSioX {
+    uint32_t *r;                /* cp-sio-window storage words (keep) */
+    qemu_irq irq[CP_SIO_NCH];   /* GIC input INTID - 32 (keep) */
+    QEMUTimer *timer;           /* earliest of the six deadlines (keep) */
+    Notifier exit_notifier;     /* keep */
+    int64_t deadline[CP_SIO_NCH];
+    uint32_t prev0[CP_SIO_NCH]; /* last stored B+0x00 */
+    uint32_t idle;
+    uint32_t started[CP_SIO_NCH];
+    uint32_t completed[CP_SIO_NCH];
+    uint32_t cancelled[CP_SIO_NCH];
+    uint8_t busy[CP_SIO_NCH];
+    uint8_t done[CP_SIO_NCH];   /* completed, interrupt wanted until acked */
+    uint8_t pad[4];
+} CpSioX;
+
+static CpSioX *cp_siox;
+
+static uint32_t *cp_siox_blk(CpSioX *m, unsigned ch)
+{
+    return &m->r[ch * (0x1000 >> 2)];
+}
+
+static void cp_siox_update_line(CpSioX *m, unsigned ch)
+{
+    qemu_set_irq(m->irq[ch], m->done[ch] && (cp_siox_blk(m, ch)[0x10 >> 2] & 1));
+}
+
+static bool cp_siox_log(uint32_t n)
+{
+    return n <= 64 || n % 1000 == 0;
+}
+
+static void cp_siox_rearm(CpSioX *m)
+{
+    int64_t next = 0;
+    unsigned ch;
+
+    for (ch = 0; ch < CP_SIO_NCH; ch++) {
+        if (m->deadline[ch] && (!next || m->deadline[ch] < next)) {
+            next = m->deadline[ch];
+        }
+    }
+    if (next) {
+        timer_mod(m->timer, next);
+    } else {
+        timer_del(m->timer);
+    }
+}
+
+static void cp_siox_fire(void *opaque)
+{
+    CpSioX *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned ch;
+
+    for (ch = 0; ch < CP_SIO_NCH; ch++) {
+        uint32_t *b = cp_siox_blk(m, ch);
+        unsigned len;
+
+        if (!m->deadline[ch] || m->deadline[ch] > now) {
+            continue;
+        }
+        m->deadline[ch] = 0;
+        m->busy[ch] = 0;
+        len = (b[0x0C >> 2] >> 24) + 1;                 /* 1..256 bytes, window B+0x100..0x1FF */
+        memset((uint8_t *)&b[0x100 >> 2], m->idle, len);
+        b[0x00] &= ~BIT(25);                            /* no error */
+        b[0x04 >> 2] &= ~BIT(31);                       /* block done status */
+        m->done[ch] = 1;
+        m->completed[ch]++;
+        cp_siox_update_line(m, ch);
+        if (cp_siox_log(m->completed[ch])) {
+            error_printf("a6700-cp-sio: ch %u block %u complete at %" PRId64 " ns: %u bytes of "
+                         "0x%02x, B+0 0x%08x B+4 0x%08x B+0x10 0x%x -> INTID %u %s\n", ch,
+                         m->completed[ch], now, len, m->idle, b[0], b[0x04 >> 2],
+                         b[0x10 >> 2], CP_SIO_INTID0 + ch,
+                         (b[0x10 >> 2] & 1) ? "raised" : "not raised (B+0x10 bit 0 clear)");
+        }
+    }
+    cp_siox_rearm(m);
+}
+
+/* Called from cp_regs_write after the store (any CpRegs). */
+static void cp_siox_written(const CpRegs *r, hwaddr word)
+{
+    CpSioX *m = cp_siox;
+    unsigned ch;
+    uint32_t *b, old, new;
+
+    if (!m || r->base != CP_SIO_BASE || (word >> 12) >= CP_SIO_NCH) {
+        return;
+    }
+    ch = word >> 12;
+    b = cp_siox_blk(m, ch);
+    if ((word & 0xFFF) == 0x10) {                       /* interrupt enable gates the line */
+        cp_siox_update_line(m, ch);
+        return;
+    }
+    if ((word & 0xFFF) != 0x00) {
+        return;
+    }
+    old = m->prev0[ch];
+    new = b[0];
+    m->prev0[ch] = new;
+    if (new & (BIT(31) | BIT(30))) {                    /* ack drops the line [A] */
+        m->done[ch] = 0;
+        cp_siox_update_line(m, ch);
+    }
+    if ((old & BIT(29)) && !(new & BIT(29))) {          /* stop */
+        if (m->busy[ch]) {
+            m->busy[ch] = 0;
+            m->deadline[ch] = 0;
+            m->cancelled[ch]++;
+            cp_siox_rearm(m);
+            error_printf("a6700-cp-sio: ch %u block cancelled by a bit-29 clear (B+0 0x%08x)\n",
+                         ch, new);
+        }
+        m->done[ch] = 0;
+        cp_siox_update_line(m, ch);
+    } else if ((new & BIT(29)) && !(old & BIT(29))) {   /* start: the last write of the sequence */
+        int64_t ns = CP_SIO_FALLBACK_NS;
+        uint32_t len = (b[0x0C >> 2] >> 24) + 1;
+        uint32_t div = b[0x14 >> 2] >> 24;
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        bool fallback = b[0x14 >> 2] == 0;
+
+        if (!fallback) {
+            ns = muldiv64(8ULL * len * 2 * (div + 1), NANOSECONDS_PER_SECOND, CP_SIO_CLK_HZ);
+        }
+        if (m->busy[ch]) {
+            error_printf("a6700-cp-sio: ch %u start while busy: previous block dropped\n", ch);
+        }
+        m->busy[ch] = 1;
+        m->deadline[ch] = now + ns;
+        m->started[ch]++;
+        cp_siox_rearm(m);
+        if (cp_siox_log(m->started[ch])) {
+            error_printf("a6700-cp-sio: ch %u block %u start at %" PRId64 " ns: len %u div %u -> "
+                         "%" PRId64 " ns%s; B+0 0x%08x B+4 0x%08x B+0x10 0x%x\n", ch,
+                         m->started[ch], now, len, div, ns, fallback ? " (fallback, B+0x14 = 0)" : "",
+                         new, b[0x04 >> 2], b[0x10 >> 2]);
+        }
+    } else if ((new & BIT(29)) && (old & BIT(29)) && !m->busy[ch]) {
+        static unsigned logged;
+
+        if (logged++ < 8) {
+            error_printf("a6700-cp-sio: ch %u B+0 write 0x%08x with bit 29 already set and no "
+                         "block pending: not a start (the firmware did not stop the channel)\n",
+                         ch, new);
+        }
+    }
+}
+
+static void cp_siox_exit(Notifier *n, void *data)
+{
+    CpSioX *m = cp_siox;
+    unsigned ch;
+
+    for (ch = 0; ch < CP_SIO_NCH; ch++) {
+        error_printf("a6700-cp-sio: ch %u blocks started %u completed %u cancelled %u\n", ch,
+                     m->started[ch], m->completed[ch], m->cancelled[ch]);
+    }
+}
+
+static void cp_siox_create(CpRegs *win, DeviceState *gic, uint32_t idle)
+{
+    CpSioX *m = g_new0(CpSioX, 1);
+    A6700SnapBlob *b;
+    unsigned ch;
+
+    m->r = win->r;
+    m->idle = idle & 0xFF;
+    for (ch = 0; ch < CP_SIO_NCH; ch++) {
+        m->irq[ch] = qdev_get_gpio_in(gic, CP_SIO_INTID0 + ch - 32);
+    }
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_siox_fire, m);
+    b = a6700_snap_register("cp-sio-xfer", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, exit_notifier));
+    a6700_snap_timer(b, m->timer);
+    cp_siox = m;
+    m->exit_notifier.notify = cp_siox_exit;
+    qemu_add_exit_notifier(&m->exit_notifier);
+    error_printf("sony-a6700-cp: cp-sio-xfer=on (E9865): SIO channels 0..5 at 0xF1005000 + ch * "
+                 "0x1000: a B+0 write that sets bit 29 starts a block of 8*len*2*(div+1)/47e6 s "
+                 "(100 us fallback), completion fills the first len bytes of B+0x100 with 0x%02x "
+                 "[A idle level] and raises INTID 444+ch while B+0x10 bit 0 is set; ack self-clear "
+                 "[A], 8 bits per byte [A], no peer attached\n", m->idle);
+}
+
+/*
  * E9767 cp-camv-sync=on (opt-in, default off until verified): the camera V sync that the CP's
  * per-frame handlers (SyncTask.cpp: CamV -> VD_Pre / HS_Main) run on.  Contract (prism-research
  * evidence E9767, derived from cpapp-b.bin and the rung register words):
@@ -3457,6 +3680,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         s->r[word >> 2] = v;
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
+        cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         return;
@@ -6672,20 +6896,28 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, "cp-dma0", CP_DMA0_BASE, CP_DMA_PAGE, false);
         cp_create_regs(sysmem, "cp-dma1", CP_DMA1_BASE, CP_DMA_PAGE, false);
     }
+    if (s->cp_sio_xfer && !s->cp_sio_window) {
+        error_report("sony-a6700-cp: cp-sio-xfer needs cp-sio-window=on (the register storage)");
+        exit(1);
+    }
     if (s->cp_sio_window) {
         /*
          * E9848 cp-sio-window: the CP SIO register window 0xF1005000..0xF100B000
          * (six channel blocks, stride 0x1000; INVENTORY C13) as plain storage,
-         * reset 0. INERT: the pbl_sio_* driver family is debug-command-only with
-         * no boot caller (E9823), so firmware does not touch the window in
-         * co-sim; per-register semantics stay [U] and no protocol traffic is
-         * fabricated. The SIO INTIDs 0x1BC..0x1C1 are firmware-derived, but the
-         * driver never enables them here, so no GIC wiring is added.
+         * reset 0.  Plain storage alone does not complete a block.  E9862 corrects
+         * the E9848 reading "driver never started": the firmware starts the SIO
+         * driver through service 0x740017 (starts via 0x579C28/0xBDC212); the block
+         * start and completion are the opt-in cp-sio-xfer (E9865).  The SIO INTIDs
+         * 0x1BC..0x1C1 are wired only by cp-sio-xfer.
          */
-        cp_create_regs(sysmem, "cp-sio-window", 0xF1005000, 0x6000, false);
+        MemoryRegion *sio_mr = cp_create_regs(sysmem, "cp-sio-window", 0xF1005000, 0x6000, false);
+
+        if (s->cp_sio_xfer) {   /* E9865 */
+            cp_siox_create(container_of(sio_mr, CpRegs, mr), gic, s->cp_sio_idle);
+        }
         error_printf("sony-a6700-cp: cp-sio-window=on (E9848): SIO register window "
                      "0xF1005000..0xF100B000 (6 blocks stride 0x1000, C13) as plain "
-                     "storage; INERT (pbl_sio_* debug-only, never started), semantics "
+                     "storage; blocks complete only with cp-sio-xfer (E9865), semantics "
                      "[U], no traffic fabricated\n");
     }
     if (s->vph_window) {
@@ -7746,6 +7978,38 @@ static void cp_set_vph_ext_window(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = value;
 }
 
+/* E9865 cp-sio-xfer, cp-sio-idle */
+static bool cp_get_sio_xfer(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer;
+}
+
+static void cp_set_sio_xfer(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer = value;
+}
+
+static void cp_get_sio_idle(Object *obj, Visitor *v, const char *name, void *opaque,
+                            Error **errp)
+{
+    visit_type_uint32(v, name, &SONY_A6700_CP_MACHINE(obj)->cp_sio_idle, errp);
+}
+
+static void cp_set_sio_idle(Object *obj, Visitor *v, const char *name, void *opaque,
+                            Error **errp)
+{
+    uint32_t n;
+
+    if (!visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n > 0xFF) {
+        error_setg(errp, "cp-sio-idle must be 0..255 (0xFF default, 0x00 the other candidate)");
+        return;
+    }
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = n;
+}
+
 /* E9848 cp-sio-window */
 static bool cp_get_sio_window(Object *obj, Error **errp)
 {
@@ -8040,6 +8304,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->aif_window2 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0xFF;         /* E9865 [A] */
     SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
     SONY_A6700_CP_MACHINE(obj)->f348_window = true;
     SONY_A6700_CP_MACHINE(obj)->zpd_window = true;
@@ -8340,14 +8605,34 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[firmware-derived addresses, E9480/E9481; register "
                                           "semantics beyond read-back unknown] (default: on, =off "
                                           "for a control)");
+    object_class_property_add_bool(oc, "cp-sio-xfer", cp_get_sio_xfer, cp_set_sio_xfer);
+    object_class_property_set_description(oc, "cp-sio-xfer",
+                                          "[model] E9865: CP SIO controller transfer completion on "
+                                          "the cp-sio-window channels (needs cp-sio-window=on): a "
+                                          "B+0x00 write that sets bit 29 starts a block of "
+                                          "8*len*2*(div+1)/47e6 s (len from B+0x0C, div from "
+                                          "B+0x14; 100 us fallback), at expiry the first len bytes "
+                                          "of B+0x100.. become the bus idle level (cp-sio-idle) "
+                                          "and GIC INTID 444+ch is raised while B+0x10 bit 0 is "
+                                          "set; an ack write (bit 31/30) or a bit-29 clear drops "
+                                          "it. Firmware-derived controller contract (E9862/E9865); "
+                                          "bus idle level [A], ack self-clear [A], 8 bits per byte "
+                                          "[A], no peer attached (default: off)");
+    object_class_property_add(oc, "cp-sio-idle", "uint32", cp_get_sio_idle, cp_set_sio_idle,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "cp-sio-idle",
+                                          "[param] E9865: byte the cp-sio-xfer receive data "
+                                          "window holds after a block with no peer attached "
+                                          "(0..255; 0xFF floating line, 0x00 the other candidate) "
+                                          "[A] (default: 255)");
     object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
                                    cp_set_sio_window);
     object_class_property_set_description(oc, "cp-sio-window",
                                           "[model] E9848: CP SIO register window 0xF1005000..0xF100B000 "
                                           "(six channel blocks, stride 0x1000; INTID 0x1BC..0x1C1; "
-                                          "INVENTORY C13) as plain storage, reset 0. INERT: the "
-                                          "pbl_sio_* driver family is debug-command-only with no boot "
-                                          "caller (E9823), so firmware never touches it in co-sim; "
+                                          "INVENTORY C13) as plain storage, reset 0 (block start "
+                                          "and completion: cp-sio-xfer, E9865; the E9848 'driver "
+                                          "never started' reading is superseded by E9862); "
                                           "per-register semantics stay [U], no protocol traffic "
                                           "fabricated; default: off");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);

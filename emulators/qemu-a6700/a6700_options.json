@@ -638,7 +638,15 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-sio-idle": {
+    "group": "param",
+    "type": "uint32"
+   },
    "cp-sio-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-sio-xfer": {
     "group": "model",
     "type": "bool"
    },
