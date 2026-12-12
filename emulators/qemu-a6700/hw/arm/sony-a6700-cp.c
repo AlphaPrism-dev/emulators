@@ -637,6 +637,7 @@ typedef struct SonyA6700CpState {
     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
     bool cp_vph_ext_window;  /* E9863 cp-vph-ext-window: VPH pages 0xF42A1000..0xF42AFFFF storage */
     bool cp_adc;             /* E9870 cp-adc: PBL ADC units 0xF1040000/0xF1041000 */
+    bool cp_tpu;             /* E9870 cp-tpu: PBL TPU counters 0xF100F000/0xF1010000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
@@ -3961,6 +3962,50 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
                  CP_ADC_RELEASED, CP_ADC_LATENCY_NS);
 }
 
+/*
+ * E9870 cp-tpu (default on, =off restores the unmapped pages): PBL TPU counter units 0xF100F000
+ * and 0xF1010000, 4 KiB each.  Source: PORT of the store rules of qemu-a6400/qemu-overlay/hw/
+ * misc/cxd90045_tpu.c (independent same-family reference for the jog-dial counter at 0xF2404000,
+ * not vendor truth).
+ * [O] cpapp-b.bin accessors (base 0xF100B000 + (unit << 12); the two mapped units are 4 and 5, the
+ *   pages the firmware reached): 0xBDE9F2 reads the 16-bit counter +0x14 (`pbl_tpu_get_data`,
+ *   pc 0xBDE9FC, R4600 per unit), 0xBDEA00 reads +0x2C bit 0 (run), 0xBDE9D0 writes the 32-bit
+ *   value as two halves to +0x30/+0x34 and reads both back; the sibling's START/STOP RMW of +0x2C
+ *   and its 16-bit register family (+0x00/04/08/0C, compares +0x18..+0x24, +0x28) apply.
+ * Carried over (sibling R1..R4): every write is stored and read back for the register slots
+ *   +0x00 +0x04 +0x08 +0x0C +0x14 +0x18 +0x1C +0x20 +0x24 +0x28 +0x2C +0x30 +0x34 (16-bit slots,
+ *   the run bit +0x2C bit 0 is whatever the RMWs left); the counter +0x14 holds the last value
+ *   the guest wrote and reads 0 until then (no pulse source: the "zero measurement" the firmware
+ *   already gets); the status word +0x10 reads 0 (bit 7 clear, idle) [I, sibling R3]; every other
+ *   slot (including everything >= +0x100) reads 0 and its writes are stored but not read back
+ *   (sibling R4).  No interrupt (no INTID seen, the sibling has none).
+ * a6700-specific [A]: one channel per 0x1000 page (the sibling has three at stride 0x100).
+ * [I] everything beyond the confirmed +0x14/+0x2C/+0x30/+0x34 accesses is the sibling's layout.
+ * No dial pulse source and no setter is provided (no data is fabricated).  State: the register
+ * words of the two new windows only (snapshot sections cp-regs 0xF100F / 0xF1010).
+ */
+static bool cp_tpu_on;
+
+static uint32_t cp_tpu_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    uint32_t out = 0;
+
+    if (!cp_tpu_on || (r->base != 0xF100F000ULL && r->base != 0xF1010000ULL)) {
+        return v;
+    }
+    for (unsigned h = 0; h < 2; h++) {
+        switch (word + 2 * h) {
+        case 0x00: case 0x04: case 0x08: case 0x0C: case 0x14: case 0x18: case 0x1C:
+        case 0x20: case 0x24: case 0x28: case 0x2C: case 0x30: case 0x34:
+            out |= v & (0xFFFFu << (16 * h));
+            break;
+        default:
+            break;
+        }
+    }
+    return out;
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -3973,6 +4018,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_camv_counter_read(s, off & ~3ULL, v);    /* E9767: no-op unless cp-camv-sync=on */
     v = cp_vphu2_counter_read(s, off & ~3ULL, v);   /* E9866: no-op unless cp-vph-u2-compare=on */
     v = cp_adc_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-adc=on */
+    v = cp_tpu_read(s, off & ~3ULL, v);             /* E9870: no-op unless cp-tpu=on */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -7113,6 +7159,15 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             }
         }
     }
+    if (s->cp_tpu) {
+        cp_tpu_on = true;
+        cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
+        cp_create_regs(sysmem, "cp-tpu5", 0xF1010000, 0x1000, false);
+        error_printf("sony-a6700-cp: cp-tpu=on (E9870): PBL TPU counters 0xF100F000 / 0xF1010000 "
+                     "as store-and-read-back registers (sibling cxd90045_tpu.c rules), counter "
+                     "+0x14 reads 0 until written, status +0x10 reads 0, no interrupt, no pulse "
+                     "source\n");
+    }
     /* E9599 opt-ins (default off); see the comment above cp_gap_write() */
     cp_gap_hs_latch = s->gap_hs_latch;
     cp_gap_scu_cmd = s->gap_scu_cmd;
@@ -8304,6 +8359,17 @@ static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_adc = value;
 }
 
+/* E9870 cp-tpu */
+static bool cp_get_cp_tpu(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_tpu;
+}
+
+static void cp_set_cp_tpu(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_tpu = value;
+}
+
 /* E9863 cp-vph-ext-window */
 static bool cp_get_vph_ext_window(Object *obj, Error **errp)
 {
@@ -8662,6 +8728,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->vph_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_adc = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_tpu = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0x00;         /* E9865 [A] */
@@ -9017,6 +9084,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "re-converts every 10 ms [I, sibling]; a6700-specific: 0x1000 stride, INTID 452+unit; "
         "[A] 1 us latency, [A] results read 0x3FF (released) for every port, no key or dial level "
         "injected; supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
+    object_class_property_add_bool(oc, "cp-tpu", cp_get_cp_tpu, cp_set_cp_tpu);
+    object_class_property_set_description(oc, "cp-tpu",
+        "[model] E9870: PBL TPU counter units 0xF100F000/0xF1010000 (pbl_tpu_get_data reads +0x14, "
+        "pc 0xBDE9FC), a port of the store rules of the sibling qemu-a6400 cxd90045_tpu.c (same "
+        "family, not vendor truth): writes to the 16-bit slots +0x00/04/08/0C/14/18/1C/20/24/28/2C/"
+        "30/34 read back (counter +0x14 reads 0 until written, run bit +0x2C), status +0x10 reads 0 "
+        "[I], other slots read 0; no interrupt, no pulse source; a6700-specific [A]: one channel "
+        "per 0x1000 page (default: on, =off restores the unmapped pages)");
     object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
                                    cp_set_sio_window);
     object_class_property_set_description(oc, "cp-sio-window",

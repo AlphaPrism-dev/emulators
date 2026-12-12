@@ -662,6 +662,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-tpu": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-vph-ext-window": {
     "group": "model",
     "type": "bool"
