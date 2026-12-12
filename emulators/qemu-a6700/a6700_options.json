@@ -638,6 +638,10 @@
     "group": "param",
     "type": "uint32"
    },
+   "cp-reg-store": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-rr-slice-ns": {
     "group": "param",
     "type": "uint32"

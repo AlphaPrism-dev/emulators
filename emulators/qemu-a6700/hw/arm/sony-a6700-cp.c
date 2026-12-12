@@ -639,6 +639,7 @@ typedef struct SonyA6700CpState {
     bool cp_adc;             /* E9870 cp-adc: PBL ADC units 0xF1040000/0xF1041000 */
     bool cp_tpu;             /* E9870 cp-tpu: PBL TPU counters 0xF100F000/0xF1010000 */
     bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
+    bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
@@ -7316,6 +7317,36 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             }
         }
     }
+    if (s->cp_reg_store) {
+        /*
+         * E9870 cp-reg-store: plain read/write storage (reads return the last write; no status,
+         * interrupt or side effect) for pages the firmware touched in run e9866-m2-vph-timing-130k
+         * that had no model and for which no sibling contract exists (unmodelled_cp.txt, E9867).
+         * Semantics are [U]; a register that the firmware POLLS on such a page needs a real model.
+         */
+        static const struct { hwaddr base; const char *name; } pages[] = {
+            { 0xF4810000, "cp-store-f481" },    /* +0x180 R9160 via byte copy helpers 0xBEF612/618 */
+            { 0xF48A0000, "cp-store-f48a0" },   /* F48A block, contracts/f48a-block.md */
+            { 0xF48A1000, "cp-store-f48a1" },
+            { 0xF48A2000, "cp-store-f48a2" },
+            { 0xF48A8000, "cp-store-f48a8" },
+            { 0xF48AA000, "cp-store-f48aa" },
+            { 0xF48AB000, "cp-store-f48ab" },
+            { 0xF5412000, "cp-store-f5412" },   /* cp-pipe upper page, INTID 0x21 has no source */
+            { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
+            { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
+            { 0xF3003000, "cp-store-f3003" },
+            { 0xF1001000, "cp-store-f1001" },   /* +0x30/+0x38 (PL011-like offsets, [I]) */
+        };
+
+        for (unsigned i = 0; i < ARRAY_SIZE(pages); i++) {
+            cp_create_regs(sysmem, pages[i].name, pages[i].base, 0x1000, false);
+        }
+        error_printf("sony-a6700-cp: cp-reg-store=on (E9870): %zu pages as plain storage "
+                     "(0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
+                     "0xF128C000, 0xF3003000, 0xF1001000); semantics [U], no status/interrupt\n",
+                     ARRAY_SIZE(pages));
+    }
     if (s->cp_idt_sa) {
         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
 
@@ -8522,6 +8553,17 @@ static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_adc = value;
 }
 
+/* E9870 cp-reg-store */
+static bool cp_get_cp_reg_store(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_reg_store;
+}
+
+static void cp_set_cp_reg_store(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_reg_store = value;
+}
+
 /* E9870 cp-idt-sa */
 static bool cp_get_cp_idt_sa(Object *obj, Error **errp)
 {
@@ -8903,6 +8945,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_vph_ext_window = true;
     SONY_A6700_CP_MACHINE(obj)->cp_adc = true;
     SONY_A6700_CP_MACHINE(obj)->cp_tpu = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_reg_store = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0x00;         /* E9865 [A] */
@@ -9258,6 +9301,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "re-converts every 10 ms [I, sibling]; a6700-specific: 0x1000 stride, INTID 452+unit; "
         "[A] 1 us latency, [A] results read 0x3FF (released) for every port, no key or dial level "
         "injected; supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
+    object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
+    object_class_property_set_description(oc, "cp-reg-store",
+        "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
+        "interrupt or side effect) for 12 pages the firmware touches with no model and no sibling "
+        "contract: 0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
+        "0xF128C000, 0xF3003000, 0xF1001000 (E9867 unmodelled list); register semantics [U], a "
+        "polled register on these pages still needs a real model (default: on, =off restores "
+        "the unmapped pages)");
     object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
     object_class_property_set_description(oc, "cp-idt-sa",
         "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000 as storage), INTIDs "
