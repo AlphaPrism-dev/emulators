@@ -6,9 +6,11 @@ pair root and /proc, and the HTTP server binds 127.0.0.1 on an ephemeral port.
 
 import importlib.util
 import json
+import os
 import struct
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -241,6 +243,231 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["attached"], "old")
         self.assertEqual(self._call("POST", "/run/attach", {"name": "missing"})[0], 400)
+
+
+# --- per-run web UI (E6700008) ------------------------------------------------------------
+
+def _fired(seq, ms, key="enter", action="press", late=0):
+    return {"ap_keys_live": "fired", "seq": seq, "key": key, "action": action, "guest_ms": ms,
+            "schedule": f"{ms} {key} {action}", "guest_ns": ms * 1000000 + late,
+            "icount": ms * 500000, "late_ns": late, "effect": "ADC unit 0 port 0 level 0x02d"}
+
+
+class LiveKeyFormatTests(unittest.TestCase):
+    def test_record_is_an_ap_keys_line_with_time_and_icount(self):
+        rec = panel.live_record(_fired(1, 40000), wall=5.0)
+        self.assertEqual(rec["schedule"], "40000 enter press")
+        self.assertEqual((rec["guest_ns"], rec["icount"]), (40000000000, 20000000000))
+        self.assertTrue(rec["replay_exact"])
+        self.assertFalse(panel.live_record(_fired(2, 40001, late=5))["replay_exact"])
+
+    def test_schedule_export_and_refusals(self):
+        text = "".join(json.dumps(panel.live_record(r)) + "\n"
+                       for r in (_fired(1, 100), _fired(2, 200, action="release")))
+        self.assertEqual(panel.live_schedule(text), ["100 enter press", "200 enter release"])
+        with self.assertRaises(ValueError):
+            panel.live_schedule(json.dumps({"schedule": "100 enter hold"}))
+        with self.assertRaises(ValueError):
+            panel.live_record({"ap_keys_live": "scheduled", "schedule": "1 enter press"})
+
+    def test_key_catalogue_reads_the_machine_tables(self):
+        names = {k["name"] for k in panel.key_catalogue()}
+        self.assertLessEqual({"enter", "custom", "menu"}, names)
+
+
+class FileTailTests(unittest.TestCase):
+    def test_partial_lines_wait_and_truncation_restarts(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "uart0.log"
+            t = panel.FileTail(p)
+            self.assertEqual(t.poll(), [])
+            p.write_bytes(b"a\nb")
+            self.assertEqual(t.poll(), ["a"])
+            with open(p, "ab") as fh:
+                fh.write(b"c\n")
+            self.assertEqual(t.poll(), ["bc"])
+            p.write_bytes(b"new\n")              # truncated and rewritten
+            self.assertEqual(t.poll(), ["new"])
+
+    def test_newest_frame_per_surface(self):
+        with tempfile.TemporaryDirectory() as d:
+            scan = Path(d)
+            _frame(scan, 2)
+            _frame(scan, 5)
+            name = "surf1-c0007-draw0000000000000007-2x2-rgba4444"
+            (scan / (name + ".raw")).write_bytes(b"\x01" * 8)
+            (scan / (name + ".json")).write_text(json.dumps(
+                {"raw_file": name + ".raw", "raw_bytes": 8, "draw_count": 7, "width": 2, "height": 2,
+                 "stride_px": 2, "format": "rgba4444"}))
+            found = panel.newest_frames(scan)
+            self.assertEqual({s: m["draw_count"] for s, (m, _r) in found.items()}, {0: 5, 1: 7})
+
+
+class RunWatcherTests(unittest.TestCase):
+    def test_layout_detection(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(panel.run_layout(d)["mode"], "ap")
+            (Path(d) / "cp-uart.log").write_text("")
+            self.assertEqual(panel.run_layout(d)["mode"], "cp")
+            (Path(d) / "ap").mkdir()
+            self.assertEqual(set(panel.run_layout(d)["sides"]), {"ap", "cp"})
+
+    def test_files_appended_over_time_become_events_and_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            rd = Path(d)
+            hub = panel.EventHub()
+            w = panel.RunWatcher(rd, hub, side="ap")
+            (rd / "uart0.log").write_text("[    1.500000] Booting\n")
+            (rd / "runctl.jsonl").write_text(json.dumps({"runctl": "run", "guest_ns": 0, "icount": 0}) + "\n")
+            w.poll_once()
+            with open(rd / "uart0.log", "a") as fh:
+                fh.write("[    2.250000] more\n")
+            (rd / "gates.json").write_text(json.dumps({"guest_time": 2.2, "reached": [
+                {"gate": "kernel-boot", "source": "uart", "guest_time": 1.5}]}))
+            (rd / "scanout").mkdir()
+            _frame(rd / "scanout", 3)
+            w.poll_once()
+            (rd / "summary.json").write_text(json.dumps({"verdict": "budget", "verdict_reason": "x"}))
+            w.poll_once()
+            events, _ = hub.after(0, 0)
+            kinds = [k for _s, k, _d in events]
+            lines = [x for _s, k, d in events if k == "lines" and d["ch"] == "ap.uart" for x in d["lines"]]
+            self.assertEqual(lines, ["[    1.500000] Booting", "[    2.250000] more"])
+            self.assertIn("frame", kinds)
+            texts = [t["text"] for t in w.timeline]
+            self.assertTrue(any("kernel-boot" in t for t in texts))
+            self.assertTrue(any("verdict budget" in t for t in texts))
+            self.assertEqual(w.state["sides"]["ap"]["uart_guest_s"], 2.25)
+            self.assertTrue(w.state["ended"])
+
+
+def _sse_events(resp, want, limit=200):
+    """Read SSE messages until an event named `want` arrives; returns (name, data) pairs."""
+    out, name, data = [], None, []
+    for _ in range(limit * 4):
+        line = resp.readline().decode().rstrip("\n")
+        if line.startswith("event: "):
+            name = line[7:]
+        elif line.startswith("data: "):
+            data.append(line[6:])
+        elif line == "" and name:
+            out.append((name, json.loads("".join(data))))
+            if name == want:
+                return out
+            name, data = None, []
+    raise AssertionError(f"no {want} event in {out}")
+
+
+class FakeKeysQemu:
+    """A stand-in for QEMU's ap-keys-live chardev: hello on connect, scheduled + fired answers."""
+
+    def __init__(self, path):
+        import socket
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(path))
+        self.srv.listen(1)
+        self.got = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        conn, _ = self.srv.accept()
+        self.conn = conn
+        f = conn.makefile("rwb")
+        f.write(json.dumps({"ap_keys_live": "hello", "lead_ms": 10, "keys": [
+            {"name": "enter", "input": "adc0.0", "available": True}]}).encode() + b"\n")
+        f.flush()
+        ms = 40000
+        for raw in f:
+            req = raw.decode().strip()
+            self.got.append(req)
+            key, act = req.split()[:2]
+            if key != "enter":
+                f.write(json.dumps({"ap_keys_live": "refused", "request": req,
+                                    "error": f"unknown key '{key}'"}).encode() + b"\n")
+            else:
+                ms += 10
+                sched = {"ap_keys_live": "scheduled", "seq": len(self.got), "key": key, "action": act,
+                         "guest_ms": ms, "schedule": f"{ms} {key} {act}"}
+                f.write(json.dumps(sched).encode() + b"\n")
+                f.write(json.dumps(_fired(len(self.got), ms, key, act)).encode() + b"\n")
+            f.flush()
+
+    def close(self):
+        if getattr(self, "conn", None) is not None:
+            self.conn.close()
+        self.srv.close()
+
+
+@unittest.skipUnless(hasattr(__import__("socket"), "AF_UNIX"), "AF_UNIX sockets (the QEMU key chardev)")
+class RunHttpTests(unittest.TestCase):
+    def _serve(self, rp):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), panel.make_run_handler(rp))
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def _post(self, port, path, body=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST",
+                                     data=json.dumps(body or {}).encode())
+        req.add_header("X-A6700-Panel", "1")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read())
+            finally:
+                e.close()
+
+    def test_sse_stream_read_only_control_and_observer_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            rd = Path(d)
+            (rd / "uart0.log").write_text("first\n")
+            rp = panel.RunPanel(rd, side="ap", qmp=str(rd / "qmp.sock"), qmp_owner="runner")
+            rp.watcher.poll_once()
+            port = self._serve(rp)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/events", timeout=10) as resp:
+                hello = _sse_events(resp, "hello")[-1][1]
+                self.assertEqual(hello["channels"]["ap.uart"], ["first"])
+                self.assertFalse(hello["status"]["control"]["live"])
+                with open(rd / "uart0.log", "a") as fh:
+                    fh.write("second\n")
+                rp.watcher.poll_once()
+                ev = _sse_events(resp, "lines")[-1][1]
+                self.assertEqual((ev["ch"], ev["lines"]), ("ap.uart", ["second"]))
+            status, body = self._post(port, "/key/tap/enter")
+            self.assertEqual(status, 409)
+            self.assertIn("--webui-control", body["error"])
+            self.assertEqual(self._post(port, "/observer", {"on": True})[0], 409)
+
+    def test_live_keys_reach_qemu_and_fired_events_are_logged(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            rd = Path(d)
+            sock = rd / "k.sock"
+            fake = FakeKeysQemu(sock)
+            self.addCleanup(fake.close)
+            rp = panel.RunPanel(rd, side="ap", keys_socket=str(sock))
+            self.addCleanup(rp.keys.close)
+            port = self._serve(rp)
+            for _ in range(100):
+                if rp.keys.connected and rp.keys.hello:
+                    break
+                time.sleep(0.05)
+            status, body = self._post(port, "/key/down/enter")
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["scheduled"][0]["schedule"], "40010 enter press")
+            self.assertEqual(self._post(port, "/key/up/bogus")[0], 422)
+            self.assertEqual(fake.got, ["enter press", "bogus release"])
+            log = rd / panel.KEYS_LIVE
+            for _ in range(100):
+                if log.exists() and log.read_text():
+                    break
+                time.sleep(0.05)
+            self.assertEqual(panel.live_schedule(log.read_text()), ["40010 enter press"])
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/keys.live.txt", timeout=10) as r:
+                self.assertIn("40010 enter press", r.read().decode())
 
 
 if __name__ == "__main__":

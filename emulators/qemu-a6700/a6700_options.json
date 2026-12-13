@@ -16,6 +16,10 @@
     "group": "param",
     "type": "uint16"
    },
+   "ap-bootmode": {
+    "group": "param",
+    "type": "uint32"
+   },
    "ap-bootrom": {
     "group": "param",
     "type": "str"
@@ -23,6 +27,14 @@
    "ap-keys": {
     "group": "param",
     "type": "str"
+   },
+   "ap-keys-live": {
+    "group": "param",
+    "type": "str"
+   },
+   "ap-rom-boot": {
+    "group": "stand-in",
+    "type": "bool"
    },
    "ap-send-trace": {
     "group": "diagnostic",
@@ -35,6 +47,10 @@
    "ap-send-trace-dst-w0": {
     "group": "diagnostic",
     "type": "uint32"
+   },
+   "ap-uart-boot": {
+    "group": "harness",
+    "type": "str"
    },
    "cp-adf-016a-reply": {
     "group": "stand-in",
@@ -304,9 +320,17 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "crypt-emmc-xts": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "crypt-window-wait": {
     "group": "model",
     "type": "bool"
+   },
+   "darwin-link": {
+    "group": "harness",
+    "type": "str"
    },
    "display-scanout": {
     "group": "diagnostic",
@@ -319,6 +343,22 @@
    "dwc3-hwparams": {
     "group": "param",
     "type": "str"
+   },
+   "emmc-boot-op": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "emmc-boot-size": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "emmc-rom-sleep": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "emmc-rom-warm": {
+    "group": "stand-in",
+    "type": "bool"
    },
    "gpe-draw": {
     "group": "model",
@@ -436,6 +476,26 @@
     "group": "model",
     "type": "bool"
    },
+   "spacc-engine": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "spacc-id": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "spi0-ack": {
+    "group": "param",
+    "type": "str"
+   },
+   "spi0-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "spi0-req": {
+    "group": "param",
+    "type": "str"
+   },
    "sysv-camv-irq": {
     "group": "model",
     "type": "bool"
@@ -455,6 +515,18 @@
    "timebase-boundary": {
     "group": "harness",
     "type": "str"
+   },
+   "timer-count-reset": {
+    "group": "model",
+    "type": "bool"
+   },
+   "usb-phy-cr": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "usbphy-sram-bypass": {
+    "group": "model",
+    "type": "bool"
    },
    "xreset-req": {
     "group": "model",
@@ -694,6 +766,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-scu-straps": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-sio-idle": {
     "group": "param",
     "type": "uint32"
@@ -708,6 +784,22 @@
    },
    "cp-sio-xfer": {
     "group": "model",
+    "type": "bool"
+   },
+   "cp-spi0-ack": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-spi0-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-spi0-req": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-spi0-slave": {
+    "group": "stand-in",
     "type": "bool"
    },
    "cp-tdlaif-ports": {
@@ -807,6 +899,24 @@
     "type": "str"
    },
    "tomco": {
+    "group": "param",
+    "type": "str"
+   }
+  },
+  "sony-a6700-darwin": {
+   "darwin-adc": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-image": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "darwin-pins": {
     "group": "param",
     "type": "str"
    }
