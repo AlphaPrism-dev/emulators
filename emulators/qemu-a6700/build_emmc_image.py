@@ -4,8 +4,13 @@
 Layout (derived from the camera's emmc.ko disassembly, E9202 section 4c):
   sector 0   : Sony partition table: magic "8246", version "2.00", n_partition, then one
                16-byte entry per partition at +0x20 {start, size, type, flag} (sectors),
-               taken from partinf.conf; fields +12..+31 are left zero (purpose unknown).
+               taken from partinf.conf; bytes +12..+31 are the reserved `__u8 spare[20]` of the
+               GPL `block/partitions/sdm2_partition_table.h` and stay zero.
   start..    : each partition image at its start sector; a missing image stays zero.
+
+The partition data is plaintext by design. On the camera every sector except sector 0 is AES-XTS
+ciphertext (tweak = absolute sector; E6700002, `tools/native/a6700-emmc` in prism-research). The
+image matches the machine's pass-through crypt-eMMC window; the two must change together.
 
 Inputs are camera-derived and stay local (git-ignored artifacts/). The output is a sparse file.
 usage: build_emmc_image.py <partinf.conf> <images-dir> <output.img> [size-MiB, default 2048]

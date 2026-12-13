@@ -650,6 +650,8 @@ typedef struct SonyA6700CpState {
     bool vph_sync_frame;     /* E9866 cp-vph-sync-frame: inputs 24/25 fire every second VPH_PNL tick */
     bool ospi_flash;
     char *ospi_flash_image;
+    bool ospi_nor;           /* E6700002 cp-ospi-nor: the image is the NOR boot flash (STIG reads, indirect read) */
+    char *bootrom;           /* E6700002 cp-bootrom: Cetus-class mask ROM at 0xFFFF0000, reset there */
     bool pc_sample;
     bool cp_dram_ext;
     char *pc_sample_probe;
@@ -980,8 +982,10 @@ static bool cp_ospi_flash_on;
 static uint32_t cp_ospi_cmd;        /* +0x90 as last written, bit 0 cleared */
 static uint32_t cp_ospi_rd_lo;      /* +0xA0 */
 static uint32_t cp_ospi_rd_hi;      /* +0xA4 */
-static uint8_t *cp_ospi_flash_buf;  /* constructed NOR image, not yet read */
+static uint8_t *cp_ospi_flash_buf;  /* constructed NOR image; read only with cp-ospi-nor=on */
 static size_t cp_ospi_flash_len;
+static bool cp_ospi_nor_on;         /* E6700002, see cp_ospi_nor_stig below */
+static void cp_ospi_nor_stig(uint32_t cmd, uint64_t val);
 
 static bool cp_ospi_stored(hwaddr word)
 {
@@ -998,7 +1002,8 @@ static bool cp_ospi_stored(hwaddr word)
          */
         return cp_ospi_flash_on;
     default:
-        return false;
+        /* E6700002 cp-ospi-nor: the other Cadence configuration words are read/write [W]. */
+        return cp_ospi_nor_on && word < 0x100;
     }
 }
 
@@ -1560,6 +1565,10 @@ static void cp_ospi_flash_start(uint32_t cmd, uint64_t val)
     uint32_t rdbytes = ((cmd >> 20) & 7) + 1;  /* [r4+4] = read bytes (0x161DFC..0x161E06) */
     uint32_t rd_lo;
 
+    if (cp_ospi_nor_on) {  /* E6700002: the NOR boot flash, not the cpapp-side device */
+        cp_ospi_nor_stig(cmd, val);
+        return;
+    }
     if (cp_mmio.trace) {
         cp_ospi_flash_trace_request();
     }
@@ -1766,8 +1775,250 @@ static void cp_ospi_flash_load(SonyA6700CpState *s)
     }
     cp_ospi_flash_buf = (uint8_t *)data;
     cp_ospi_flash_len = len;
-    fprintf(stderr, "a6700-cp: OSPI flash image %zu bytes loaded (E9356; read path "
-            "not decoded)\n", len);
+    fprintf(stderr, "a6700-cp: OSPI flash image %zu bytes loaded (%s)\n", len,
+            s->ospi_nor ? "E6700002 cp-ospi-nor: STIG and indirect reads serve it"
+                        : "E9356; read path not decoded");
+}
+
+/*
+ * E6700002 cp-ospi-nor=on (default off; needs cp-ospi-model, cp-ospi-flash and the image): the
+ * flash behind the controller is the CP's OctalSPI NOR boot flash, read by the Cetus-class mask
+ * ROM and by loader_nor.bin. Sources:
+ *   [W] DavidBuchanan314/ILCE-7M4-RE 38edb6da (A7IV, same CP family): Cadence QSPI/OSPI
+ *       controller at 0xF1054000; indirect read start +0x60 (bit 0 start, bit 2 in progress,
+ *       bit 5 done, write 1 to clear), start address +0x68, byte count +0x6C, SRAM fill level
+ *       +0x2C (bits 15:0 read words), interrupt status +0x40, AHB trigger window 0xDFFE0000
+ *       (+0x1C); flash ID C2 80 3A (Macronix MX25UM51245G, 64 MiB) among the accepted parts.
+ *   [O] Cetus ROM 0xFFFF05A4..0xFFFF08C0: the ROM writes the NOR byte offset to +0x68 and the
+ *       length to +0x6C, sets +0x60 bit 0, waits until +0x2C * 4 covers its chunk, lets the PL330
+ *       (DBGINST at +0xD08, 0xFFFF2334) copy the chunk from the trigger address, and finally waits
+ *       for +0x60 bit 2 to clear.
+ * Model (low-bar hardware model, no timing): the start copies nothing; every read of the trigger
+ * window pops the next bytes of the transfer from the image, so the SRAM FIFO always reports the
+ * whole remaining transfer [A]. The last byte sets +0x60 bit 5 and +0x40 bit 2 [W]. STIG: RDSR
+ * (status 0 plus WEL), RDID (C2 80 3A [W]), WREN/WRDI and the read opcodes 03/0B/0C/13/EC/EE
+ * (bytes from the image at +0x94). Anything else, a write through the window, a window read with
+ * no transfer pending, a read past the image and a trigger address other than the [W] window
+ * refuse (OSPI-REFUSE, exit 2). Each STIG command and transfer start is logged with the chip
+ * select field CFG[13:10] (the cpapp-side device on the same controller, E9428, is a different
+ * slave whose select is [U]).
+ */
+#define CP_OSPI_AHB_BASE 0xDFFE0000ULL  /* [W] */
+#define CP_OSPI_AHB_SIZE 0x00020000ULL
+
+static struct {
+    uint32_t pos;    /* next image offset of the indirect transfer */
+    uint32_t left;   /* bytes still to pop */
+    uint32_t indrd;  /* +0x60 bits kept by the model: bit 5 done */
+    uint32_t irq;    /* +0x40 */
+    uint32_t sr;     /* flash status register: bit 1 WEL */
+    uint32_t logged;
+} cp_ospi_nor;
+
+static void cp_ospi_nor_refuse(const char *why, hwaddr pa, uint64_t val)
+{
+    fprintf(stderr, "a6700-cp: OSPI-REFUSE nor %s (E6700002)\n", why);
+    cp_mmio.stop = true;
+    cp_refuse_name = "ospi-refuse";
+    cp_unmapped(pa, 4, "write", val);  /* exits with status 2 */
+}
+
+static unsigned cp_ospi_nor_cs(void)
+{
+    return (cp_ospi_config >> 10) & 0xF;
+}
+
+static void cp_ospi_nor_stig(uint32_t cmd, uint64_t val)
+{
+    uint32_t op = cmd >> 24;
+    bool rden = (cmd >> 23) & 1, aen = (cmd >> 19) & 1;
+    unsigned rdbytes = ((cmd >> 20) & 7) + 1;
+    uint32_t addr = cp_ospi_words[0x94 / 4];
+    uint64_t data = 0;
+
+    cmd &= ~1u;
+    switch (op) {
+    case 0x05:  /* RDSR */
+    case 0x9F:  /* RDID */
+        if (!rden) {
+            cp_ospi_nor_refuse("stig status/id without read phase", CP_OSPI_BASE + 0x90, val);
+            return;
+        }
+        data = op == 0x05 ? cp_ospi_nor.sr : CP_OSPI_FLASH_ID_LO;
+        break;
+    case 0x06:  /* WREN */
+    case 0x04:  /* WRDI */
+        cp_ospi_nor.sr = op == 0x06 ? (cp_ospi_nor.sr | 2u) : (cp_ospi_nor.sr & ~2u);
+        break;
+    case 0x03: case 0x0B: case 0x0C: case 0x13: case 0xEC: case 0xEE:  /* reads */
+        if (!rden || !aen || (uint64_t)addr + rdbytes > cp_ospi_flash_len) {
+            cp_ospi_nor_refuse("stig read shape or address", CP_OSPI_BASE + 0x90, val);
+            return;
+        }
+        for (unsigned i = 0; i < rdbytes; i++) {
+            data |= (uint64_t)cp_ospi_flash_buf[addr + i] << (8 * i);
+        }
+        break;
+    default:
+        fprintf(stderr, "a6700-cp: OSPI-NOR stig op=0x%02x cmd=0x%08x addr=0x%x ext=0x%02x "
+                "cs=0x%x not modelled\n", op, cmd, addr, cp_ospi_words[0xE0 / 4] & 0xFF,
+                cp_ospi_nor_cs());
+        cp_ospi_nor_refuse("stig opcode", CP_OSPI_BASE + 0x90, val);
+        return;
+    }
+    if (rden && rdbytes < 8) {
+        data &= MAKE_64BIT_MASK(0, rdbytes * 8);
+    }
+    cp_ospi_cmd = cmd;  /* bit 1 clear: completed */
+    cp_ospi_rd_lo = (uint32_t)data;
+    cp_ospi_rd_hi = (uint32_t)(data >> 32);
+    if (cp_ospi_nor.logged < 256) {
+        cp_ospi_nor.logged++;
+        fprintf(stderr, "a6700-cp: OSPI-NOR stig op=0x%02x addr=0x%x rd=%u -> 0x%016" PRIx64
+                " cs=0x%x\n", op, addr, rden ? rdbytes : 0, data, cp_ospi_nor_cs());
+    }
+}
+
+static uint32_t cp_ospi_nor_reg_read(hwaddr word)
+{
+    switch (word) {
+    case 0x2C:  /* SRAM fill level: read words in 15:0 [W]; the FIFO holds the rest [A] */
+        return MIN((cp_ospi_nor.left + 3) / 4, 0xFFFFu);
+    case 0x40:
+        return cp_ospi_nor.irq;
+    default:    /* 0x60 */
+        return (cp_ospi_words[0x60 / 4] & ~(BIT(0) | BIT(2) | BIT(5))) |
+               (cp_ospi_nor.left ? BIT(2) : 0) | (cp_ospi_nor.indrd & BIT(5));
+    }
+}
+
+static void cp_ospi_nor_reg_write(hwaddr word, uint32_t v, uint64_t val)
+{
+    switch (word) {
+    case 0x2C:
+        return;  /* fill level is read-only [W] */
+    case 0x40:
+        cp_ospi_nor.irq &= ~v;  /* write 1 to clear [W] */
+        return;
+    case 0x1C:
+        if (v != (uint32_t)CP_OSPI_AHB_BASE && (v & 0x0FFFFFFFu) != (CP_OSPI_AHB_BASE & 0x0FFFFFFFu)) {
+            cp_ospi_nor_refuse("AHB trigger address outside the modelled window",
+                               CP_OSPI_BASE + 0x1C, val);
+            return;
+        }
+        cp_ospi_words[0x1C / 4] = v;
+        return;
+    default:    /* 0x60 */
+        if (v & BIT(5)) {
+            cp_ospi_nor.indrd &= ~BIT(5);
+        }
+        if (v & BIT(1)) {  /* cancel */
+            cp_ospi_nor.left = 0;
+        }
+        cp_ospi_words[0x60 / 4] = v & ~(BIT(0) | BIT(1) | BIT(5));
+        if (v & BIT(0)) {
+            uint32_t addr = cp_ospi_words[0x68 / 4], cnt = cp_ospi_words[0x6C / 4];
+
+            if (cnt == 0 || (uint64_t)addr + cnt > cp_ospi_flash_len) {
+                cp_ospi_nor_refuse("indirect read past the image", CP_OSPI_BASE + 0x60, val);
+                return;
+            }
+            cp_ospi_nor.pos = addr;
+            cp_ospi_nor.left = cnt;
+            cp_ospi_nor.indrd &= ~BIT(5);
+            if (cp_ospi_nor.logged < 256) {
+                cp_ospi_nor.logged++;
+                fprintf(stderr, "a6700-cp: OSPI-NOR indirect read nor=0x%x len=0x%x cs=0x%x\n",
+                        addr, cnt, cp_ospi_nor_cs());
+            }
+        }
+        return;
+    }
+}
+
+static uint64_t cp_ospi_ahb_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint64_t v = 0;
+
+    if (cp_ospi_nor.left < size) {
+        cp_ospi_nor_refuse("trigger-window read with no indirect data pending",
+                           CP_OSPI_AHB_BASE + off, 0);
+        return 0;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        v |= (uint64_t)cp_ospi_flash_buf[cp_ospi_nor.pos + i] << (8 * i);
+    }
+    cp_ospi_nor.pos += size;
+    cp_ospi_nor.left -= size;
+    if (!cp_ospi_nor.left) {
+        cp_ospi_nor.indrd |= BIT(5);
+        cp_ospi_nor.irq |= BIT(2);
+    }
+    return v;
+}
+
+static MemTxResult cp_ospi_ahb_read_attrs(void *opaque, hwaddr off, uint64_t *data,
+                                          unsigned size, MemTxAttrs attrs)
+{
+    *data = cp_ospi_ahb_read(opaque, off, size);
+    return cp_take_refusal();
+}
+
+static MemTxResult cp_ospi_ahb_write_attrs(void *opaque, hwaddr off, uint64_t val,
+                                           unsigned size, MemTxAttrs attrs)
+{
+    cp_ospi_nor_refuse("indirect write (trigger window) not modelled", CP_OSPI_AHB_BASE + off, val);
+    return cp_take_refusal();
+}
+
+static const MemoryRegionOps cp_ospi_ahb_ops = {
+    .read_with_attrs = cp_ospi_ahb_read_attrs,
+    .write_with_attrs = cp_ospi_ahb_write_attrs,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+/*
+ * E6700002 cp-bootrom=<path> (default ""; needs cp-loader-exec=on): the 48 KiB CP mask ROM at
+ * 0xFFFF0000, and every core resets there instead of at the loader entry. [W] The A7IV CP ROM
+ * (Cetus, CXD90058, DavidBuchanan314/ILCE-7M4-RE 38edb6da) parks the secondaries on the same
+ * 0xFE005000 mailbox that loader_spi/loader_nor drive (byte +0x1C+cpu, word +0xC+4*cpu) [O]; that
+ * this ROM is the a6700 CP's ROM is [I] (same mailbox, same EXBL stage, byte-identical DGU and PCIe
+ * PHY images). The ROM image is an input, never in the repository.
+ */
+#define CP_BOOTROM_BASE 0xFFFF0000ULL
+#define CP_BOOTROM_SIZE 0xC000
+
+static bool cp_bootrom_on(SonyA6700CpState *s)
+{
+    return s->bootrom && *s->bootrom;
+}
+
+static void cp_bootrom_map(SonyA6700CpState *s, MemoryRegion *sysmem)
+{
+    gchar *data = NULL;
+    gsize len = 0;
+    GError *err = NULL;
+    MemoryRegion *rom = g_new0(MemoryRegion, 1);
+    g_autofree gchar *sum = NULL;
+
+    if (!g_file_get_contents(s->bootrom, &data, &len, &err)) {
+        error_report("sony-a6700-cp: cannot read cp-bootrom %s: %s", s->bootrom, err->message);
+        exit(1);
+    }
+    if (len != CP_BOOTROM_SIZE) {
+        error_report("sony-a6700-cp: cp-bootrom is %zu bytes, expected 0x%x", (size_t)len,
+                     CP_BOOTROM_SIZE);
+        exit(1);
+    }
+    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)data, len);
+    memory_region_init_rom(rom, NULL, "cp.bootrom", CP_BOOTROM_SIZE, &error_fatal);
+    memcpy(memory_region_get_ram_ptr(rom), data, len);
+    memory_region_add_subregion(sysmem, CP_BOOTROM_BASE, rom);
+    g_free(data);
+    fprintf(stderr, "a6700-cp: cp-bootrom 0x%x bytes at 0x%llx sha256 %s; cores reset there "
+            "(E6700002)\n", CP_BOOTROM_SIZE, (unsigned long long)CP_BOOTROM_BASE, sum);
 }
 
 /*
@@ -1811,6 +2062,8 @@ static uint64_t cp_ospi_read(void *opaque, hwaddr off, unsigned size)
         v = cp_ospi_rd_hi;
     } else if (cp_ospi_flash_on && word == 0xBC) {
         v = (cp_ospi_words[0xB4 / 4] & BIT(30)) ? 0x8000 : 0;  /* PHY ready [A] */
+    } else if (cp_ospi_nor_on && (word == 0x2C || word == 0x40 || word == 0x60)) {
+        v = cp_ospi_nor_reg_read(word);
     } else if (cp_ospi_stored(word)) {
         v = cp_ospi_words[word / 4];
     } else if (cp_ospi_polled_status(word)) {
@@ -1842,6 +2095,12 @@ static void cp_ospi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         } else {
             cp_ospi_cmd = v;  /* argument stage, no start */
         }
+    } else if (cp_ospi_nor_on &&
+               (word == 0x1C || word == 0x2C || word == 0x40 || word == 0x60)) {
+        uint32_t old = word == 0x60 ? cp_ospi_words[0x60 / 4] : (word == 0x1C ? cp_ospi_words[0x1C / 4] : 0);
+
+        v = (old & ~mask) | (((uint32_t)val << shift) & mask);
+        cp_ospi_nor_reg_write(word, v, val);
     } else if (cp_ospi_stored(word)) {
         v = (cp_ospi_words[word / 4] & ~mask) | (((uint32_t)val << shift) & mask);
         cp_ospi_words[word / 4] = v;
@@ -4532,6 +4791,32 @@ static void cp_evr1_create(MemoryRegion *mr, DeviceState *gic)
                  "counter +0xE0) INTID 0x28; no event source, no synthetic input events\n");
 }
 
+/*
+ * E6700002 SCU strap/status words 0xF1388F10..F2F (default on; layout-neutral: file-scope state).
+ * [O] The A7IV Cetus mask ROM (CXD90058, ILCE-7M4-RE @38edb6da, audit-cp-bootrom.md A14/A15) reads
+ * BOOTMODE +0xF10 twice (0xFFFF1594/0xFFFF15A8: bit2 -> SPI monitor, bit1 -> raw NOR read without
+ * EXBL header), writes +0xF18 (error/LED bit), +0xF1C = 0 and +0xF20 = 1 (0xFFFF18BC, 0xFFFF30F0,
+ * 0xFFFF1670); upstream scu.h names +0xF1C/+0xF20 as the AP's CP reset / CP boot mode words and
+ * +0xF10 as a read-only strap (bit0 doubles as BOOT_SERIAL_IN). [I] The a6700 CP LSI is the same
+ * family; its own ROM is not available. These words are therefore plain words, not SET/CLR banks:
+ * +0xF10 is read-only and returns the cp-bootmode property (default 0 = EXBL header NOR boot in
+ * the ROM), +0xF14..+0xF2F read back the last write. [O-neg] cpapp-b.bin touches none of
+ * +0xF10..+0xF2F (contract f1388000-scu.md lists only +0xF40..+0xF5F), so the default path of a
+ * firmware boot is unchanged; before this change a +0xF18 write cleared the +0xF10 word (CLR alias).
+ */
+static uint32_t cp_scu_bootmode;
+/*
+ * E6700002 cp-uart (default on, =off restores the 0xF1001000 plain-storage stand-in of cp-reg-store):
+ * PL011 channels 1..3 at 0xF1000000 + ch*0x1000. [O] upstream uart.h UART_BASE(ch) with
+ * UART_CHANNELS 4 and a PL011 register programming sequence; channel 4 is unclocked and faults.
+ */
+static bool cp_uart_pl011 = true;
+
+static bool cp_is_scu_plain(hwaddr abs)
+{
+    return abs >= 0xF1388F10 && abs < 0xF1388F30;
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -4539,6 +4824,9 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 
     if (cp_is_scu_pll(s->base + off) && (v & BIT(27))) {
         v |= BIT(24);
+    }
+    if (s->setclr && s->base + (off & ~3ULL) == 0xF1388F10) {
+        v = cp_scu_bootmode;                    /* E6700002: read-only BOOTMODE strap */
     }
     v = cp_mtg_status_derive(s, off & ~3ULL, v);    /* E9607: no-op unless cp-mtg-status=on */
     v = cp_camv_counter_read(s, off & ~3ULL, v);    /* E9767: no-op unless cp-camv-sync=on */
@@ -4567,7 +4855,10 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (cp_gap_write(s, word, v)) {     /* E9599: no-op unless a cp-hs-latch/-prc-ports/-scu-cmd/-adc-irq opt-in is on */
         return;
     }
-    if (!s->setclr || cp_is_scu_pll(s->base + word)) {
+    if (s->setclr && s->base + word == 0xF1388F10) {
+        return;                                 /* E6700002: BOOTMODE strap is read-only */
+    }
+    if (!s->setclr || cp_is_scu_pll(s->base + word) || cp_is_scu_plain(s->base + word)) {
         s->r[word >> 2] = v;
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
@@ -7264,6 +7555,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         }
         machine->cpu_type = ARM_CPU_TYPE_NAME("cortex-a53");
     }
+    if (cp_bootrom_on(s) && !s->loader_exec) {
+        error_report("sony-a6700-cp: cp-bootrom needs cp-loader-exec=on (AArch64 EL3 cores, "
+                     "loader eSRAM)");
+        exit(1);
+    }
     if (s->pcie_ep && !s->loader_exec) {
         error_report("sony-a6700-cp: cp-pcie-ep=respond requires cp-loader-exec=on "
                      "(the handshake belongs to the loader stage)");
@@ -7353,7 +7649,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         qdev_connect_gpio_out(cpudev, GTIMER_HYP, qdev_get_gpio_in(gic, ppibase + 10));
         qdev_connect_gpio_out(cpudev, GTIMER_SEC, qdev_get_gpio_in(gic, ppibase + 13));
         rctx->cpu = ARM_CPU(cpuobj);
-        rctx->pc = s->loader_exec ? CP_LOADER_ENTRY : CP_ENTRY;
+        rctx->pc = cp_bootrom_on(s) ? CP_BOOTROM_BASE
+                   : s->loader_exec ? CP_LOADER_ENTRY : CP_ENTRY;
         qemu_register_reset(cp_reset, rctx);
     }
 
@@ -7411,6 +7708,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                                    cp_loader_ram[i].size, &error_fatal);
             memory_region_add_subregion(sysmem, cp_loader_ram[i].base, mr);
         }
+    }
+    if (cp_bootrom_on(s)) {
+        cp_bootrom_map(s, sysmem);
     }
 
     /* [A] SCU at the main machine's 0xF1388000 (RESET(4) SET/CLR seen at 0x344/0x348). */
@@ -7521,11 +7821,18 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         error_report("sony-a6700-cp: cp-ospi-flash=on needs cp-ospi-model=on");
         exit(1);
     }
+    if (s->ospi_nor && (!s->ospi_flash || s->adam_stub)) {
+        error_report("sony-a6700-cp: cp-ospi-nor=on needs cp-ospi-flash=on and excludes "
+                     "adam-stub (one slave per run)");
+        exit(1);
+    }
     if (s->ospi_model) {
         MemoryRegion *ospi = g_new0(MemoryRegion, 1);
 
         cp_ospi_config = 0;
         memset(cp_ospi_words, 0, sizeof(cp_ospi_words));
+        memset(&cp_ospi_nor, 0, sizeof(cp_ospi_nor));
+        cp_ospi_nor_on = s->ospi_nor;
         cp_ospi_flash_on = s->ospi_flash;
         cp_ospi_cmd = 0;
         cp_ospi_rd_lo = 0;
@@ -7542,6 +7849,15 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         a6700_snap_register("cp-ospi", 2, &cp_ospi_cmd, sizeof(cp_ospi_cmd));
         a6700_snap_register("cp-ospi", 3, &cp_ospi_rd_lo, sizeof(cp_ospi_rd_lo));
         a6700_snap_register("cp-ospi", 4, &cp_ospi_rd_hi, sizeof(cp_ospi_rd_hi));
+        if (s->ospi_nor) {
+            MemoryRegion *ahb = g_new0(MemoryRegion, 1);
+
+            /* above cp.memcfg4 RAM (0xD4000000..0xDFFFFFFF) and the catch-all */
+            memory_region_init_io(ahb, NULL, &cp_ospi_ahb_ops, NULL, "cp-ospi-ahb",
+                                  CP_OSPI_AHB_SIZE);
+            memory_region_add_subregion_overlap(sysmem, CP_OSPI_AHB_BASE, ahb, 2);
+            a6700_snap_register("cp-ospi", 5, &cp_ospi_nor, sizeof(cp_ospi_nor));
+        }
     }
     /* E9413: catch-all log bookkeeping (first-seen addresses) and the PC sampler's timer */
     a6700_snap_register("cp-mmio", 0, &cp_mmio, sizeof(cp_mmio));
@@ -7652,6 +7968,27 @@ static void sony_a6700_cp_init_body(MachineState *machine)
      */
     pl011_create(0xF1000000ULL, NULL,
                  a6700_uart_tap_chardev(&s->uart_tap, 0, serial_hd(0)));
+    if (cp_uart_pl011) {
+        /*
+         * E6700002 cp-uart (default on): channels 1..3 are PL011s too. [O] ILCE-7M4-RE @38edb6da
+         * uart.h: UART_BASE(ch) = 0xF1000000 + ch*0x1000, UART_CHANNELS 4 (ch 4 at 0xF1004000 is
+         * unclocked and aborts on the A7IV; here it stays in the fail-closed catch-all); the
+         * driver programs IMSC/IBRD/FBRD/LCRH/ECR/ICR/CR (+0x38/0x24/0x28/0x2C/0x04/0x44/0x30)
+         * and polls FR bit 5, all standard PL011 offsets. [O] cpapp-b.bin writes 0xF1001000
+         * +0x30/+0x38 (CR/IMSC, INVENTORY C26), so ch1 is the channel the firmware uses; ch2/ch3
+         * are not touched by cpapp or the loader [O-neg, cpmap "not in the map"] and are added
+         * as the same IP so a first touch is not a fail-closed stop. [I] The CP LSI is the same
+         * family (the a6700 CP ROM is unavailable). Output goes to serial_hd(ch) when the runner
+         * passes more than one -serial (it passes one, so ch1..3 transmit into a pl011 with no
+         * backend: bytes dropped); no receive data is injected. The uart tap (runctl-uart-*)
+         * stays on ch0 only. INTIDs of CP ch1..3 are [U]: IRQ unwired.
+         */
+        for (unsigned ch = 1; ch < 4; ch++) {
+            pl011_create(0xF1000000ULL + ch * 0x1000ULL, NULL, serial_hd(ch));
+        }
+        error_printf("sony-a6700-cp: cp-uart=on (E6700002): PL011 channels 1..3 at 0xF1001000/"
+                     "2000/3000, output to -serial index 1..3 when given, IRQs unwired [U]\n");
+    }
 
     /*
      * [A] Five DesignWare-I2C-like controllers i2c0..i2c4 at 0xF1012000 + n*0x1000
@@ -7711,16 +8048,20 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
             { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
             { 0xF3003000, "cp-store-f3003" },
-            { 0xF1001000, "cp-store-f1001" },   /* +0x30/+0x38 (PL011-like offsets, [I]) */
         };
 
         for (unsigned i = 0; i < ARRAY_SIZE(pages); i++) {
             cp_create_regs(sysmem, pages[i].name, pages[i].base, 0x1000, false);
         }
+        if (!cp_uart_pl011) {
+            /* +0x30/+0x38 (PL011 offsets, [I] then, [O] by upstream since E6700002): the cp-uart=off control */
+            cp_create_regs(sysmem, "cp-store-f1001", 0xF1001000, 0x1000, false);
+        }
         error_printf("sony-a6700-cp: cp-reg-store=on (E9870): %zu pages as plain storage "
                      "(0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-                     "0xF128C000, 0xF3003000, 0xF1001000); semantics [U], no status/interrupt\n",
-                     ARRAY_SIZE(pages));
+                     "0xF128C000, 0xF3003000%s); semantics [U], no status/interrupt\n",
+                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1),
+                     cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)");
     }
     if (s->cp_idt_sa) {
         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
@@ -8063,6 +8404,16 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          */
         cp_create_regs(sysmem, "cp-loader-pcie0", 0xF6400000, 0x1000, false);
         cp_create_regs(sysmem, "cp-loader-pcie1", 0xF6500000, 0x1000, false);
+        /*
+         * E6700002 [W] SPI0 is an ARM PL022 at 0xF1017000 (DavidBuchanan314/ILCE-7M4-RE
+         * 38edb6da: the Cetus ROM's SPI monitor drives it as a slave; the a6700 loader_nor.bin
+         * "SPI:Slave initialize" path, spi_ctrl_slave_init, touches CR0 +0x0, CR1 +0x4, DR +0x8,
+         * SR +0xC and CPSR +0x10 [O]). QEMU's pl022 is the controller only: nothing is attached
+         * to its bus (the AP, which is the master on the camera, is not in a CP-only run) and its
+         * interrupt line is not wired (INTID [U]). Loader stage only, so the default AArch32 map
+         * and its snapshot layout are unchanged.
+         */
+        sysbus_create_simple("pl022", 0xF1017000ULL, NULL);
     }
     if (s->pcie_ep) {
         cp_create_pcie_ep(sysmem);
@@ -8711,6 +9062,31 @@ static void cp_set_ospi_flash_image(Object *obj, const char *value, Error **errp
     s->ospi_flash_image = g_strdup(value);
 }
 
+static bool cp_get_ospi_nor(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->ospi_nor;
+}
+
+static void cp_set_ospi_nor(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->ospi_nor = value;
+}
+
+static char *cp_get_bootrom(Object *obj, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    return g_strdup(s->bootrom ? s->bootrom : "");
+}
+
+static void cp_set_bootrom(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
+
+    g_free(s->bootrom);
+    s->bootrom = g_strdup(value);
+}
+
 static char *cp_get_link(Object *obj, Error **errp)
 {
     SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
@@ -8984,6 +9360,35 @@ static bool cp_get_cp_reg_store(Object *obj, Error **errp)
 static void cp_set_cp_reg_store(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = value;
+}
+
+/* E6700002 cp-uart (default on; file-scope cp_uart_pl011, defined with its contract before cp_regs_read) */
+static bool cp_get_cp_uart(Object *obj, Error **errp)
+{
+    return cp_uart_pl011;
+}
+
+static void cp_set_cp_uart(Object *obj, bool value, Error **errp)
+{
+    cp_uart_pl011 = value;
+}
+
+/* E6700002 cp-bootmode (file-scope cp_scu_bootmode): read-only SCU strap word +0xF10 */
+static void cp_get_cp_bootmode(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    uint32_t value = cp_scu_bootmode;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void cp_set_cp_bootmode(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    cp_scu_bootmode = value;
 }
 
 /* E9870 cp-idt-sa */
@@ -9428,6 +9833,8 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->pc_sample_probe = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->pc_sample_window = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->ospi_flash_image = g_strdup("");
+    SONY_A6700_CP_MACHINE(obj)->ospi_nor = false;     /* needs an image */
+    SONY_A6700_CP_MACHINE(obj)->bootrom = g_strdup(""); /* needs a ROM input */
     /*
      * E9605 owner decision 2026-12-08: pure hardware models default ON (=off for
      * flag-off controls).  Kept off: cp-loader, cp-loader-exec (boot-mode
@@ -9776,12 +10183,28 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "+0xF4/enable +0xF8/clear +0xFC -> level INTID 0x28 [I], one-shot timers +0x110+8k as "
         "compare values on the free-running 1 us counter +0xE0 [A origin at run start]; no event "
         "source and no synthetic input events (default: on, =off restores the plain-storage page)");
+    object_class_property_add_bool(oc, "cp-uart", cp_get_cp_uart, cp_set_cp_uart);
+    object_class_property_set_description(oc, "cp-uart",
+        "[model] E6700002: PL011 channels 1..3 at 0xF1001000/2000/3000 (channel 0 at 0xF1000000 "
+        "is always a PL011); [O] the A7IV Cetus uart.h gives UART_BASE(ch) = 0xF1000000 + ch*0x1000 "
+        "for 4 channels, [I] same IP on the a6700 CP LSI; replaces the plain-storage stand-in "
+        "0xF1001000 of cp-reg-store; output goes to the -serial backend of that index when given "
+        "(otherwise dropped), IRQs unwired [U], no receive data (default: on, =off restores the "
+        "stand-in page and leaves 0xF1002000/3000 in the fail-closed catch-all)");
+    object_class_property_add(oc, "cp-bootmode", "uint32", cp_get_cp_bootmode, cp_set_cp_bootmode,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "cp-bootmode",
+        "[param] E6700002: value of the read-only SCU strap word 0xF1388F10 (BOOTMODE) [O A7IV Cetus "
+        "ROM 0xFFFF1594: bit2 = SPI monitor, bit1 = raw NOR read without EXBL header, bit0 doubles as "
+        "BOOT_SERIAL_IN]; [I] same strap on the a6700 CP LSI; default 0 = EXBL header NOR boot. "
+        "Only a ROM boot (cp-bootrom) reads it; cpapp does not");
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 12 pages the firmware touches with no model and no sibling "
+        "interrupt or side effect) for 11 pages the firmware touches with no model and no sibling "
         "contract: 0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-        "0xF128C000, 0xF3003000, 0xF1001000 (E9867 unmodelled list); register semantics [U], a "
+        "0xF128C000, 0xF3003000 (E9867 unmodelled list; 0xF1001000 only with cp-uart=off, it is a "
+        "PL011 otherwise); register semantics [U], a "
         "polled register on these pages still needs a real model (default: on, =off restores "
         "the unmapped pages)");
     object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
@@ -9975,7 +10398,18 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                   cp_set_ospi_flash_image);
     object_class_property_set_description(oc, "cp-ospi-flash-image",
                                           "[param] path to the constructed NOR image "
-                                          "(tools/research/a6700_nor_image.py)");
+                                          "(tools/native/a6700-cp-exbl `nor`)");
+    object_class_property_add_bool(oc, "cp-ospi-nor", cp_get_ospi_nor, cp_set_ospi_nor);
+    object_class_property_set_description(oc, "cp-ospi-nor",
+                                          "[stand-in] E6700002 boot-mode alternative: the cp-ospi-flash image is the NOR boot "
+                                          "flash: STIG reads and the Cadence indirect read through "
+                                          "the AHB window 0xDFFE0000 (needs cp-ospi-flash; excludes "
+                                          "adam-stub); default: off");
+    object_class_property_add_str(oc, "cp-bootrom", cp_get_bootrom, cp_set_bootrom);
+    object_class_property_set_description(oc, "cp-bootrom",
+                                          "[param] E6700002 boot-mode alternative: path to the 48 KiB CP mask ROM, mapped "
+                                          "read-only at 0xFFFF0000; every core resets there (needs "
+                                          "cp-loader-exec); default: \"\" (off)");
     object_class_property_add_bool(oc, "cp-dmac-model", cp_get_dmac_model,
                                    cp_set_dmac_model);
     object_class_property_set_description(oc, "cp-dmac-model",

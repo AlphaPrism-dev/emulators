@@ -16,6 +16,10 @@
     "group": "param",
     "type": "uint16"
    },
+   "ap-bootrom": {
+    "group": "param",
+    "type": "str"
+   },
    "ap-keys": {
     "group": "param",
     "type": "str"
@@ -416,6 +420,10 @@
     "group": "diagnostic",
     "type": "uint32"
    },
+   "scu-decode": {
+    "group": "model",
+    "type": "bool"
+   },
    "sd-card-detect": {
     "group": "stand-in",
     "type": "bool"
@@ -440,9 +448,17 @@
     "group": "param",
     "type": "uint64"
    },
+   "tca": {
+    "group": "model",
+    "type": "bool"
+   },
    "timebase-boundary": {
     "group": "harness",
     "type": "str"
+   },
+   "xreset-req": {
+    "group": "model",
+    "type": "bool"
    }
   },
   "sony-a6700-cp": {
@@ -481,6 +497,14 @@
    "cp-aif-window2": {
     "group": "model",
     "type": "bool"
+   },
+   "cp-bootmode": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-bootrom": {
+    "group": "param",
+    "type": "str"
    },
    "cp-camtdl-ports": {
     "group": "param",
@@ -626,6 +650,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-ospi-nor": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "cp-pc-sample": {
     "group": "diagnostic",
     "type": "bool"
@@ -691,6 +719,10 @@
     "type": "bool"
    },
    "cp-tpu": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-uart": {
     "group": "model",
     "type": "bool"
    },

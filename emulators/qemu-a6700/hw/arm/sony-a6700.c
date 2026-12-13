@@ -44,6 +44,7 @@
 #include "system/runstate.h"
 #include "exec/address-spaces.h"
 #include "system/system.h"
+#include "crypto/hash.h"
 #include "system/blockdev.h"
 #include "system/block-backend.h"
 #include "target/arm/cpu.h"
@@ -236,11 +237,15 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
  * Small stateful register blocks, from Sony's GPL kernel source for this body
  * (drivers/udif/mach-cxd900xx/include/mach/platform.h, regs-scu.h, regs-ddrc.h and the
  * dwc3/pcie PHY drivers):
- *  - SCU at 0xF1388000: 16-byte groups of {DATA +0x0, SET +0x4, CLR +0x8}; CLKEN(ch)=+ch*16,
- *    PLL(ch)=+0x100+ch*4, CLKSEL(ch)=+0x200+ch*16, RESET(ch)=+0x300+ch*16.
+ *  - SCU at 0xF1388000: CLKEN(ch)=+ch*16, PLL(ch)=+0x100+ch*4, CLKSEL(ch)=+0x200+ch*16,
+ *    RESET(ch)=+0x300+ch*16 [O GPL regs-scu.h + upstream scu.h]. Only the CLKEN/CLKSEL/RESET banks
+ *    are 16-byte groups of {DATA +0x0, SET +0x4, CLR +0x8}; the PLL words, BOOTMODE (+0xF10,
+ *    read-only) and the CP_RESET/CP_BOOTMODE latches (+0xF1C/+0xF20) are plain words (E6700002,
+ *    see a6700_scu_aliased(); `scu-decode=off` restores the old whole-page alias rule).
  *  - DDRC(0..3) at 0xF105A000 + 0x1000*n: INTSTAT is DDR_CTL(275) = +0x44C; the mode-register
  *    write (bit 26) and low-power-command (bit 5) completions are reported as done.
- *  - USB PHY CFGR0 at 0xF1080020 (assumed base, see dwc3 cxd-phy.c): bit 18 SRAM_INIT_DONE.
+ *  - USB PHY CFGR0 at 0xF1080020: base [O] (GPL cxd-phy.c:295/351-354 and upstream usb_phy.h,
+ *    same CXD90057); bit 18 SRAM_INIT_DONE, bit 16 SRAM_BYPASS (resets to 1, [O upstream]).
  * Everything else in the SoC windows stays an unimplemented device.
  */
 #define A6700_CRYPT_EMMC_BASE 0xF10E0000 /* observed: crypt-emmc.ko register accesses */
@@ -661,6 +666,46 @@ static void a6700_sd_irq_set(void *opaque, int n, int level)
     qemu_set_irq(a6700_sd_irq_out, level);
 }
 
+/*
+ * E6700002 AP SoC corrections from the public A7IV payload (DavidBuchanan314/ILCE-7M4-RE @ 38edb6da,
+ * same CXD90057; upstream paths are in artifacts/a6700-boot/analysis/notes/e6700002/audit-ap-soc.md).
+ * File-scope switches, set once by the machine init (no struct field: the snapshot blobs and
+ * their layout stay as they were); the CP machine never sets them, so its own page models are
+ * unaffected.
+ *
+ * SCU decode [O upstream scu.h:16-69, GPL regs-scu.h]: only the CLKEN (+ch*16), CLKSEL
+ * (+0x200+ch*16) and RESET (+0x300+ch*16) banks are {DATA, SET +4, CLR +8} groups. The PLL words
+ * (+0x100+4*ch) are plain storage, BOOTMODE (+0xF10) is read-only, CP_RESET/CP_BOOTMODE
+ * (+0xF1C/+0xF20) are plain RW latches. The old rule applied the alias to the whole page, so a
+ * write to +0x104 OR-ed into +0x100, +0xF14/+0xF18 corrupted BOOTMODE and +0xF1C was dropped.
+ * [A] The 0x400..0x7FF range keeps the alias: the Mira ROM writes its gate words there with the
+ * +4/+8 pattern (+404, +4E4, +5C8, +6A8, +788; audit-cp-bootrom.md Task C), a bank family whose
+ * layout no source gives; 0x800..0xFFF is plain (media detect +0xF44 and the CP command block
+ * +0xF40..+0xF5F are scalars, not banks).
+ */
+#define A6700_SCU_BASE  0xF1388000ULL
+#define A6700_TCA_BASE  0xF10D0000ULL
+#define A6700_AP_BOOTROM_BASE 0xFFFF0000ULL
+#define A6700_AP_BOOTROM_SIZE 0xC000U
+static bool a6700_scu_decode;      /* scu-decode, default on */
+static bool a6700_tca_on;          /* tca, default on */
+static bool a6700_xreset_on;       /* xreset-req, default on */
+static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
+
+static bool a6700_scu_aliased(hwaddr word)
+{
+    if (!a6700_scu_decode) {
+        return true;
+    }
+    if (word < 0x100) {
+        return true;                 /* CLKEN banks */
+    }
+    if (word < 0x200) {
+        return false;                /* PLL words and dividers */
+    }
+    return word < 0x800;             /* CLKSEL, RESET and the [A] gate banks */
+}
+
 static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
 {
     uint32_t v = s->r[off >> 2];
@@ -848,7 +893,40 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
 
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
     }
-    if (s->setclr) {
+    if (s->base == A6700_SCU_BASE && a6700_scu_decode && word == 0xF10) {
+        /* [O upstream scu.h:64-65] BOOTMODE is read-only; it keeps its reset word (0, [A]). */
+        A6700_LOG_RL("scu-bootmode-w", LOG_UNIMP,
+                     "a6700-scu: BOOTMODE +0xF10 is read-only, write 0x%x ignored\n", v);
+        return;
+    }
+    if (s->base == A6700_TCA_BASE && a6700_tca_on) {
+        /*
+         * TCA (Type-C alt-mode) block, DWC3 base + 0x10000 [O GPL cxd-phy.c:20-45 and upstream
+         * usb_phy.h:29-46]: INTR_EN +4, INTR_STS +8 (write 1 to clear), GCFG +0x10,
+         * TCPC +0x14, CTRLSYNCMODE_CFG0 +0x20, GEN_STATUS +0x34, all other words plain storage.
+         * cxd_phy_tca_setup writes TCPC with VALID (bit 4) and then polls INTR_STS bit 0
+         * (ACK_EVT) for 1000 x 100 us [O cxd-phy.c:88-110]. The ACK is latched on every TCPC
+         * write with VALID, whether or not INTR_EN enables it ([A]: INTR_EN gates the interrupt,
+         * not the status bit).
+         */
+        if (word == 0x8) {
+            unsigned shift = (off & 3) * 8;
+            uint32_t bits = (uint32_t)((val & MAKE_64BIT_MASK(0, size * 8)) << shift);
+
+            s->r[0x8 / 4] &= ~bits;
+            return;
+        }
+        if (word == 0x14) {
+            s->r[0x14 / 4] = v;
+            if (v & BIT(4)) {
+                s->r[0x8 / 4] |= BIT(0);
+                A6700_LOG_RL("tca-ack", LOG_UNIMP,
+                             "a6700-tca: TCPC <- 0x%x (VALID), INTR_STS ACK_EVT latched\n", v);
+            }
+            return;
+        }
+    }
+    if (s->setclr && (s->base != A6700_SCU_BASE || a6700_scu_aliased(word))) {
         switch (word & 0xC) {
         case 0x4:
             s->r[(word & ~0xFULL) >> 2] |= v;
@@ -3305,21 +3383,25 @@ static void a6700_timer_write(void *opaque, hwaddr off, uint64_t val, unsigned s
         a6700_timer_rearm(ch);
         break;
     case 0x4:
-        if (s->compare_irq) {
-            if (v & A6700_TIMER_CLR_PENDING) {
-                ch->pending = false;
-            }
-            if (v & A6700_TIMER_CLR_COUNT) {
-                ch->base_count = 0;
-                ch->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-            }
-            qemu_log_mask(LOG_UNIMP, "a6700-timer%u: clear <- 0x%x (pending=%u)\n",
-                          n, v, ch->pending);
-            a6700_timer_update_irq(ch);
-            a6700_timer_rearm(ch);
-        } else {
-            qemu_log_mask(LOG_UNIMP, "a6700-timer%u: flags <- 0x%x (W1C, no source)\n", n, v);
+        /*
+         * Bit 4 resets the counter [O upstream timer.h:17, delay.c:7-9 (stop, +4 <- 0x10, run) and
+         * the Mira/Cetus ROM at 0xFFFF18F4; I: upstream calls it "reload, purpose unidentified"]. That
+         * is hardware behaviour of the counter and holds whether or not the compare IRQ contract
+         * is on (E6700002; before, only hwtimer-irq=on cleared it). Bit 0 clears the compare-match
+         * flag, which only the compare model ever sets. Arming and the IRQ line stay under
+         * compare_irq (update_irq/rearm return at once without it).
+         */
+        if (v & A6700_TIMER_CLR_PENDING) {
+            ch->pending = false;
         }
+        if (v & A6700_TIMER_CLR_COUNT) {
+            ch->base_count = 0;
+            ch->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+        qemu_log_mask(LOG_UNIMP, "a6700-timer%u: clear <- 0x%x (pending=%u%s)\n",
+                      n, v, ch->pending, (v & A6700_TIMER_CLR_COUNT) ? ", count reset" : "");
+        a6700_timer_update_irq(ch);
+        a6700_timer_rearm(ch);
         break;
     case 0x8:
         ch->cmp = v;
@@ -4344,6 +4426,21 @@ static void a6700_gpio_write(void *opaque, hwaddr off, uint64_t val,
                          s->dir[p], out_before, s->out[p], s->p18_trace);
         }
         a6700_gpio_update(s, p, out_before);
+        /*
+         * XRESET_REQ = port 0 pin 9 [O GPL pm_core.c:84-103 cxd90057_reset: DIR set, WDATA clear,
+         * FUNC set, then wfi forever; same sequence in upstream reset.c:13-30]. The pin is the
+         * SoC reset request line: once it is an output, GPIO function and driven low, the board
+         * resets the SoC. Without this a guest `reboot` spun in wfi (looked like a stall); now
+         * the run ends cleanly under -no-reboot and resets the machine otherwise.
+         * [A] The reset takes effect at once (no delay is modelled).
+         */
+        if (a6700_xreset_on && p == 0 && !a6700_xreset_pending &&
+            (s->dir[0] & BIT(9)) && (s->func[0] & BIT(9)) && !(s->out[0] & BIT(9))) {
+            a6700_xreset_pending = true;
+            error_printf("a6700-gpio0: XRESET_REQ asserted (P0.9 output low, GPIO function): "
+                         "requesting guest reset\n");
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        }
         return;
     }
     /*
@@ -4381,6 +4478,7 @@ static void a6700_gpio_reset(DeviceState *dev)
     memset(s->out, 0, sizeof(s->out));
     memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
     s->doorbell_logged = false;
+    a6700_xreset_pending = false;
     memcpy(s->ext, s->ext_reset, sizeof(s->ext));
     for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
         qemu_set_irq(s->out_line[i], 0);
@@ -4648,6 +4746,10 @@ typedef struct SonyA6700MachineState {
     bool crypt_window_wait;
     bool dwc3_gadget;           /* default off: no CXD90045 DWC3 device */
     char *dwc3_hwparams;        /* "" = default; see cxd90045_dwc3.c */
+    bool scu_decode;            /* E6700002 default on: per-offset SCU decode (a6700_scu_aliased) */
+    bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
+    bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
+    char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
     bool ldec;                  /* default off: no a6700-ldec device (E9421) */
     bool pl330_dmaend_flush;    /* E9441 opt-in: PL330 DMAEND flushes the MFIFO (TRM) */
     bool cp_stub;
@@ -16617,6 +16719,51 @@ static void sony_a6700_set_dwc3_hwparams(Object *obj, const char *value,
     s->dwc3_hwparams = g_strdup(value);
 }
 
+static bool sony_a6700_get_scu_decode(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_decode;
+}
+
+static void sony_a6700_set_scu_decode(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_decode = value;
+}
+
+static bool sony_a6700_get_tca(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->tca;
+}
+
+static void sony_a6700_set_tca(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->tca = value;
+}
+
+static bool sony_a6700_get_xreset_req(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->xreset_req;
+}
+
+static void sony_a6700_set_xreset_req(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->xreset_req = value;
+}
+
+static char *sony_a6700_get_ap_bootrom(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return g_strdup(s->ap_bootrom ? s->ap_bootrom : "");
+}
+
+static void sony_a6700_set_ap_bootrom(Object *obj, const char *value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    g_free(s->ap_bootrom);
+    s->ap_bootrom = g_strdup(value);
+}
+
 static bool sony_a6700_get_ldec(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -18006,6 +18153,9 @@ static void sony_a6700_instance_init(Object *obj)
     s->sysv_camv_irq = true;    /* E9771; inert without sysv-clock */
     s->gpio_model = true;
     s->gpio_key_idle_high = true;
+    s->scu_decode = true;      /* E6700002 */
+    s->tca = true;             /* E6700002 */
+    s->xreset_req = true;      /* E6700002 */
     s->crypt_window_wait = true;
     s->ldec = true;
     s->pl330_dmaend_flush = true;
@@ -19257,21 +19407,81 @@ static void sony_a6700_init(MachineState *machine)
         memory_region_add_subregion_overlap(sysmem, 0xFE000000, esram, 1);
     }
     /*
-     * Fuse/OTP window. crypt-emmc.ko reads its key bytes from 0xFFFFB800..0xFFFFBBFF
-     * (observed from the module's disassembly and its data abort). The real fuse
-     * content is not available, so the window is read-only zeros: the key is all
-     * zeros, never a guessed or fabricated value.
+     * Upper page of the AP mask ROM (0xFFFF0000..0xFFFFBFFF, 48 KiB) [O upstream README.md:69:
+     * "BootROM ffff0000-ffffbfff"; the Mira/Cetus dumps show 0xB000..0xB7FF = 0xFF, a 1 KiB key
+     * scramble table at 0xB800..0xBBFF and zeros to 0xBFFF; E6700002 audit-cp-bootrom.md A28].
+     * This window was earlier labelled "Fuse/OTP"; it is mask-ROM data, not fuses. crypt-emmc.ko
+     * reads its key bytes from 0xFFFFB800..0xFFFFBBFF (observed from the module's disassembly and
+     * its data abort).
+     *
+     * The a6700's own ROM content is not available, so by default (ap-bootrom unset) the window
+     * stays a read-only page of zeros at 0xFFFFB000: a labelled stand-in with unknown contents
+     * ([U]), never a guessed or fabricated table. With ap-bootrom=<file> the whole 48 KiB ROM
+     * is mapped read-only at 0xFFFF0000 instead (the file must be exactly 49152 bytes; its
+     * SHA-256 is logged, the bytes never are). That a CXD90057 "Mira" dump from another body
+     * (A7 IV) equals the a6700 ROM is [I]; it is a test input, not a6700 evidence.
      */
     {
-        MemoryRegion *otp = g_new(MemoryRegion, 1);
+        MemoryRegion *rom = g_new(MemoryRegion, 1);
 
-        memory_region_init_ram(otp, NULL, "a6700.otp", 0x1000, &error_fatal);
-        memory_region_set_readonly(otp, true);
-        memory_region_add_subregion(sysmem, 0xFFFFB000, otp);
+        if (ms->ap_bootrom && *ms->ap_bootrom) {
+            gchar *data = NULL;
+            gsize len = 0;
+            GError *gerr = NULL;
+            char *hex = NULL;
+            uint8_t *dst;
+
+            if (!g_file_get_contents(ms->ap_bootrom, &data, &len, &gerr)) {
+                error_report("ap-bootrom: cannot read '%s': %s", ms->ap_bootrom,
+                             gerr->message);
+                exit(1);
+            }
+            if (len != A6700_AP_BOOTROM_SIZE) {
+                error_report("ap-bootrom: '%s' is %zu bytes, expected %u (0xFFFF0000..0xFFFFBFFF)",
+                             ms->ap_bootrom, (size_t)len, (unsigned)A6700_AP_BOOTROM_SIZE);
+                exit(1);
+            }
+            if (qcrypto_hash_digest(QCRYPTO_HASH_ALGO_SHA256, data, len, &hex, &error_fatal) < 0) {
+                exit(1);
+            }
+            memory_region_init_ram(rom, NULL, "a6700.ap-bootrom", A6700_AP_BOOTROM_SIZE,
+                                   &error_fatal);
+            dst = memory_region_get_ram_ptr(rom);
+            memcpy(dst, data, len);
+            memory_region_set_readonly(rom, true);
+            memory_region_add_subregion(sysmem, A6700_AP_BOOTROM_BASE, rom);
+            error_printf("a6700-ap-bootrom: mapped %u bytes read-only at 0x%" PRIx64
+                         " from ap-bootrom, sha256 %s\n", (unsigned)len,
+                         (uint64_t)A6700_AP_BOOTROM_BASE, hex);
+            g_free(hex);
+            g_free(data);
+        } else {
+            memory_region_init_ram(rom, NULL, "a6700.otp", 0x1000, &error_fatal);
+            memory_region_set_readonly(rom, true);
+            memory_region_add_subregion(sysmem, 0xFFFFB000, rom);
+        }
     }
-    a6700_create_regs(sysmem, "a6700-scu", 0xF1388000, 0x1000, true);
+    a6700_scu_decode = ms->scu_decode;
+    a6700_tca_on = ms->tca;
+    a6700_xreset_on = ms->xreset_req;
+    a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE, 0x1000, true);
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
-    a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
+    {
+        A6700Regs *usbphy = a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
+
+        /*
+         * U31PHY_CFGR0 (+0x20) SRAM_BYPASS, bit 16, resets to 1 [O upstream usb_phy.c:10-12,
+         * usb_phy.h:23: "reset default (set)"]; the GPL driver clears it before the CR/SRAM load
+         * (cxd-phy.c:368-370). Bit 18 stays forced set on read (a6700_regs_word).
+         * [I] The value is the power-on state; the loader that precedes the kernel may have
+         * changed it ([U]), which only matters to a guest that reads before writing.
+         */
+        usbphy->r[0x20 / 4] = BIT(16);
+    }
+    if (ms->tca) {
+        /* TCA at DWC3 base + 0x10000 [O GPL core.h:78 DWC3_PHY_OFFSET]; see a6700_regs_write. */
+        a6700_create_regs(sysmem, "a6700-tca", A6700_TCA_BASE, 0x1000, false);
+    }
     /* dwc3-gadget (opt-in): the device is created only when requested. */
     if (ms->dwc3_gadget) {
         DeviceState *dev = qdev_new(A6700_DWC3_TYPE);
@@ -19358,9 +19568,25 @@ static void sony_a6700_init(MachineState *machine)
 
     {
         /*
-         * Arasan-style SDHCI of the eMMC (emmc.ko, "arasan_sdhci.c"): standard registers
-         * observed at 0xF10D6000 (power 0x28, soft reset 0x2E, version 0xFE, capabilities
-         * 0x40). The capabilities advertise ADMA2, SDMA, high speed, 8-bit, 3.3 V and 1.8 V (the driver
+         * Arasan-style SDHCI of the eMMC (emmc.ko, "arasan_sdhci.c"): standard SDHCI registers
+         * observed at 0xF10D6000: Host Control 1 0x28 (8-bit; with Power Control 0x29 the 32-bit
+         * dword at 0x28), Clock Control 0x2C, Timeout Control 0x2E, Software Reset 0x2F (8-bit,
+         * self-clearing; the Mira ROM writes it with strb at 0xFFFF2AB4), Capabilities 0x40 and Host
+         * Controller Version 0xFE. (An earlier note here listed 32-bit access dwords as register
+         * offsets: "power 0x28, soft reset 0x2E".)
+         *
+         * Host Controller Version: QEMU's SDHCI returns (0x24 << 8) | (sd-spec-version - 1) =
+         * 0x2402 for spec 3 [O hw/sd/sdhci.c:1559]. The A7 IV bootrom/payload reads 0x1004
+         * (vendor 0x10, spec 4) from the same Arasan IP [W upstream sdhci.h:165]; that value is NOT
+         * forced here (E6700002 decision, [A]/[I]): [O] emmc.ko (0x1ae4, keeps the low byte at
+         * [ctx+128] and re-reads it at 0x166c/0x18d0/0x1b28/0x1c4c) and mmc_drv.ko
+         * (mmc_hw_init_host_ctrl 0x2ab0c, mmc_card_uhs2_change_range 0x13d40) read +0xFE and
+         * branch on the low byte (mmc_drv: `spec > 2` at 0x13d64 takes the path at 0x140dc, which
+         * reads Capabilities-1 +0x44 bit 29 and sets a driver mode word; its effect is [U]).
+         * [I] 0x1004 would therefore move both drivers off the v3 path on which the eMMC boots
+         * today, onto paths QEMU's SDHCI only partly has (32-bit block count and ADMA2-64 exist
+         * for the SD slot under v4-blkcnt32 only). The a6700 controllers' real Host Version is
+         * [U]. The capabilities advertise ADMA2, SDMA, high speed, 8-bit, 3.3 V and 1.8 V (the driver
          * switches the bus power to 1.8 V after the first data read and waits for it) ("Not supported ADMA2" otherwise). The interrupt is
          * SPI 176 (IRQ_EMMC0 = 208 in Sony's irqs.h). The vendor block at 0xF10D7000 is
          * not yet identified.
@@ -19619,6 +19845,35 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[param] DWC3 GHWPARAMS profile with dwc3-gadget=on: "
                                           "'gadget' (default) or 'hypothesis-drd' (labelled "
                                           "a6400 stand-in, not a6700 evidence)");
+    object_class_property_add_bool(oc, "scu-decode",
+                                   sony_a6700_get_scu_decode,
+                                   sony_a6700_set_scu_decode);
+    object_class_property_set_description(oc, "scu-decode",
+                                          "[model] E6700002 SCU page 0xF1388000 per-offset decode: SET/CLR "
+                                          "aliasing only for the CLKEN/CLKSEL/RESET banks, PLL words and "
+                                          "+0xF1C/+0xF20 plain, +0xF10 BOOTMODE read-only (default: on; "
+                                          "=off restores the whole-page alias rule)");
+    object_class_property_add_bool(oc, "tca",
+                                   sony_a6700_get_tca,
+                                   sony_a6700_set_tca);
+    object_class_property_set_description(oc, "tca",
+                                          "[model] E6700002 Type-C alt-mode block 0xF10D0000 (INTR_STS W1C, "
+                                          "ACK_EVT latched when TCPC is written with VALID; default: on; "
+                                          "=off leaves the page to the log-only a6700-soc window)");
+    object_class_property_add_bool(oc, "xreset-req",
+                                   sony_a6700_get_xreset_req,
+                                   sony_a6700_set_xreset_req);
+    object_class_property_set_description(oc, "xreset-req",
+                                          "[model] E6700002 XRESET_REQ (GPIO port 0 pin 9: DIR set, FUNC set, "
+                                          "driven low) requests a guest reset (default: on; =off keeps the "
+                                          "guest spinning in wfi)");
+    object_class_property_add_str(oc, "ap-bootrom",
+                                  sony_a6700_get_ap_bootrom,
+                                  sony_a6700_set_ap_bootrom);
+    object_class_property_set_description(oc, "ap-bootrom",
+                                          "[param] E6700002 file with the 48 KiB AP mask ROM (0xFFFF0000.."
+                                          "0xFFFFBFFF), mapped read-only instead of the zero window at "
+                                          "0xFFFFB000 (default: none; wrong size refuses)");
     object_class_property_add_bool(oc, "ldec",
                                    sony_a6700_get_ldec,
                                    sony_a6700_set_ldec);

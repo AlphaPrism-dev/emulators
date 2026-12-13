@@ -180,8 +180,10 @@ Reached, in order: EL3 to EL1 hand-off, device-tree parse, GIC probe, the CXD cl
 reads and `pci_ep_cp.ko`. Contracts found by disassembling the modules and by tracing the bus
 (each is an observation, not a model of the hardware):
 
-- `crypt-emmc.ko` reads key bytes from `0xFFFFB800..` (fuse/OTP window: read-only zeros here, so
-  the key is all zeros), uses a register block at `0xF10E0000` (status `+4` needs bits 18 and 20 set
+- `crypt-emmc.ko` reads key bytes from `0xFFFFB800..`: the AP mask-ROM scramble pad, picked through
+  two 32-entry index tables in the module's `.rodata` (E6700002; the tables equal the A7IV loader
+  table). By default the window reads zeros (`ap-bootrom=FILE` maps a ROM file there). It uses a
+  register block at `0xF10E0000` (status `+4` needs bits 18 and 20 set
   and bit 0 clear) and a 64 MiB PIO data window at `0xF8000000`. No AES-XTS is performed; data
   passes through. The block and window are stubs.
 - The eMMC SDHCI is at `0xF10D6000` (size `0x2000`, `IRQ_EMMC0` = 208, SPI 176; Sony's GPL
