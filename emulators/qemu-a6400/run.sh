@@ -195,8 +195,13 @@ for o in json.load(open(sys.argv[1])).get("outputs", []):
     for v in CRCDC_MODEL PCIE_LINKUP DFE_DDR_READY DFE_DDR_LP PCIE_ROOTPORT              REAR_CONTROLS PCIE_CARD_READER; do
         recipe_default "$v" 1
     done
+    # Complete the clock switch requested on S1 before the self-timer fires.
+    recipe_default DFS_CONTROL 1
+    # Latch the two short shutter IRQ pulses until the guest can service them.
+    recipe_default SHUTTER_EDGE_IRQ 1
     # Keep sony-a7c's default PCIe card-reader ID (do NOT override to 0x8750+0x8751).
     recipe_default IDT_CAM "$A6400_PACKAGED_DATA_DIR/idt_cam.bin"
+    recipe_default AUDIO_INPUT silence
     recipe_default LIVEVIEW_SOURCE bars
     recipe_default EVSEL_LATE_US 500
     for v in STILL_CAPTURE FE_DMAC_POLL ZMA1_STARTUP ZMA1_JPEG_FILL ZMA1_JPEG_DECODE              CLKRST_MODEL CAIF_CAPTURE_SYNC; do

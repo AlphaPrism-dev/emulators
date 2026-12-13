@@ -35,7 +35,7 @@ class TestSonyA7cVmstateStatic(unittest.TestCase):
             self.assertIn(token, sony_txt, f"Missing {token} in sony_a6400.c")
         self.assertRegex(
             sony_txt,
-            r"vmstate_register\(NULL,\s*\(int\)device,\s*&vmstate_cxd_pcie_ep,\s*e\)",
+            r"vmstate_register\(NULL,\s*fn,\s*&vmstate_cxd_pcie_ep,\s*s->ep\[fn\]\)",
         )
         self.assertRegex(
             sony_txt,

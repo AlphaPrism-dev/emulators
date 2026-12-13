@@ -39,6 +39,7 @@ import os
 import re
 import sys
 import select
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -93,9 +94,9 @@ def w1_block(w, h):
 
 
 class Qtest:
-    def __init__(self, extra):
+    def __init__(self, extra, machine="sony-a6400,movie-codec-hle=on"):
         self.proc = subprocess.Popen(
-            [str(QEMU), "-M", "sony-a6400,movie-codec-hle=on", *extra, "-accel", "qtest",
+            [str(QEMU), "-M", machine, *extra, "-accel", "qtest",
              "-display", "none", "-monitor", "none", "-serial", "none", "-net", "none",
              "-qtest", "stdio"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
@@ -170,8 +171,8 @@ class Vcd:
             self.q.writel(IMOLA + 0x4010 + 4 * core, 1)
         return ack
 
-    def create(self, es_size=ES_SIZE):
-        return self.send(0, 0x0F, words={0: 0x08700F00, 8: ES_BASE, 9: es_size})
+    def create(self, es_size=ES_SIZE, es_base=ES_BASE):
+        return self.send(0, 0x0F, words={0: 0x08700F00, 8: es_base, 9: es_size})
 
     def start(self, w1, w2, alias=0):
         self.q.write(BLK1, w1)
@@ -245,6 +246,25 @@ def parse_sps(nal):
 
 @unittest.skipUnless(QEMU.exists(), f"missing {QEMU}")
 class ImolaCodecLimits(unittest.TestCase):
+    def test_a7c_capture_buffer_boundaries(self):
+        regions = (("still-capture", 0x96000000, 0x99C00000),
+                   ("movie-codec-hle", 0x90000000, 0x96000000),
+                   ("movie-codec-hle", 0xB3800000, 0xB9C00000))
+        probes = sorted({address for _, start, end in regions
+                         for address in (start - 4, start, end - 4, end)})
+        for option in ("still-capture", "movie-codec-hle"):
+            with self.subTest(option=option):
+                q = Qtest([], machine=f"sony-a7c,{option}=on")
+                try:
+                    for addr in probes:
+                        q.writel(addr, 0x1234ABCD)
+                        mapped = addr < 0x90000000 or any(
+                            owner == option and start <= addr < end
+                            for owner, start, end in regions)
+                        self.assertEqual(q.readl(addr), 0x1234ABCD if mapped else 0)
+                finally:
+                    q.close()
+
     def run_case(self, w1, w2, pictures, limits=True):
         rep = Path(tempfile.mkdtemp(prefix="imola-cl-")) / "report.jsonl"
         extra = ["-global", "cxd90045-imola.codec-limits=on",
@@ -265,6 +285,69 @@ class ImolaCodecLimits(unittest.TestCase):
             q.close()
         events = [json.loads(x) for x in rep.read_text().splitlines()] if limits else []
         return pics, es0, sps, events
+
+    def test_a7c_capture_clock_follows_movie_mode(self):
+        q = Qtest(["-global", "cxd90045-imola.codec-limits=on"],
+                  "sony-a7c,movie-codec-hle=on,audio-io=on")
+        dma = 0xF3421000
+        try:
+            vcd = Vcd(q)
+            vcd.create(es_size=1 << 20, es_base=0x88000000)
+            q.writel(dma, 0x1D008000)
+            q.writel(dma + 4, 0x10000)
+            q.writel(dma + 0x38, 1)
+
+            def bytes_in_20ms():
+                q.cmd("clock_step 1000000")
+                start = q.readl(dma + 0x14)
+                q.cmd("clock_step 20000000")
+                return q.readl(dma + 0x14) - start
+
+            self.assertEqual(bytes_in_20ms(), 480 * 4)  # stock HD 60p pre-roll
+            vcd.start(STOCK_W1, STOCK_W2)
+            self.assertEqual(bytes_in_20ms(), 480 * 4)
+            vcd.stop()
+            self.assertEqual(bytes_in_20ms(), 480 * 4)  # muxer still draining
+            vcd.start(STOCK_W1, w2_block(3, 30, 60, 42, 50000000,
+                                         60000000, 64000000, ts=120000))
+            self.assertEqual(bytes_in_20ms(), 960 * 4)  # HD 30p
+        finally:
+            q.close()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is needed to decode the IDR")
+    def test_a7c_movie_encodes_sensor_bars(self):
+        q = Qtest(["-global", "cxd90045-imola.codec-limits=on"],
+                  "sony-a7c,movie-codec-hle=on,liveview-source=bars")
+        es_base = 0x88000000
+        try:
+            vcd = Vcd(q)
+            vcd.create(es_size=1 << 20, es_base=es_base)
+            vcd.start(w1_block(1920, 1080), w2_block(3, 30, 60, 42, 50000000,
+                                                      60000000, 64000000))
+            _, nv, nv_size, vcl, vcl_size = vcd.picture(0)
+            data = q.read(es_base + nv, nv_size) + q.read(es_base + vcl, vcl_size)
+        finally:
+            q.close()
+
+        stream = bytearray()
+        while data:
+            size = int.from_bytes(data[:4], "big")
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, len(data) - 4)
+            stream.extend(b"\x00\x00\x00\x01" + data[4:4 + size])
+            data = data[4 + size:]
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-f", "h264",
+             "-i", "pipe:0", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+            input=stream, capture_output=True, check=True, timeout=15)
+        self.assertFalse(result.stderr)
+        expected = [(1, 1, 1), (1, 1, 0), (0, 1, 1), (0, 1, 0),
+                    (1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)]
+        for y in (8, 24, 540, 1079):
+            for column, rgb in enumerate(expected):
+                offset = (y * 1920 + column * 240 + 120) * 3
+                pixel = result.stdout[offset:offset + 3]
+                self.assertEqual(tuple(value > 128 for value in pixel), rgb)
 
     def test_default_unchanged(self):
         pics, es0, _, _ = self.run_case(STOCK_W1, STOCK_W2, 3, limits=False)

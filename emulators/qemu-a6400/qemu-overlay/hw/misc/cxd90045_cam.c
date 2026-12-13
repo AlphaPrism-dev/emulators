@@ -1588,7 +1588,7 @@ static void aif_fill_bayer_if_still(Cxd90045AifState *s, uint32_t mask)
     }
 }
 
-static void aif_fill_rc1_still_uyvy(Cxd90045AifState *s, uint32_t mask)
+const uint8_t *cxd90045_bar_uyvy(unsigned x, unsigned width)
 {
     /* ITU-R BT.601 8-bar SMPTE UYVY macropixels (Cb, Y0, Cr, Y1) */
     static const uint8_t bar_uyvy[8][4] = {
@@ -1602,6 +1602,11 @@ static void aif_fill_rc1_still_uyvy(Cxd90045AifState *s, uint32_t mask)
         { 128,  16, 128,  16 }, /* black */
     };
 
+    return bar_uyvy[MIN(7u, (unsigned)((uint64_t)x * 8 / width))];
+}
+
+static void aif_fill_rc1_still_uyvy(Cxd90045AifState *s, uint32_t mask)
+{
     for (unsigned ch = 0; ch < s->nch; ch++) {
         if (!(mask & AIF_CH_BIT(ch))) {
             continue;
@@ -1684,11 +1689,7 @@ static void aif_fill_rc1_still_uyvy(Cxd90045AifState *s, uint32_t mask)
                     row[m * 4 + 2] = 128;
                     row[m * 4 + 3] = y1;
                 } else {
-                    unsigned bar = ((uint64_t)gx * 8u) / full_px;
-                    if (bar > 7u) {
-                        bar = 7u;
-                    }
-                    memcpy(row + m * 4, bar_uyvy[bar], 4);
+                    memcpy(row + m * 4, cxd90045_bar_uyvy(gx, full_px), 4);
                 }
             }
             address_space_write(&address_space_memory,

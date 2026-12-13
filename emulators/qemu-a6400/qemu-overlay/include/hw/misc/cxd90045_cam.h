@@ -32,6 +32,8 @@ typedef struct Cxd90045LiveViewSource {
 
 bool cxd90045_liveview_source_parse(Cxd90045LiveViewSource *src,
                                     const char *spec, Error **errp);
+unsigned cxd90045_movie_pcm_rate(DeviceState *imola);
+const uint8_t *cxd90045_bar_uyvy(unsigned x, unsigned width);
 uint8_t cxd90045_liveview_sample(const Cxd90045LiveViewSource *src,
                                  uint32_t x, uint32_t y,
                                  uint32_t w, uint32_t h);

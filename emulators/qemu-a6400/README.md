@@ -136,6 +136,15 @@ Auto Power Save. `SHUTTER_EDGE_IRQ=1` opts in to latching just S1/S2
 in the virtual GIC. This avoids missed short pulses without making the
 pulses longer or changing the other controls. It is an emulated boot
 policy, not a measurement of the physical camera's GPIO circuitry.
+The `ilce_7c` recipe enables shutter IRQ latching at cold boot. Use
+`SHUTTER_EDGE_IRQ=0` to replay the unlatched control.
+On the A7C the panel's **Full press shutter** sends an ordered `s`, `spc`
+chord. QEMU spaces the two contacts by 600 ms of virtual time and releases
+S2 before S1. For an immediate JPEG, select **Single Shooting** and wait for
+the remaining-shot count before pressing. See the [closed-card replay](../../docs/evidence/0892-ilce-7c-203-self-timer-and-media-output.md#immediate-single-shooting).
+The A7C panel can save and restore a shooting session with the card attached.
+With the updated QEMU, cold boot once and save a new eMMC/SD snapshot pair.
+Reopen the pair in a new process and leave the same virtual SD attached for shooting. See the [snapshot capture checks](../../docs/evidence/0892-ilce-7c-203-self-timer-and-media-output.md#single-shooting-after-snapshot-restore).
 The latched **Power** lever changes the native sub-micro
 input, but automatic settings commit is not proven. See the [explicit
 native save and restart](../../docs/evidence/0652-qemu-a6400-late-black-screen-scanout-capture.md#follow-up-settings-survive-an-explicit-native-commit-2026-11-19)

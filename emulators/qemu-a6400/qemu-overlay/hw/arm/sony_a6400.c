@@ -731,7 +731,6 @@ static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq
     /* BAR1: O2-specific registers, plain storage [?] */
     memory_region_init_io(&e->bar[1], NULL, &cxd90045_pcie_bar1_ops, e,
                           "cxd90045.pcie1.card.bar1", 0x800);
-    vmstate_register(NULL, (int)device, &vmstate_cxd_pcie_ep, e);
     return e;
 }
 
@@ -777,10 +776,12 @@ static void cxd90045_create_pcie_shells(MemoryRegion *sysmem, qemu_irq *pic)
                 for (int fn = 0; fn < 2; fn++) {
                     s->ep[fn] = cxd90045_create_card_reader(sysmem,
                         qdev_get_gpio_in(orgate, fn), ids[fn], true);
+                    vmstate_register(NULL, fn, &vmstate_cxd_pcie_ep, s->ep[fn]);
                 }
             } else {
                 s->ep[0] = cxd90045_create_card_reader(sysmem,
                     pic[CXD90045_PCIE1_INTA_SPI], ids[0], false);
+                vmstate_register(NULL, 0, &vmstate_cxd_pcie_ep, s->ep[0]);
             }
         }
         if (s->root_port) {
@@ -7785,7 +7786,7 @@ static void sony_a6400_submicro_xfer(void *opaque, int ch, uint32_t mode,
             sony_a6400_submicro_mem_reply(k, out + off);
         } else {
             size_t slot_off = sony_a6400_submicro_slot_offset(
-                buf[off], off == 0 ? 0 : 256);
+                buf[off], k < 2 ? k * 128 : (off == 0 ? 0 : 256));
             memcpy(out + off, sony_a6400_sm_frames + slot_off, 128);
             if (out[off] == 0x20) {
                 sony_a6400_patch_slot_a(out + off);
@@ -8675,6 +8676,8 @@ static void sony_a6400_init(MachineState *machine)
     DeviceState *a9mp;
     DeviceState *i2c0_dev = NULL;
     DeviceState *vph_dev = NULL;
+    DeviceState *imola = sony_a6400_movie_codec_hle ? qdev_new("cxd90045-imola") : NULL;
+    DeviceState *movie_clock = sony_body_is_a7c() ? imola : NULL;
     SysBusDevice *sbd;
     qemu_irq pic[CXD90045_NUM_IRQS];
     unsigned ncpu = machine->smp.cpus;
@@ -8707,6 +8710,34 @@ static void sony_a6400_init(MachineState *machine)
     memory_region_init_ram(ram1, NULL, "sony_a6400.ram1",
                            body->ram1_size, &error_fatal);
     memory_region_add_subregion(sysmem, CXD90045_RAM1_BASE, ram1);
+
+    /* FW 2.03 allocates enc_bin_buf here. Still capture uses this window
+     * outside the Linux RAM1 boot tag for the ARW payload (E0892).
+     */
+    if (sony_body_is_a7c() && sony_a6400_still_capture) {
+        MemoryRegion *buf = g_new(MemoryRegion, 1);
+        memory_region_init_ram(buf, NULL, "sony_a7c.enc-bin",
+                               60 * MiB, &error_fatal);
+        memory_region_add_subregion(sysmem, 0x96000000, buf);
+    }
+
+    /* FW 2.03 gives IMOLA this elementary-stream buffer in CREATE_CH.
+     * PL330 reads the same bus addresses when draining the encoded data.
+     * The Linux RAM1 boot tag describes only the lower 256 MiB (E0892).
+     */
+    if (sony_body_is_a7c() && sony_a6400_movie_codec_hle) {
+        MemoryRegion *es = g_new(MemoryRegion, 1);
+        MemoryRegion *staging = g_new(MemoryRegion, 1);
+
+        /* The 240 MiB movie staging ring starts at 0x87000000. RAM1
+         * already backs its first 144 MiB. XDMAC also reads the tail. */
+        memory_region_init_ram(staging, NULL, "sony_a7c.movie-staging",
+                               96 * MiB, &error_fatal);
+        memory_region_add_subregion(sysmem, 0x90000000, staging);
+        memory_region_init_ram(es, NULL, "sony_a7c.imola-es",
+                               100 * MiB, &error_fatal);
+        memory_region_add_subregion(sysmem, 0xB3800000, es);
+    }
 
     memory_region_init_ram(sram, NULL, "sony_a6400.sram",
                            CXD90045_SRAM_SIZE, &error_fatal);
@@ -8911,7 +8942,7 @@ static void sony_a6400_init(MachineState *machine)
     }
     if (audio_io_on) {
         cxd90045_audio_create(machine, sysmem, sony_a6400_audio_input,
-                              sony_a6400_audio_mic_plugged);
+                              sony_a6400_audio_mic_plugged, movie_clock);
     }
 
     /*
@@ -9524,8 +9555,10 @@ static void sony_a6400_init(MachineState *machine)
         }
     }
 
-    if (sony_a6400_movie_codec_hle) {
-        DeviceState *imola = qdev_new("cxd90045-imola");
+    if (imola) {
+        if (sony_body_is_a7c() && g_strcmp0(sony_a6400_liveview_source, "bars") == 0) {
+            qdev_prop_set_bit(imola, "color-bars", true);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(imola), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(imola), 0, 0xF4000000ULL, -450);
         sysbus_connect_irq(SYS_BUS_DEVICE(imola), 0, pic[58 - 32]);
@@ -9769,6 +9802,10 @@ static void sony_a6400_init(MachineState *machine)
         for (int n = 0; n < ARRAY_SIZE(sa_cores); n++) {
             DeviceState *sa = qdev_new("cxd90014-sa");
             qdev_prop_set_uint32(sa, "index", n);
+            if (n == 3 && movie_clock) {
+                object_property_set_link(OBJECT(sa), "movie-clock", OBJECT(movie_clock),
+                                         &error_fatal);
+            }
             qdev_prop_set_uint64(sa, "base", sa_cores[n].base);
             qdev_prop_set_string(sa, "core-id", sa_cores[n].id);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(sa), &error_fatal);
