@@ -399,7 +399,15 @@ elif [ -n "${A6400_PACKAGED_DATA_DIR:-}" ]; then
 elif [ -f "$D/manifest.json" ]; then
     PACKAGED=1
 fi
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["qemu"]["version"])' "$E/../../tools/toolchain.json")"
+TOOLCHAIN_JSON=""
+for _tj in "$E/../../tools/toolchain.json" "$E/../../../bionz-x-research/tools/toolchain.json" "$E/../../../bionz-x-research-tier1/tools/toolchain.json"; do
+    if [ -f "$_tj" ]; then TOOLCHAIN_JSON="$_tj"; break; fi
+done
+if [ -n "$TOOLCHAIN_JSON" ]; then
+    VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["qemu"]["version"])' "$TOOLCHAIN_JSON")"
+else
+    VERSION="${A6400_QEMU_VERSION:-11.1.3}"
+fi
 Q="${A6400_QEMU_DIR:-$HOME/sony-a6400-qemu-$VERSION}"
 R="${RUN_DIR:-$HOME/a6400-runs}"
 if [ "$PREPARED" = 1 ]; then
