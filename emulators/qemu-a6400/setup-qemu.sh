@@ -3,7 +3,15 @@
 # Versioned checkouts preserve the previous build and avoid paths with spaces.
 set -euo pipefail
 E="$(cd "$(dirname "$0")" && pwd)"
-CONFIG="$(python3 -c 'import json,sys; q=json.load(open(sys.argv[1]))["qemu"]; print(q["version"], q["tag"], q["commit"], q["repository"])' "$E/../../tools/toolchain.json")"
+R="$(cd "$E/../.." && pwd)"
+CONFIG="$(python3 -c 'import json,os,sys
+r=sys.argv[1]
+for p in [os.path.join(r,"tools","toolchain.json"), os.path.join(r,"prism-research","tools","toolchain.json"), os.path.join(r,"..","prism-research","tools","toolchain.json"), os.path.join(r,"..","bionz-x-research","tools","toolchain.json")]:
+    if os.path.isfile(p):
+        q=json.load(open(p))["qemu"]
+        print(q["version"], q["tag"], q["commit"], q["repository"])
+        sys.exit(0)
+print("11.1.3 v11.1.3 005c61c0ef6f6ae615283440b4bb7be51b2c6ddd https://gitlab.com/qemu-project/qemu.git")' "$R")"
 read -r VERSION TAG COMMIT REPOSITORY <<< "$CONFIG"
 if [ -n "${A6400_QEMU_DIR:-}" ]; then
     Q="$A6400_QEMU_DIR"
