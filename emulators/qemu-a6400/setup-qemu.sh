@@ -31,6 +31,9 @@ else
 fi
 
 cp -R "$E/qemu-overlay/." "$Q/"
+if [ "${ICOUNT_DET:-0}" = "1" ] && [ -f "$E/../qemu-a6700/patch_icount_det.py" ]; then
+    python3 "$E/../qemu-a6700/patch_icount_det.py" "$Q"
+fi
 mkdir -p "$Q/build"
 echo "QEMU tree ready at: $Q"
 echo "Build with:"

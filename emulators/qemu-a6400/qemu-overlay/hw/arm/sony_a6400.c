@@ -494,6 +494,57 @@ static void cxd90045_pcie_ep_update_bars(CxdPcieEp *e)
     }
 }
 
+static int cxd90045_pcie_ep_post_load(void *opaque, int version_id)
+{
+    CxdPcieEp *e = opaque;
+    cxd90045_pcie_ep_update_bars(e);
+    return 0;
+}
+
+static bool cxd90045_pcie_ep_cd_needed(void *opaque)
+{
+    CxdPcieEp *e = opaque;
+    return e->cd_timer != NULL;
+}
+
+static const VMStateDescription vmstate_cxd_pcie_ep_cd = {
+    .name = "cxd90045-pcie-ep/cd",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxd90045_pcie_ep_cd_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(cd_timer, CxdPcieEp),
+        VMSTATE_BOOL(cd_signalled, CxdPcieEp),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_cxd_pcie_ep = {
+    .name = "cxd90045-pcie-ep",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = cxd90045_pcie_ep_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(cfg, CxdPcieEp, 64),
+        VMSTATE_UINT32_ARRAY(bar1_store, CxdPcieEp, 0x800 / 4),
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxd_pcie_ep_cd,
+        NULL
+    }
+};
+
+static const VMStateDescription vmstate_cxd_pcie_shell = {
+    .name = "cxd90045-pcie-shell",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, CxdPcieShell, CXD90045_PCIE_STRIDE / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void cxd90045_pcie_ep_write(CxdPcieEp *e, hwaddr offset,
                                    uint64_t value, unsigned size)
 {
@@ -680,6 +731,7 @@ static CxdPcieEp *cxd90045_create_card_reader(MemoryRegion *sysmem, qemu_irq irq
     /* BAR1: O2-specific registers, plain storage [?] */
     memory_region_init_io(&e->bar[1], NULL, &cxd90045_pcie_bar1_ops, e,
                           "cxd90045.pcie1.card.bar1", 0x800);
+    vmstate_register(NULL, (int)device, &vmstate_cxd_pcie_ep, e);
     return e;
 }
 
@@ -738,6 +790,7 @@ static void cxd90045_create_pcie_shells(MemoryRegion *sysmem, qemu_irq *pic)
                                                 &s->cfgwin, 0);
         }
         qemu_register_reset(cxd90045_pcie_shell_reset, s);
+        vmstate_register(NULL, ch, &vmstate_cxd_pcie_shell, s);
     }
 }
 
@@ -7839,6 +7892,10 @@ typedef struct SonyA6400BoardMig {
     uint8_t sm_rd_due_hdr[2 * 5];
     uint8_t sm_next_pos;
     uint8_t sm_mem[4 * 0x180];
+    uint16_t cakey_latch;
+    uint8_t cakey_left[16];
+    int32_t a7c_mode_dial_pos;
+    int32_t a7c_ev_dial;
 } SonyA6400BoardMig;
 
 static SonyA6400BoardMig sony_a6400_board_mig;
@@ -7866,6 +7923,10 @@ static int sony_a6400_board_pre_save(void *opaque)
     memcpy(m->sm_rd_due_hdr, sony_a6400_sm_rd_due_hdr, sizeof(m->sm_rd_due_hdr));
     m->sm_next_pos = sony_a6400_sm_next_pos;
     memcpy(m->sm_mem, sony_a6400_sm_mem, sizeof(m->sm_mem));
+    m->cakey_latch = sony_a6400_cakey_latch;
+    memcpy(m->cakey_left, sony_a6400_cakey_left, sizeof(m->cakey_left));
+    m->a7c_mode_dial_pos = (int32_t)sony_a7c_mode_dial_pos;
+    m->a7c_ev_dial = (int32_t)sony_a7c_ev_dial;
     return 0;
 }
 
@@ -7897,6 +7958,12 @@ static int sony_a6400_board_post_load(void *opaque, int version_id)
         sony_a6400_sm_next_pos = m->sm_next_pos & 1;
         memcpy(sony_a6400_sm_mem, m->sm_mem, sizeof(m->sm_mem));
     }
+    sony_a6400_cakey_latch = m->cakey_latch;
+    memcpy(sony_a6400_cakey_left, m->cakey_left, sizeof(m->cakey_left));
+    if (sony_body_is_a7c()) {
+        sony_a7c_set_mode_dial(m->a7c_mode_dial_pos);
+        sony_a7c_set_ev_dial(m->a7c_ev_dial);
+    }
     return 0;
 }
 
@@ -7904,6 +7971,26 @@ static bool sony_a6400_board_sm_mem_needed(void *opaque)
 {
     return sony_a6400_sm_mem_enabled;
 }
+
+static bool sony_a6400_board_a7c_needed(void *opaque)
+{
+    SonyA6400BoardMig *m = opaque;
+    return sony_body_is_a7c() || m->cakey_latch != 0;
+}
+
+static const VMStateDescription vmstate_sony_a6400_board_a7c = {
+    .name = "sony-a6400-board/a7c",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sony_a6400_board_a7c_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(cakey_latch, SonyA6400BoardMig),
+        VMSTATE_UINT8_ARRAY(cakey_left, SonyA6400BoardMig, 16),
+        VMSTATE_INT32(a7c_mode_dial_pos, SonyA6400BoardMig),
+        VMSTATE_INT32(a7c_ev_dial, SonyA6400BoardMig),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_sony_a6400_board_sm_mem = {
     .name = "sony-a6400-board/submicro-mem",
@@ -7945,6 +8032,7 @@ static const VMStateDescription vmstate_sony_a6400_board = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_sony_a6400_board_sm_mem,
+        &vmstate_sony_a6400_board_a7c,
         NULL
     }
 };

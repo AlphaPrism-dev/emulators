@@ -37,4 +37,15 @@ DeviceState *cxd90045_dfe_create(MachineState *machine,
 /* Opt-in DfeTop path-end events (machine dfe-path-end=on); off by default. */
 void cxd90045_dfe_set_path_end_hle(DeviceState *dev, bool enabled);
 
+typedef struct Cxd90045DfeFrameInfo {
+    uint32_t pa;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    uint32_t max_val;
+    uint32_t seq;
+} Cxd90045DfeFrameInfo;
+
+bool cxd90045_dfe_get_last_frame(Cxd90045DfeFrameInfo *out);
+
 #endif /* HW_MISC_CXD90045_DFE_H */

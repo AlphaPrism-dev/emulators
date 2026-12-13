@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/cxd90045_cam.h"
+#include "hw/misc/cxd90045_dfe.h"
 #include "hw/misc/cxd90045_jpeg.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
@@ -91,6 +92,10 @@ bool cxd90045_liveview_source_parse(Cxd90045LiveViewSource *src,
     }
     if (!strcmp(spec, "ramp")) {
         src->kind = CXD90045_LV_RAMP;
+        return true;
+    }
+    if (!strcmp(spec, "colorchecker")) {
+        src->kind = CXD90045_LV_COLORCHECKER;
         return true;
     }
     if (g_str_has_prefix(spec, "pgm:")) {
@@ -1619,11 +1624,57 @@ static void aif_fill_rc1_still_uyvy(Cxd90045AifState *s, uint32_t mask)
         uint32_t x0_px = ((base & 0xFFFFFu) < pitch ? (base & 0xFFFFFu) : 0u) / 2u;
         uint32_t strip_mp = lb / 4u;
         g_autofree uint8_t *row = g_malloc(lb);
+        Cxd90045DfeFrameInfo dfe_f;
+        bool have_dfe = cxd90045_dfe_get_last_frame(&dfe_f);
+        g_autofree uint16_t *bayer_even = have_dfe ? g_malloc(dfe_f.width * sizeof(uint16_t)) : NULL;
+        g_autofree uint16_t *bayer_odd = have_dfe ? g_malloc(dfe_f.width * sizeof(uint16_t)) : NULL;
+        uint32_t b_black = (have_dfe && dfe_f.max_val >= 0x3FFFu) ? 0x0200u : 0x0040u;
+        uint32_t b_span = (have_dfe && dfe_f.max_val > b_black) ? (dfe_f.max_val - b_black) : 1u;
 
         for (uint32_t y = 0; y < lines; y++) {
+            if (have_dfe) {
+                uint32_t by = (((uint64_t)y * dfe_f.height) / lines) & ~1u;
+                if (by + 1u >= dfe_f.height) {
+                    by = (dfe_f.height >= 2u) ? (dfe_f.height - 2u) : 0u;
+                }
+                address_space_read(&address_space_memory,
+                                   (hwaddr)dfe_f.pa + (hwaddr)by * dfe_f.stride_bytes,
+                                   MEMTXATTRS_UNSPECIFIED, bayer_even,
+                                   dfe_f.width * sizeof(uint16_t));
+                address_space_read(&address_space_memory,
+                                   (hwaddr)dfe_f.pa + (hwaddr)(by + 1u) * dfe_f.stride_bytes,
+                                   MEMTXATTRS_UNSPECIFIED, bayer_odd,
+                                   dfe_f.width * sizeof(uint16_t));
+            }
             for (uint32_t m = 0; m < strip_mp; m++) {
                 uint32_t gx = x0_px + m * 2u;
-                if (s->lv_src && s->lv_src->kind == CXD90045_LV_PGM) {
+                if (have_dfe) {
+                    uint32_t bx = (((uint64_t)gx * dfe_f.width) / full_px) & ~1u;
+                    if (bx + 1u >= dfe_f.width) {
+                        bx = (dfe_f.width >= 2u) ? (dfe_f.width - 2u) : 0u;
+                    }
+                    uint32_t r_raw = le16_to_cpu(bayer_even[bx]);
+                    uint32_t gr_raw = le16_to_cpu(bayer_even[bx + 1u]);
+                    uint32_t gb_raw = le16_to_cpu(bayer_odd[bx]);
+                    uint32_t b_raw = le16_to_cpu(bayer_odd[bx + 1u]);
+                    uint32_t g_raw = (gr_raw + gb_raw) / 2u;
+                    int r8 = (int)(((r_raw > b_black ? r_raw - b_black : 0u) * 255u + b_span / 2u) / b_span);
+                    int g8 = (int)(((g_raw > b_black ? g_raw - b_black : 0u) * 255u + b_span / 2u) / b_span);
+                    int b8 = (int)(((b_raw > b_black ? b_raw - b_black : 0u) * 255u + b_span / 2u) / b_span);
+                    if (r8 > 255) r8 = 255;
+                    if (g8 > 255) g8 = 255;
+                    if (b8 > 255) b8 = 255;
+                    int yy = (66 * r8 + 129 * g8 + 25 * b8 + 128) >> 8;
+                    int cb_val = (-38 * r8 - 74 * g8 + 112 * b8 + 128) >> 8;
+                    int cr = (112 * r8 - 94 * g8 - 18 * b8 + 128) >> 8;
+                    uint8_t yv = (uint8_t)MAX(16, MIN(235, yy + 16));
+                    uint8_t cbv = (uint8_t)MAX(16, MIN(240, cb_val + 128));
+                    uint8_t crv = (uint8_t)MAX(16, MIN(240, cr + 128));
+                    row[m * 4 + 0] = cbv;
+                    row[m * 4 + 1] = yv;
+                    row[m * 4 + 2] = crv;
+                    row[m * 4 + 3] = yv;
+                } else if (s->lv_src && s->lv_src->kind == CXD90045_LV_PGM) {
                     uint8_t y0 = cxd90045_liveview_sample(s->lv_src, gx, y,
                                                           full_px, lines);
                     uint8_t y1 = cxd90045_liveview_sample(s->lv_src, gx + 1u, y,

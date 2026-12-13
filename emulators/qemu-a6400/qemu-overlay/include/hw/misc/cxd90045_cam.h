@@ -20,6 +20,7 @@ typedef enum Cxd90045LiveViewKind {
     CXD90045_LV_BARS,
     CXD90045_LV_RAMP,
     CXD90045_LV_PGM,
+    CXD90045_LV_COLORCHECKER,
 } Cxd90045LiveViewKind;
 
 typedef struct Cxd90045LiveViewSource {
