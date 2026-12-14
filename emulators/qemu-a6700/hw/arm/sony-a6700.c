@@ -204,8 +204,8 @@ static void a6700_load_boot(MachineState *machine)
  * 112-119 (DMA330 #0 events), 144 (#0 abort), 145-152 (#1 events) and 177 (#1 abort); INTID =
  * SPI + 32, so the aborts are SPI 0x70 and 0x91. abort_spi = spi0 restores the pre-AP-04 shared
  * wiring (the pl330-abort-line=off control). */
-static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base, unsigned spi0,
-                               unsigned abort_spi, bool dmaend_flush)
+static DeviceState *a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
+                                       unsigned spi0, unsigned abort_spi, bool dmaend_flush)
 {
     DeviceState *dev = qdev_new("pl330");
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -241,6 +241,7 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
     for (i = 0; i < 8; i++) {
         sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
     }
+    return dev;
 }
 
 
@@ -736,6 +737,37 @@ static bool a6700_xts_output_pending(void)
            (uint64_t)a6700_xts.done * a6700_xts.unit > a6700_xts.read_bytes;
 }
 
+/*
+ * PL330 #1 peripheral 0 request for the decrypt output (opt-in with crypt-emmc-xts=on,
+ * E6700004; with it off the line is never connected). The step-12 microcode at 0xFE06C728
+ * (run p-261214200946: DMAMOV SAR=0xF8000000, CCR 0x00BE42F9, DMALP x2 { DMAWFP p0; DMALDP;
+ * DMAST }) reads the crypt window right after the decrypt CTRL write. [O] Its instance is #1
+ * (0xF1057000): the DBGINST0 channel byte of that run is 1, and the loader stores the halfword
+ * 0x0101 at 0xFE06B220+0x94 (0xFE057C98), which is mdma table entry 1, whose base the bind
+ * 0xFE056780 writes as 0xF1057000. [O] The microcode waits on p0 of this instance before it reads
+ * the window; [I] p0 is wired to the decrypt output here. Busy (1) while a decrypt op is armed and
+ * its output is not all ready; 0 (QEMU's reset value, request allowed) otherwise, so encrypt,
+ * bypass and idle are unchanged. Before this the DMA copied the window before the SDHCI filled it,
+ * and the -408 FAT_E:PBR check at 0xFE05A504 failed.
+ */
+static qemu_irq a6700_xts_periph_irq;
+
+static bool a6700_xts_decrypt_hold(void)
+{
+    if (!a6700_xts.armed || (a6700_xts.ctrl & (BIT(5) | BIT(3)))) {
+        return false;
+    }
+    return !(a6700_xts.active && a6700_xts.done == a6700_xts.nunits &&
+             a6700_xts_output_pending());
+}
+
+static void a6700_xts_periph_update(void)
+{
+    if (a6700_xts_periph_irq) {
+        qemu_set_irq(a6700_xts_periph_irq, a6700_xts_decrypt_hold());
+    }
+}
+
 static void a6700_xts_end_op(void)
 {
     g_free(a6700_xts.fill);
@@ -746,6 +778,7 @@ static void a6700_xts_end_op(void)
     a6700_xts.unit_fill = NULL;
     a6700_xts.active = false;
     a6700_xts.armed = false;
+    a6700_xts_periph_update();
 }
 
 static void a6700_xts_refuse(const char *why)
@@ -774,6 +807,12 @@ static void a6700_xts_reg_write(hwaddr word, const uint32_t *r)
     if (r[0] & BIT(0)) {
         a6700_xts.armed = true;
         a6700_xts.ctrl = r[0];
+        if (a6700_xts_decrypt_hold()) {
+            A6700_LOG_RL("crypt-xts-periph-hold", LOG_UNIMP,
+                         "a6700-crypt-xts: CTRL 0x%x arms a decrypt: PL330 #1 peripheral 0 "
+                         "held until its output is ready\n", r[0]);
+        }
+        a6700_xts_periph_update();
     }
 }
 
@@ -872,6 +911,7 @@ static bool a6700_xts_latch(void)
     a6700_xts.rfill = g_malloc0(a6700_xts.len / 8 + 1);
     a6700_xts.unit_fill = g_new0(uint32_t, a6700_xts.nunits);
     a6700_xts.active = true;
+    a6700_xts_periph_update();
     if (a6700_xts.ops <= 8 || !(a6700_xts.ops & (a6700_xts.ops - 1))) {
         error_printf("a6700-crypt-xts: op #%" PRIu64 " %s LENGTH 0x%x unit 0x%x tweak "
                      "0x%016" PRIx64 "%016" PRIx64 "%s\n", a6700_xts.ops,
@@ -910,6 +950,7 @@ static void a6700_xts_unit(A6700CryptWindow *w, uint32_t u)
     a6700_xts.units++;
     /* the operation stays alive until its output is drained (a6700_xts_window_read) */
     a6700_xts.done++;
+    a6700_xts_periph_update();
 }
 
 static void a6700_xts_window_write(A6700CryptWindow *w, hwaddr off, unsigned size)
@@ -959,6 +1000,10 @@ static void a6700_xts_window_read(hwaddr off, unsigned size)
         return;
     }
     u = off / a6700_xts.unit;
+    if (a6700_xts.unit_fill[u] != a6700_xts.unit && !a6700_xts.encrypt) {
+        a6700_xts_refuse("window read before its unit is decrypted");
+        return;
+    }
     if (a6700_xts.unit_fill[u] != a6700_xts.unit) {
         A6700_LOG_RL("crypt-xts-early-r", LOG_UNIMP,
                      "a6700-crypt-xts: op #%" PRIu64 " read +0x%" HWADDR_PRIx " size %u of "
@@ -981,6 +1026,7 @@ static void a6700_xts_window_read(hwaddr off, unsigned size)
     if (a6700_xts.done == a6700_xts.nunits && !a6700_xts_output_pending()) {
         a6700_xts_end_op();
     }
+    a6700_xts_periph_update();
 }
 
 static void a6700_xts_exit(Notifier *n, void *data)
@@ -22841,6 +22887,7 @@ static void sony_a6700_init(MachineState *machine)
     MemoryRegion *dram_lo = g_new(MemoryRegion, 1);
     MemoryRegion *all = g_new(MemoryRegion, 1);
     uint64_t lo_size = MIN(memory_region_size(machine->ram), 0xF0000000ULL);
+    DeviceState *pl330_1;
 
     memory_region_init(dma, NULL, "a6700.dma-view", 1ULL << 40);
     memory_region_init_alias(all, NULL, "a6700.dma-view-all", sysmem, 0, 1ULL << 40);
@@ -22850,8 +22897,11 @@ static void sony_a6700_init(MachineState *machine)
 
     a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50,
                        ms->pl330_abort_line ? 0x70 : 0x50, ms->pl330_dmaend_flush);
-    a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71,
-                       ms->pl330_abort_line ? 0x91 : 0x71, ms->pl330_dmaend_flush);
+    pl330_1 = a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71,
+                                 ms->pl330_abort_line ? 0x91 : 0x71, ms->pl330_dmaend_flush);
+    if (a6700_xts_on) {
+        a6700_xts_periph_irq = qdev_get_gpio_in(pl330_1, 0);
+    }
 
     /*
      * ldec (E9421, opt-in, default off): regs 0xF1055000, INTID 224 (GIC input 192), 64 KiB input
