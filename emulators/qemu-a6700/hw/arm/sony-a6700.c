@@ -4431,8 +4431,8 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
  * guest writes 0x11 from hwtimer_sync_timers and 1 from hwtimer_intr). Writes to +0x8 store
  * the compare value. The +0x14 capture value is not modelled.
  *
- * The compare match / interrupt contract is opt-in (`-machine sony-a6700,hwtimer-irq=on`)
- * because it adds events to the default baseline:
+ * The compare match / interrupt contract is default on (hwtimer-irq; `=off` for a control,
+ * E9605 owner decision 2026-12-08) -- it adds compare-match events to the baseline:
  *  - hwtimer_on writes compare = expire, then ctrl = 0x1132 (START|0x100|0x20|0x10|IRQ|1 MHz).
  *    hwtimer_intr afterwards writes ctrl = 0x1032, i.e. the same value without 0x100. Bit 8
  *    is the one-shot compare arm: setting it arms the comparator, a match clears the arm and
@@ -6126,6 +6126,7 @@ typedef struct SonyA6700MachineState {
     bool scu_decode;            /* E6700002 default on: per-offset SCU decode (a6700_scu_aliased) */
     bool scu_seed;              /* AP-02 default on: live SCU words (2a) as reset state */
     bool scu_size_2k;           /* AP-02 default on: decode the live DTB window 0x2000 */
+    bool pcie_phy_size_256k;    /* AP-15 default on: the live 0x40000 pcie_i PHY window */
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
@@ -14195,7 +14196,16 @@ static const MemoryRegionOps a6700_pcie_cfg_ops = {
  * logged once (then every 1000th) so an undecoded access stays visible.
  */
 #define A6700_PCIE_I_PHY_BASE    0xF11E0000ULL  /* PHY 0xF11C0000 + 0x20000 [O] */
-#define A6700_PCIE_I_PHY_SIZE    0x4000        /* covers +0x20264 and +0x20268 */
+/*
+ * AP-15: size 0x40000 = the live pcie_i PHY window size (hwmap_live.md G04, window
+ * 0xF11C0000 + 0x40000), same base decode.  Covers +0x20264 and +0x20268 (live
+ * offsets, = 0xF11C0000-relative).  The tail 0xF1200000..0xF121FFFF overshoots
+ * into the next live PHY window (0xF1200000 + 0x40000, G03): reads there answer 0
+ * with the capped undecoded-read log and writes are dropped, like the catch-all;
+ * no driver touches them today (backlog impact: none expected on today's path).
+ * =off (pcie-phy-size-256k=off) restores the legacy 0x4000 page.
+ */
+#define A6700_PCIE_I_PHY_SIZE    0x40000
 #define A6700_PCIE_I_PHY_LTSSM_EN 0x1AC        /* +0x201AC, bit 2 enable [O] */
 #define A6700_PCIE_I_PHY_LINKUP  0x1B8         /* +0x201B8, bit 1 = link up [O] */
 #define A6700_PCIE_I_PHY_LTSSM   0x268         /* +0x20268, [20:15] state [O] */
@@ -14318,7 +14328,7 @@ static const MemoryRegionOps a6700_pcie_phy_ops = {
 
 static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
                                  bool link_gen3, bool iatu_unrolled,
-                                 bool ep_caps_live)
+                                 bool ep_caps_live, bool phy_size_256k)
 {
     A6700PcieEp *s = g_new0(A6700PcieEp, 1);
     A6700PciePhy *phy = g_new0(A6700PciePhy, 1);
@@ -14450,7 +14460,8 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
         MemoryRegion *mr = g_new(MemoryRegion, 1);
 
         memory_region_init_io(mr, NULL, &a6700_pcie_phy_ops, phy,
-                              "a6700-pcie-i-phy", A6700_PCIE_I_PHY_SIZE);
+                              "a6700-pcie-i-phy",
+                              phy_size_256k ? A6700_PCIE_I_PHY_SIZE : 0x4000);
         memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_PHY_BASE,
                                             mr, 1);
     }
@@ -18429,6 +18440,16 @@ static void sony_a6700_set_scu_size_2k(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->scu_size_2k = value;
 }
 
+static bool sony_a6700_get_pcie_phy_size_256k(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_phy_size_256k;
+}
+
+static void sony_a6700_set_pcie_phy_size_256k(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_phy_size_256k = value;
+}
+
 static bool sony_a6700_get_tca(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->tca;
@@ -20168,6 +20189,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->scu_decode = true;      /* E6700002 */
     s->scu_seed = true;        /* AP-02; =off control for the live-word seed */
     s->scu_size_2k = true;     /* AP-02; =off restores the legacy 0x1000 decode */
+    s->pcie_phy_size_256k = true; /* AP-15; =off restores the legacy 0x4000 page */
     s->tca = true;             /* E6700002 */
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
@@ -21954,7 +21976,8 @@ static void sony_a6700_init(MachineState *machine)
         a6700_pcie_iatu_unrolled = ms->pcie_iatu_unrolled;
         a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
         a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
-                             ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live);
+                             ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live,
+                             ms->pcie_phy_size_256k);
         if (ms->pciedma) {
             A6700Pciedma *dma = a6700_create_pciedma(sysmem, gic,
                                                      machine->ram_size);
@@ -22697,6 +22720,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0x2000 instead of the legacy 0x1000; the words above +0x1000 "
                                           "read zero on the live camera (default: on; =off restores the "
                                           "legacy 0x1000 decode)");
+    object_class_property_add_bool(oc, "pcie-phy-size-256k",
+                                   sony_a6700_get_pcie_phy_size_256k,
+                                   sony_a6700_set_pcie_phy_size_256k);
+    object_class_property_set_description(oc, "pcie-phy-size-256k",
+                                          "[model] AP-15 map the pcie_i PHY page at 0xF11E0000 with the "
+                                          "live window size 0x40000 (hwmap_live.md G04) instead of the "
+                                          "legacy 0x4000 page; unknown offsets read zero with the capped "
+                                          "undecoded log and writes are dropped (default: on; =off "
+                                          "restores the legacy 0x4000 page)");
     object_class_property_add_bool(oc, "scu-decode",
                                    sony_a6700_get_scu_decode,
                                    sony_a6700_set_scu_decode);
