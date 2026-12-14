@@ -412,6 +412,10 @@
     "group": "model",
     "type": "bool"
    },
+   "pcie-ep-caps-live": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-iatu-unrolled": {
     "group": "model",
     "type": "bool"

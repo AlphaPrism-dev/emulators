@@ -6131,6 +6131,7 @@ typedef struct SonyA6700MachineState {
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
+    bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
@@ -13643,7 +13644,10 @@ static void a6700_cp_stub_tick(void *opaque)
  * read_link_speed (vmlinux 0xffffff800839d080) reads LNKSTA (cap+0x12);
  * aspmd writes LNKCTL (cap+0x10) with the RC value; change_link_speed
  * (0xffffff800839d108) writes LNKCTL2 (cap+0x30) target speed and LNKCTL
- * bit 5. Values below are [I] from the RC's own link cap/status
+ * bit 5. AP-08 (pcie-ep-caps-live, default on) moves the cap base to 0x70
+ * as the live cpcfg.bin has it, which also puts LNKCTL2 at cap+0x30 as the
+ * E9259 evidence says; =off keeps the pre-AP-08 cap at 0x40 (LNKCTL2 at
+ * cap+0x2C). Values below are [I] from the RC's own link cap/status
  * (0x00100011 / 0x2011: 2.5 GT/s x1, DLL active); ASPM support is not
  * claimed because no local source shows the endpoint's ASPM bits.
  */
@@ -13781,14 +13785,15 @@ typedef struct A6700PcieEp {
     A6700Regs *dbi;     /* DBI storage, for the iATU window shadow */
     A6700PciePhy *phy;  /* the one link this endpoint lives on */
     bool link_gen3;     /* opt-in pcie-link-gen3: LNKCAP max 8 GT/s, LNKSTA CLS mirrors dbi */
+    bool caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin); =off: pre-AP-08 */
     uint32_t unowned;   /* config accesses that are not 0000:01:00.0 */
     uint32_t unimpl_reads;
     uint32_t unimpl_writes;
-    uint16_t dev_ctl;    /* 0x48 low half, RW */
-    uint16_t dev_status; /* 0x48 high half, RW1C bits 0..3 */
-    uint16_t lnk_ctl;    /* 0x50 low half, RW bits 0..11 */
-    uint16_t dev_ctl2;   /* 0x64 low half, RW */
-    uint16_t lnk_ctl2;   /* 0x6C low half, RW (target link speed) */
+    uint16_t dev_ctl;    /* 0x78 low half (=off: 0x48), RW */
+    uint16_t dev_status; /* 0x78 high half (=off: 0x48), RW1C bits 0..3 */
+    uint16_t lnk_ctl;    /* 0x80 low half (=off: 0x50), RW bits 0..11 */
+    uint16_t dev_ctl2;   /* 0x98 low half (=off: 0x64), RW */
+    uint16_t lnk_ctl2;   /* 0xA0 low half (=off: 0x6C), RW (target link speed) */
     bool lnk_ctl_logged;
 } A6700PcieEp;
 
@@ -13807,6 +13812,10 @@ static uint16_t a6700_pcie_ep_lnksta(A6700PcieEp *s)
 {
     uint16_t cls = 1;
 
+    if (s->caps_live) {
+        /* AP-08: the live endpoint LnkSta is 0x1041 - x4, 2.5 GT/s [O cpcfg] */
+        return (s->phy && !s->phy->l0) ? 0x0800 : 0x1041;
+    }
     if (s->link_gen3 && s->dbi) {
         cls = (s->dbi->r[0x80 / 4] >> 16) & 0xF;
     }
@@ -13815,6 +13824,59 @@ static uint16_t a6700_pcie_ep_lnksta(A6700PcieEp *s)
 
 static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
 {
+    if (s->caps_live) {
+        /*
+         * AP-08 (ram-20261213/ftp/cpcfg.bin, live 2026-12-13): the endpoint
+         * cap chain as the camera has it - PM 0x40 -> MSI 0x50 -> PCIe 0x70
+         * -> MSI-X 0xB0, extended AER 0x100 -> VC 0x148 -> DSN 0x178 ->
+         * 0x188 -> 0x198 -> 0x1B8 -> L1SS 0x1C0 -> VSEC 0x1D0. The PCIe-cap
+         * fields the model owns stay dynamic (DevCtl/Status 0x78, LnkCtl
+         * 0x80, DevCtl2 0x98, LnkCtl2 0xA0); every other word is the live
+         * dump (words the dump shows zero read 0). The pre-AP-08 layout had
+         * the PCIe cap at 0x40 with a shifted +0x20.. register map.
+         */
+        switch (reg) {
+        case 0x40: return 0x5FC35001;   /* PM cap: id 0x01, next 0x50 [O] */
+        case 0x44: return 0x00000008;   /* PM cap: PMC [O] */
+        case 0x50: return 0x01807005;   /* MSI cap: id 0x05, next 0x70 [O] */
+        case 0x70: return 0x0002B010;   /* PCIe cap: id 0x10, next 0xB0, v2, endpoint [O] */
+        case 0x74: return 0x00C08FE1;   /* device capabilities [O] */
+        case 0x78: return ((uint32_t)s->dev_status << 16) | s->dev_ctl;
+        case 0x7C: return 0x00466C43;   /* link cap: 8 GT/s x4 [O] */
+        case 0x80: return ((uint32_t)a6700_pcie_ep_lnksta(s) << 16) | s->lnk_ctl;
+        case 0x94: return 0x0008081F;   /* device capabilities 2 [O] */
+        case 0x98: return s->dev_ctl2;  /* device control 2 (live baseline 0x00000400, RW) */
+        case 0x9C: return 0x0000000E;   /* link capabilities 2 [O] */
+        case 0xA0: return s->lnk_ctl2;  /* link control 2 (live baseline 0x0003, RW) */
+        case 0xB0: return 0x00200011;   /* MSI-X cap: id 0x11, next 0x00 [O] */
+        case 0xB8: return 0x00001800;   /* MSI-X PBA region [O] */
+        case 0x100: return 0x14820001;  /* AER ext cap, next 0x148 [O] */
+        case 0x108: return 0x00400000;  /* AER uncorrectable mask [O] */
+        case 0x10C: return 0x00462030;  /* AER uncorrectable severity [O] */
+        case 0x114: return 0x0000E000;  /* AER correctable mask [O] */
+        case 0x118: return 0x000000A0;  /* AER correctable severity [O] */
+        case 0x148: return 0x17810002;  /* VC ext cap, next 0x178 [O] */
+        case 0x14C: return 0x00000001;  /* VC arbitration burst [O] */
+        case 0x15C: return 0x800000FF;  /* VC resource ... [O] */
+        case 0x178: return 0x18810003;  /* DSN ext cap, next 0x188 [O] */
+        case 0x188: return 0x19810004;  /* ext cap 0x004, next 0x198 [O] */
+        case 0x190: return 0x00038000;  /* [O] */
+        case 0x194: return 0x00000001;  /* [O] */
+        case 0x198: return 0x1B810019;  /* ext cap 0x019, next 0x1B8 [O] */
+        case 0x1A4: return 0x7F007F00;  /* [O] */
+        case 0x1A8: return 0x7F007F00;  /* [O] */
+        case 0x1B8: return 0x1C010018;  /* ext cap 0x018, next 0x1C0 [O] */
+        case 0x1C0: return 0x1D01001E;  /* L1SS ext cap 0x01E, next 0x1D0 [O] */
+        case 0x1C4: return 0x00280A1F;  /* L1SS ... [O] */
+        case 0x1C8: return 0x4019000F;  /* [O] */
+        case 0x1CC: return 0x00000028;  /* [O] */
+        case 0x1D0: return 0x0001000B;  /* VSEC ext cap, next 0x000 [O] */
+        case 0x1D4: return 0x10040002;  /* VSEC vendor header [O] */
+        case 0x1E0: return 0x00000100;  /* [O] */
+        case 0x1E4: return 0x000003E8;  /* [O] */
+        default: return 0;
+        }
+    }
     switch (reg) {
     case 0x40:  /* PCIe capabilities: id 0x10, next 0, version 2, endpoint */
         return 0x00020010;
@@ -13992,7 +14054,17 @@ static uint64_t a6700_pcie_cfg_read(void *opaque, hwaddr off, unsigned size)
         }
         if (reg < 0x40) {
             v = a6700_pcie_ep_cfg[reg >> 2];
-        } else if (reg < 0x70) {
+            if (s->caps_live) {
+                /* AP-08 (cpcfg.bin): class 0x100000, BAR0 64-bit type with
+                 * address 0, 0x3C = 0xFF [O]; the rest keeps the =off values. */
+                switch (reg) {
+                case 0x08: v = 0x10000000; break;
+                case 0x18: v = 0x00000004; break;
+                case 0x3C: v = 0x000000FF; break;
+                default: break;
+                }
+            }
+        } else if (reg < 0x200) {
             v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
         } else {
             /*
@@ -14042,19 +14114,24 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
         /* Header/BAR words are read-only: no BAR is claimed. */
         return;
     }
-    if (reg < 0x70) {
+    if (reg < 0x200) {
         uint32_t old = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
         unsigned shift = (off & 3) * 8;
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
         uint32_t nv = (old & ~mask) | (((uint32_t)val << shift) & mask);
+        /* AP-08: the PCIe cap base moves 0x40 -> 0x70 with the live chain;
+         * =off keeps the pre-AP-08 offsets. */
+        uint32_t devctl_reg = s->caps_live ? 0x78 : 0x48;
+        uint32_t lnkctl_reg = s->caps_live ? 0x80 : 0x50;
+        uint32_t devctl2_reg = s->caps_live ? 0x98 : 0x64;
+        uint32_t lnkctl2_reg = s->caps_live ? 0xA0 : 0x6C;
+        uint32_t r = reg & ~3ULL;
 
-        switch (reg & ~3ULL) {
-        case 0x48:
+        if (r == devctl_reg) {
             /* Device control RW; device status bits 0..3 are RW1C, rest RO. */
             s->dev_ctl = nv & 0xFFFF;
             s->dev_status &= ~((nv >> 16) & 0xF);
-            break;
-        case 0x50:
+        } else if (r == lnkctl_reg) {
             /*
              * Link control: bits 0..11 RW, bits 15:12 reserved. Bit 5
              * (retrain) is a command, not state: it clears itself.
@@ -14067,12 +14144,10 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
                              s->lnk_ctl & BIT(0) ? 1 : 0,
                              s->lnk_ctl & BIT(1) ? 1 : 0);
             }
-            break;
-        case 0x64:
+        } else if (r == devctl2_reg) {
             /* Device control 2 RW; device status 2 RO. */
             s->dev_ctl2 = nv & 0xFFFF;
-            break;
-        case 0x6C:
+        } else if (r == lnkctl2_reg) {
             /*
              * Link control 2 RW. Target link speed (bits 3:0) is stored; the
              * link does not change speed, so a caller asking for more than
@@ -14080,15 +14155,13 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
              * a fabricated faster link.
              */
             s->lnk_ctl2 = nv & 0xFFFF;
-            break;
-        default:
+        } else {
             s->unimpl_writes++;
             if (s->unimpl_writes == 1 || s->unimpl_writes % 1000 == 0) {
                 error_printf("a6700-pcie-ep: undecoded config write +0x%x <- "
                              "0x%x (count %u); ignored\n",
-                             (unsigned)(reg & ~3ULL), nv, s->unimpl_writes);
+                             (unsigned)r, nv, s->unimpl_writes);
             }
-            break;
         }
         return;
     }
@@ -14244,7 +14317,8 @@ static const MemoryRegionOps a6700_pcie_phy_ops = {
 };
 
 static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
-                                 bool link_gen3, bool iatu_unrolled)
+                                 bool link_gen3, bool iatu_unrolled,
+                                 bool ep_caps_live)
 {
     A6700PcieEp *s = g_new0(A6700PcieEp, 1);
     A6700PciePhy *phy = g_new0(A6700PciePhy, 1);
@@ -14255,6 +14329,7 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
     dbi->pcie_rtsta_w1c = rtsta_w1c;   /* opt-in, default off */
     dbi->pcie_link_gen3 = link_gen3;   /* opt-in, default off */
     s->link_gen3 = link_gen3;
+    s->caps_live = ep_caps_live;       /* AP-08; =off restores the pre-AP-08 cap model */
 
     /*
      * Preload only what the guest never writes. The guest itself writes
@@ -17968,6 +18043,7 @@ enum {
 #define A6700_DEFON2_GPIO_ABSENT_FAULT (1ull << 38)
 #define A6700_DEFON2_PCIE_IATU_UNROLLED (1ull << 39)
 #define A6700_DEFON2_PCIE_RC_CAPS_LIVE (1ull << 40)
+#define A6700_DEFON2_PCIE_EP_CAPS_LIVE (1ull << 41)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18063,6 +18139,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-iatu-unrolled");
     A6700_DEFON2_DROP(!ms->pcie_ep, pcie_rc_caps_live, A6700_DEFON2_PCIE_RC_CAPS_LIVE,
                      "pcie-rc-caps-live");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_ep_caps_live, A6700_DEFON2_PCIE_EP_CAPS_LIVE,
+                     "pcie-ep-caps-live");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -18403,6 +18481,17 @@ static void sony_a6700_set_pcie_rc_caps_live(Object *obj, bool value, Error **er
 {
     ((SonyA6700MachineState *)obj)->pcie_rc_caps_live = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_RC_CAPS_LIVE;
+}
+
+static bool sony_a6700_get_pcie_ep_caps_live(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_ep_caps_live;
+}
+
+static void sony_a6700_set_pcie_ep_caps_live(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_ep_caps_live = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_EP_CAPS_LIVE;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -20084,6 +20173,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
     s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
     s->pcie_rc_caps_live = true; /* AP-07; drops (one line) when pcie-ep=off */
+    s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
@@ -21023,6 +21113,12 @@ static void sony_a6700_init(MachineState *machine)
                      "in the pcie_i DBI the endpoint backs");
         exit(1);
     }
+    if (ms->pcie_ep_caps_live && !ms->pcie_ep) {
+        /* AP-08: only an explicit pcie-ep-caps-live=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-ep-caps-live=on requires pcie-ep=on: the endpoint cap chain lives in the "
+                     "config window the endpoint backs");
+        exit(1);
+    }
     if (ms->cp_peer_stage && !ms->cp_peer) {
         error_report("cp-peer-stage is only accepted with cp-peer=on");
         exit(1);
@@ -21858,7 +21954,7 @@ static void sony_a6700_init(MachineState *machine)
         a6700_pcie_iatu_unrolled = ms->pcie_iatu_unrolled;
         a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
         a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
-                             ms->pcie_iatu_unrolled);
+                             ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live);
         if (ms->pciedma) {
             A6700Pciedma *dma = a6700_create_pciedma(sysmem, gic,
                                                      machine->ram_size);
@@ -22657,6 +22753,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "with one line when pcie-ep=off, an explicit =on refuses; "
                                           "default: on; =off restores the a7c-derived x1 2.5 GT/s cap "
                                           "chain)");
+    object_class_property_add_bool(oc, "pcie-ep-caps-live",
+                                   sony_a6700_get_pcie_ep_caps_live,
+                                   sony_a6700_set_pcie_ep_caps_live);
+    object_class_property_set_description(oc, "pcie-ep-caps-live",
+                                          "[model] AP-08 (2026-12-13 live cpcfg.bin dump): the endpoint "
+                                          "cap chain as the camera has it - PM 0x40 -> MSI 0x50 -> PCIe "
+                                          "0x70 -> MSI-X 0xB0 plus the extended AER/VC/DSN/SPCIE/L1SS/"
+                                          "VSEC caps, LnkCap 8 GT/s x4, LnkSta x4 2.5 GT/s, BAR0 64-bit "
+                                          "type with address 0 (needs pcie-ep: a defaulted pcie-ep-caps-"
+                                          "live is dropped with one line when pcie-ep=off, an explicit "
+                                          "=on refuses; default: on; =off restores the pre-AP-08 PCIe "
+                                          "cap at 0x40 with the x1 link)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);
