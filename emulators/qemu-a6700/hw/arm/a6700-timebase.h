@@ -52,6 +52,7 @@
 #include "hw/core/cpu.h"
 #include "migration/vmstate.h"
 #include "system/replay.h"
+#include "../misc/a6700-spi0.h"   /* G.1: SPI0 frame counters in the boundary JSON */
 
 typedef struct A6700Timebase {
     uint64_t quantum_ns;   /* 0 = off */
@@ -163,11 +164,15 @@ static void a6700_timebase_fire(void *opaque)
     }
 }
 
+/* Set by a6700_timebase_start() (also when quantum_ns is 0): the setter below checks it. */
+static bool a6700_timebase_started;
+
 /* Call once at the end of machine init; a no-op while quantum_ns is 0. */
 static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
 {
     int64_t now;
 
+    a6700_timebase_started = true;
     if (!tb->quantum_ns) {
         return;
     }
@@ -184,6 +189,51 @@ static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
 }
 
 /*
+ * G.1 (owner decision 2026-12-14, power-on drift guard): timebase-quantum-ns may change between
+ * epochs.  A set is accepted only while the VM is paused (the harness's boundary, before its cont).
+ * Refused: a set while the VM runs, a set of 0, and a switch of the time base on or off after start
+ * (the timer and the pair-snapshot state exist only for a quantum set before start).
+ * Accepted after start: the last boundary is kept (next_ns - old quantum) and the next boundary is
+ * re-armed at last + new quantum, so the new quantum governs the epoch after the current boundary;
+ * epoch and the boundary count are unchanged.  A re-armed boundary not after the clock is refused.
+ * pre_save (epoch * quantum == last boundary) then refuses a snapshot after a change: epochs counted
+ * under two quanta have no single guest-ns boundary (fail-closed; power-on never saves, its SPI0
+ * link already blocks snapshots).
+ */
+static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, Error **errp)
+{
+    int64_t last, now;
+
+    if (runstate_is_running()) {
+        error_setg(errp, "timebase-quantum-ns: refused while the VM runs (set it while paused)");
+        return false;
+    }
+    if (!val) {
+        error_setg(errp, "timebase-quantum-ns: 0 (off) is not a settable value");
+        return false;
+    }
+    if (!a6700_timebase_started) {
+        tb->quantum_ns = val;
+        return true;
+    }
+    if (!tb->quantum_ns) {
+        error_setg(errp, "timebase-quantum-ns: the time base was off at start and cannot be switched on");
+        return false;
+    }
+    last = tb->next_ns - (int64_t)tb->quantum_ns;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (last + (int64_t)val <= now) {
+        error_setg(errp, "timebase-quantum-ns: %" PRIu64 " ns would re-arm the boundary at %" PRId64
+                   " ns, not after the clock (%" PRId64 " ns)", val, last + (int64_t)val, now);
+        return false;
+    }
+    tb->quantum_ns = val;
+    tb->next_ns = last + (int64_t)val;
+    timer_mod(tb->timer, tb->next_ns);
+    return true;
+}
+
+/*
  * E9880 (run speed): the harness boundary sample in ONE QMP command.  The lockstep harness read
  * query-status, qom-get vclock-ns, query-replay and qom-get cp-link-status at every boundary
  * poll; each QMP command is one monitor-iothread / main-loop round trip of 0.26..0.5 ms on the
@@ -191,17 +241,24 @@ static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
  * read-only /machine property `timebase-boundary` returns the same four values as one JSON
  * object: "status" is the query-status run state name, "vclock_ns" is vclock-ns, "icount" is the
  * query-replay icount (replay_get_current_icount), "link" is the cp-link-status object verbatim.
+ * G.1: "spi0" is {"tx", "rx"}, the SPI0 frames sent and received by this process (a6700-spi0.c),
+ * which the launcher's drift guard reads at each boundary.
  * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
  * Takes ownership of link_json.
  */
 static inline char *a6700_timebase_boundary_json(char *link_json)
 {
-    char *out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
-                                ",\"icount\":%" PRIu64 ",\"link\":%s}",
-                                RunState_str(runstate_get()),
-                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                                (uint64_t)replay_get_current_icount(),
-                                link_json ? link_json : "null");
+    uint64_t spi0_tx, spi0_rx;
+    char *out;
+
+    a6700_spi0_frame_counts(&spi0_tx, &spi0_rx);
+    out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
+                          ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64
+                          ",\"rx\":%" PRIu64 "}}",
+                          RunState_str(runstate_get()),
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                          (uint64_t)replay_get_current_icount(),
+                          link_json ? link_json : "null", spi0_tx, spi0_rx);
 
     g_free(link_json);
     return out;
@@ -226,7 +283,7 @@ static void pfx##_tb_set_quantum(Object *obj, Visitor *v, const char *name,     
     if (!visit_type_uint64(v, name, &val, errp)) {                                   \
         return;                                                                      \
     }                                                                                \
-    ((StateType *)obj)->tb.quantum_ns = val;                                         \
+    a6700_timebase_set_quantum(&((StateType *)obj)->tb, val, errp);                  \
 }                                                                                    \
 static void pfx##_tb_get_epoch(Object *obj, Visitor *v, const char *name,           \
                                void *opaque, Error **errp)                           \

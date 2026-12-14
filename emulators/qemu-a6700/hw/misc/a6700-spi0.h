@@ -33,5 +33,7 @@ void a6700_spi0_set_scu_handler(DeviceState *dev, A6700Spi0ScuFn fn, void *opaqu
 void a6700_spi0_send_scu(DeviceState *dev, uint32_t offset, uint32_t value);
 /* Drive line-out again with the peer's level (after a machine reset reloaded the GPIO inputs). */
 void a6700_spi0_redrive(DeviceState *dev);
+/* Frames that crossed the link in this process (sent, received), for the lockstep drift guard. */
+void a6700_spi0_frame_counts(uint64_t *tx, uint64_t *rx);
 
 #endif

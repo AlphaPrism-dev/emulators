@@ -102,6 +102,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700Spi0State, A6700_SPI0)
 
 #define SPI0_LOG_MAX  32
 
+/*
+ * Drift-guard counters (a6700-spi0.h, tools/research/a6700.py lockstep): the frames that crossed the
+ * link in this process.  Every frame type counts except the host-only HELLO, SYNC and SYNC_RESP.
+ * File-scope and not migrated (no vmstate field, no property): the snapshot layout is unchanged.
+ */
+static uint64_t spi0_frames_tx, spi0_frames_rx;
+
+static bool spi0_host_only(uint8_t type)
+{
+    return type == A6700_SPI0_LINK_HELLO || type == A6700_SPI0_LINK_SYNC ||
+           type == A6700_SPI0_LINK_SYNC_RESP;
+}
+
 struct A6700Spi0State {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
@@ -214,6 +227,8 @@ static void spi0_send(A6700Spi0State *s, uint8_t type, const uint8_t *body, uint
     }
     if (qemu_chr_fe_write_all(&s->chr, frame, SPI0_HDR + len) != (int)(SPI0_HDR + len)) {
         error_printf("a6700-spi0 (%s): link write failed (type 0x%02x)\n", spi0_side(s), type);
+    } else if (!spi0_host_only(type)) {
+        spi0_frames_tx++;
     }
 }
 
@@ -369,6 +384,9 @@ static void spi0_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32
 {
     bool master = s->role == A6700_SPI0_ROLE_MASTER;
 
+    if (!spi0_host_only(type)) {
+        spi0_frames_rx++;
+    }
     if (type == A6700_SPI0_LINK_ERROR) {
         error_printf("a6700-spi0 (%s): peer ERROR: %.*s; link closed\n", spi0_side(s),
                      (int)len, (const char *)p);
@@ -656,6 +674,12 @@ void a6700_spi0_redrive(DeviceState *dev)
     A6700Spi0State *s = A6700_SPI0(dev);
 
     qemu_set_irq(s->line_out, s->remote_level);
+}
+
+void a6700_spi0_frame_counts(uint64_t *tx, uint64_t *rx)
+{
+    *tx = spi0_frames_tx;
+    *rx = spi0_frames_rx;
 }
 
 /* ------------------------------------------------------------------ device */
