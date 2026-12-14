@@ -1576,6 +1576,7 @@ static bool a6700_gpio_seed_live;   /* gpio-seed-live, default on (AP-13, 2026-1
 static bool a6700_pcie_iatu_unrolled;
 static bool a6700_pcie_rc_caps_live; /* AP-07: live RC cap chain + link preloads (pcie-ep only) */
 static struct A6700Regs *a6700_pcie_iatu;
+static bool a6700_pcie_ob_aperture; /* plan I: outbound aperture, needs pcie-ep and pcie-iatu-unrolled */
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
 /* E6700003 spi0-link (opt-in): the AP SPI0 master; SCU +0xF1C/+0xF20 writes are forwarded */
@@ -6349,6 +6350,7 @@ typedef struct SonyA6700MachineState {
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
+    bool pcie_ob_aperture;      /* plan I default on: outbound window 0xD8000000 follows the iATU regions */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool i2c_designware;        /* AP-09 default on: two DW_apb_i2c masters at 0xF1012000/0xF1013000 */
@@ -13845,6 +13847,11 @@ static void a6700_cp_stub_tick(void *opaque)
 #define A6700_PCIE_I_ATU_TARGET   0x918   /* [O] 0x603c: bus<<24|dev<<19|fn<<16 */
 #define A6700_PCIE_I_ATU_TARGET_HI 0x91C  /* [O] 0x6050: upper target */
 #define A6700_PCIE_I_DBI_LINKUP  0x72C    /* [O] dw_pcie_link_up fallback word */
+/* plan I: outbound CPU window (loader region 0 base [O]) and the unrolled regions behind it. */
+#define A6700_PCIE_I_OB_BASE     0xD8000000ULL  /* [O] 0xFE05EA40 base, 0xFE05F284 aperture */
+#define A6700_PCIE_I_OB_SIZE     0x08000000     /* 0xD8000000..0xDFFFFFFF [O] */
+#define A6700_PCIE_I_ATU_SLOTS   32             /* 16 KiB unrolled block / 0x200 per slot [I] */
+#define A6700_PCIE_I_ATU_SLOT    0x200          /* OB at slot+0x000, IB at slot+0x100 (AP-01) */
 
 /*
  * Endpoint config space, dwords 0x00..0x3F plus one PCIe capability at 0x40
@@ -14254,90 +14261,90 @@ static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
     return where < 0x1000;
 }
 
+/*
+ * Endpoint register service of 0000:01:00.0 (plan I split). reg is the 0..0xFFF config
+ * offset of the one function. Two paths reach it: the 0xDFFC0000 window after
+ * a6700_pcie_ep_owns, and the outbound aperture after its iATU route. The first access
+ * here latches the link (linkup_seen) for both, as the window path did before the split.
+ */
+static uint64_t a6700_pcie_ep_read_reg(A6700PcieEp *s, hwaddr reg, unsigned size)
+{
+    uint32_t v = 0;
+
+    /*
+     * The first owned config access is the guest's own proof that the
+     * link is trained: it reaches a device behind 0000:01:00.0.  On this
+     * kernel a dev-0 scan is not gated by dw_pcie_link_up (vmlinux
+     * 0xffffff80082c74b0 returns valid for dev 0), and the guest never
+     * samples PHY+0x201B8 or DBI+0x72C, so this is the training-complete
+     * event the model can observe.  LTSSM becomes L0 here, not at reset.
+     */
+    if (s->phy && !s->phy->linkup_seen) {
+        s->phy->linkup_seen = true;
+        a6700_pcie_phy_update(s->phy);
+    }
+    if (reg < 0x40) {
+        v = a6700_pcie_ep_cfg[reg >> 2];
+        if (s->caps_live) {
+            /* AP-08 (cpcfg.bin): class 0x100000, BAR0 64-bit type with
+             * address 0, 0x3C = 0xFF [O]; the rest keeps the =off values. */
+            switch (reg) {
+            case 0x08: v = 0x10000000; break;
+            case 0x18: v = 0x00000004; break;
+            case 0x3C: v = 0x000000FF; break;
+            default: break;
+            }
+        }
+    } else if (reg < 0x200) {
+        v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
+    } else {
+        /*
+         * Fail closed: a config dword the model does not decode reads 0
+         * and is logged once (then every 1000th), so a driver poking an
+         * undecoded register cannot hide behind a silent zero.
+         */
+        s->unimpl_reads++;
+        if (s->unimpl_reads == 1 || s->unimpl_reads % 1000 == 0) {
+            error_printf("a6700-pcie-ep: undecoded config read +0x%x "
+                         "(count %u); reads 0\n",
+                         (unsigned)reg, s->unimpl_reads);
+        }
+    }
+    return (v >> ((reg & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
 static uint64_t a6700_pcie_cfg_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700PcieEp *s = opaque;
-    hwaddr reg = off & 0xFFF;
-    uint32_t v = 0;
 
     if (a6700_pcie_ep_owns(s, off)) {
-        /*
-         * The first owned config access is the guest's own proof that the
-         * link is trained: it reaches a device behind 0000:01:00.0.  On this
-         * kernel a dev-0 scan is not gated by dw_pcie_link_up (vmlinux
-         * 0xffffff80082c74b0 returns valid for dev 0), and the guest never
-         * samples PHY+0x201B8 or DBI+0x72C, so this is the training-complete
-         * event the model can observe.  LTSSM becomes L0 here, not at reset.
-         */
-        if (s->phy && !s->phy->linkup_seen) {
-            s->phy->linkup_seen = true;
-            a6700_pcie_phy_update(s->phy);
-        }
-        if (reg < 0x40) {
-            v = a6700_pcie_ep_cfg[reg >> 2];
-            if (s->caps_live) {
-                /* AP-08 (cpcfg.bin): class 0x100000, BAR0 64-bit type with
-                 * address 0, 0x3C = 0xFF [O]; the rest keeps the =off values. */
-                switch (reg) {
-                case 0x08: v = 0x10000000; break;
-                case 0x18: v = 0x00000004; break;
-                case 0x3C: v = 0x000000FF; break;
-                default: break;
-                }
-            }
-        } else if (reg < 0x200) {
-            v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
-        } else {
-            /*
-             * Fail closed: a config dword the model does not decode reads 0
-             * and is logged once (then every 1000th), so a driver poking an
-             * undecoded register cannot hide behind a silent zero.
-             */
-            s->unimpl_reads++;
-            if (s->unimpl_reads == 1 || s->unimpl_reads % 1000 == 0) {
-                error_printf("a6700-pcie-ep: undecoded config read +0x%x "
-                             "(count %u); reads 0\n",
-                             (unsigned)reg, s->unimpl_reads);
-            }
-        }
-    } else {
-        /*
-         * [O] Fail closed and stay visible: log the first access that the ATU
-         * does not attribute to 0000:01:00.0, then every 1000th, so a scan
-         * that keeps probing empty slots cannot hide behind one line.
-         */
-        s->unowned++;
-        if (s->unowned == 1 || s->unowned % 1000 == 0) {
-            error_printf("a6700-pcie-ep: config read +0x%x is no modelled "
-                         "device (count %u); reads 0\n",
-                         (unsigned)off, s->unowned);
-        }
+        return a6700_pcie_ep_read_reg(s, off & 0xFFF, size);
     }
-    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+    /*
+     * [O] Fail closed and stay visible: log the first access that the ATU
+     * does not attribute to 0000:01:00.0, then every 1000th, so a scan
+     * that keeps probing empty slots cannot hide behind one line.
+     */
+    s->unowned++;
+    if (s->unowned == 1 || s->unowned % 1000 == 0) {
+        error_printf("a6700-pcie-ep: config read +0x%x is no modelled "
+                     "device (count %u); reads 0\n",
+                     (unsigned)off, s->unowned);
+    }
+    return 0;
 }
 
-static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
-                                 unsigned size)
+/* Endpoint register write of 0000:01:00.0 (plan I split); reg as in a6700_pcie_ep_read_reg. */
+static void a6700_pcie_ep_write_reg(A6700PcieEp *s, hwaddr reg, uint64_t val,
+                                    unsigned size)
 {
-    A6700PcieEp *s = opaque;
-    hwaddr reg = off & 0xFFF;
-
-    if (!a6700_pcie_ep_owns(s, off)) {
-        s->unowned++;
-        if (s->unowned == 1 || s->unowned % 1000 == 0) {
-            error_printf("a6700-pcie-ep: config write +0x%x is no modelled "
-                         "device (count %u); ignored\n",
-                         (unsigned)off, s->unowned);
-        }
-        return;
-    }
     if (reg < 0x40) {
         /* Header/BAR words are read-only: no BAR is claimed. */
         return;
     }
     if (reg < 0x200) {
         uint32_t old = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
-        unsigned shift = (off & 3) * 8;
+        unsigned shift = (reg & 3) * 8;
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
         uint32_t nv = (old & ~mask) | (((uint32_t)val << shift) & mask);
         /* AP-08: the PCIe cap base moves 0x40 -> 0x70 with the live chain;
@@ -14394,9 +14401,161 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
     }
 }
 
+static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    A6700PcieEp *s = opaque;
+
+    if (!a6700_pcie_ep_owns(s, off)) {
+        s->unowned++;
+        if (s->unowned == 1 || s->unowned % 1000 == 0) {
+            error_printf("a6700-pcie-ep: config write +0x%x is no modelled "
+                         "device (count %u); ignored\n",
+                         (unsigned)off, s->unowned);
+        }
+        return;
+    }
+    a6700_pcie_ep_write_reg(s, off & 0xFFF, val, size);
+}
+
 static const MemoryRegionOps a6700_pcie_cfg_ops = {
     .read = a6700_pcie_cfg_read,
     .write = a6700_pcie_cfg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan I, outbound aperture (pcie-ob-aperture, default on; needs pcie-ep and
+ * pcie-iatu-unrolled). The loader's PCIe poll (ROM path, driver 0xFE05DF8C, state 9
+ * at 0xFE05F8F4) programs outbound region 0 of the unrolled block to CTRL1 4, CTRL2
+ * 0x80000000, base 0xD8000000, limit 0xDFFFFFFF, target 0x01000000 (bus 1, dev 0,
+ * fn 0), then reads the type-0 header through 0xD8000000 (0xFE05EA40, 0xFE05F284,
+ * 0xFE05F218 [O]). Before that nothing decodes 0xD8000000 and the read is an
+ * external abort.
+ *
+ * Routing follows a DesignWare outbound ATU [I]: the lowest-index ENABLED region
+ * (CTRL2 bit 31) with base <= A <= limit wins, and its target is target + (A - base).
+ * A CFG0 (type 4) or CFG1 (type 5) TLP with t[15:12] clear reaches 01:00.0 through the
+ * endpoint body (bus t[31:24], dev t[23:19], fn t[18:16]). Unsupported requests read
+ * all ones and drop writes [I]: any other BDF, t[15:12] set, or a MEM or other
+ * non-config type (1556:1100 has no BAR, E6700013). No enabled region matches: the
+ * access fails with MEMTX_DECODE_ERROR, the abort as before. Untouched slots only
+ * preload the 0xFFFF limit-lo reset word and are not enabled, so they never match.
+ *
+ * 32 regions: the 16 KiB unrolled block at 0x200 per slot [I]; the loader uses 0..7.
+ * The window sits at priority -1001, below the -1000 that create_unimplemented_device
+ * gives the log-only 0xDFFC0000 and 0xDFFE0000 backings, so the 0xDFFE0000 range keeps
+ * its behaviour; the 0xDFFC0000 window (priority 1) overlays this aperture as before.
+ */
+enum {
+    A6700_OB_NO_MATCH,     /* no enabled region claims the address: decode error */
+    A6700_OB_UR,           /* unsupported request: reads all ones, writes dropped */
+    A6700_OB_EP,           /* 01:00.0 config register, served by the endpoint body */
+};
+
+/* log-once state of the unsupported-request classes (file-scope, layout-neutral) */
+static bool a6700_pcie_ob_ur_type_logged;
+static bool a6700_pcie_ob_ur_reg_logged;
+static uint32_t a6700_pcie_ob_ur_bdf_logged[0x10000 / 32];
+
+static int a6700_pcie_ob_route(hwaddr a, hwaddr *reg)
+{
+    A6700Regs *itu = a6700_pcie_iatu;
+    unsigned r;
+
+    for (r = 0; r < A6700_PCIE_I_ATU_SLOTS; r++) {
+        hwaddr slot = r * A6700_PCIE_I_ATU_SLOT;
+        uint64_t base, limit, t;
+        uint32_t type, bdf;
+
+        if (!(a6700_regs_word(itu, slot + 0x04) & BIT(31))) {
+            continue;
+        }
+        base = a6700_regs_word(itu, slot + 0x08) |
+               (uint64_t)a6700_regs_word(itu, slot + 0x0C) << 32;
+        limit = a6700_regs_word(itu, slot + 0x10) |
+                (uint64_t)a6700_regs_word(itu, slot + 0x20) << 32;
+        if (a < base || a > limit) {
+            continue;
+        }
+        t = (a - base) + (a6700_regs_word(itu, slot + 0x14) |
+                          (uint64_t)a6700_regs_word(itu, slot + 0x18) << 32);
+        type = a6700_regs_word(itu, slot) & 0x1F;
+        if (type != 4 && type != 5) {
+            if (!a6700_pcie_ob_ur_type_logged) {
+                a6700_pcie_ob_ur_type_logged = true;
+                error_printf("a6700-pcie-ob: region %u type %u at 0x%llx: unsupported "
+                             "request (all ones, logged once)\n", r, type,
+                             (unsigned long long)a);
+            }
+            return A6700_OB_UR;
+        }
+        if ((t >> 12) & 0xF) {
+            if (!a6700_pcie_ob_ur_reg_logged) {
+                a6700_pcie_ob_ur_reg_logged = true;
+                error_printf("a6700-pcie-ob: region %u target 0x%llx has register bits "
+                             "above 0xFFF: unsupported request (all ones, logged once)\n",
+                             r, (unsigned long long)t);
+            }
+            return A6700_OB_UR;
+        }
+        bdf = (t >> 16) & 0xFFFF;               /* bus << 8 | dev << 3 | fn */
+        if (bdf != 0x0100) {
+            if (!(a6700_pcie_ob_ur_bdf_logged[bdf / 32] & BIT(bdf % 32))) {
+                a6700_pcie_ob_ur_bdf_logged[bdf / 32] |= BIT(bdf % 32);
+                error_printf("a6700-pcie-ob: CFG to %02x:%02x.%u: unsupported request "
+                             "(all ones, logged once per BDF)\n",
+                             bdf >> 8, (bdf >> 3) & 0x1F, bdf & 7);
+            }
+            return A6700_OB_UR;
+        }
+        *reg = t & 0xFFF;
+        return A6700_OB_EP;
+    }
+    return A6700_OB_NO_MATCH;
+}
+
+static MemTxResult a6700_pcie_ob_read(void *opaque, hwaddr off, uint64_t *data,
+                                      unsigned size, MemTxAttrs attrs)
+{
+    A6700PcieEp *s = opaque;
+    hwaddr reg = 0;
+
+    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, &reg)) {
+    case A6700_OB_EP:
+        *data = a6700_pcie_ep_read_reg(s, reg, size);
+        return MEMTX_OK;
+    case A6700_OB_UR:
+        *data = MAKE_64BIT_MASK(0, size * 8);
+        return MEMTX_OK;
+    default:
+        *data = 0;
+        return MEMTX_DECODE_ERROR;
+    }
+}
+
+static MemTxResult a6700_pcie_ob_write(void *opaque, hwaddr off, uint64_t data,
+                                       unsigned size, MemTxAttrs attrs)
+{
+    A6700PcieEp *s = opaque;
+    hwaddr reg = 0;
+
+    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, &reg)) {
+    case A6700_OB_EP:
+        a6700_pcie_ep_write_reg(s, reg, data, size);
+        return MEMTX_OK;
+    case A6700_OB_UR:
+        return MEMTX_OK;                        /* dropped */
+    default:
+        return MEMTX_DECODE_ERROR;
+    }
+}
+
+static const MemoryRegionOps a6700_pcie_ob_ops = {
+    .read_with_attrs = a6700_pcie_ob_read,
+    .write_with_attrs = a6700_pcie_ob_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
     .impl = { .min_access_size = 1, .max_access_size = 4 },
@@ -14731,6 +14890,21 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
                           "a6700-pcie-i-cfg", A6700_PCIE_I_CFG_SIZE);
     memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_CFG_BASE,
                                         &s->mr, 1);
+    if (iatu_unrolled && a6700_pcie_ob_aperture) {
+        /*
+         * plan I: priority -1001 is below create_unimplemented_device's -1000, so the
+         * 0xDFFE0000 range and the log-only backings keep their priority; the
+         * 0xDFFC0000 window (priority 1) overlays this aperture as before.
+         */
+        MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(mr, NULL, &a6700_pcie_ob_ops, s,
+                              "a6700-pcie-i-ob", A6700_PCIE_I_OB_SIZE);
+        memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_OB_BASE, mr, -1001);
+        error_printf("a6700-pcie-ob: pcie-ob-aperture: 0xD8000000 +0x8000000 routes "
+                     "%u unrolled outbound regions (plan I)\n",
+                     (unsigned)A6700_PCIE_I_ATU_SLOTS);
+    }
     {
         MemoryRegion *mr = g_new(MemoryRegion, 1);
 
@@ -18332,6 +18506,7 @@ enum {
 #define A6700_DEFON2_PCIE_EP_CAPS_LIVE (1ull << 41)
 #define A6700_DEFON2_GPIO_SEED_LIVE (1ull << 42)
 #define A6700_DEFON2_PCIE_PHY_SRAM_READY (1ull << 43)
+#define A6700_DEFON2_PCIE_OB_APERTURE (1ull << 44)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18433,6 +18608,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-ep-caps-live");
     A6700_DEFON2_DROP(!ms->pcie_ep, pcie_phy_sram_ready, A6700_DEFON2_PCIE_PHY_SRAM_READY,
                      "pcie-phy-sram-ready");
+    A6700_DEFON2_DROP(!(ms->pcie_ep && ms->pcie_iatu_unrolled), pcie_ob_aperture, A6700_DEFON2_PCIE_OB_APERTURE,
+                     "pcie-ob-aperture");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -18816,6 +18993,17 @@ static void sony_a6700_set_pcie_phy_sram_ready(Object *obj, bool value, Error **
 {
     ((SonyA6700MachineState *)obj)->pcie_phy_sram_ready = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_PHY_SRAM_READY;
+}
+
+static bool sony_a6700_get_pcie_ob_aperture(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_ob_aperture;
+}
+
+static void sony_a6700_set_pcie_ob_aperture(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_ob_aperture = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_OB_APERTURE;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -20551,6 +20739,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_rc_caps_live = true; /* AP-07; drops (one line) when pcie-ep=off */
     s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
     s->pcie_phy_sram_ready = true; /* plan E; drops (one line) when pcie-ep=off */
+    s->pcie_ob_aperture = true;    /* plan I; drops (one line) when pcie-ep or pcie-iatu-unrolled is off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -21691,6 +21880,12 @@ static void sony_a6700_init(MachineState *machine)
                      "config window the endpoint backs");
         exit(1);
     }
+    if (ms->pcie_ob_aperture && !(ms->pcie_ep && ms->pcie_iatu_unrolled)) {
+        /* plan I: only an explicit pcie-ob-aperture=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-ob-aperture=on requires pcie-ep=on and pcie-iatu-unrolled=on: the "
+                     "outbound window routes through the unrolled iATU regions the endpoint backs");
+        exit(1);
+    }
     if (ms->cp_peer_stage && !ms->cp_peer) {
         error_report("cp-peer-stage is only accepted with cp-peer=on");
         exit(1);
@@ -22525,6 +22720,7 @@ static void sony_a6700_init(MachineState *machine)
          * consult were never assigned from the machine state. */
         a6700_pcie_iatu_unrolled = ms->pcie_iatu_unrolled;
         a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
+        a6700_pcie_ob_aperture = ms->pcie_ob_aperture;
         a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
                              ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live,
                              ms->pcie_phy_size_256k);
@@ -23418,6 +23614,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "defaulted pcie-phy-sram-ready is dropped with one line when "
                                           "pcie-ep=off; default: on; =off leaves reg 0xAC undecoded, "
                                           "reads 0)");
+    object_class_property_add_bool(oc, "pcie-ob-aperture",
+                                   sony_a6700_get_pcie_ob_aperture,
+                                   sony_a6700_set_pcie_ob_aperture);
+    object_class_property_set_description(oc, "pcie-ob-aperture",
+                                          "[model] plan I (2026-12-14 loader decode): the outbound CPU "
+                                          "window 0xD8000000..0xDFFFFFFF follows the enabled unrolled "
+                                          "iATU regions (CFG0/CFG1 to 01:00.0, unsupported requests "
+                                          "elsewhere), so the loader's bus scan reads the endpoint at "
+                                          "0xD8000000 (needs pcie-ep and pcie-iatu-unrolled: a defaulted "
+                                          "pcie-ob-aperture is dropped with one line when either is off, "
+                                          "an explicit =on refuses; default: on; =off leaves the window "
+                                          "unmapped, a decode error)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

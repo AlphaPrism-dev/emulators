@@ -444,6 +444,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "pcie-ob-aperture": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-phy-size-256k": {
     "group": "model",
     "type": "bool"
