@@ -1484,6 +1484,7 @@ static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 20
  * layout stays neutral (same rule as a6700_darwin_link).
  */
 static bool a6700_pcie_iatu_unrolled;
+static bool a6700_pcie_rc_caps_live; /* AP-07: live RC cap chain + link preloads (pcie-ep only) */
 static struct A6700Regs *a6700_pcie_iatu;
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
@@ -6129,6 +6130,7 @@ typedef struct SonyA6700MachineState {
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
+    bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
@@ -14263,12 +14265,43 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
      */
     dbi->r[0x04 / 4] = 0x00100000;      /* status: capabilities list [O] */
     dbi->r[0x0C / 4] = 0x00010000;      /* header type 1: PCI-PCI bridge [O a7c:1412] */
-    dbi->r[0x34 / 4] = 0x70;            /* capabilities pointer [O a7c:1413] */
-    dbi->r[0x70 / 4] = 0x01420010;      /* PCIe cap v2, root port [O a7c:1423] */
-    dbi->r[0x74 / 4] = 0x00008000;      /* device cap: role-based err report [O a7c:1434] */
-    /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435]; pcie-link-gen3 max 8 GT/s [A] */
-    dbi->r[0x7C / 4] = link_gen3 ? 0x00100013 : 0x00100011;
-    dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    if (a6700_pcie_rc_caps_live) {
+        /*
+         * AP-07 (appendix 4a, live 2026-12-13 mmio_pcie_i_dbi_f7000000.bin): the cap
+         * pointer moves to the PM cap and the chain reads PM 0x40 -> MSI 0x50 ->
+         * PCIe 0x70 -> MSI-X 0xB0, with the extended caps AER 0x100 -> VC 0x148 ->
+         * DSN 0x178 -> 0x188 -> SPCIE 0x198 -> L1SS 0x1C0 -> VSEC 0x1D0 (the LTR
+         * header at 0x1B8 is not linked). Link: LnkCap 8 GT/s x4, LnkSta x4
+         * 2.5 GT/s DLL active. Words the guest writes at runtime keep storage
+         * semantics: 0x078 DevCtl/DevStatus, the LnkCtl half of 0x080 (ASPM),
+         * the status interrupt bits. Vendor words 0x80C/0x820/0x824 stay [U].
+         */
+        dbi->r[0x34 / 4] = 0x40;            /* capabilities pointer [O 4a] */
+        dbi->r[0x40 / 4] = 0x5FC35001;      /* PM cap: ID 0x01, next 0x50 [O 4a] */
+        dbi->r[0x44 / 4] = 0x00000008;      /* PM cap: PMC [O 4a] */
+        dbi->r[0x50 / 4] = 0x01807005;      /* MSI cap: ID 0x05, next 0x70 [O 4a] */
+        dbi->r[0x70 / 4] = 0x0142B010;      /* PCIe cap v2, root port, next 0xB0 [O 4a] */
+        dbi->r[0x74 / 4] = 0x00008021;      /* device cap [O 4a] */
+        dbi->r[0x7C / 4] = 0x007A6C43;      /* link cap: 8 GT/s x4 [O 4a] */
+        dbi->r[0x80 / 4] = 0xF0410000;      /* link status: x4 2.5 GT/s, DLL active [O 4a] */
+        dbi->r[0xB0 / 4] = 0x00200011;      /* MSI-X cap: ID 0x11, next 0x00 [O 4a] */
+        dbi->r[0xB8 / 4] = 0x00001800;      /* MSI-X PBA region [O 4a] */
+        dbi->r[0x100 / 4] = 0x14820001;     /* AER ext cap, next 0x148 [O 4a] */
+        dbi->r[0x148 / 4] = 0x17810002;     /* VC ext cap, next 0x178 [O 4a] */
+        dbi->r[0x178 / 4] = 0x18810003;     /* DSN ext cap, next 0x188 [O 4a] */
+        dbi->r[0x188 / 4] = 0x19810004;     /* ext cap 0x004, next 0x198 [O 4a] */
+        dbi->r[0x198 / 4] = 0x1C010019;     /* ext cap 0x019, next 0x1C0 [O 4a] */
+        dbi->r[0x1C0 / 4] = 0x1D01001E;     /* L1SS ext cap 0x01E, next 0x1D0 [O 4a] */
+        dbi->r[0x1D0 / 4] = 0x0001000B;     /* VSEC ext cap 0x00B, next 0x000 [O 4a] */
+        dbi->r[0x1D4 / 4] = 0x10040002;     /* VSEC vendor header [O 4a] */
+    } else {
+        dbi->r[0x34 / 4] = 0x70;            /* capabilities pointer [O a7c:1413] */
+        dbi->r[0x70 / 4] = 0x01420010;      /* PCIe cap v2, root port [O a7c:1423] */
+        dbi->r[0x74 / 4] = 0x00008000;      /* device cap: role-based err report [O a7c:1434] */
+        /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435]; pcie-link-gen3 max 8 GT/s [A] */
+        dbi->r[0x7C / 4] = link_gen3 ? 0x00100013 : 0x00100011;
+        dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    }
     /* AP-01 (appendix 4a): the live DBI holds 0x1 at +0xB40 and 0xD2 at +0xB44; the
      * pcie-iatu-unrolled read override also serves these two words in +0x900..0xFFF. */
     dbi->r[0xB40 / 4] = 0x1;
@@ -17934,6 +17967,7 @@ enum {
 #define A6700_DEFON2_CP_VDF_TIMECODE (1ull << 37)
 #define A6700_DEFON2_GPIO_ABSENT_FAULT (1ull << 38)
 #define A6700_DEFON2_PCIE_IATU_UNROLLED (1ull << 39)
+#define A6700_DEFON2_PCIE_RC_CAPS_LIVE (1ull << 40)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18027,6 +18061,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "gpio-absent-fault");
     A6700_DEFON2_DROP(!ms->pcie_ep, pcie_iatu_unrolled, A6700_DEFON2_PCIE_IATU_UNROLLED,
                      "pcie-iatu-unrolled");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_rc_caps_live, A6700_DEFON2_PCIE_RC_CAPS_LIVE,
+                     "pcie-rc-caps-live");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -18356,6 +18392,17 @@ static void sony_a6700_set_pcie_iatu_unrolled(Object *obj, bool value, Error **e
 {
     ((SonyA6700MachineState *)obj)->pcie_iatu_unrolled = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_IATU_UNROLLED;
+}
+
+static bool sony_a6700_get_pcie_rc_caps_live(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_rc_caps_live;
+}
+
+static void sony_a6700_set_pcie_rc_caps_live(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_rc_caps_live = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_RC_CAPS_LIVE;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -20036,6 +20083,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
     s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
+    s->pcie_rc_caps_live = true; /* AP-07; drops (one line) when pcie-ep=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
@@ -20969,6 +21017,12 @@ static void sony_a6700_init(MachineState *machine)
                      "DBI +0x900 read override live in the pcie_i controller the endpoint backs");
         exit(1);
     }
+    if (ms->pcie_rc_caps_live && !ms->pcie_ep) {
+        /* AP-07: only an explicit pcie-rc-caps-live=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-rc-caps-live=on requires pcie-ep=on: the cap chain and link words live "
+                     "in the pcie_i DBI the endpoint backs");
+        exit(1);
+    }
     if (ms->cp_peer_stage && !ms->cp_peer) {
         error_report("cp-peer-stage is only accepted with cp-peer=on");
         exit(1);
@@ -21799,6 +21853,10 @@ static void sony_a6700_init(MachineState *machine)
         exit(1);
     }
     if (ms->pcie_ep) {
+        /* AP-01 fixup: the file-scope flags the DBI read override and EP-owns match
+         * consult were never assigned from the machine state. */
+        a6700_pcie_iatu_unrolled = ms->pcie_iatu_unrolled;
+        a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
         a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
                              ms->pcie_iatu_unrolled);
         if (ms->pciedma) {
@@ -22587,6 +22645,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "pcie-iatu-unrolled is dropped with one line when pcie-ep=off, an "
                                           "explicit =on refuses; default: on; =off restores the classic "
                                           "viewport path)");
+    object_class_property_add_bool(oc, "pcie-rc-caps-live",
+                                   sony_a6700_get_pcie_rc_caps_live,
+                                   sony_a6700_set_pcie_rc_caps_live);
+    object_class_property_set_description(oc, "pcie-rc-caps-live",
+                                          "[model] AP-07 (2026-12-13 live DBI dump, appendix 4a): preload "
+                                          "the root-port cap chain as the camera has it - PM 0x40 -> MSI "
+                                          "0x50 -> PCIe 0x70 -> MSI-X 0xB0, extended caps AER/VC/DSN/"
+                                          "SPCIE/L1SS/VSEC, LnkCap 8 GT/s x4, LnkSta x4 2.5 GT/s DLL "
+                                          "active (needs pcie-ep: a defaulted pcie-rc-caps-live is dropped "
+                                          "with one line when pcie-ep=off, an explicit =on refuses; "
+                                          "default: on; =off restores the a7c-derived x1 2.5 GT/s cap "
+                                          "chain)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

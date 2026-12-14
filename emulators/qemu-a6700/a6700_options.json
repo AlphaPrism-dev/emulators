@@ -420,6 +420,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "pcie-rc-caps-live": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-rtsta-w1c": {
     "group": "stand-in",
     "type": "bool"
