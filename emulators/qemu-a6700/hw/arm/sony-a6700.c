@@ -1475,6 +1475,7 @@ static const struct { uint16_t off; uint32_t val; } a6700_scu_seed[] = {
 static bool a6700_tca_on;          /* tca, default on */
 static bool a6700_xreset_on;       /* xreset-req, default on */
 static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 2026-12-13 live dumps) */
+static bool a6700_gpio_seed_live;   /* gpio-seed-live, default on (AP-13, 2026-12-13 udm_gpio snapshot) */
 /*
  * AP-01 (pcie-iatu-unrolled, default on): the live camera reads DBI +0x900..0xFFF as
  * 0xFFFFFFFF (except +0xB40=0x1, +0xB44=0xD2; EMULATOR_BACKLOG appendix 4a), which makes
@@ -5763,24 +5764,79 @@ static void a6700_gpio_set_ext(void *opaque, int line, int level)
     a6700_gpio_update(s, p, s->out[p]);
 }
 
+/*
+ * AP-13 (gpio-seed-live, default on): the 2026-12-13 udm_gpio snapshot
+ * (EMULATOR_BACKLOG appendix 5a) gives DIR/RDATA/IEN/PORT/WDATA for the 15 ports
+ * the camera lists (0-8, 10-13, 17, 18).  Ports 9, 14, 15 and 16 SIGBUS on the
+ * live reader and keep the reset defaults.  Seeded at reset so the guest reads the
+ * live port configuration instead of all-zero latches: dir <- DIR, ien <- IEN,
+ * out <- WDATA, OR-ed with the reset-high key-idle bits.  func (PORT) is
+ * deliberately not seeded: the guest muxes the pins during boot.
+ *
+ * Port 17 (INT_PORT) is seeded for DIR/IEN/WDATA only - NOT RDATA/ext.  Its RDATA
+ * (0x007EA76E) carries the error/abort interrupt input lines the kernel cmdline
+ * names (error.abt_i0=17,5; error.alg_i=17,17).  This model's GPIO IRQ is the raw
+ * port-17 pin level (a6700_gpio_update_irq) with no status/clear register, so a
+ * seeded-high abort input latches the guest abort/remote handler ("REMOTE Exception
+ * detected:irq93" -> tmonitor_stop) and the guest cannot deassert it: it stalls at
+ * ~0.8 s guest whether the SPI is level (permanent pending) or edge (one spurious
+ * exception edge).  Leaving port-17 ext at the reset-high state keeps those inputs
+ * low - the =off path proves that state boots clean past 0.8 s.  The driven WDATA
+ * output lines (port-17 pins 0/6/13) still seed and are marked edge in the GIC
+ * (a6700_gic_spi_targets); see the comment there.
+ */
+static const uint32_t a6700_gpio_seed_dir[A6700_GPIO_NPORT] = {
+    [0] = 0x00000280, [5] = 0x00000090, [7] = 0x00000080, [8] = 0x00000401,
+    [10] = 0x00000100, [11] = 0x00000007, [13] = 0x0000000e,
+    [17] = 0x00012041, [18] = 0x00000b41,
+};
+static const uint32_t a6700_gpio_seed_ien[A6700_GPIO_NPORT] = {
+    [0] = 0x000001ff, [1] = 0x000fffff, [2] = 0x0000000d, [3] = 0x00003dbd,
+    [4] = 0x00000fff, [5] = 0x000000ff, [6] = 0x0000000f, [7] = 0x000003ff,
+    [8] = 0x000003fe, [10] = 0x000003ff, [11] = 0x00000003, [12] = 0x00000007,
+    [13] = 0x0000000d, [17] = 0x03fffffe, [18] = 0x00000fbf,
+};
+static const uint32_t a6700_gpio_seed_out[A6700_GPIO_NPORT] = {
+    [4] = 0x00000004, [5] = 0x00000090, [7] = 0x00000080,
+    [11] = 0x00000002, [17] = 0x00002041, [18] = 0x00000941,
+};
+static const uint32_t a6700_gpio_seed_ext[A6700_GPIO_NPORT] = {
+    [0] = 0x00000073, [2] = 0x00000001, [3] = 0x00003d3d, [4] = 0x0000000d,
+    [5] = 0x00000090, [7] = 0x00000080, [8] = 0x00000200, [10] = 0x000002ff,
+    [11] = 0x00000002, [13] = 0x00000001, [18] = 0x0000093b,
+    /* [17] deliberately omitted: port-17 RDATA holds the error/abort interrupt
+     * input lines (error.abt_i0=17,5 etc.); seeding them high stalls the guest
+     * abort handler this raw-level model cannot deassert.  See the AP-13 block. */
+};
+
 static void a6700_gpio_reset(DeviceState *dev)
 {
     A6700GpioState *s = A6700_GPIO(dev);
-    unsigned i;
+    unsigned i, p;
 
-    memset(s->dir, 0, sizeof(s->dir));
-    memset(s->ien, 0, sizeof(s->ien));
-    memset(s->func, 0, sizeof(s->func));
-    memset(s->out, 0, sizeof(s->out));
+    if (a6700_gpio_seed_live) {
+        for (p = 0; p < A6700_GPIO_NPORT; p++) {
+            s->dir[p] = a6700_gpio_seed_dir[p];
+            s->ien[p] = a6700_gpio_seed_ien[p];
+            s->func[p] = 0;
+            s->out[p] = a6700_gpio_seed_out[p];
+            s->ext[p] = a6700_gpio_seed_ext[p] | s->ext_reset[p];
+        }
+    } else {
+        memset(s->dir, 0, sizeof(s->dir));
+        memset(s->ien, 0, sizeof(s->ien));
+        memset(s->func, 0, sizeof(s->func));
+        memset(s->out, 0, sizeof(s->out));
+        memcpy(s->ext, s->ext_reset, sizeof(s->ext));
+    }
     memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
     s->doorbell_logged = false;
     a6700_xreset_pending = false;
-    memcpy(s->ext, s->ext_reset, sizeof(s->ext));
     for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
         qemu_set_irq(s->out_line[i], 0);
     }
     for (i = 0; i < A6700_GPIO_NPORT; i++) {
-        a6700_gpio_drive_update(s, i);  /* DIR reset to 0: every pin undriven (high) */
+        a6700_gpio_drive_update(s, i);  /* refresh the named out/drive lines for the reset state */
     }
     a6700_gpio_update_irq(s);
 }
@@ -6094,6 +6150,29 @@ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
         h->gic->irq_target[i] = a6700_gic_live_targets ?
             a6700_gic_live_target(i) : 1;
     }
+    if (a6700_gpio_seed_live) {
+        /*
+         * AP-13: the gpio-seed-live seed drives the port-17 WDATA output lines high
+         * (pins 0/6/13 -> INTID 88/94/101).  A level-triggered SPI held high is
+         * permanently pending in the QEMU GIC (gic_test_pending ORs the level back in
+         * for non-edge lines), so after every EOI it re-fires and storms.  Mark the
+         * GPIO SPIs the live GICD ICFGR lists as edge (appendix 3a: 88-92, 94,
+         * 96-111, 218-219).  INTID 93 and 95 stay level exactly as the live ICFGR
+         * has them: port-17 RDATA is not seeded (see the AP-13 block above), so the
+         * abort input 93 (error.abt_i0=17,5) reads low and never fires; marking it
+         * edge instead gave the guest abort handler one spurious exception edge.
+         */
+        static const uint16_t gpio_edge_irqs[] = {
+            88, 89, 90, 91, 92, 94,
+            96, 97, 98, 99, 100, 101, 102, 103, 104,
+            105, 106, 107, 108, 109, 110, 111, 218, 219,
+        };
+        unsigned e;
+
+        for (e = 0; e < G_N_ELEMENTS(gpio_edge_irqs); e++) {
+            h->gic->irq_state[gpio_edge_irqs[e]].edge_trigger = true;
+        }
+    }
 }
 
 /*
@@ -6130,6 +6209,7 @@ typedef struct SonyA6700MachineState {
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
+    bool gpio_seed_live;        /* AP-13 default on: seed the 15 live GPIO ports + mark the port-17 SPIs edge */
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
@@ -18056,6 +18136,7 @@ enum {
 #define A6700_DEFON2_PCIE_IATU_UNROLLED (1ull << 39)
 #define A6700_DEFON2_PCIE_RC_CAPS_LIVE (1ull << 40)
 #define A6700_DEFON2_PCIE_EP_CAPS_LIVE (1ull << 41)
+#define A6700_DEFON2_GPIO_SEED_LIVE (1ull << 42)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18147,6 +18228,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
     A6700_DEFON2_DROP(!ms->cp_peer, cp_vdf_timecode, A6700_DEFON2_CP_VDF_TIMECODE, "cp-vdf-timecode");
     A6700_DEFON2_DROP(!ms->gpio_model, gpio_absent_fault, A6700_DEFON2_GPIO_ABSENT_FAULT,
                      "gpio-absent-fault");
+    A6700_DEFON2_DROP(!ms->gpio_model, gpio_seed_live, A6700_DEFON2_GPIO_SEED_LIVE,
+                     "gpio-seed-live");
     A6700_DEFON2_DROP(!ms->pcie_ep, pcie_iatu_unrolled, A6700_DEFON2_PCIE_IATU_UNROLLED,
                      "pcie-iatu-unrolled");
     A6700_DEFON2_DROP(!ms->pcie_ep, pcie_rc_caps_live, A6700_DEFON2_PCIE_RC_CAPS_LIVE,
@@ -18481,6 +18564,17 @@ static void sony_a6700_set_gpio_absent_fault(Object *obj, bool value, Error **er
 {
     ((SonyA6700MachineState *)obj)->gpio_absent_fault = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ABSENT_FAULT;
+}
+
+static bool sony_a6700_get_gpio_seed_live(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gpio_seed_live;
+}
+
+static void sony_a6700_set_gpio_seed_live(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gpio_seed_live = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_SEED_LIVE;
 }
 
 static bool sony_a6700_get_pcie_iatu_unrolled(Object *obj, Error **errp)
@@ -20204,6 +20298,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->tca = true;             /* E6700002 */
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
+    s->gpio_seed_live = true;   /* AP-13; drops (one line) when gpio-model=off */
     s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
     s->pcie_rc_caps_live = true; /* AP-07; drops (one line) when pcie-ep=off */
     s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
@@ -22368,6 +22463,7 @@ static void sony_a6700_init(MachineState *machine)
     a6700_tca_on = ms->tca;
     a6700_xreset_on = ms->xreset_req;
     a6700_gpio_absent_fault = ms->gpio_absent_fault;
+    a6700_gpio_seed_live = ms->gpio_seed_live;
     {
         /*
          * AP-02: the live DTB gives the SCU reg 0x2000 (0xF1388000..0xF1389FFF); every
@@ -22975,6 +23071,17 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "gpio-model: a defaulted gpio-absent-fault is dropped with one line "
                                           "when gpio-model=off, an explicit =on refuses; default: on; =off "
                                           "restores the old silent latch ports)");
+    object_class_property_add_bool(oc, "gpio-seed-live",
+                                   sony_a6700_get_gpio_seed_live,
+                                   sony_a6700_set_gpio_seed_live);
+    object_class_property_set_description(oc, "gpio-seed-live",
+                                          "[model] AP-13 (2026-12-13 udm_gpio snapshot): seed the 15 live "
+                                          "GPIO ports (0-8, 10-13, 17, 18) DIR/IEN/WDATA/RDATA at reset and "
+                                          "mark the port-17 interrupt SPIs the live ICFGR lists as edge in "
+                                          "the GIC, so the seeded-high lines do not storm (needs gpio-model: "
+                                          "a defaulted gpio-seed-live is dropped with one line when "
+                                          "gpio-model=off, an explicit =on refuses; default: on; =off "
+                                          "restores the all-zero reset latches)");
     object_class_property_add_bool(oc, "pcie-iatu-unrolled",
                                    sony_a6700_get_pcie_iatu_unrolled,
                                    sony_a6700_set_pcie_iatu_unrolled);

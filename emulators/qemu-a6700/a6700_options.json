@@ -392,6 +392,10 @@
     "group": "param",
     "type": "str"
    },
+   "gpio-seed-live": {
+    "group": "model",
+    "type": "bool"
+   },
    "hwtimer-irq": {
     "group": "model",
     "type": "bool"
