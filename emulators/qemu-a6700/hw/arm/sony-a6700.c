@@ -1560,8 +1560,12 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
         /*
          * crypt-emmc.ko status: it requires bits 18 and 20 set after programming the
          * key block and bit 0 (busy) clear. Ready bits only; no AES-XTS is performed.
+         * Bit 1: the ROM-boot loader's setKey (0xFE053574 -> 0xFE05B4F0) and its operation
+         * builder (0xFE04D768) return error 8 when bit 1 is clear, where crypt-emmc.ko's
+         * cryptEmmc_setKey returns the same 8 when bit 0 is set [O, E6700004]; bit 1 is read
+         * as the idle/ready complement of bit 0 (busy) [I]. crypt-emmc.ko never tests bit 1.
          */
-        v = (v & ~BIT(0)) | BIT(18) | BIT(20);
+        v = (v & ~BIT(0)) | BIT(1) | BIT(18) | BIT(20);
     }
     if (abs >= 0xF1388100 && abs < 0xF1388120 && (v & BIT(27))) {
         /*
