@@ -60,6 +60,7 @@
 #include "a6700-logrl.h"
 #include "a6700-snap.h"
 #include "../misc/a6700-spi0.h"
+#include "../misc/a6700-ddr.h"
 
 #define CP_ENTRY        0x00108000ULL
 /*
@@ -5122,6 +5123,14 @@ static bool cp_is_scu_plain(hwaddr abs)
     return cp_scu_straps && abs >= 0xF1388F10 && abs < 0xF1388F30;
 }
 
+/*
+ * cp-ddr-phy (default on; file-scope, defined before cp_create_regs and cp_regs_write): the CP
+ * DDRC block at 0xF105A000 (plain storage, the DDRC latches and the 0xF105A2CC seed), the DDR PHY
+ * 0xF105E000..0xF1061FFF and the eFuse 0xF13B8000..0xF13B8013 (a6700-ddr.c). =off restores the
+ * cp.unmapped refusal of these windows.
+ */
+static bool cp_ddr_phy = true;
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -5165,6 +5174,9 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     if (!s->setclr || cp_is_scu_pll(s->base + word) || cp_is_scu_plain(s->base + word)) {
         s->r[word >> 2] = v;
+        if (cp_ddr_phy && s->base == A6700_DDRC_BASE) {
+            a6700_ddrc_latch_write(s->r, word);     /* cp-ddr-phy: DDRC +0x44C latches (a6700-ddr.c) */
+        }
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
@@ -5207,6 +5219,13 @@ static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
     s->setclr = setclr;
     s->base = base;
     s->r = g_new0(uint32_t, size / 4);
+    if (cp_ddr_phy && base == A6700_DDRC_BASE) {
+        /*
+         * cp-ddr-phy seed 0xF105A2CC [O data: readback copy 0xFE0933E0 -> MIS 0x7C5, live 05]: the
+         * low byte only; bytes +1..+3 were not recovered and stay reset 0 [A].
+         */
+        s->r[0x2CC / 4] = 0x05;
+    }
     memory_region_init_io(&s->mr, NULL, &cp_regs_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
     {
@@ -8115,6 +8134,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
     /* [A] SCU at the main machine's 0xF1388000 (RESET(4) SET/CLR seen at 0x344/0x348). */
     cp_create_regs(sysmem, "cp-scu", 0xF1388000, 0x1000, true);
+    if (cp_ddr_phy) {
+        /* cp-ddr-phy (a6700-ddr.c): DDRC 0xF105A000 (+latches, +0x2CC seed), PHY and eFuse */
+        cp_create_regs(sysmem, "cp-ddrc", A6700_DDRC_BASE, A6700_DDRC_SIZE, false);
+        a6700_ddr_phy_map(true);
+        a6700_efuse_map(true);
+    }
     /*
      * [O] Clock/reset controller at 0xF5400000..0xF540FFFF. The accessors
      * 0xb55434..0xb554d8 read/write [0xF5400000 + 0|4|8 + off] and copy the value
@@ -9855,6 +9880,17 @@ static void cp_set_cp_scu_straps(Object *obj, bool value, Error **errp)
     cp_scu_straps = value;
 }
 
+/* cp-ddr-phy (default on; file-scope cp_ddr_phy, defined before cp_create_regs) */
+static bool cp_get_cp_ddr_phy(Object *obj, Error **errp)
+{
+    return cp_ddr_phy;
+}
+
+static void cp_set_cp_ddr_phy(Object *obj, bool value, Error **errp)
+{
+    cp_ddr_phy = value;
+}
+
 /* E6700002 cp-bootmode (file-scope cp_scu_bootmode): read-only SCU strap word +0xF10 */
 static void cp_get_cp_bootmode(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
 {
@@ -10691,6 +10727,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "meaning here: upstream's 'bit 0 doubles as BOOT_SERIAL_IN' is the AP (Mira) BOOTMODE [W]]; "
         "[I] same strap on the a6700 CP LSI; default 0 = EXBL header NOR boot. "
         "Only a ROM boot (cp-bootrom) reads it; cpapp does not; a non-zero value needs cp-scu-straps=on");
+    object_class_property_add_bool(oc, "cp-ddr-phy", cp_get_cp_ddr_phy, cp_set_cp_ddr_phy);
+    object_class_property_set_description(oc, "cp-ddr-phy",
+        "[model] DDR controller/PHY contract (2026-12-14, CP DGU script SPI push path): DDRC "
+        "0xF105A000..0xF105DFFF plain storage with the +0x44C latches and the 0xF105A2CC seed (low "
+        "byte 0x05), DDR PHY 0xF105E000..0xF1061FFF (4 channels, B+0x400 status driven by B+0x050, "
+        "readback seeds from the CP nor_ldr MIS) and eFuse 0xF13B8000..0xF13B8013 (read-only). Labels "
+        "per a6700-ddr.c. =off leaves these windows in the cp.unmapped refusal (default: on)");
     object_class_property_add_bool(oc, "cp-scu-straps", cp_get_cp_scu_straps, cp_set_cp_scu_straps);
     object_class_property_set_description(oc, "cp-scu-straps",
         "[model] E6700002: SCU 0xF1388F10..F2F are plain words, +0xF10 BOOTMODE read-only (= cp-bootmode); "

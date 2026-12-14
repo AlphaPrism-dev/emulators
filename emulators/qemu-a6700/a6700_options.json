@@ -332,6 +332,10 @@
     "group": "harness",
     "type": "str"
    },
+   "ddr-phy": {
+    "group": "model",
+    "type": "bool"
+   },
    "display-scanout": {
     "group": "diagnostic",
     "type": "bool"
@@ -637,6 +641,10 @@
    "cp-cores": {
     "group": "param",
     "type": "uint32"
+   },
+   "cp-ddr-phy": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-disp-latch": {
     "group": "model",

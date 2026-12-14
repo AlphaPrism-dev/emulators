@@ -61,6 +61,7 @@
 #include "a6700-logrl.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-sio.h"
+#include "../misc/a6700-ddr.h"
 
 /*
  * F-130: in a lockstep run every AP machine line written from this file carries the epoch, appended
@@ -1498,6 +1499,12 @@ static DeviceState *a6700_spi0_dev;
  */
 static char *a6700_darwin_link;
 
+/*
+ * DDR-PHY (ddr-phy, default on; sony_a6700_init copies the state field here): the DDRC latches of
+ * the regs write hook below. File-scope, so the latch rules add no struct field to the DDRC block.
+ */
+static bool a6700_ddr_latches;
+
 static bool a6700_scu_aliased(hwaddr word)
 {
     if (!a6700_scu_decode) {
@@ -2151,6 +2158,9 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         }
     } else {
         s->r[word >> 2] = v;
+    }
+    if (a6700_ddr_latches && s->base == A6700_DDRC_BASE) {
+        a6700_ddrc_latch_write(s->r, word);     /* ddr-phy: DDRC +0x44C latches (a6700-ddr.c) */
     }
     if (s->base == A6700_SCU_BASE && a6700_spi0_dev && (word == 0xF1C || word == 0xF20)) {
         /*
@@ -6216,6 +6226,7 @@ typedef struct SonyA6700MachineState {
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool i2c_designware;        /* AP-09 default on: two DW_apb_i2c masters at 0xF1012000/0xF1013000 */
+    bool ddr_phy;               /* DDR-PHY default on: DDRC latches, PHY 0xF105E000 and eFuse 0xF13B8000 */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
     char *spi0_link;            /* E6700003 [harness]: chardev id of the SPI0 link; "" = off */
@@ -18640,6 +18651,16 @@ static void sony_a6700_set_i2c_designware(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->i2c_designware = value;
 }
 
+static bool sony_a6700_get_ddr_phy(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ddr_phy;
+}
+
+static void sony_a6700_set_ddr_phy(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ddr_phy = value;
+}
+
 static bool sony_a6700_get_usbphy_sram_bypass(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->usbphy_sram_bypass;
@@ -20305,6 +20326,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
+    s->ddr_phy = true;             /* DDR-PHY; =off leaves 0xF105E000/0xF13B8000 in the catch-all, no latches */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
     s->ldec = true;
@@ -22515,6 +22537,15 @@ static void sony_a6700_init(MachineState *machine)
         a6700_create_i2c(gic, 0xF1013000, 217);   /* i2c1, DT SPI 0xd9 -> INTID 249 */
     }
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
+    /*
+     * DDR-PHY (ddr-phy): the DDRC latches above; [I] the AP seed of 0xF105A2CC is reset 0 (storage
+     * default), since the AP value has (v & 0x3C) == 0 (ap/wake_ddr_findings_head.md section 7.3).
+     */
+    a6700_ddr_latches = ms->ddr_phy;
+    if (ms->ddr_phy) {
+        a6700_ddr_phy_map(false);     /* 0xF105E000..0xF1061FFF, 4 channels */
+        a6700_efuse_map(false);       /* 0xF13B8000..0xF13B8013 */
+    }
     {
         A6700Regs *usbphy = a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
 
@@ -23137,6 +23168,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0xFC=0x44570140, no slave on the bus so transfers NACK "
                                           "(TX_ABRT). =off leaves both windows in the a6700-soc "
                                           "catch-all.");
+    object_class_property_add_bool(oc, "ddr-phy",
+                                   sony_a6700_get_ddr_phy,
+                                   sony_a6700_set_ddr_phy);
+    object_class_property_set_description(oc, "ddr-phy",
+                                          "[model] DDR controller/PHY contract (2026-12-14, Wake DDR "
+                                          "step 8): DDRC INTSTAT +0x44C latches (bit 4 per channel, "
+                                          "bit 23 of channel 0), DDR PHY 0xF105E000..0xF1061FFF (4 "
+                                          "channels; B+0x400 status driven by B+0x050; readback seeds "
+                                          "from the AP eMMC MIS) and eFuse 0xF13B8000..0xF13B8013 "
+                                          "(read-only). Labels per a6700-ddr.c. =off leaves the PHY and "
+                                          "eFuse in the a6700-soc catch-all and the DDRC without latches "
+                                          "(default: on)");
     object_class_property_add_bool(oc, "gic-live-targets",
                                    sony_a6700_get_gic_live_targets,
                                    sony_a6700_set_gic_live_targets);
