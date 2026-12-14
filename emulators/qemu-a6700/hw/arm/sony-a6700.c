@@ -5048,7 +5048,7 @@ static uint64_t a6700_adc_read(void *opaque, hwaddr off, unsigned size)
     bool upper;
     uint16_t v;
 
-    if (n >= A6700_ADC_NCH || size != 2 || (reg & 1) ||
+    if (n >= A6700_ADC_NCH || (size != 2 && size != 4) || (reg & (size - 1)) ||
         reg >= A6700_ADC_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: read +0x%" HWADDR_PRIx
                       " size %u out of range\n", off, size);
@@ -5084,11 +5084,16 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
     bool upper;
     uint16_t v = (uint16_t)val;
 
-    if (n >= A6700_ADC_NCH || size != 2 || (reg & 1) ||
+    if (n >= A6700_ADC_NCH || (size != 2 && size != 4) || (reg & (size - 1)) ||
         reg >= A6700_ADC_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: write +0x%" HWADDR_PRIx
                       " size %u out of range\n", off, size);
         return;
+    }
+    if (size == 4 && (val >> 16)) {
+        A6700_LOG_RL("pbl-adc-upper", LOG_GUEST_ERROR, "a6700-pbl-adc%u: word write +0x%x "
+                     "upper half 0x%x ignored (RAZ/WI)\n", n, (unsigned)reg,
+                     (unsigned)(val >> 16));
     }
     if (a6700_adc_is_result(reg, &port, &upper)) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc%u: result +0x%x is "
@@ -5137,16 +5142,22 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
  * av-cam accesses every result with a 16-bit load at +0x14 + 4*port
  * (input-path-static.md section 2.1: ldrh [base + unit<<12 + port*4 + 0x14]).
  * Each result is the low half of its own 32-bit slot, so one 32-bit word never
- * carries two ports.  The region therefore accepts 16-bit accesses only: a
- * 4-byte access is rejected instead of combining two ports.  A 32-bit read of
- * one result slot would be result[port] | 0 << 16.
+ * carries two ports.  The control registers sit at the same 4-byte stride (+0x00,
+ * +0x04, +0x08, +0x0C, +0x10).  The ROM-boot loader's PBL ADC routine 0xFE050854
+ * (step 18 "Init Pwr2nd") uses 32-bit accesses: str wzr,[+0x08] at 0xFE0508D4,
+ * ldr w [+0x10], str w [+0x0C] [O]; rejecting them raised a synchronous external
+ * abort at EL3 and the loader's fatal -307 (run h-gates).  So the block is read as a
+ * 32-bit-slot peripheral with 16-bit registers in the low half [I]: a word access at
+ * a 4-byte-aligned offset reaches that register, its upper half reads 0 and ignores
+ * writes (logged).  16-bit accesses are unchanged; a result slot reads
+ * result[port] | 0 << 16 as a word.
  */
 static const MemoryRegionOps a6700_adc_ops = {
     .read = a6700_adc_read,
     .write = a6700_adc_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 2, .max_access_size = 2 },
-    .impl = { .min_access_size = 2, .max_access_size = 2 },
+    .valid = { .min_access_size = 2, .max_access_size = 4 },
+    .impl = { .min_access_size = 2, .max_access_size = 4 },
 };
 
 static void a6700_adc_reset(DeviceState *dev)
