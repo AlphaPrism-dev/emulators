@@ -4,24 +4,46 @@ Date: Mon, 14 Dec 2026 00:00:00 +0000
 Subject: [PATCH 01/18] a6700 patch sd_emmc
 
 ---
- hw/sd/sd.c            | 11 +++++++++--
+ hw/sd/sd.c            | 40 +++++++++++++++++++++++++++++++++++-----
  hw/sd/sdhci.c         |  6 ++++--
  include/hw/sd/sdhci.h |  1 +
- 3 files changed, 14 insertions(+), 4 deletions(-)
+ 3 files changed, 40 insertions(+), 7 deletions(-)
 
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index 6402355..51212be 100644
+index 6402355..0e8d60f 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
-@@ -166,6 +166,7 @@ struct SDState {
+@@ -166,6 +166,8 @@ struct SDState {
      uint64_t rpmb_part_size;
      BlockBackend *blk;
      uint8_t boot_config;
 +    uint8_t ext_csd_rev;
++    bool a6700_real_geometry;   /* a6700-real-geometry: live Samsung eMMC CID/CSD/EXT_CSD (plan C) */
  
      const SDProto *proto;
  
-@@ -537,7 +538,7 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
+@@ -411,7 +413,7 @@ static void sd_ocr_powerup(void *opaque)
+     /* card power-up OK */
+     sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_POWER_UP, 1);
+ 
+-    if (sd->size > SDSC_MAX_CAPACITY) {
++    if (sd->size > SDSC_MAX_CAPACITY || (sd_is_emmc(sd) && sd->a6700_real_geometry)) {
+         sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_CAPACITY, 1);
+     }
+ }
+@@ -493,6 +495,11 @@ static void emmc_set_cid(SDState *sd)
+     sd->cid[9] = PRV;       /* Fake product revision (PRV) */
+     stl_be_p(&sd->cid[10], 0xdeadbeef); /* Fake serial number (PSN) */
+     sd->cid[14] = (MDT_MON << 4) | (MDT_YR - 1997); /* Manufacture date (MDT) */
++    if (sd->a6700_real_geometry) {
++        /* synthetic CID [A]: real part identity, made-up serial number and date */
++        static const uint8_t live_cid[15] = { 0x15, 0x01, 0x00, 0x34, 0x46, 0x54, 0x45, 0x34, 0x52, 0x01, 0x12, 0x34, 0x56, 0x78, 0x17 };
++        memcpy(sd->cid, live_cid, sizeof(live_cid));
++    }
+     sd->cid[15] = (sd_crc7(sd->cid, 15) << 1) | 1;
+ }
+ 
+@@ -537,9 +544,13 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
      sd->ext_csd[205] = 0x46; /* Min read perf for 4bit@26Mhz */
      sd->ext_csd[EXT_CSD_CARD_TYPE] = 0b11;
      sd->ext_csd[EXT_CSD_STRUCTURE] = 2;
@@ -29,8 +51,36 @@ index 6402355..51212be 100644
 +    sd->ext_csd[EXT_CSD_REV] = sd->ext_csd_rev ? sd->ext_csd_rev : 5;
      sd->ext_csd[EXT_CSD_RPMB_MULT] = sd->rpmb_part_size / (128 * KiB);
      sd->ext_csd[EXT_CSD_PARTITION_SUPPORT] = 0b111;
++    if (sd->a6700_real_geometry) {
++        sd->ext_csd[EXT_CSD_CARD_TYPE] = 0x57;   /* DEVICE_TYPE, live value [O] */
++        sd->ext_csd[231] = 0x55;                 /* SEC_FEATURE_SUPPORT, live value [O] */
++    }
  
-@@ -2317,7 +2318,12 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+     /* Mode segment (RW) */
+     sd->ext_csd[EXT_CSD_PART_CONFIG] = sd->boot_config;
+@@ -581,6 +592,12 @@ static void emmc_set_csd(SDState *sd, uint64_t size)
+         ((hwblock_shift << 6) & 0xc0);
+     sd->csd[14] = 0x00;
+     sd->csd[15] = (sd_crc7(sd->csd, 15) << 1) | 1;
++    if (sd->a6700_real_geometry) {
++        /* live CSD registers of the camera's eMMC [O], verbatim; CRC recomputed */
++        static const uint8_t live_csd[15] = { 0xd0, 0x27, 0x01, 0x32, 0x0f, 0x59, 0x03, 0xff, 0xf6, 0xdb, 0xff, 0xef, 0x8e, 0x40, 0x40 };
++        memcpy(sd->csd, live_csd, sizeof(live_csd));
++        sd->csd[15] = (sd_crc7(sd->csd, 15) << 1) | 1;
++    }
+     emmc_set_ext_csd(sd, size);
+ }
+ 
+@@ -1022,7 +1039,7 @@ static bool vmstate_needed_for_rpmb(void *opaque)
+ }
+ 
+ static const VMStateDescription emmc_rpmb_vmstate = {
+-    .name = "sd-card/ext_csd_modes-state",
++    .name = "sd-card/rpmb-state",
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .needed = vmstate_needed_for_rpmb,
+@@ -2317,7 +2334,12 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
          sd->state = sd_ready_state;
          return sd_r1;
      } else {
@@ -44,11 +94,27 @@ index 6402355..51212be 100644
              /*
               * We accept any voltage.  10000 V is nothing.
               *
-@@ -3241,6 +3247,7 @@ static const Property sd_properties[] = {
+@@ -3161,7 +3183,13 @@ static void sd_realize(DeviceState *dev, Error **errp)
+                                       "multiples of 512K", errp);
+                     return;
+                 }
+-            } else if (blk_size > 0 && !is_power_of_2(blk_size)) {
++            } else if (blk_size > 0 && sd_is_emmc(sd) && sd->a6700_real_geometry &&
++                       !QEMU_IS_ALIGNED(blk_size, 1 << HWBLOCK_SHIFT)) {
++                error_setg(errp, "a6700-real-geometry: eMMC user area of %" PRId64 " bytes is not "
++                           "a multiple of 512", blk_size);
++                return;
++            } else if (blk_size > 0 && !is_power_of_2(blk_size) &&
++                       !(sd_is_emmc(sd) && sd->a6700_real_geometry)) {
+                 sd_blk_size_error(sd, blk_size, pow2ceil(blk_size),
+                                   "a power of 2", errp);
+                 return;
+@@ -3241,6 +3269,8 @@ static const Property sd_properties[] = {
  static const Property emmc_properties[] = {
      DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
      DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
 +    DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 0),
++    DEFINE_PROP_BOOL("a6700-real-geometry", SDState, a6700_real_geometry, false),
      DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
      DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
  };

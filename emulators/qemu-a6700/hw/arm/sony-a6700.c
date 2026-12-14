@@ -6236,6 +6236,8 @@ typedef struct SonyA6700MachineState {
     bool emmc_rom_warm;         /* E6700004 opt-in: with ap-rom-boot the card starts asleep */
     uint32_t ap_bootmode;       /* E6700004 [param]: SCU BOOTMODE +0xF10 strap word, 0 = default */
     uint32_t emmc_boot_size;    /* E6700004 [param]: eMMC boot0/boot1 size in the drive head, 0 = none */
+    uint32_t emmc_rpmb_size;    /* plan C [param]: eMMC RPMB partition bytes after the user area, 0 = none */
+    bool emmc_live_regs;        /* plan C [stand-in]: live Samsung eMMC CID/CSD/EXT_CSD (sd a6700-real-geometry) */
     bool crypt_emmc_xts;        /* E6700004 opt-in: AES-XTS in the 0xF8000000 crypt window */
     bool spacc_id;              /* E6700004 opt-in: SPAcc 0xF7FC0000 ID/CONFIG words [W] */
     bool spacc_engine;          /* E6700010 opt-in: SPAcc job engine (ROM boot0 decrypt) */
@@ -18744,6 +18746,36 @@ static void sony_a6700_set_emmc_boot_size(Object *obj, Visitor *v, const char *n
     ((SonyA6700MachineState *)obj)->emmc_boot_size = value;
 }
 
+/* plan C: emmc-rpmb-size (uint32, 0 = none) and emmc-live-regs (bool, default off) */
+static void sony_a6700_get_emmc_rpmb_size(Object *obj, Visitor *v, const char *name,
+                                          void *opaque, Error **errp)
+{
+    uint32_t value = ((SonyA6700MachineState *)obj)->emmc_rpmb_size;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void sony_a6700_set_emmc_rpmb_size(Object *obj, Visitor *v, const char *name,
+                                          void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    ((SonyA6700MachineState *)obj)->emmc_rpmb_size = value;
+}
+
+static bool sony_a6700_get_emmc_live_regs(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->emmc_live_regs;
+}
+
+static void sony_a6700_set_emmc_live_regs(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->emmc_live_regs = value;
+}
+
 static bool sony_a6700_get_crypt_emmc_xts(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->crypt_emmc_xts;
@@ -22797,6 +22829,17 @@ static void sony_a6700_init(MachineState *machine)
                          "user area, EXT_CSD BOOT_SIZE_MULT %u\n", ms->emmc_boot_size,
                          ms->emmc_boot_size / (128 * 1024));
         }
+        if (ms->emmc_rpmb_size) {
+            /* plan C: RPMB after the user area; QEMU answers RPMB with no auth key (see the launcher trace) */
+            qdev_prop_set_uint64(card, "rpmb-partition-size", ms->emmc_rpmb_size);
+            error_printf("a6700-emmc: emmc-rpmb-size=0x%x (plan C): RPMB partition after the user area\n",
+                         ms->emmc_rpmb_size);
+        }
+        if (ms->emmc_live_regs) {
+            qdev_prop_set_bit(card, "a6700-real-geometry", true);
+            error_printf("a6700-emmc: emmc-live-regs=on (plan C): live Samsung KLM4G1FETE CID/CSD/EXT_CSD, "
+                         "user area need not be a power of two\n");
+        }
         qdev_prop_set_drive_err(card, "drive", di ? blk_by_legacy_dinfo(di) : NULL,
                                 &error_fatal);
         qdev_realize_and_unref(card, bus, &error_fatal);
@@ -23234,6 +23277,19 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0xF1388F10 (read-only under scu-decode); the a6700 strap "
                                           "is [U] (default: 0, the previous reset word; nonzero "
                                           "needs scu-decode=on)");
+    object_class_property_add(oc, "emmc-rpmb-size", "uint32",
+                              sony_a6700_get_emmc_rpmb_size,
+                              sony_a6700_set_emmc_rpmb_size, NULL, NULL);
+    object_class_property_set_description(oc, "emmc-rpmb-size",
+                                          "[param] plan C: eMMC RPMB partition bytes (multiple of 128 KiB) "
+                                          "after the user area (default: 0 = none); RPMB has no key in this "
+                                          "model (an open finding if the guest accesses it)");
+    object_class_property_add_bool(oc, "emmc-live-regs", sony_a6700_get_emmc_live_regs,
+                                   sony_a6700_set_emmc_live_regs);
+    object_class_property_set_description(oc, "emmc-live-regs",
+                                          "[stand-in] plan C: the eMMC reports the live Samsung KLM4G1FETE "
+                                          "CID, CSD and EXT_CSD values of the camera [O] and needs no power-"
+                                          "of-two user area (sd a6700-real-geometry); default off");
     object_class_property_add(oc, "emmc-boot-size", "uint32",
                               sony_a6700_get_emmc_boot_size,
                               sony_a6700_set_emmc_boot_size, NULL, NULL);

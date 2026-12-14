@@ -53,6 +53,8 @@
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
+#include "target/arm/arm-powerctl.h"
+#include "target/arm/multiprocessing.h"
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
@@ -5039,6 +5041,31 @@ static int cp_spi0_pin(const char *opt, const char *v)
 static DeviceState *cp_spi0_dev;
 static uint32_t cp_spi0_bootmode_base;   /* the cp-bootmode value given at start */
 static bool cp_spi0_held;                /* AP CP_RESET bit 0 = 0: the CP is held in reset */
+/* cp-reset-hold (default on; file-scope, layout-neutral): CP_RESET low halts only the CP cores */
+static bool cp_reset_hold = true;
+static uint64_t cp_core_reset_pc;        /* the vCPU reset PC (the reset context's pc, set in init) */
+
+/*
+ * cp-reset-hold: a held core is reset and put in PSCI power-off (arm_set_cpu_off: power state
+ * PSCI_OFF with halt_reason HALT_PSCI, halted, EXCP_HLT), so it executes nothing and takes no
+ * interrupt. The devices, timers and the virtual clock keep running. Release resets the core and
+ * starts it at the reset PC (cp_core_reset_pc: CP_BOOTROM_BASE with cp-bootrom), as the machine
+ * reset did. arm_set_cpu_on is not used: its firmware reset would force another EL and mode.
+ */
+static void cp_core_hold_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+    arm_set_cpu_off(arm_cpu_mp_affinity(ARM_CPU(cs)));
+}
+
+static void cp_core_release_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+    cs->halted = 0;
+    /* a core built with start_powered_off would stay PSCI_OFF after cpu_reset: the release powers it on */
+    ARM_CPU(cs)->power_state = PSCI_ON;
+    cpu_set_pc(cs, cp_core_reset_pc);   /* as cp_reset() does for the machine reset */
+}
 
 /*
  * AP SCU writes forwarded by the AP's spi0-link [O a6700 updater ud_spicom_boot.elf -c: CP_RESET <- 0,
@@ -5067,9 +5094,19 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
     if (!(val & 1u)) {
         if (!cp_spi0_held) {
             cp_spi0_held = true;
-            vm_stop(RUN_STATE_PAUSED);
-            error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP held in reset (VM "
-                         "paused) (E6700003)\n", val);
+            if (cp_reset_hold) {
+                CPUState *cs;
+
+                CPU_FOREACH(cs) {
+                    async_run_on_cpu(cs, cp_core_hold_work, RUN_ON_CPU_NULL);
+                }
+                error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP cores held in reset (PSCI "
+                             "off); the CP machine keeps running (cp-reset-hold, E6700003)\n", val);
+            } else {
+                vm_stop(RUN_STATE_PAUSED);
+                error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP held in reset (VM "
+                             "paused) (E6700003)\n", val);
+            }
         }
         return;
     }
@@ -5078,6 +5115,17 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
         return;
     }
     cp_spi0_held = false;
+    if (cp_reset_hold) {
+        CPUState *cs;
+
+        CPU_FOREACH(cs) {
+            async_run_on_cpu(cs, cp_core_release_work, RUN_ON_CPU_NULL);
+        }
+        a6700_spi0_redrive(cp_spi0_dev);
+        error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP cores released at 0x%llx "
+                     "(cp-reset-hold, E6700003)\n", val, (unsigned long long)cp_core_reset_pc);
+        return;
+    }
     qemu_system_reset(SHUTDOWN_CAUSE_GUEST_RESET);
     a6700_spi0_redrive(cp_spi0_dev);
     error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP released from reset (machine reset, "
@@ -8035,6 +8083,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         rctx->cpu = ARM_CPU(cpuobj);
         rctx->pc = cp_bootrom_on(s) ? CP_BOOTROM_BASE
                    : s->loader_exec ? CP_LOADER_ENTRY : CP_ENTRY;
+        cp_core_reset_pc = rctx->pc;
         qemu_register_reset(cp_reset, rctx);
     }
 
@@ -8925,35 +8974,38 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "and P18.2 (ch 1) level change sends one BELL frame\n");
     }
 
-    if (!s->cp_image) {
+    preloads = cp_parse_preloads(s);
+    /* E6700002: the flat image is optional when cp-bootrom maps the mask ROM (cores reset there) */
+    if (!s->cp_image && !cp_bootrom_on(s)) {
         error_report("sony-a6700-cp: cp-image=<path> is required");
         exit(1);
     }
-    if (!g_file_get_contents(s->cp_image, (gchar **)&data, &len, &err)) {
-        error_report("sony-a6700-cp: cannot read %s: %s", s->cp_image,
-                     err->message);
-        exit(1);
-    }
-    if (CP_ENTRY + len > cp_ram[0].size) {
-        error_report("sony-a6700-cp: image does not fit DRAM");
-        exit(1);
-    }
-    preloads = cp_parse_preloads(s);
-    for (guint i = 0; i < preloads->len; i++) {
-        CpPreload *p = g_ptr_array_index(preloads, i);
-
-        if (p->addr < CP_ENTRY + len && p->addr + p->len > CP_ENTRY) {
-            if (!cp_range_inside(p->addr, p->len, CP_ENTRY, len)) {
-                error_report("sony-a6700-cp: cp-preload 0x%llx+0x%zx crosses "
-                             "the cp-image end", p->addr, p->len);
-                exit(1);
-            }
-            memcpy(data + (p->addr - CP_ENTRY), p->data, p->len);
-            p->image_patch = true;
+    if (s->cp_image) {
+        if (!g_file_get_contents(s->cp_image, (gchar **)&data, &len, &err)) {
+            error_report("sony-a6700-cp: cannot read %s: %s", s->cp_image,
+                         err->message);
+            exit(1);
         }
+        if (CP_ENTRY + len > cp_ram[0].size) {
+            error_report("sony-a6700-cp: image does not fit DRAM");
+            exit(1);
+        }
+        for (guint i = 0; i < preloads->len; i++) {
+            CpPreload *p = g_ptr_array_index(preloads, i);
+
+            if (p->addr < CP_ENTRY + len && p->addr + p->len > CP_ENTRY) {
+                if (!cp_range_inside(p->addr, p->len, CP_ENTRY, len)) {
+                    error_report("sony-a6700-cp: cp-preload 0x%llx+0x%zx crosses "
+                                 "the cp-image end", p->addr, p->len);
+                    exit(1);
+                }
+                memcpy(data + (p->addr - CP_ENTRY), p->data, p->len);
+                p->image_patch = true;
+            }
+        }
+        rom_add_blob_fixed("cp-image", data, len, CP_ENTRY);
+        g_free(data);
     }
-    rom_add_blob_fixed("cp-image", data, len, CP_ENTRY);
-    g_free(data);
 
     /*
      * Opt-in tomco.txt at PA 0x00100000 [O] (0x6007C8 does strncmp(0x100000,
@@ -9891,6 +9943,17 @@ static void cp_set_cp_ddr_phy(Object *obj, bool value, Error **errp)
     cp_ddr_phy = value;
 }
 
+/* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
+static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
+{
+    return cp_reset_hold;
+}
+
+static void cp_set_cp_reset_hold(Object *obj, bool value, Error **errp)
+{
+    cp_reset_hold = value;
+}
+
 /* E6700002 cp-bootmode (file-scope cp_scu_bootmode): read-only SCU strap word +0xF10 */
 static void cp_get_cp_bootmode(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
 {
@@ -10415,7 +10478,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
 
     object_class_property_add_str(oc, "cp-image", cp_get_image, cp_set_image);
     object_class_property_set_description(oc, "cp-image",
-                                          "[param] Flat CP image loaded and entered at 0x00108000");
+                                          "[param] Flat CP image loaded and entered at 0x00108000 "
+                                          "(required unless cp-bootrom is set)");
     object_class_property_add(oc, "cp-cores", "uint32", cp_get_cores, cp_set_cores,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-cores",
@@ -10727,6 +10791,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "meaning here: upstream's 'bit 0 doubles as BOOT_SERIAL_IN' is the AP (Mira) BOOTMODE [W]]; "
         "[I] same strap on the a6700 CP LSI; default 0 = EXBL header NOR boot. "
         "Only a ROM boot (cp-bootrom) reads it; cpapp does not; a non-zero value needs cp-scu-straps=on");
+    object_class_property_add_bool(oc, "cp-reset-hold", cp_get_cp_reset_hold, cp_set_cp_reset_hold);
+    object_class_property_set_description(oc, "cp-reset-hold",
+        "[model] E6700003 AP CP_RESET low (spi0-link): holds only the CP cores in reset (PSCI off, "
+        "reset again at release to the reset PC); the CP devices, timers and virtual clock keep "
+        "running, so the machine stays in lockstep. =off: the whole VM pauses (vm_stop) and a machine "
+        "reset releases it (the pre-2026-12-14 behaviour). Default on");
     object_class_property_add_bool(oc, "cp-ddr-phy", cp_get_cp_ddr_phy, cp_set_cp_ddr_phy);
     object_class_property_set_description(oc, "cp-ddr-phy",
         "[model] DDR controller/PHY contract (2026-12-14, CP DGU script SPI push path): DDRC "

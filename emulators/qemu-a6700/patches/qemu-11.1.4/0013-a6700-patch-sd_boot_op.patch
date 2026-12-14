@@ -10,7 +10,7 @@ Subject: [PATCH 13/18] a6700 patch sd_boot_op
  3 files changed, 123 insertions(+), 2 deletions(-)
 
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index c9fb92f..ce72cf8 100644
+index 9a144ae..12c405a 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
 @@ -167,6 +167,12 @@ struct SDState {
@@ -23,10 +23,10 @@ index c9fb92f..ce72cf8 100644
 +    bool a6700_boot_active;
 +    uint64_t a6700_boot_pos;
 +    uint64_t a6700_boot_end;
+     bool a6700_real_geometry;   /* a6700-real-geometry: live Samsung eMMC CID/CSD/EXT_CSD (plan C) */
  
      const SDProto *proto;
- 
-@@ -361,6 +367,13 @@ static enum SDCardModes sd_mode(SDState *sd)
+@@ -362,6 +368,13 @@ static enum SDCardModes sd_mode(SDState *sd)
      case sd_programming_state:
      case sd_disconnect_state:
          return sd_data_transfer_mode;
@@ -40,7 +40,7 @@ index c9fb92f..ce72cf8 100644
      default:
          g_assert_not_reached();
      }
-@@ -933,6 +946,7 @@ static void sd_reset(DeviceState *dev)
+@@ -949,6 +962,7 @@ static void sd_reset(DeviceState *dev)
      sect = sd_addr_to_wpnum(size) + 1;
  
      sd->state = sd_idle_state;
@@ -48,7 +48,7 @@ index c9fb92f..ce72cf8 100644
  
      /* card registers */
      sd->rca = sd_is_emmc(sd) ? 0x0001 : 0x0000;
-@@ -1661,6 +1675,45 @@ static sd_rsp_type_t sd_cmd_to_sendingdata(SDState *sd, SDRequest req,
+@@ -1677,6 +1691,45 @@ static sd_rsp_type_t sd_cmd_to_sendingdata(SDState *sd, SDRequest req,
      return sd_r1;
  }
  
@@ -94,7 +94,7 @@ index c9fb92f..ce72cf8 100644
  /* CMD0 */
  static sd_rsp_type_t sd_cmd_GO_IDLE_STATE(SDState *sd, SDRequest req)
  {
-@@ -1677,6 +1730,10 @@ static sd_rsp_type_t sd_cmd_GO_IDLE_STATE(SDState *sd, SDRequest req)
+@@ -1693,6 +1746,10 @@ static sd_rsp_type_t sd_cmd_GO_IDLE_STATE(SDState *sd, SDRequest req)
          sd->state = sd_idle_state;
          sd_reset(DEVICE(sd));
      }
@@ -105,7 +105,7 @@ index c9fb92f..ce72cf8 100644
  
      return sd_is_spi(sd) ? sd_r1 : sd_r0;
  }
-@@ -2538,7 +2595,8 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
+@@ -2554,7 +2611,8 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
          req->cmd &= 0x3f;
      }
  
@@ -115,7 +115,7 @@ index c9fb92f..ce72cf8 100644
          qemu_log_mask(LOG_GUEST_ERROR, "SD: Card is sleeping\n");
          rtype = sd_r0;
          goto send_response;
-@@ -2864,6 +2922,27 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+@@ -2880,6 +2938,27 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
          return length;
      }
  
@@ -143,15 +143,15 @@ index c9fb92f..ce72cf8 100644
      blk_len = sd_blk_len(sd);
  
      trace_sdcard_read_data(sd->proto->name,
-@@ -3250,6 +3329,8 @@ static const Property emmc_properties[] = {
+@@ -3272,6 +3351,8 @@ static const Property emmc_properties[] = {
      DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
      DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
      DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 0),
 +    DEFINE_PROP_BOOL("a6700-boot-op", SDState, a6700_boot_op, false),
 +    DEFINE_PROP_BOOL("a6700-sleep-fix", SDState, a6700_sleep_fix, false),
+     DEFINE_PROP_BOOL("a6700-real-geometry", SDState, a6700_real_geometry, false),
      DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
      DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
- };
 diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 index 1ba32c3..61b5160 100644
 --- a/hw/sd/sdhci.c

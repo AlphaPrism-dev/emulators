@@ -356,6 +356,10 @@
     "group": "param",
     "type": "uint32"
    },
+   "emmc-live-regs": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "emmc-rom-sleep": {
     "group": "stand-in",
     "type": "bool"
@@ -363,6 +367,10 @@
    "emmc-rom-warm": {
     "group": "stand-in",
     "type": "bool"
+   },
+   "emmc-rpmb-size": {
+    "group": "param",
+    "type": "uint32"
    },
    "gic-live-targets": {
     "group": "model",
@@ -815,6 +823,10 @@
     "type": "uint32"
    },
    "cp-reg-store": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-reset-hold": {
     "group": "model",
     "type": "bool"
    },

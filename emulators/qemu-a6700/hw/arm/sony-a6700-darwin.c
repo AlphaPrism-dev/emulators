@@ -43,6 +43,7 @@
 #include "system/runstate.h"
 #include "exec/address-spaces.h"
 #include "../misc/a6700-sio.h"
+#include "a6700-timebase.h"
 
 #define TYPE_SONY_A6700_DARWIN_MACHINE MACHINE_TYPE_NAME("sony-a6700-darwin")
 
@@ -52,6 +53,7 @@ typedef struct SonyA6700DarwinState {
     char *link;    /* darwin-link [harness] */
     char *adc;     /* darwin-adc [param] */
     char *pins;    /* darwin-pins [param] */
+    A6700Timebase tb;   /* M1 lockstep time base, off by default (timebase-quantum-ns) */
 } SonyA6700DarwinState;
 
 #define DW_IMAGE_SIZE   0x38320u     /* [O] darwin_core.bin */
@@ -1082,6 +1084,7 @@ static void sony_a6700_darwin_init(MachineState *machine)
                  "dual timer %u Hz; link '%s', adc '%s', pins '%s' (E6700011)\n", (size_t)len,
                  DW_IMAGE_BASE, DW_IMAGE_BASE, DW_SYSCLK_HZ, DW_TIMER_HZ,
                  ms->link ? ms->link : "", ms->adc ? ms->adc : "", ms->pins ? ms->pins : "");
+    a6700_timebase_start(&ms->tb, "sony-a6700-darwin");
 }
 
 #define DW_STR_PROP(field)                                                              \
@@ -1101,6 +1104,8 @@ DW_STR_PROP(link)
 DW_STR_PROP(adc)
 DW_STR_PROP(pins)
 #undef DW_STR_PROP
+
+A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_darwin, SonyA6700DarwinState)
 
 static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
 {
@@ -1136,6 +1141,7 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[param] E6700011: input pin levels P<port><pin>:<0|1> "
                                           "separated by '/' (default: empty = pull-up enable "
                                           "only); P5B:1 = AP XPWR_OFF high [I]");
+    sony_a6700_darwin_tb_class_props(oc);
 }
 
 static const TypeInfo sony_a6700_darwin_machine_type = {
