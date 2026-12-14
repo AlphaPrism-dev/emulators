@@ -693,6 +693,16 @@ static A6700CryptWindow *a6700_create_crypt_window(MemoryRegion *sysmem)
  * crypt-emmc.ko or emmc.ko [O-neg, relocations]), a unit
  * that is not a non-zero multiple of 16, a LENGTH that is not a multiple of the unit, a write
  * beyond LENGTH, a key reuse with no key loaded.
+ *
+ * Output status [O] (STATUS +0x04 bit 18): crypt-emmc.ko cryptEmmc_pio_read stops when bit 18 is
+ * set, and the ROM-boot loader's self-test loop (0xFE0536CC..0xFE0537A8, status test at 0xFE05B518)
+ * reads output while bit 18 is clear: a read loop 0xFE053738 pops 4 words per pass and re-tests
+ * bit 18, with no bound of its own. Bit 18 is therefore a FIFO "output empty" flag. A unit that is
+ * transformed becomes output; each of its bytes is popped when the consumer reads it (in place, the
+ * window buffer is the FIFO). Bit 18 is clear while transformed output is unread, else set. The
+ * operation stays alive after its last unit until that output is drained (then it ends) or the next
+ * CTRL write ends it. Bypass operations keep bit 18 set (no transformed output tracked) [A].
+ * With the model off, bit 18 stays forced set as before.
  */
 typedef struct A6700CryptXts {
     uint32_t *regs;             /* the crypt-emmc register words */
@@ -708,8 +718,10 @@ typedef struct A6700CryptXts {
     uint32_t len;
     uint32_t nunits;
     uint32_t done;              /* transformed units of the operation */
+    uint32_t read_bytes;        /* bytes of transformed units the consumer has read */
     uint8_t tweak[16];
     uint8_t *fill;              /* one bit per operation byte */
+    uint8_t *rfill;             /* one bit per operation byte: popped by a read */
     uint32_t *unit_fill;        /* written bytes per unit */
     uint64_t ops;
     uint64_t units;
@@ -717,11 +729,20 @@ typedef struct A6700CryptXts {
 
 static A6700CryptXts a6700_xts;
 
+/* STATUS bit 18 is clear while transformed output is unread [O, see the contract comment above]. */
+static bool a6700_xts_output_pending(void)
+{
+    return a6700_xts.active && !a6700_xts.bypass &&
+           (uint64_t)a6700_xts.done * a6700_xts.unit > a6700_xts.read_bytes;
+}
+
 static void a6700_xts_end_op(void)
 {
     g_free(a6700_xts.fill);
+    g_free(a6700_xts.rfill);
     g_free(a6700_xts.unit_fill);
     a6700_xts.fill = NULL;
+    a6700_xts.rfill = NULL;
     a6700_xts.unit_fill = NULL;
     a6700_xts.active = false;
     a6700_xts.armed = false;
@@ -741,10 +762,13 @@ static void a6700_xts_reg_write(hwaddr word, const uint32_t *r)
     if (word != 0x00) {
         return;
     }
-    if (a6700_xts.active && !a6700_xts.bypass) {
+    if (a6700_xts.active && !a6700_xts.bypass &&
+        (a6700_xts.done < a6700_xts.nunits || a6700_xts_output_pending())) {
         A6700_LOG_RL("crypt-xts-abandon", LOG_UNIMP,
                      "a6700-crypt-xts: CTRL <- 0x%x ends op #%" PRIu64 " with %u of %u units "
-                     "transformed\n", r[0], a6700_xts.ops, a6700_xts.done, a6700_xts.nunits);
+                     "transformed, %" PRIu64 " output bytes unread\n", r[0], a6700_xts.ops,
+                     a6700_xts.done, a6700_xts.nunits,
+                     (uint64_t)a6700_xts.done * a6700_xts.unit - a6700_xts.read_bytes);
     }
     a6700_xts_end_op();
     if (r[0] & BIT(0)) {
@@ -843,7 +867,9 @@ static bool a6700_xts_latch(void)
     }
     a6700_xts.nunits = a6700_xts.len / a6700_xts.unit;
     a6700_xts.done = 0;
+    a6700_xts.read_bytes = 0;
     a6700_xts.fill = g_malloc0(a6700_xts.len / 8 + 1);
+    a6700_xts.rfill = g_malloc0(a6700_xts.len / 8 + 1);
     a6700_xts.unit_fill = g_new0(uint32_t, a6700_xts.nunits);
     a6700_xts.active = true;
     if (a6700_xts.ops <= 8 || !(a6700_xts.ops & (a6700_xts.ops - 1))) {
@@ -882,9 +908,8 @@ static void a6700_xts_unit(A6700CryptWindow *w, uint32_t u)
         return;
     }
     a6700_xts.units++;
-    if (++a6700_xts.done == a6700_xts.nunits) {
-        a6700_xts_end_op();
-    }
+    /* the operation stays alive until its output is drained (a6700_xts_window_read) */
+    a6700_xts.done++;
 }
 
 static void a6700_xts_window_write(A6700CryptWindow *w, hwaddr off, unsigned size)
@@ -927,6 +952,7 @@ static void a6700_xts_window_write(A6700CryptWindow *w, hwaddr off, unsigned siz
 
 static void a6700_xts_window_read(hwaddr off, unsigned size)
 {
+    hwaddr b;
     uint32_t u;
 
     if (!a6700_xts.active || a6700_xts.bypass || off >= a6700_xts.len) {
@@ -938,6 +964,22 @@ static void a6700_xts_window_read(hwaddr off, unsigned size)
                      "a6700-crypt-xts: op #%" PRIu64 " read +0x%" HWADDR_PRIx " size %u of "
                      "unit %u before it is complete (%u of %u bytes)\n", a6700_xts.ops, off,
                      size, u, a6700_xts.unit_fill[u], a6700_xts.unit);
+    }
+    /*
+     * The pop: each read byte of a transformed unit counts once (its own unit decides); bytes of
+     * unfinished units do not count.
+     */
+    for (b = off; b < off + size && b < a6700_xts.len; b++) {
+        u = b / a6700_xts.unit;
+        if (a6700_xts.unit_fill[u] != a6700_xts.unit ||
+            (a6700_xts.rfill[b >> 3] & (1u << (b & 7)))) {
+            continue;
+        }
+        a6700_xts.rfill[b >> 3] |= 1u << (b & 7);
+        a6700_xts.read_bytes++;
+    }
+    if (a6700_xts.done == a6700_xts.nunits && !a6700_xts_output_pending()) {
+        a6700_xts_end_op();
     }
 }
 
@@ -1564,8 +1606,15 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
          * builder (0xFE04D768) return error 8 when bit 1 is clear, where crypt-emmc.ko's
          * cryptEmmc_setKey returns the same 8 when bit 0 is set [O, E6700004]; bit 1 is read
          * as the idle/ready complement of bit 0 (busy) [I]. crypt-emmc.ko never tests bit 1.
+         * Bit 18 (output empty) is computed per read with the XTS model on (see
+         * a6700_xts_output_pending); with it off it stays forced set.
          */
-        v = (v & ~BIT(0)) | BIT(1) | BIT(18) | BIT(20);
+        v = (v & ~BIT(0)) | BIT(1) | BIT(20);
+        if (!a6700_xts_on || !a6700_xts_output_pending()) {
+            v |= BIT(18);
+        } else {
+            v &= ~BIT(18);
+        }
     }
     if (abs >= 0xF1388100 && abs < 0xF1388120 && (v & BIT(27))) {
         /*
@@ -1963,6 +2012,15 @@ static void a6700_uart_boot_create(const char *id)
                  "CARRIER 1\n", id);
 }
 
+/*
+ * crypt-emmc +0x40..+0x7C hold the key words (E6700004 a6700_xts_load_key): the register logs
+ * print "<key word>" for them, never the value; only SHA-256 fingerprints of the key are logged.
+ */
+static bool a6700_crypt_key_word(hwaddr off)
+{
+    return (off & ~3ULL) >= 0x40 && (off & ~3ULL) <= 0x7C;
+}
+
 static uint64_t a6700_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700Regs *s = opaque;
@@ -1972,7 +2030,10 @@ static uint64_t a6700_regs_read(void *opaque, hwaddr off, unsigned size)
         v = (v & ~1U) | a6700_ub_level();   /* E6700010 ap-uart-boot: BOOTMODE bit 0 */
     }
 
-    if (s->base == A6700_CRYPT_EMMC_BASE) {
+    if (s->base == A6700_CRYPT_EMMC_BASE && a6700_crypt_key_word(off)) {
+        A6700_LOG_RL("crypt-emmc-read", LOG_UNIMP, "a6700-crypt-emmc: read  +0x%x -> <key word>\n",
+                     (unsigned)off);
+    } else if (s->base == A6700_CRYPT_EMMC_BASE) {
         A6700_LOG_RL("crypt-emmc-read", LOG_UNIMP, "a6700-crypt-emmc: read  +0x%x -> 0x%x\n",
                      (unsigned)off, v);
     }
@@ -1986,7 +2047,10 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
     hwaddr word = off & ~3ULL;
     uint32_t v = (uint32_t)val;
 
-    if (s->base == A6700_CRYPT_EMMC_BASE) {
+    if (s->base == A6700_CRYPT_EMMC_BASE && a6700_crypt_key_word(off)) {
+        A6700_LOG_RL("crypt-emmc-write", LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- <key word>\n",
+                     (unsigned)off);
+    } else if (s->base == A6700_CRYPT_EMMC_BASE) {
         A6700_LOG_RL("crypt-emmc-write", LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- 0x%x\n",
                      (unsigned)off, v);
     }
