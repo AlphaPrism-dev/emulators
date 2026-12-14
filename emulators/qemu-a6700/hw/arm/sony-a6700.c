@@ -22539,7 +22539,10 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     mc->desc = "Sony ILCE-6700 (CXD90057) first-boot research machine";
     mc->init = sony_a6700_init;
     mc->max_cpus = 4;
-    mc->default_cpus = 1;
+    /* AP-06: the camera has four CPUs (GICD_TYPER 0x0000FC68 CPUNumber 3,
+     * kernel reports 4x Cortex-A35), and the DT describes four; -smp 1 stays
+     * the control for the pre-AP-06 single-CPU default. */
+    mc->default_cpus = 4;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a35");
     mc->default_ram_size = 512 * MiB;
     mc->default_ram_id = "a6700.ram";
