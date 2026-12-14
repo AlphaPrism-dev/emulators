@@ -988,6 +988,10 @@
     "group": "param",
     "type": "str"
    },
+   "darwin-i2c-0x6b": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "darwin-image": {
     "group": "param",
     "type": "str"
@@ -995,6 +999,10 @@
    "darwin-link": {
     "group": "harness",
     "type": "str"
+   },
+   "darwin-mfs3-i2c": {
+    "group": "model",
+    "type": "bool"
    },
    "darwin-pins": {
     "group": "param",

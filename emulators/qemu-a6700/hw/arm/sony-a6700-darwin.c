@@ -73,6 +73,10 @@ typedef struct SonyA6700DarwinState {
 #define DW_IRQ_ADC0     25           /* [O] handler 0x5E61, unit 0 */
 #define DW_FIFO         128          /* [O] 128-byte frames, FBYTE2 = 0x80 */
 #define DW_ADC_FIFO     16           /* [I] FM3 scan FIFO depth */
+#define DW_IRQ_MFS3     18           /* [O] channel table 0x37DE8 (MFS3 entry): IRQ byte +8 = 18 */
+#define DW_I2C_FIFO     16           /* [I] FM3 MFS FIFO depth */
+#define DW_I2C_SLAVE    0x6B         /* [O] slave 7-bit address of the I2C driver (E6700011 decode) */
+#define DW_POWER_STATE  0x200026D4u  /* [O] Darwin power state: 0 Init, 1 Seton, 2 On (E6700011) */
 #define DW_LOG_MAX      16
 
 /* ------------------------------------------------------------------ file-scope state */
@@ -216,6 +220,15 @@ static uint32_t dtim_mis(unsigned t)
 {
     return address_space_ldl_le(&address_space_memory, 0x40015014 + 0x20 * t,
                                 MEMTXATTRS_UNSPECIFIED, NULL) & 1;
+}
+
+/*
+ * Darwin's power state word (SRAM 0x200026D4, [O] main 0x96EA sets 1 "Seton", InitCom 0x4D0E arms
+ * the AP link after it).  Read with no side effect (K.2): the boundary JSON and the MFS5 enable log.
+ */
+static uint32_t dw_power_state(void)
+{
+    return address_space_ldl_le(&address_space_memory, DW_POWER_STATE, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
 /*
@@ -610,6 +623,8 @@ static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 
 static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 {
+    static bool enable_logged;
+
     if (o == 0x08 && size <= 2) {
         if (dw.tx_n >= DW_FIFO) {
             dw_refuse("mfs5: transmit FIFO overflow");
@@ -649,6 +664,293 @@ static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
         dw.io[off + i] = b;
     }
     mfs5_update();
+    if (!enable_logged && mfs5_slave_on()) {
+        /* K.2 log: the power word at the first slave enable (the power gate of the owner decision) */
+        uint32_t ps = dw_power_state();
+
+        enable_logged = true;
+        error_printf("sony-a6700-darwin: mfs5 CSIO slave armed #1 (SMR 0x%02x SCR 0x%02x), power "
+                     "state 0x%08x = %u (icount %" PRId64 ")\n", dw.io[0x38500], dw.io[0x38501],
+                     ps, ps, dw_icount());
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ MFS3: I2C master (E6700011 K.1) */
+
+/*
+ * Options (file-scope state, layout-neutral; bool properties of the Darwin machine).
+ * darwin-mfs3-i2c [model]: the MFS3 I2C master below; =off keeps the stored-only model (writes
+ * stored, nothing completes).  darwin-i2c-0x6b [stand-in]: the slave at DW_I2C_SLAVE; =off makes
+ * it NACK like an absent device.  Without the master the stand-in is inert (one log line; an
+ * explicit =on refuses).
+ */
+static bool dw_mfs3_i2c = true;
+static bool dw_i2c_0x6b = true;
+static bool dw_i2c_0x6b_set;
+
+/*
+ * MFS3 0x40038300 [I FM3 MFS I2C public layout], each bit cross-checked against the Darwin I2C
+ * driver (init 0xC0C2, start 0xBE92, completion callback 0xBEE4 (set at 0xC026 on the NACK path),
+ * IRQ 18 -> 0xC626 -> callback [0x200027AC], timeout 0xACAC / 0xBE21).  Channel table 0x37DE8 [O]: base
+ * 0x40038300, rate 400 kHz, IRQ 18, timeout 10000 ticks.
+ *
+ * Registers: SMR +0x00 (0xC0C2 writes 0x80, I2C mode); IBCR +0x01; IBSR +0x04; SSR +0x05; TDR/RDR
+ * +0x08 (halfword writes 0xBED0, read 0xBF78); BGR +0x0C (rate = 40 MHz / (BGR + 1) [I]; 0xC0C2
+ * computes BGR = (40 MHz + rate / 2) / rate - 1 [O]); ISBA +0x10 and ISMK +0x11 (slave function:
+ * 0xC0EC and 0xC0F0 write 0 and 0xFF; stored, master only; 0xC670 clears ISMK bit 7 [O], not
+ * modelled); FCR0 +0x14, FCR1 +0x15, FBYTE1 +0x18, FBYTE2 +0x19 (start 0xBEAE..0xBEC6: FCR0 0,
+ * FCR1 0, FCR0 0x0C = flush, FBYTE1 0, FBYTE2 0, FCR0 3 [O]; 0xC040 tests FBYTE1 == 0 [O]).
+ *
+ * IBCR (+0x01), driver evidence per bit [O]:
+ *   MSS 0x80: set with INTE by the start (0xBEDC orr 0x84); cleared by every stop write (0xBF98
+ *     bic 0xA0, 0xC036 bic 0xE1, 0xC258 bic 0xC5; each one also sets 0x08).
+ *   ACT 0x40: cleared by the start (0xBEA0 bic 0x50) and by every INT acknowledge (0xBF2A bic 0x41,
+ *     0xBFD4 bic 0x41, 0xC0AE bic 0x41).  Set by the hardware at START [I]; the driver's ACT = 0
+ *     writes are ignored, so ACT is not a driver-owned flag.
+ *   ACKE 0x20: set at the start (0xBEA4 orr 0x20); cleared at the stop (0xBF98 bic 0xA0).
+ *   WSEL 0x10: cleared at the start (0xBEA0 bic 0x50); stored only.
+ *   INTE 0x04: set at the start (0x84); cleared by the completion callback (0xBF0C, 0xBF20 bic 0x0C)
+ *     and by the stop write 0xC258.  An IRQ is raised only while INTE is set [I].
+ *   0x08: set by every stop write, cleared by the completion callback [O]; its meaning is not
+ *     decoded [U]: stored only.
+ *   INT 0x01: read by the driver at 0xC006 (and r7, r5, #1); cleared by writing 0 (0xC0AE, 0xBF2A);
+ *     set by the hardware after each byte and at STOP [I].
+ * IBSR (+0x04):
+ *   RACK 0x40, 1 = NACK: read at 0xC002, tested at 0xC016 (set -> result -4) [O]; set by the
+ *     hardware after each byte [I].
+ *   SPC 0x02: tested at 0xBF00 (completion) and cleared by writing 0 (0xBF04 bic #2) [O]; set by the
+ *     hardware at STOP [I].
+ *   BB 0x01: not read by the decoded driver code [U]; busy from START to STOP [I, public layout].
+ *   0x80: tested at 0xBF62 (receive setup) [U]; not modelled.
+ * SSR (+0x05): written 0 at the start (0xBE9A) [O]; bit 2 RDRF (0xBF5A, receive path) and bit 3
+ *   error (0xBFBA, result -2) [O] are never set here: no receive path and no error source.
+ * Result cell [0x200027A8 + ch * 4] [O]: -1 pending, 0 success (0xBF0C..0xBF1A, SPC seen), -4 NACK
+ * (0xC01A), -2 SSR error (0xBFC4), -5 (0xBFB2).
+ *
+ * Cadence: the TX bytes are queued before the start (0xBECC loop).  START (MSS 0 -> 1 with a queued
+ * byte) sets BB and ACT.  Each byte takes 9 bit times [I] (bit = (BGR + 1) / 40 MHz, virtual clock);
+ * then INT = 1, IRQ 18 if INTE, with RACK = the slave's answer.  The driver's INT acknowledge (INT
+ * written 0, MSS kept) starts the next queued byte [O 0xC0AE].  STOP (MSS 1 -> 0 with BB or ACT)
+ * sets BB = 0, ACT = 0, SPC = 1 and INT = 1 [I]; the completion callback reads SPC as success.
+ * Open driver question: the stop write 0xC258 clears INTE in the same write.  If the TX success path
+ * uses it, the STOP INT raises no IRQ and the completion reaches the driver only through its timeout
+ * (0xACAC / 0xBE21, 10000 ticks) [O for the write, U for the path].  The model follows the rule
+ * "IRQ only with INTE" and raises nothing the driver did not enable.
+ * Fail-closed: a START with no queued byte, an MSS 1 write on an active bus (no repeated START in
+ * this model), a read address (R/W bit 1) and any slave other than 0x6B are logged and NACKed;
+ * nothing is read back and no completion is invented.
+ */
+static struct {
+    QEMUTimer *byte_timer;
+    uint8_t txf[DW_I2C_FIFO];
+    unsigned tx_n;
+    uint8_t dev;                          /* slave that ACKed the address, 0 = none */
+    bool addressed, nack_rest, reg_set;
+    uint8_t reg;                          /* 0x6B register pointer */
+    uint8_t regs6b[256];                  /* 0x6B stand-in: written registers [A] */
+    bool addr_logged[128], rdr_logged;
+    unsigned tx_logs, dev_logs;
+} dw_i2c;
+
+static void mfs3_irq(void)
+{
+    uint8_t ibcr = dw.io[0x38301];
+
+    qemu_set_irq(dw.nvic[DW_IRQ_MFS3], (ibcr & 0x04) && (ibcr & 0x01));
+}
+
+/* One byte = 9 bit times [I]; one bit = (BGR + 1) / 40 MHz [I], BGR is the halfword at +0x0C. */
+static void mfs3_byte_start(void)
+{
+    uint64_t bit_ns = (uint64_t)(st_get(0x3830C, 2) + 1) * 1000000000u / DW_SYSCLK_HZ;
+
+    timer_mod(dw_i2c.byte_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)(9 * bit_ns));
+}
+
+static void mfs3_log_addr(uint8_t wire, const char *what)
+{
+    unsigned a7 = wire >> 1;
+
+    if (dw_i2c.addr_logged[a7]) {
+        return;
+    }
+    dw_i2c.addr_logged[a7] = true;
+    error_printf("sony-a6700-darwin: mfs3 address 0x%02x (wire 0x%02x): %s (icount %" PRId64 ")\n",
+                 a7, wire, what, dw_icount());
+}
+
+/*
+ * The addressed slave's answer to one byte (true = ACK) [A].  The first byte of a transfer is the
+ * address: 0x6B (stand-in on) ACKs it; a read (R/W bit 1) and every other address are NACKed.  Then
+ * the 0x6B stand-in takes the first data byte as its register pointer and stores the rest with
+ * auto-increment.  After a NACK the rest of the transfer is NACKed.
+ */
+static bool mfs3_slave_answer(uint8_t b)
+{
+    unsigned a7 = b >> 1;
+
+    if (dw_i2c.nack_rest) {
+        return false;
+    }
+    if (!dw_i2c.addressed) {
+        dw_i2c.addressed = true;
+        if (b & 1) {
+            dw_i2c.nack_rest = true;
+            mfs3_log_addr(b, "read transfer not served: NACK [A]");
+            return false;
+        }
+        if (a7 == DW_I2C_SLAVE && dw_i2c_0x6b) {
+            dw_i2c.dev = DW_I2C_SLAVE;
+            dw_i2c.reg_set = false;
+            mfs3_log_addr(b, "0x6B stand-in ACKs the address [A]");
+            return true;
+        }
+        dw_i2c.nack_rest = true;
+        mfs3_log_addr(b, "no device at this address: NACK [A]");
+        return false;
+    }
+    if (!dw_i2c.reg_set) {
+        dw_i2c.reg = b;
+        dw_i2c.reg_set = true;
+        return true;
+    }
+    dw_i2c.regs6b[dw_i2c.reg++] = b;
+    if (dw_i2c.dev_logs++ < DW_LOG_MAX) {
+        error_printf("sony-a6700-darwin: 0x6B stand-in: reg 0x%02x <- 0x%02x (icount %" PRId64
+                     ") [A]\n", dw_i2c.reg - 1, b, dw_icount());
+    }
+    return true;
+}
+
+/* A byte has been shifted out: the slave answers, RACK holds the answer, INT is raised [I]. */
+static void mfs3_byte_done(void *opaque)
+{
+    uint8_t b;
+    bool ack;
+
+    if (!(dw.io[0x38301] & 0x40) || !dw_i2c.tx_n) {
+        return;
+    }
+    b = dw_i2c.txf[0];
+    memmove(dw_i2c.txf, dw_i2c.txf + 1, --dw_i2c.tx_n);
+    ack = mfs3_slave_answer(b);
+    dw.io[0x38304] = (dw.io[0x38304] & ~0x40) | (ack ? 0 : 0x40);   /* RACK, 1 = NACK [O 0xC016] */
+    dw.io[0x38301] |= 0x01;                                          /* INT [I] */
+    mfs3_irq();
+}
+
+/* STOP (MSS 1 -> 0 with a transfer active): BB 0, ACT 0, SPC 1, INT 1 [I]; IRQ only with INTE. */
+static void mfs3_stop(void)
+{
+    timer_del(dw_i2c.byte_timer);
+    dw_i2c.addressed = false;
+    dw_i2c.nack_rest = false;
+    dw_i2c.reg_set = false;
+    dw_i2c.dev = 0;
+    dw.io[0x38301] &= ~0x40;
+    dw.io[0x38304] = (dw.io[0x38304] & ~0x01) | 0x02;
+    dw.io[0x38301] |= 0x01;
+    mfs3_irq();
+}
+
+/* START (MSS 0 -> 1): BB 1, ACT 1 [I], then the queued address byte takes 9 bit times. */
+static void mfs3_start(void)
+{
+    if (!dw_i2c.tx_n) {
+        if (dw_i2c.tx_logs++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: mfs3 START with an empty TX FIFO: nothing sent "
+                         "(fail-closed) (icount %" PRId64 ")\n", dw_icount());
+        }
+        return;
+    }
+    dw_i2c.addressed = false;
+    dw_i2c.nack_rest = false;
+    dw_i2c.reg_set = false;
+    dw_i2c.dev = 0;
+    dw.io[0x38304] |= 0x01;
+    dw.io[0x38301] |= 0x40;
+    mfs3_byte_start();
+}
+
+static void mfs3_ibcr_write(uint8_t b)
+{
+    uint8_t old = dw.io[0x38301];
+    bool was_mss = old & 0x80, now_mss = b & 0x80;
+
+    /* ACT and INT are hardware-owned: a write cannot set them, a 0 written clears INT [O 0xC0AE] */
+    dw.io[0x38301] = (b & ~0x41) | (old & 0x40) | (old & b & 0x01);
+    if (now_mss && !was_mss) {
+        mfs3_start();
+    } else if (!now_mss && was_mss && ((dw.io[0x38304] & 0x01) || (old & 0x40))) {
+        mfs3_stop();
+    } else if (now_mss && was_mss && (old & 0x40) && dw_i2c.tx_logs++ < DW_LOG_MAX) {
+        error_printf("sony-a6700-darwin: mfs3 MSS written 1 on an active bus: no repeated START "
+                     "is modelled, ignored [I] (icount %" PRId64 ")\n", dw_icount());
+    } else if ((old & 0x01) && !(b & 0x01) && (dw.io[0x38301] & 0x40) && now_mss &&
+               !dw_i2c.nack_rest && dw_i2c.tx_n) {
+        mfs3_byte_start();              /* INT acknowledged: the next queued byte goes out [O 0xC0AE] */
+    }
+    mfs3_irq();
+}
+
+/* IBSR: SPC is cleared by writing 0 [O 0xBF04]; RACK and BB are hardware-owned [I]. */
+static void mfs3_ibsr_write(uint8_t b)
+{
+    uint8_t old = dw.io[0x38304];
+
+    dw.io[0x38304] = (old & ~0x02) | (old & b & 0x02);
+}
+
+static bool mfs3_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    if (o == 0x08 && size <= 2) {        /* TDR: queue one byte for the transmitter */
+        if (dw_i2c.tx_n >= DW_I2C_FIFO) {
+            dw_refuse("mfs3: transmit FIFO overflow");
+            return true;
+        }
+        dw_i2c.txf[dw_i2c.tx_n++] = val;
+        return true;
+    }
+    if (o < 0x0A && o + size > 0x08) {
+        return false;                    /* TDR: byte or halfword only */
+    }
+    for (unsigned i = 0; i < size; i++) {
+        unsigned r = o + i;
+        uint8_t b = val >> (8 * i);
+
+        if (r == 0x01) {
+            mfs3_ibcr_write(b);
+            continue;
+        }
+        if (r == 0x04) {
+            mfs3_ibsr_write(b);
+            continue;
+        }
+        if (r == 0x14 && (b & 0x0C)) {   /* FCL flushes the transmit FIFO [I] */
+            dw_i2c.tx_n = 0;
+            b &= ~0x0C;
+        }
+        dw.io[off + i] = b;
+    }
+    return true;
+}
+
+static bool mfs3_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    if (o == 0x08 && size <= 2) {        /* RDR: no receive path (read transfers are NACKed) [A] */
+        *v = 0;
+        if (!dw_i2c.rdr_logged) {
+            dw_i2c.rdr_logged = true;
+            error_printf("sony-a6700-darwin: mfs3 RDR read: no receive data is modelled, reads 0 "
+                         "[A] (logged once)\n");
+        }
+        return true;
+    }
+    if (o < 0x0A && o + size > 0x08) {
+        return false;
+    }
+    *v = st_get(off, size);
     return true;
 }
 
@@ -656,9 +958,9 @@ static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 
 /*
  * MFS0 0x40038000 (UART, [O harness] SMR 1, SCR 3/0x13, BGR 0x56): stored; transmit data and an
- * interrupt-driven transmitter are not modelled (REFUSE).  MFS3 0x40038300 (I2C master to slave
- * 0x6B [O harness], the charger [I]): stored, no bus: the transfer never completes and the
- * firmware's own timeout path runs [A, O harness]; logged once.  DMAC 0x40060000: stored, a
+ * interrupt-driven transmitter are not modelled (REFUSE).  MFS3 0x40038300 with darwin-mfs3-i2c=off
+ * (the K.1 master is in the MFS3 section above): stored, no bus: the transfer never completes and
+ * the firmware's own timeout path runs [A, O harness]; logged once.  DMAC 0x40060000: stored, a
  * channel enable (DMACA bit 31) is a REFUSE.  LVD / deep standby 0x40035000: stored, the deep
  * standby controls (+0x800..+0x813) are logged (the power-off path [O harness]).
  */
@@ -831,6 +1133,13 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_ADC:    ok = adc_read(off, o, size, &v); break;
     case BK_CRC:    ok = crc_read(off, o, size, &v); break;
     case BK_MFS5:   ok = mfs5_read(off, o, size, &v); break;
+    case BK_MFS3:
+        if (dw_mfs3_i2c) {
+            ok = mfs3_read(off, o, size, &v);
+        } else {
+            v = st_get(off, size);
+        }
+        break;
     default:        v = st_get(off, size); break;
     }
     if (!ok) {
@@ -864,8 +1173,10 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_ADC:    ok = adc_write(off, o, size, val); break;
     case BK_CRC:    ok = crc_write(off, o, size, val); break;
     case BK_MFS5:   ok = mfs5_write(off, o, size, val); break;
-    case BK_MFS0:
     case BK_MFS3:
+        ok = dw_mfs3_i2c ? mfs3_write(off, o, size, val) : guard_write(b, off, o, size, val);
+        break;
+    case BK_MFS0:
     case BK_DMAC:
     case BK_LVD:    ok = guard_write(b, off, o, size, val); break;
     default:        st_put(off, size, val); break;
@@ -1085,6 +1396,15 @@ static void sony_a6700_darwin_init(MachineState *machine)
         qemu_chr_fe_set_handlers(&dw.chr, dw_link_can_read, dw_link_read, dw_link_event, NULL,
                                  NULL, NULL, true);
     }
+    if (dw_mfs3_i2c) {
+        dw_i2c.byte_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mfs3_byte_done, NULL);
+    } else if (dw_i2c_0x6b) {
+        if (dw_i2c_0x6b_set) {
+            error_report("darwin-i2c-0x6b=on requires darwin-mfs3-i2c=on (no I2C master to answer)");
+            exit(1);
+        }
+        error_printf("sony-a6700-darwin: darwin-i2c-0x6b stand-in inert (darwin-mfs3-i2c=off) [A]\n");
+    }
     error_setg(&dw.blocker, "sony-a6700-darwin: the peripheral and link state is not migrated");
     migrate_add_blocker(&dw.blocker, &error_fatal);
     error_printf("sony-a6700-darwin: darwin_core.bin (%zu bytes) at 0x%x, VTOR 0x%x, SYSCLK %u Hz, "
@@ -1112,13 +1432,45 @@ DW_STR_PROP(adc)
 DW_STR_PROP(pins)
 #undef DW_STR_PROP
 
+static bool dw_get_mfs3_i2c(Object *obj, Error **errp)
+{
+    return dw_mfs3_i2c;
+}
+
+static void dw_set_mfs3_i2c(Object *obj, bool value, Error **errp)
+{
+    dw_mfs3_i2c = value;
+}
+
+static bool dw_get_i2c_0x6b(Object *obj, Error **errp)
+{
+    return dw_i2c_0x6b;
+}
+
+static void dw_set_i2c_0x6b(Object *obj, bool value, Error **errp)
+{
+    dw_i2c_0x6b = value;
+    dw_i2c_0x6b_set = true;
+}
+
 /*
  * J.3: the lockstep boundary sample (a6700-timebase.h), the same JSON as the AP and CP machines.
  * Darwin has no cp-link, so "link" is null.  Read-only: no setter, not in the snapshot layout.
+ * K.2: Darwin appends "power_gate" here, not in the shared builder (AP and CP do not carry it).
+ * "state" is the firmware's own power state word (SRAM 0x200026D4, [O]); "seton" is state >= 1,
+ * the gate of the owner decision [A]: the firmware's Seton stands in for the unknown supply enable.
  */
 static char *dw_get_timebase_boundary(Object *obj, Error **errp)
 {
-    return a6700_timebase_boundary_json(NULL);
+    char *base = a6700_timebase_boundary_json(NULL);
+    uint32_t st = dw_power_state();
+    char *out;
+
+    base[strlen(base) - 1] = '\0';          /* drop the closing brace of the shared object */
+    out = g_strdup_printf("%s,\"power_gate\":{\"state\":%u,\"seton\":%s}}", base, st,
+                          st >= 1 ? "true" : "false");
+    g_free(base);
+    return out;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_darwin, SonyA6700DarwinState)
@@ -1157,11 +1509,21 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[param] E6700011: input pin levels P<port><pin>:<0|1> "
                                           "separated by '/' (default: empty = pull-up enable "
                                           "only); P5B:1 = AP XPWR_OFF high [I]");
+    object_class_property_add_bool(oc, "darwin-mfs3-i2c", dw_get_mfs3_i2c, dw_set_mfs3_i2c);
+    object_class_property_set_description(oc, "darwin-mfs3-i2c",
+                                          "[model] E6700011 K.1: Darwin MFS3 I2C master, register "
+                                          "model decoded from the Darwin driver (default: on, "
+                                          "=off: writes stored, no bus)");
+    object_class_property_add_bool(oc, "darwin-i2c-0x6b", dw_get_i2c_0x6b, dw_set_i2c_0x6b);
+    object_class_property_set_description(oc, "darwin-i2c-0x6b",
+                                          "[stand-in] E6700011 K.1: I2C slave 0x6B stand-in, ACKs "
+                                          "writes and stores registers (default: on, needs "
+                                          "darwin-mfs3-i2c; =off: NACK like an absent device) [A]");
     object_class_property_add_str(oc, "timebase-boundary", dw_get_timebase_boundary, NULL);
     object_class_property_set_description(oc, "timebase-boundary",
                                           "[harness] Read-only JSON (E9880, J.3): run state, "
                                           "vclock-ns, icount, spi0 and sio frame counts, the "
-                                          "lockstep boundary sample");
+                                          "lockstep boundary sample; K.2 adds power_gate");
     sony_a6700_darwin_tb_class_props(oc);
 }
 
