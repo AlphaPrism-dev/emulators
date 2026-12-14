@@ -1,5 +1,5 @@
 #!/bin/sh
-# One-shot generator of patches/qemu-11.1.4/ (series, 0001..0018 patches) and sources.txt (plan A.1).
+# One-shot generator of patches/qemu-11.1.4/ (series, 0001..0019 patches) and sources.txt (plan A.1).
 # A fresh QEMU 11.1.4 tarball extract is committed as pristine; each patch_<name>.py of install_machine.sh
 # is one commit (git add -A); then install_machine.sh runs (its scripts are no-ops now) and the build
 # integration (8 compat headers, hw/arm/Kconfig, hw/arm/meson.build) is one commit that stages only
@@ -17,7 +17,7 @@ OUT="$HERE/patches/qemu-11.1.4"
 DATE="2026-12-14T00:00:00Z"
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 [ "$(sha256_of "$TAR")" = "$TARSHA" ] || { echo "tarball sha256 mismatch: $TAR" >&2; exit 2; }
-SCRIPTS="sd_emmc pl330_log pl330_dmaend sdhci_adma_log sdhci_crypt_wait sdhci_v4_blkcnt plugin_runctl rr_resume icount_det rr_rcu_det rr_cursor sd_inserted_fast sd_boot_op plugin_icount_ff plugin_vcpu_index gdb_aa32_view gic_dbg"
+SCRIPTS="sd_emmc pl330_log pl330_dmaend sdhci_adma_log sdhci_crypt_wait sdhci_v4_blkcnt plugin_runctl rr_resume icount_det rr_rcu_det rr_cursor sd_inserted_fast sd_boot_op plugin_icount_ff plugin_vcpu_index gdb_aa32_view gic_dbg sdhci_tuning"
 
 rm -rf "$GEN"; mkdir -p "$GEN/tree"
 tar -xJf "$TAR" -C "$GEN/tree" --strip-components=1
@@ -36,7 +36,7 @@ for s in $SCRIPTS; do
 done
 
 # install_machine.sh: copies the machine sources, writes the compat headers, Kconfig and meson, and
-# re-runs the 17 scripts (no-ops now).
+# re-runs the 18 scripts (no-ops now).
 sh "$HERE/install_machine.sh" "$GEN/tree"
 git add include/hw include/exec hw/arm/Kconfig hw/arm/meson.build
 if git diff --cached --quiet; then echo "build integration: nothing staged" >&2; exit 3; fi
@@ -58,9 +58,9 @@ done < "$GEN/status.txt"
 [ "$(wc -l < "$GEN/status.txt" | tr -d ' ')" = "$(wc -l < "$SOURCES" | tr -d ' ')" ] \
   || { echo "untracked machine sources do not match install_machine.sh" >&2; exit 2; }
 
-# Export: 18 patches after the pristine commit.
+# Export: 19 patches after the pristine commit.
 rm -rf "$OUT"; mkdir -p "$OUT"
-git format-patch -18 --zero-commit --no-signature -o "$OUT" >/dev/null
+git format-patch -19 --zero-commit --no-signature -o "$OUT" >/dev/null
 rm -f "$OUT"/series
 : > "$OUT/series"
 for f in "$OUT"/*.patch; do basename "$f" >> "$OUT/series"; done

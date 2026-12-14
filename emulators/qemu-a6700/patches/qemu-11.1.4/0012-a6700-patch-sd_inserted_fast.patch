@@ -1,17 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: a6700 <a6700@invalid>
 Date: Mon, 14 Dec 2026 00:00:00 +0000
-Subject: [PATCH 12/18] a6700 patch sd_inserted_fast
+Subject: [PATCH 12/19] a6700 patch sd_inserted_fast
 
 ---
  hw/sd/sd.c | 6 ++++--
  1 file changed, 4 insertions(+), 2 deletions(-)
 
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index 0e8d60f..9a144ae 100644
+index 3f35712..3683b08 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
-@@ -2710,7 +2710,8 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
+@@ -2757,7 +2757,8 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
      int i;
      const uint8_t *value = buf;
  
@@ -21,7 +21,7 @@ index 0e8d60f..9a144ae 100644
          return length;
      }
  
-@@ -2861,7 +2862,8 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+@@ -2908,7 +2909,8 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
      uint32_t blk_len;
      uint8_t *value = buf;
  

@@ -119,6 +119,80 @@ def real_geometry_edits():
     )
 
 
+def tuning_edits():
+    """Plan D (D.1a-c): CMD21 SEND_TUNING_BLOCK of the live HS200 eMMC, behind the sd property
+    a6700-real-geometry (the machine sets it only with emmc-live-regs).
+
+    With the property false CMD21 keeps its empty table entry (UNKNOWN_CMD, illegal, as upstream). With it
+    true, and only for eMMC: CMD21 is legal in transfer state while HS_TIMING[3:0] selects HS200 (2) on an
+    8-bit bus (BUS_WIDTH 2: the 128-byte JEDEC pattern) or a 4-bit bus (BUS_WIDTH 1: the 64-byte pattern of
+    CMD19), and the card returns to transfer state after the block. Other timings and DDR widths are illegal.
+    """
+    pattern8 = (
+        "static const uint8_t emmc_tuning_block_pattern8[128] = {" + NL +
+        "    /*" + NL +
+        "     * See: JEDEC JESD84-B51, CMD21 tuning block for an 8-bit bus (128 bytes)." + NL +
+        "     */" + NL +
+        "    0xff, 0xff, 0x00, 0xff,     0xff, 0xff, 0x00, 0x00," + NL +
+        "    0xff, 0xff, 0xcc, 0xcc,     0xcc, 0x33, 0xcc, 0xcc," + NL +
+        "    0xcc, 0x33, 0x33, 0xcc,     0xcc, 0xcc, 0xff, 0xff," + NL +
+        "    0xff, 0xee, 0xff, 0xff,     0xff, 0xee, 0xee, 0xff," + NL +
+        "    0xff, 0xff, 0xdd, 0xff,     0xff, 0xff, 0xdd, 0xdd," + NL +
+        "    0xff, 0xff, 0xff, 0xbb,     0xff, 0xff, 0xff, 0xbb," + NL +
+        "    0xbb, 0xff, 0xff, 0xff,     0x77, 0xff, 0xff, 0xff," + NL +
+        "    0x77, 0x77, 0xff, 0x77,     0xbb, 0xdd, 0xee, 0xff," + NL +
+        "    0xff, 0xff, 0xff, 0x00,     0xff, 0xff, 0xff, 0x00," + NL +
+        "    0x00, 0xff, 0xff, 0xcc,     0xcc, 0xcc, 0x33, 0xcc," + NL +
+        "    0xcc, 0xcc, 0x33, 0x33,     0xcc, 0xcc, 0xcc, 0xff," + NL +
+        "    0xff, 0xff, 0xee, 0xff,     0xff, 0xff, 0xee, 0xee," + NL +
+        "    0xff, 0xff, 0xff, 0xdd,     0xff, 0xff, 0xff, 0xdd," + NL +
+        "    0xdd, 0xff, 0xff, 0xff,     0xbb, 0xff, 0xff, 0xff," + NL +
+        "    0xbb, 0xbb, 0xff, 0xff,     0xff, 0x77, 0xff, 0xff," + NL +
+        "    0xff, 0x77, 0x77, 0xff,     0x77, 0xbb, 0xdd, 0xee," + NL +
+        "};" + NL)
+    cmd21 = (
+        "/* CMD21 (eMMC): SEND_TUNING_BLOCK, a6700-real-geometry only (plan D) */" + NL +
+        "static sd_rsp_type_t emmc_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)" + NL +
+        "{" + NL +
+        "    if ((sd->ext_csd[EXT_CSD_HS_TIMING] & 0xF) != 2) {" + NL +
+        "        return sd_cmd_illegal(sd, req);" + NL +
+        "    }" + NL + NL +
+        "    switch (sd->ext_csd[EXT_CSD_BUS_WIDTH]) {" + NL +
+        "    case 2:" + NL +
+        "        return sd_cmd_to_sendingdata(sd, req, 0, emmc_tuning_block_pattern8," + NL +
+        "                                     sizeof(emmc_tuning_block_pattern8));" + NL +
+        "    case 1:" + NL +
+        "        return sd_cmd_to_sendingdata(sd, req, 0, sd_tuning_block_pattern4," + NL +
+        "                                     sizeof(sd_tuning_block_pattern4));" + NL +
+        "    default:" + NL +
+        "        return sd_cmd_illegal(sd, req);" + NL +
+        "    }" + NL +
+        "}" + NL + NL)
+    return (
+        ("    0xbb, 0xff, 0xf7, 0xff,     0xf7, 0x7f, 0x7b, 0xde" + NL + "};" + NL,
+         "    0xbb, 0xff, 0xf7, 0xff,     0xf7, 0x7f, 0x7b, 0xde" + NL + "};" + NL + NL + pattern8),
+        ("/* CMD23 */" + NL,
+         cmd21 + "/* CMD23 */" + NL),
+        ("    if (sd->proto->cmd[req.cmd].handler) {" + NL,
+         "    if (sd_is_emmc(sd) && sd->a6700_real_geometry && req.cmd == 21) {" + NL +
+         "        return emmc_cmd_SEND_TUNING_BLOCK(sd, req);" + NL +
+         "    }" + NL +
+         "    if (sd->proto->cmd[req.cmd].handler) {" + NL),
+        ('    return cmd_abbrev[cmd] ? cmd_abbrev[cmd] : "UNKNOWN_CMD";' + NL,
+         "    if (cmd == 21 && sd_is_emmc(sd) && sd->a6700_real_geometry) {" + NL +
+         '        return "SEND_TUNING_BLOCK";' + NL +
+         "    }" + NL +
+         '    return cmd_abbrev[cmd] ? cmd_abbrev[cmd] : "UNKNOWN_CMD";' + NL),
+        ("    switch (sd->current_cmd) {" + NL + "    case 6:  /* CMD6:   SWITCH_FUNCTION */" + NL,
+         "    if (sd_is_emmc(sd) && sd->a6700_real_geometry && sd->current_cmd == 21) {" + NL +
+         "        /* CMD21: one tuning block, then transfer state (sd_generic_read_data) */" + NL +
+         "        sd_generic_read_data(sd, buf, &length);" + NL +
+         "        return length;" + NL +
+         "    }" + NL +
+         "    switch (sd->current_cmd) {" + NL + "    case 6:  /* CMD6:   SWITCH_FUNCTION */" + NL),
+    )
+
+
 def main():
     root = sys.argv[1].rstrip("/")
     version = anchor_set(root)
@@ -168,6 +242,8 @@ def main():
                     "    bool a6700_real_geometry;   /* a6700-real-geometry: live Samsung eMMC CID/CSD/EXT_CSD (plan C) */" + NL)
         insert_once(root + "/hw/sd/sd.c", '    DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 0),' + NL,
                     '    DEFINE_PROP_BOOL("a6700-real-geometry", SDState, a6700_real_geometry, false),' + NL)
+        # Plan D (CMD21 HS200 tuning block): the same gate and the same 11.1 anchors.
+        patch(root + "/hw/sd/sd.c", tuning_edits())
     # 11.1.x removed SDHCIState.vendor; the field goes after uhs_mode there.
     field_anchor = ("    uint8_t vendor;        /* For vendor specific functionality */" + NL
                     if version == "10.0" else "    uint8_t uhs_mode;" + NL)

@@ -1,16 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: a6700 <a6700@invalid>
 Date: Mon, 14 Dec 2026 00:00:00 +0000
-Subject: [PATCH 01/18] a6700 patch sd_emmc
+Subject: [PATCH 01/19] a6700 patch sd_emmc
 
 ---
- hw/sd/sd.c            | 40 +++++++++++++++++++++++++++++++++++-----
- hw/sd/sdhci.c         |  6 ++++--
+ hw/sd/sd.c            | 92 ++++++++++++++++++++++++++++++++++++++++---
+ hw/sd/sdhci.c         |  6 ++-
  include/hw/sd/sdhci.h |  1 +
- 3 files changed, 40 insertions(+), 7 deletions(-)
+ 3 files changed, 92 insertions(+), 7 deletions(-)
 
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
-index 6402355..0e8d60f 100644
+index 6402355..3f35712 100644
 --- a/hw/sd/sd.c
 +++ b/hw/sd/sd.c
 @@ -166,6 +166,8 @@ struct SDState {
@@ -22,7 +22,17 @@ index 6402355..0e8d60f 100644
  
      const SDProto *proto;
  
-@@ -411,7 +413,7 @@ static void sd_ocr_powerup(void *opaque)
+@@ -306,6 +308,9 @@ static const char *sd_cmd_name(SDState *sd, uint8_t cmd)
+         assert(!cmd_abbrev[cmd]);
+         return sdp->cmd[cmd].name;
+     }
++    if (cmd == 21 && sd_is_emmc(sd) && sd->a6700_real_geometry) {
++        return "SEND_TUNING_BLOCK";
++    }
+     return cmd_abbrev[cmd] ? cmd_abbrev[cmd] : "UNKNOWN_CMD";
+ }
+ 
+@@ -411,7 +416,7 @@ static void sd_ocr_powerup(void *opaque)
      /* card power-up OK */
      sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_POWER_UP, 1);
  
@@ -31,7 +41,7 @@ index 6402355..0e8d60f 100644
          sd->ocr = FIELD_DP32(sd->ocr, OCR, CARD_CAPACITY, 1);
      }
  }
-@@ -493,6 +495,11 @@ static void emmc_set_cid(SDState *sd)
+@@ -493,6 +498,11 @@ static void emmc_set_cid(SDState *sd)
      sd->cid[9] = PRV;       /* Fake product revision (PRV) */
      stl_be_p(&sd->cid[10], 0xdeadbeef); /* Fake serial number (PSN) */
      sd->cid[14] = (MDT_MON << 4) | (MDT_YR - 1997); /* Manufacture date (MDT) */
@@ -43,7 +53,7 @@ index 6402355..0e8d60f 100644
      sd->cid[15] = (sd_crc7(sd->cid, 15) << 1) | 1;
  }
  
-@@ -537,9 +544,13 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
+@@ -537,9 +547,13 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
      sd->ext_csd[205] = 0x46; /* Min read perf for 4bit@26Mhz */
      sd->ext_csd[EXT_CSD_CARD_TYPE] = 0b11;
      sd->ext_csd[EXT_CSD_STRUCTURE] = 2;
@@ -58,7 +68,7 @@ index 6402355..0e8d60f 100644
  
      /* Mode segment (RW) */
      sd->ext_csd[EXT_CSD_PART_CONFIG] = sd->boot_config;
-@@ -581,6 +592,12 @@ static void emmc_set_csd(SDState *sd, uint64_t size)
+@@ -581,6 +595,12 @@ static void emmc_set_csd(SDState *sd, uint64_t size)
          ((hwblock_shift << 6) & 0xc0);
      sd->csd[14] = 0x00;
      sd->csd[15] = (sd_crc7(sd->csd, 15) << 1) | 1;
@@ -71,7 +81,36 @@ index 6402355..0e8d60f 100644
      emmc_set_ext_csd(sd, size);
  }
  
-@@ -1022,7 +1039,7 @@ static bool vmstate_needed_for_rpmb(void *opaque)
+@@ -746,6 +766,28 @@ static const uint8_t sd_tuning_block_pattern4[64] = {
+     0xbb, 0xff, 0xf7, 0xff,     0xf7, 0x7f, 0x7b, 0xde
+ };
+ 
++static const uint8_t emmc_tuning_block_pattern8[128] = {
++    /*
++     * See: JEDEC JESD84-B51, CMD21 tuning block for an 8-bit bus (128 bytes).
++     */
++    0xff, 0xff, 0x00, 0xff,     0xff, 0xff, 0x00, 0x00,
++    0xff, 0xff, 0xcc, 0xcc,     0xcc, 0x33, 0xcc, 0xcc,
++    0xcc, 0x33, 0x33, 0xcc,     0xcc, 0xcc, 0xff, 0xff,
++    0xff, 0xee, 0xff, 0xff,     0xff, 0xee, 0xee, 0xff,
++    0xff, 0xff, 0xdd, 0xff,     0xff, 0xff, 0xdd, 0xdd,
++    0xff, 0xff, 0xff, 0xbb,     0xff, 0xff, 0xff, 0xbb,
++    0xbb, 0xff, 0xff, 0xff,     0x77, 0xff, 0xff, 0xff,
++    0x77, 0x77, 0xff, 0x77,     0xbb, 0xdd, 0xee, 0xff,
++    0xff, 0xff, 0xff, 0x00,     0xff, 0xff, 0xff, 0x00,
++    0x00, 0xff, 0xff, 0xcc,     0xcc, 0xcc, 0x33, 0xcc,
++    0xcc, 0xcc, 0x33, 0x33,     0xcc, 0xcc, 0xcc, 0xff,
++    0xff, 0xff, 0xee, 0xff,     0xff, 0xff, 0xee, 0xee,
++    0xff, 0xff, 0xff, 0xdd,     0xff, 0xff, 0xff, 0xdd,
++    0xdd, 0xff, 0xff, 0xff,     0xbb, 0xff, 0xff, 0xff,
++    0xbb, 0xbb, 0xff, 0xff,     0xff, 0x77, 0xff, 0xff,
++    0xff, 0x77, 0x77, 0xff,     0x77, 0xbb, 0xdd, 0xee,
++};
++
+ static int sd_req_crc_validate(SDRequest *req)
+ {
+     uint8_t buffer[5];
+@@ -1022,7 +1064,7 @@ static bool vmstate_needed_for_rpmb(void *opaque)
  }
  
  static const VMStateDescription emmc_rpmb_vmstate = {
@@ -80,7 +119,33 @@ index 6402355..0e8d60f 100644
      .version_id = 1,
      .minimum_version_id = 1,
      .needed = vmstate_needed_for_rpmb,
-@@ -2317,7 +2334,12 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+@@ -2016,6 +2058,25 @@ static sd_rsp_type_t sd_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
+                                  sizeof(sd_tuning_block_pattern4));
+ }
+ 
++/* CMD21 (eMMC): SEND_TUNING_BLOCK, a6700-real-geometry only (plan D) */
++static sd_rsp_type_t emmc_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
++{
++    if ((sd->ext_csd[EXT_CSD_HS_TIMING] & 0xF) != 2) {
++        return sd_cmd_illegal(sd, req);
++    }
++
++    switch (sd->ext_csd[EXT_CSD_BUS_WIDTH]) {
++    case 2:
++        return sd_cmd_to_sendingdata(sd, req, 0, emmc_tuning_block_pattern8,
++                                     sizeof(emmc_tuning_block_pattern8));
++    case 1:
++        return sd_cmd_to_sendingdata(sd, req, 0, sd_tuning_block_pattern4,
++                                     sizeof(sd_tuning_block_pattern4));
++    default:
++        return sd_cmd_illegal(sd, req);
++    }
++}
++
+ /* CMD23 */
+ static sd_rsp_type_t sd_cmd_SET_BLOCK_COUNT(SDState *sd, SDRequest req)
+ {
+@@ -2317,7 +2378,12 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
          sd->state = sd_ready_state;
          return sd_r1;
      } else {
@@ -94,7 +159,29 @@ index 6402355..0e8d60f 100644
              /*
               * We accept any voltage.  10000 V is nothing.
               *
-@@ -3161,7 +3183,13 @@ static void sd_realize(DeviceState *dev, Error **errp)
+@@ -2378,6 +2444,9 @@ static sd_rsp_type_t sd_normal_command(SDState *sd, SDRequest req)
+         return sd_illegal;
+     }
+ 
++    if (sd_is_emmc(sd) && sd->a6700_real_geometry && req.cmd == 21) {
++        return emmc_cmd_SEND_TUNING_BLOCK(sd, req);
++    }
+     if (sd->proto->cmd[req.cmd].handler) {
+         return sd->proto->cmd[req.cmd].handler(sd, req);
+     }
+@@ -2861,6 +2930,11 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+     trace_sdcard_read_data(sd->proto->name,
+                            sd->last_cmd_name, sd->current_cmd,
+                            sd->data_offset, sd->data_size, blk_len);
++    if (sd_is_emmc(sd) && sd->a6700_real_geometry && sd->current_cmd == 21) {
++        /* CMD21: one tuning block, then transfer state (sd_generic_read_data) */
++        sd_generic_read_data(sd, buf, &length);
++        return length;
++    }
+     switch (sd->current_cmd) {
+     case 6:  /* CMD6:   SWITCH_FUNCTION */
+     case 8:  /* CMD8:   SEND_EXT_CSD */
+@@ -3161,7 +3235,13 @@ static void sd_realize(DeviceState *dev, Error **errp)
                                        "multiples of 512K", errp);
                      return;
                  }
@@ -109,7 +196,7 @@ index 6402355..0e8d60f 100644
                  sd_blk_size_error(sd, blk_size, pow2ceil(blk_size),
                                    "a power of 2", errp);
                  return;
-@@ -3241,6 +3269,8 @@ static const Property sd_properties[] = {
+@@ -3241,6 +3321,8 @@ static const Property sd_properties[] = {
  static const Property emmc_properties[] = {
      DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
      DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),

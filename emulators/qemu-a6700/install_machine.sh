@@ -162,4 +162,7 @@ if [ "$QVER" != "10.0" ]; then
 fi
 # GIC debug stderr prints opt-in via A6700_GICDBG=1, default off (see patch_gic_dbg.py, E9427).
 python3 "$HERE/patch_gic_dbg.py" "$SRC"
+# Opt-in eMMC HS200 tuning read (CMD21 block through the SDHCI model), property a6700-tuning-read set by
+# the machine with emmc-live-regs (see patch_sdhci_tuning.py, plan D).
+python3 "$HERE/patch_sdhci_tuning.py" "$SRC"
 echo installed

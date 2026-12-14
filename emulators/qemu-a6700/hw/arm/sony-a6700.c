@@ -22778,6 +22778,10 @@ static void sony_a6700_init(MachineState *machine)
         if (ms->emmc_boot_op) {
             qdev_prop_set_bit(sd, "a6700-boot-op", true);   /* E6700010, patch_sd_boot_op.py */
         }
+        if (ms->emmc_live_regs) {
+            /* plan D: the live part advertises HS200, so the loader tunes it (CMD21 block, patch_sdhci_tuning.py) */
+            qdev_prop_set_bit(sd, "a6700-tuning-read", true);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
         /*
          * Opt-in write-order model: card-bound ADMA descriptors sourced from
@@ -22838,7 +22842,8 @@ static void sony_a6700_init(MachineState *machine)
         if (ms->emmc_live_regs) {
             qdev_prop_set_bit(card, "a6700-real-geometry", true);
             error_printf("a6700-emmc: emmc-live-regs=on (plan C): live Samsung KLM4G1FETE CID/CSD/EXT_CSD, "
-                         "user area need not be a power of two\n");
+                         "user area need not be a power of two; HS200 tuning read (CMD21, plan D, "
+                         "sdhci a6700-tuning-read)\n");
         }
         qdev_prop_set_drive_err(card, "drive", di ? blk_by_legacy_dinfo(di) : NULL,
                                 &error_fatal);

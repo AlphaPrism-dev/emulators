@@ -15,4 +15,5 @@
 0015-a6700-patch-plugin_vcpu_index.patch
 0016-a6700-patch-gdb_aa32_view.patch
 0017-a6700-patch-gic_dbg.patch
-0018-a6700-build-integration.patch
+0018-a6700-patch-sdhci_tuning.patch
+0019-a6700-build-integration.patch
