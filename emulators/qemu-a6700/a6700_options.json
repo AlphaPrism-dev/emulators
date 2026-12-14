@@ -396,6 +396,10 @@
     "group": "model",
     "type": "bool"
    },
+   "i2c-designware": {
+    "group": "model",
+    "type": "bool"
+   },
    "ldec": {
     "group": "model",
     "type": "bool"

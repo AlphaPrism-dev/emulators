@@ -6135,6 +6135,7 @@ typedef struct SonyA6700MachineState {
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
+    bool i2c_designware;        /* AP-09 default on: two DW_apb_i2c masters at 0xF1012000/0xF1013000 */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
     char *spi0_link;            /* E6700003 [harness]: chardev id of the SPI0 link; "" = off */
@@ -18535,6 +18536,16 @@ static void sony_a6700_set_gic_live_targets(Object *obj, bool value, Error **err
     ((SonyA6700MachineState *)obj)->gic_live_targets = value;
 }
 
+static bool sony_a6700_get_i2c_designware(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->i2c_designware;
+}
+
+static void sony_a6700_set_i2c_designware(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->i2c_designware = value;
+}
+
 static bool sony_a6700_get_usbphy_sram_bypass(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->usbphy_sram_bypass;
@@ -20198,6 +20209,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
+    s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
     s->ldec = true;
@@ -21006,6 +21018,199 @@ static void a6700_create_darwin_sio(DeviceState *gic)
     error_printf("a6700-sio: AP SIO ch0 at 0x%llx on chardev '%s', IRQ SPI 0x%x; master of the "
                  "Darwin link (E6700011)\n", (unsigned long long)A6700_SIO0_BASE,
                  a6700_darwin_link, A6700_SIO0_GIC_INPUT);
+}
+
+/*
+ * AP-09 (2026-12-13): Synopsys DesignWare DW_apb_i2c master controllers.
+ *
+ * [O] DTB cxd90057.dtb: i2c0 @0xF1012000 "snps,designware-i2c" interrupts <0 0xd8 4>,
+ * i2c1 @0xF1013000 interrupts <0 0xd9 4>, both 400 kHz (clock-frequency 0x61a80). The DTB
+ * lists no i2c children, so no client probes from the DT and the boot regression exercises
+ * init/probe only - no transfer runs inside the window.
+ * [O] the a6700 kernel numbers GIC IRQs as INTID = DT_SPI + 32 (serial@f1000000 DT SPI 0xda
+ * -> "irq = 250"), so the guest requests INTID 248 (i2c0) / 249 (i2c1) = GIC inputs 216/217;
+ * that matches the live camera (hw3/irq_dirs.txt "248 f1012000.i2c0" / "249 f1013000.i2c1").
+ * The earlier scoping note assuming the standard INTID = SPI + 16 binding (232/233) was wrong:
+ * 232..235 are the PBL hwtimer INTIDs (A6700_TIMER_SPI0), so wiring the I2C there would collide.
+ *
+ * [O] register map + semantics from the DW_apb_i2c family as encoded in the upstream linux
+ * drivers/i2c/busses/i2c-designware-*.{c,h} + include/linux/designware_i2c.h (the guest driver
+ * symbols i2c_dw_init/probe/xfer/isr/read_comp_param match). The component gate reads
+ * IC_COMP_TYPE (0xFC): the a6700 i2c_dw_init accepts 0x40015744 / 0x00000140 / 0x44570140
+ * ("DW"+0x0140, DW_IC_COMP_TYPE_VALUE); anything else logs "Unknown Synopsys component type".
+ *
+ * [A] IC_COMP_PARAM_1 (0xF4) / IC_COMP_VERSION (0xF8): no live I2C register dump exists in the
+ * 2026-12-13 captures, so the model reports a self-consistent configuration (16-entry TX/RX
+ * FIFO, fast mode, v1.11*) instead of the camera's exact silicon values; the guest driver adapts
+ * to the reported parameters.
+ *
+ * [A] no I2C slave devices are modelled on the emulated bus, so every address phase NACKs: a
+ * DATA_CMD write raises TX_ABRT with IC_TX_ABRT_SOURCE ACT_7B_ADDR_NOACK (bit 0). That is the
+ * honest no-device outcome, not a fabricated success. TX_EMPTY (RAW bit 4) is level (TX FIFO
+ * empty); TX_ABRT and the other event bits latch until their IC_CLR_* read.
+ *
+ * Default ON (i2c-designware); =off leaves 0xF1012000/0xF1013000 in the a6700-soc catch-all.
+ */
+#define TYPE_A6700_I2C "a6700-i2c"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700I2cState, A6700_I2C)
+
+#define A6700_I2C_COMP_TYPE     0x44570140u  /* [O] DW_IC_COMP_TYPE_VALUE "DW" + 0x0140 */
+#define A6700_I2C_COMP_PARAM_1  0x00101000u  /* [A] 16/16 FIFO, fast mode; live value unknown */
+#define A6700_I2C_COMP_VERSION  0x3131312Au  /* [A] v1.11* ("111*"); live value unknown */
+
+struct A6700I2cState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    qemu_irq irq;
+    uint32_t reg[0x40];        /* simple store/return registers, offset/4 = 0..0x3F (0x00..0xFC) */
+    uint32_t latched;          /* latched event interrupt bits (TX_ABRT, STOP_DET, ...) */
+    uint32_t tx_abrt_source;
+    bool enabled;
+    bool aborted;              /* TX_ABRT raised, waiting for the guest to clear it */
+    uint32_t base;
+};
+
+static uint32_t a6700_i2c_raw_status(A6700I2cState *s)
+{
+    uint32_t raw = s->latched;
+    if (s->enabled) {
+        raw |= 1u << 4;        /* TX_EMPTY: the TX FIFO is empty (transfers abort at the address) */
+    }
+    return raw;
+}
+
+static void a6700_i2c_update_irq(A6700I2cState *s)
+{
+    int level = (int)((a6700_i2c_raw_status(s) & s->reg[0x30 >> 2]) != 0);
+    qemu_set_irq(s->irq, level);
+}
+
+static uint64_t a6700_i2c_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700I2cState *s = opaque;
+    off &= ~3ull;
+    switch (off) {
+    case 0x2C: return a6700_i2c_raw_status(s) & s->reg[0x30 >> 2];  /* IC_INTR_STAT */
+    case 0x34: return a6700_i2c_raw_status(s);                      /* IC_RAW_INTR_STAT */
+    case 0x70: return 1u << 2;                                      /* IC_STATUS: TFE=1, idle */
+    case 0x74: return 0;                                            /* IC_TXFLR: TX FIFO empty */
+    case 0x78: return 0;                                            /* IC_RXFLR: RX FIFO empty */
+    case 0x80: return s->tx_abrt_source;                            /* IC_TX_ABRT_SOURCE */
+    case 0x9C: return s->enabled ? 1u : 0u;                         /* IC_ENABLE_STATUS */
+    case 0xF4: return A6700_I2C_COMP_PARAM_1;
+    case 0xF8: return A6700_I2C_COMP_VERSION;
+    case 0xFC: return A6700_I2C_COMP_TYPE;
+    case 0x40: s->latched = 0; a6700_i2c_update_irq(s); return 0;   /* IC_CLR_INTR */
+    case 0x44: s->latched &= ~(1u << 0); a6700_i2c_update_irq(s); return 0;  /* CLR_RX_UNDER */
+    case 0x48: s->latched &= ~(1u << 1); a6700_i2c_update_irq(s); return 0;  /* CLR_RX_OVER */
+    case 0x4C: s->latched &= ~(1u << 3); a6700_i2c_update_irq(s); return 0;  /* CLR_TX_OVER */
+    case 0x50: s->latched &= ~(1u << 5); a6700_i2c_update_irq(s); return 0;  /* CLR_RD_REQ */
+    case 0x54: s->latched &= ~(1u << 6); s->aborted = false;
+               s->tx_abrt_source = 0; a6700_i2c_update_irq(s); return 0;     /* CLR_TX_ABRT */
+    case 0x58: s->latched &= ~(1u << 7); a6700_i2c_update_irq(s); return 0;  /* CLR_RX_DONE */
+    case 0x5C: s->latched &= ~(1u << 8); a6700_i2c_update_irq(s); return 0;  /* CLR_ACTIVITY */
+    case 0x60: s->latched &= ~(1u << 9); a6700_i2c_update_irq(s); return 0;  /* CLR_STOP_DET */
+    case 0x64: s->latched &= ~(1u << 10); a6700_i2c_update_irq(s); return 0; /* CLR_START_DET */
+    case 0x68: s->latched &= ~(1u << 11); a6700_i2c_update_irq(s); return 0; /* CLR_GEN_CALL */
+    default:   return s->reg[off >> 2];
+    }
+}
+
+static void a6700_i2c_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700I2cState *s = opaque;
+    off &= ~3ull;
+    switch (off) {
+    case 0x10: /* IC_DATA_CMD: no slave on the bus -> the address phase NACKs */
+        if (s->enabled && !s->aborted) {
+            s->latched |= 1u << 6;          /* IC_TX_ABRT */
+            s->tx_abrt_source |= 1u;        /* IC_TX_ABRT_SOURCE_7B_ADDR_NOACK */
+            s->aborted = true;
+            a6700_i2c_update_irq(s);
+        }
+        return;
+    case 0x6C: /* IC_ENABLE */
+        s->enabled = (val & 1) != 0;
+        if (!s->enabled) {
+            s->latched = 0;
+            s->aborted = false;
+            s->tx_abrt_source = 0;
+        }
+        a6700_i2c_update_irq(s);
+        return;
+    case 0x30: /* IC_INTR_MASK */
+        s->reg[off >> 2] = (uint32_t)val;
+        a6700_i2c_update_irq(s);
+        return;
+    default:
+        s->reg[off >> 2] = (uint32_t)val;
+        return;
+    }
+}
+
+static const MemoryRegionOps a6700_i2c_ops = {
+    .read = a6700_i2c_read,
+    .write = a6700_i2c_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+static void a6700_i2c_reset(DeviceState *d)
+{
+    A6700I2cState *s = A6700_I2C(d);
+    memset(s->reg, 0, sizeof(s->reg));
+    s->latched = 0;
+    s->tx_abrt_source = 0;
+    s->enabled = false;
+    s->aborted = false;
+    a6700_i2c_update_irq(s);
+}
+
+static void a6700_i2c_realize(DeviceState *dev, Error **errp)
+{
+    A6700I2cState *s = A6700_I2C(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    memory_region_init_io(&s->iomem, OBJECT(s), &a6700_i2c_ops, s, "a6700-i2c", 0x1000);
+    sysbus_init_mmio(sbd, &s->iomem);
+    sysbus_init_irq(sbd, &s->irq);
+}
+
+static void a6700_i2c_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    dc->realize = a6700_i2c_realize;
+    device_class_set_legacy_reset(dc, a6700_i2c_reset);
+    dc->desc = "Sony a6700 Synopsys DW_apb_i2c master (AP-09)";
+}
+
+static const TypeInfo a6700_i2c_info = {
+    .name = TYPE_A6700_I2C,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700I2cState),
+    .class_init = a6700_i2c_class_init,
+};
+
+static void a6700_i2c_register(void)
+{
+    type_register_static(&a6700_i2c_info);
+}
+
+type_init(a6700_i2c_register);
+
+static void a6700_create_i2c(DeviceState *gic, uint32_t base, unsigned gic_input)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_I2C);
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, base, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, gic_input));
+    error_printf("a6700-i2c: DW_apb_i2c master at 0x%llx, IRQ SPI %u (INTID %u); no slave on the "
+                 "bus, transfers NACK (AP-09)\n", (unsigned long long)base, gic_input,
+                 gic_input + 32);
 }
 
 static void sony_a6700_init(MachineState *machine)
@@ -22209,6 +22414,10 @@ static void sony_a6700_init(MachineState *machine)
     if (a6700_darwin_link && *a6700_darwin_link) {
         a6700_create_darwin_sio(gic);   /* E6700011 */
     }
+    if (ms->i2c_designware) {   /* AP-09; =off leaves both windows in the a6700-soc catch-all */
+        a6700_create_i2c(gic, 0xF1012000, 216);   /* i2c0, DT SPI 0xd8 -> INTID 248 */
+        a6700_create_i2c(gic, 0xF1013000, 217);   /* i2c1, DT SPI 0xd9 -> INTID 249 */
+    }
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
     {
         A6700Regs *usbphy = a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
@@ -22811,6 +23020,16 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "writes 0x11; meaning [I]) (default: on; =off restores the "
                                           "pre-E6700002 log-only +0x4 write when hwtimer-irq=off; no "
                                           "difference with hwtimer-irq=on)");
+    object_class_property_add_bool(oc, "i2c-designware",
+                                   sony_a6700_get_i2c_designware,
+                                   sony_a6700_set_i2c_designware);
+    object_class_property_set_description(oc, "i2c-designware",
+                                          "[model] AP-09 (2026-12-13): two Synopsys DW_apb_i2c "
+                                          "masters at 0xF1012000/0xF1013000 (DT SPI 0xd8/0xd9 -> "
+                                          "INTID 248/249, GIC inputs 216/217); component gate "
+                                          "0xFC=0x44570140, no slave on the bus so transfers NACK "
+                                          "(TX_ABRT). =off leaves both windows in the a6700-soc "
+                                          "catch-all.");
     object_class_property_add_bool(oc, "gic-live-targets",
                                    sony_a6700_get_gic_live_targets,
                                    sony_a6700_set_gic_live_targets);
