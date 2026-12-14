@@ -6026,10 +6026,12 @@ static void a6700_emmc_vm_state(void *opaque, bool running, RunState state)
 }
 
 /*
- * The camera's kernel never writes the GIC ITARGETSR of SPIs (the bootloader leaves them routed
- * to CPU0), but QEMU's multi-CPU GIC resets them to 0, so SPIs such as the eMMC SDHCI never
- * reach any CPU (observed: "gic_set_irq irq 208 ... target 0x0"). Route all SPIs to CPU0 once the
- * machine starts (after the device reset).
+ * QEMU's multi-CPU GIC resets the SPI ITARGETSR to 0, so SPIs such as the eMMC SDHCI never
+ * reach any CPU (observed: "gic_set_irq irq 208 ... target 0x0"). The handoff below routes the
+ * SPIs once the machine starts (after the device reset): per the live GICD ITARGETSR with
+ * gic-live-targets=on (AP-05), all to CPU0 with =off. The old comment here claimed the camera
+ * kernel never writes ITARGETSR; the 2026-12-13 live dump shows the enabled SPIs routed to
+ * CPU1/2/3 (appendix 3a).
  *
  * P4 (E9396): only at the FIRST transition to running of a machine's life.  Earlier code did
  * it at every one, so a cont after a pause or a -loadvm overwrote whatever ITARGETSR state the
@@ -6050,6 +6052,34 @@ static const VMStateDescription vmstate_a6700_gic_handoff = {
     }
 };
 
+/*
+ * AP-05 (gic-live-targets, default on): the live GICD ITARGETSR (appendix 3a,
+ * 2026-12-13 mmio_gicd_f13a1000.bin) routes the enabled SPIs across the four
+ * CPUs - CPU1 for 34-39, 41-57, 61-65, 67, 233; CPU2 for 183, 234; CPU3 for
+ * 198, 235; CPU0 for the rest of the enabled set (91-93, 99-100, 103, 105,
+ * 112-119, 144-152, 177, 200, 202, 204, 206, 208, 210, 212, 220, 224-229,
+ * 232, 248-249, 253, 264). SPIs the dump does not list keep the CPU0 handoff
+ * default (the dump lists targets for enabled SPIs only). =off restores the
+ * pre-AP-05 blanket CPU0 loop. The old comment above claimed the camera kernel
+ * never writes ITARGETSR; the live dump shows it does.
+ */
+static bool a6700_gic_live_targets; /* gic-live-targets, default on (AP-05) */
+
+static uint8_t a6700_gic_live_target(unsigned intid)
+{
+    if ((intid >= 34 && intid <= 39) || (intid >= 41 && intid <= 57) ||
+        (intid >= 61 && intid <= 65) || intid == 67 || intid == 233) {
+        return 2;     /* CPU1 */
+    }
+    if (intid == 183 || intid == 234) {
+        return 4;     /* CPU2 */
+    }
+    if (intid == 198 || intid == 235) {
+        return 8;     /* CPU3 */
+    }
+    return 1;         /* CPU0 (listed or unlisted) */
+}
+
 static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
 {
     A6700GicHandoff *h = opaque;
@@ -6060,7 +6090,8 @@ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
     }
     h->done = true;
     for (i = GIC_INTERNAL; i < A6700_NUM_IRQS; i++) {
-        h->gic->irq_target[i] = 1;
+        h->gic->irq_target[i] = a6700_gic_live_targets ?
+            a6700_gic_live_target(i) : 1;
     }
 }
 
@@ -6099,6 +6130,7 @@ typedef struct SonyA6700MachineState {
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
+    bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
     char *spi0_link;            /* E6700003 [harness]: chardev id of the SPI0 link; "" = off */
@@ -18336,6 +18368,16 @@ static void sony_a6700_set_timer_count_reset(Object *obj, bool value, Error **er
     ((SonyA6700MachineState *)obj)->timer_count_reset = value;
 }
 
+static bool sony_a6700_get_gic_live_targets(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gic_live_targets;
+}
+
+static void sony_a6700_set_gic_live_targets(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gic_live_targets = value;
+}
+
 static bool sony_a6700_get_usbphy_sram_bypass(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->usbphy_sram_bypass;
@@ -19995,6 +20037,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
     s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
+    s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
     s->ldec = true;
@@ -21265,6 +21308,7 @@ static void sony_a6700_init(MachineState *machine)
 
         gh->gic = ARM_GIC_COMMON(gic);
         vmstate_register(NULL, 0, &vmstate_a6700_gic_handoff, gh);
+        a6700_gic_live_targets = ms->gic_live_targets;
         qemu_add_vm_change_state_handler(a6700_gic_spi_targets, gh);
     }
 
@@ -22552,6 +22596,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "writes 0x11; meaning [I]) (default: on; =off restores the "
                                           "pre-E6700002 log-only +0x4 write when hwtimer-irq=off; no "
                                           "difference with hwtimer-irq=on)");
+    object_class_property_add_bool(oc, "gic-live-targets",
+                                   sony_a6700_get_gic_live_targets,
+                                   sony_a6700_set_gic_live_targets);
+    object_class_property_set_description(oc, "gic-live-targets",
+                                          "[model] AP-05 (2026-12-13 live GICD dump): route the SPIs as "
+                                          "the camera's ITARGETSR does - CPU1 for 34-39/41-57/61-65/67/233, "
+                                          "CPU2 for 183/234, CPU3 for 198/235, CPU0 for the rest; unlisted "
+                                          "SPIs keep the CPU0 handoff default; only visible with -smp > 1 "
+                                          "(default: on; =off restores the blanket CPU0 routing)");
     object_class_property_add_bool(oc, "usbphy-sram-bypass",
                                    sony_a6700_get_usbphy_sram_bypass,
                                    sony_a6700_set_usbphy_sram_bypass);

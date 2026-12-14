@@ -360,6 +360,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "gic-live-targets": {
+    "group": "model",
+    "type": "bool"
+   },
    "gpe-draw": {
     "group": "model",
     "type": "bool"
