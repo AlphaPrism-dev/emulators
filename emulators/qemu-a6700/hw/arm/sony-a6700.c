@@ -1430,6 +1430,48 @@ static void a6700_sd_irq_set(void *opaque, int n, int level)
 #define A6700_AP_BOOTROM_BASE 0xFFFF0000ULL
 #define A6700_AP_BOOTROM_SIZE 0xC000U
 static bool a6700_scu_decode;      /* scu-decode, default on */
+/*
+ * AP-02 (EMULATOR_BACKLOG 2026-12-13 item 2a, [O] live camera snapshot s1/s9, identical):
+ * the 91 non-zero SCU words a running a6700 camera holds below +0x1000 (BOOTMODE +0xF10 is
+ * excluded: the ap-bootmode param owns it). These are POST-BOOT values, not proven power-on
+ * reset values: the clock driver reads the PLL words to compute rates, and on the emulator
+ * those words read zero (G23), so the seed exists to give the guest the same starting state
+ * the live camera shows. [A] Reset-state use; a guest that writes a word before reading it
+ * converges to its own value either way. scu-seed=off is the =off control (section 10).
+ */
+static const struct { uint16_t off; uint32_t val; } a6700_scu_seed[] = {
+    { {0x0000, 0x00000FC7U}, {0x0010, 0x030FFFFFU}, {0x0020, 0x00000B0FU} },
+    { {0x0030, 0x306F010EU}, {0x0040, 0x013FFFFFU}, {0x0050, 0x000007C7U} },
+    { {0x0060, 0x0071EFFBU}, {0x0070, 0x01800001U}, {0x0080, 0x0000003EU} },
+    { {0x0100, 0x00176B00U}, {0x0104, 0x03006200U}, {0x0108, 0x01017F00U} },
+    { {0x010C, 0x0000000FU}, {0x0110, 0x00000007U}, {0x0114, 0x00000007U} },
+    { {0x0118, 0x00000025U}, {0x011C, 0x0000005FU}, {0x0120, 0x00002DE1U} },
+    { {0x0124, 0x00002DE1U}, {0x0128, 0x00002E65U}, {0x0200, 0x00000010U} },
+    { {0x0210, 0x1E000000U}, {0x0220, 0x00000111U}, {0x0240, 0x00000010U} },
+    { {0x0248, 0x00000111U}, {0x0300, 0x00000001U}, {0x0304, 0x00000000U} },
+    { {0x0308, 0x00000001U}, {0x0310, 0x00000001U}, {0x0314, 0x00000001U} },
+    { {0x0318, 0x00000001U}, {0x0320, 0x00000001U}, {0x0324, 0x00000000U} },
+    { {0x0328, 0x00000001U}, {0x0330, 0x00000001U}, {0x0334, 0x00000000U} },
+    { {0x0338, 0x00000001U}, {0x0340, 0x00000001U}, {0x0344, 0x00000001U} },
+    { {0x0348, 0x00000001U}, {0x0350, 0x00000001U}, {0x0354, 0x00000000U} },
+    { {0x0358, 0x00000001U}, {0x0360, 0x00000001U}, {0x0364, 0x00000001U} },
+    { {0x0368, 0x00000001U}, {0x0370, 0x00000001U}, {0x0374, 0x00000000U} },
+    { {0x0378, 0x00000001U}, {0x0380, 0x00000001U}, {0x0384, 0x00000001U} },
+    { {0x0388, 0x00000001U}, {0x0390, 0x00000001U}, {0x0394, 0x00000000U} },
+    { {0x0398, 0x00000001U}, {0x03A0, 0x00000001U}, {0x03A4, 0x00000001U} },
+    { {0x03A8, 0x00000001U}, {0x03B0, 0x00000001U}, {0x03B4, 0x00000000U} },
+    { {0x03B8, 0x00000001U}, {0x03C0, 0x00000001U}, {0x03C4, 0x00000001U} },
+    { {0x03C8, 0x00000001U}, {0x03D0, 0x00000001U}, {0x03D4, 0x00000000U} },
+    { {0x03D8, 0x00000001U}, {0x03E0, 0x00000001U}, {0x03E4, 0x00000001U} },
+    { {0x03E8, 0x00000001U}, {0x03F0, 0x00000001U}, {0x03F4, 0x00000000U} },
+    { {0x03F8, 0x00000001U}, {0x0540, 0x00000001U}, {0x0544, 0x3C3C3C3CU} },
+    { {0x0548, 0x00000001U}, {0x054C, 0x00000001U}, {0x0620, 0x00000001U} },
+    { {0x0624, 0x3C3C3C3CU}, {0x0628, 0x00000001U}, {0x062C, 0x00000001U} },
+    { {0x0700, 0x00000001U}, {0x0704, 0x00000000U}, {0x0708, 0x00000001U} },
+    { {0x070C, 0x00000001U}, {0x0780, 0x00000001U}, {0x0784, 0x00000000U} },
+    { {0x0788, 0x00000001U}, {0x078C, 0x00000001U}, {0x0800, 0x00000000U} },
+    { {0x08F0, 0x00000001U} },
+};
 static bool a6700_tca_on;          /* tca, default on */
 static bool a6700_xreset_on;       /* xreset-req, default on */
 static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 2026-12-13 live dumps) */
@@ -6024,6 +6066,8 @@ typedef struct SonyA6700MachineState {
     bool dwc3_gadget;           /* default off: no CXD90045 DWC3 device */
     char *dwc3_hwparams;        /* "" = default; see cxd90045_dwc3.c */
     bool scu_decode;            /* E6700002 default on: per-offset SCU decode (a6700_scu_aliased) */
+    bool scu_seed;              /* AP-02 default on: live SCU words (2a) as reset state */
+    bool scu_size_2k;           /* AP-02 default on: decode the live DTB window 0x2000 */
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
@@ -18117,6 +18161,26 @@ static void sony_a6700_set_scu_decode(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->scu_decode = value;
 }
 
+static bool sony_a6700_get_scu_seed(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_seed;
+}
+
+static void sony_a6700_set_scu_seed(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_seed = value;
+}
+
+static bool sony_a6700_get_scu_size_2k(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_size_2k;
+}
+
+static void sony_a6700_set_scu_size_2k(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_size_2k = value;
+}
+
 static bool sony_a6700_get_tca(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->tca;
@@ -19811,6 +19875,8 @@ static void sony_a6700_instance_init(Object *obj)
     s->gpio_model = true;
     s->gpio_key_idle_high = true;
     s->scu_decode = true;      /* E6700002 */
+    s->scu_seed = true;        /* AP-02; =off control for the live-word seed */
+    s->scu_size_2k = true;     /* AP-02; =off restores the legacy 0x1000 decode */
     s->tca = true;             /* E6700002 */
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
@@ -21756,7 +21822,25 @@ static void sony_a6700_init(MachineState *machine)
     a6700_xreset_on = ms->xreset_req;
     a6700_gpio_absent_fault = ms->gpio_absent_fault;
     {
-        A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE, 0x1000, true);
+        /*
+         * AP-02: the live DTB gives the SCU reg 0x2000 (0xF1388000..0xF1389FFF); every
+         * non-zero word sits below +0x1000 and the window above it reads zero on the live
+         * camera, so scu-size-2k=off (0x1000) only moves those zero reads from the SCU
+         * storage to the SoC catch-all log. scu-seed writes the 91 live words (2a) into
+         * the reset state; both are default on with =off controls (section 10). Note for
+         * the ladder: either flip changes the saved a6700-regs blob (size/content), so
+         * rungs pinned on the other side reject (cold runs unaffected).
+         */
+        A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE,
+                                           ms->scu_size_2k ? 0x2000 : 0x1000, true);
+        if (ms->scu_seed) {
+            for (size_t i = 0; i < G_N_ELEMENTS(a6700_scu_seed); i++) {
+                scu->r[a6700_scu_seed[i].off >> 2] = a6700_scu_seed[i].val;
+            }
+            error_printf("a6700-scu: scu-seed: %u live words seeded (AP-02, 2026-12-13 "
+                         "snapshot; BOOTMODE left to ap-bootmode)\n",
+                         (unsigned)G_N_ELEMENTS(a6700_scu_seed));
+        }
 
         if (ms->ap_bootmode) {
             /*
@@ -22273,6 +22357,22 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[param] DWC3 GHWPARAMS profile with dwc3-gadget=on: "
                                           "'gadget' (default) or 'hypothesis-drd' (labelled "
                                           "a6400 stand-in, not a6700 evidence)");
+    object_class_property_add_bool(oc, "scu-seed",
+                                   sony_a6700_get_scu_seed,
+                                   sony_a6700_set_scu_seed);
+    object_class_property_set_description(oc, "scu-seed",
+                                          "[model] AP-02 seed the 91 non-zero SCU words of the 2026-12-13 "
+                                          "live camera snapshot (EMULATOR_BACKLOG 2a; post-boot values, "
+                                          "BOOTMODE excluded) into the SCU reset state (default: on; "
+                                          "=off restores the all-zero reset words)");
+    object_class_property_add_bool(oc, "scu-size-2k",
+                                   sony_a6700_get_scu_size_2k,
+                                   sony_a6700_set_scu_size_2k);
+    object_class_property_set_description(oc, "scu-size-2k",
+                                          "[model] AP-02 decode the live DTB SCU window 0xF1388000 + "
+                                          "0x2000 instead of the legacy 0x1000; the words above +0x1000 "
+                                          "read zero on the live camera (default: on; =off restores the "
+                                          "legacy 0x1000 decode)");
     object_class_property_add_bool(oc, "scu-decode",
                                    sony_a6700_get_scu_decode,
                                    sony_a6700_set_scu_decode);

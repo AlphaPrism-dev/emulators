@@ -472,6 +472,14 @@
     "group": "model",
     "type": "bool"
    },
+   "scu-seed": {
+    "group": "model",
+    "type": "bool"
+   },
+   "scu-size-2k": {
+    "group": "model",
+    "type": "bool"
+   },
    "sd-card-detect": {
     "group": "stand-in",
     "type": "bool"
