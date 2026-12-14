@@ -15,7 +15,10 @@ kernel's `IRQ_NOAUTOEN` path skips `irq_startup`, and the firmware-owned `ena_in
 `liro init gpe0`, downstream of task 3. Task 1 currently blocks in the PBL ADC wait: it sends a
 1-tick `utimer` sleep each iteration and aborts after a 999-tick timestamp delta, and the
 wakeup needs a hwtimer compare IRQ that the `0xF1042000` model does not emit (E9210). The default machine keeps the previous not-executed FIFO behaviour.**
-No UI, USB or TCP debugger exists yet. Inputs are camera-derived and stay under the
+This status paragraph is the first-boot state (E9202-E9210); the boot has since gone much further
+(UI reach E9873, first co-sim frame E6700001). Current state: prism-research
+`docs/a6700-cp/NEXT_SESSION.md`. A per-run web panel exists ("Per-run web UI and live keys" below);
+no USB or TCP debugger exists. Inputs are camera-derived and stay under the
 git-ignored `artifacts/`; this page lists identities and facts only. Evidence: E9202, E9208,
 E9209, E9210.
 
@@ -241,8 +244,12 @@ top 10 by priority:
 | 9 | AP-06 | SMP default: the camera has four CPUs, the emulator defaults to one | P2 |
 | 10 | AP-10 | DRAM: 4 GiB with carve-outs, the emulator defaults to 512 MiB | P2 |
 
-Status: **every item above is untested in QEMU.** Each needs a boot run before it is treated as
-behaviour. Each change must keep its `=off` control (AGENTS.md section 10).
+Status (2026-12-14): AP-01 to AP-10, AP-13, AP-15 and CP-02/CP-03 are modelled default-on with
+`=off` controls and paired regression runs (commits `85651cb..8517363`; per-item receipts in
+prism-research E6700019 section 3); CP-01 was already default-on (`cp-dram-window`). The "this model"
+and "by default" remarks in the live reference above describe the machine before those commits (for
+example, the defaults are now 4 CPUs and 4 GiB). Open items: E6700019 section 5. Each change keeps
+its `=off` control (AGENTS.md section 10).
 
 ## Boot contract (from the updater partition and `kemco.txt`)
 
@@ -331,17 +338,22 @@ reads and `pci_ep_cp.ko`. Contracts found by disassembling the modules and by tr
   and `FixedAreaTop/Size: 0`, `/dev/mem` mmap fails, and `im.elf` SEGVs in
   `libMWF.so+0x409d0` (`MonQueue::GetQueueRemain`, `r0 = 0`). The backup header is at
   `0x400000004` (preloaded first page verified by `/dev/mem`); the missing piece is the
-  bootloader/WBI fixed-area hand-off, not the eMMC read or the page mapping.
+  bootloader/WBI fixed-area hand-off, not the eMMC read or the page mapping. *Superseded:* the
+  hand-off was resolved on 2026-11-28 ("Backup fixed-area hand-off" below), and later runs reach the
+  UI (E9873).
 - The PCIe controller window `0xF6000000..0xF7FFFFFF` and the `pcie_i` config windows are logging
   read-zero scaffold devices. The live `pcie_i` DBI reads all-ones at `+0x900` and the live driver
-  uses the unrolled iATU at `0xF7300000`, which this scaffold does not model (live reference
-  below). With the scaffold, `dw-pcie f7000000.pcie_i` creates a host bridge and
+  uses the unrolled iATU at `0xF7300000`, which this scaffold did not model (live reference
+  below; modelled since 2026-12-14 as `pcie-iatu-unrolled`, AP-01). With the scaffold, `dw-pcie f7000000.pcie_i` creates a host bridge and
   `pcie_if`, `pcieatu`, `osal_uipc`, `osal_utm` and `ldec` load; init starts `im.elf` (pid 455,
   `libIMDB.so`, `libjemalloc_ds.so.2`, `ld-2.25.so`).
 
 Not yet explained: `GIC CPU mask not found`; CPU 1-3 fail to come online (use `maxcpus=1`); the
 `osal_set_cpuset_cpus` cpuset write returns `-28`. The live camera brings all four Cortex-A35
 CPUs up (live GICD_TYPER CPUNumber 3), so `maxcpus=1` is a control, not the camera's setup.
+*Superseded:* the cpuset `-28` is an SMP=1 artefact (E9205); since commit `44c921a` (AP-06) the
+machine defaults to four CPUs and boots to "Brought up 4 CPUs" (current head: prism-research
+NEXT_SESSION "Regression heads").
 
 ## crypt-eMMC write-order model (opt-in, default off)
 
@@ -601,7 +613,12 @@ New boundary: `UsbPortMonitor` (pid 432) takes a kernel instruction abort at PA/
 pointer) after `dwc3 f10c0000.usb: failed to initialize core: -19`; the USB device is not modelled.
 Not verified on the camera; the loader address is inferred from the module and `kemco.txt`.
 
-## Next steps
+## Next steps (first-boot list, historical)
+
+Status 2026-12-14: items 1 and 2 are done (hand-off resolved 2026-11-28, above), item 4 is done
+(four CPUs by default since `44c921a`, GIC targets since `978c7a5`), item 3 is far along (PCIe models
+AP-01/AP-07/AP-08, display path to the first frame E6700001). The current next steps are in
+prism-research `docs/a6700-cp/NEXT_SESSION.md`.
 
 1. Reconstruct the bootloader/WBI hand-off of the backup fixed area (the live `Backup.bin` header
    at `0x400000004`, `Backup_load=0`) so `backup.ko` initializes and `osal_ulogio` loads; this is
