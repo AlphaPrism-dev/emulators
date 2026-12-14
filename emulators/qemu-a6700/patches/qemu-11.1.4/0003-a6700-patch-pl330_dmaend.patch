@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 03/18] a6700 patch pl330_dmaend
+
+---
+ hw/dma/pl330.c | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
+index 85f8dda..c967a62 100644
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -252,6 +252,7 @@ struct PL330State {
+     uint8_t rd_cap;
+     uint8_t rd_q_dep;
+     uint16_t data_buffer_dep;
++    bool dmaend_flush;          /* E9441 opt-in: DMAEND flushes the MFIFO (TRM) */
+ 
+     PL330Chan manager;
+     PL330Chan *chan;
+@@ -424,6 +425,23 @@ static inline uint8_t pl330_fifo_tag(PL330Fifo *s)
+ 
+ /* Returns non-zero if tag TAG is present in fifo or zero otherwise */
+ 
++/* E9442: remove every entry tagged TAG (bounded by the entry count at entry). */
++static void a6700_pl330_fifo_drop_tag(PL330Fifo *s, uint8_t tag)
++{
++    int i = s->head, t = s->head, n, cnt = s->num, kept = 0;
++
++    for (n = 0; n < cnt; n++) {
++        if (s->tag[i] != tag) {
++            s->buf[t] = s->buf[i];
++            s->tag[t] = s->tag[i];
++            t = pl330_fifo_inc(s, t);
++            kept++;
++        }
++        i = pl330_fifo_inc(s, i);
++    }
++    s->num = kept;
++}
++
+ static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+ {
+     int i, n;
+@@ -649,7 +667,7 @@ static void pl330_dmaend(PL330Chan *ch, uint8_t opcode,
+ 
+     if (ch->state == pl330_chan_executing && !ch->is_manager) {
+         /* Wait for all transfers to complete */
+-        if (pl330_fifo_has_tag(&s->fifo, ch->tag) ||
++        if ((!s->dmaend_flush && pl330_fifo_has_tag(&s->fifo, ch->tag)) ||
+             pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
+             pl330_queue_find_insn(&s->write_queue, ch->tag, false) != NULL) {
+ 
+@@ -658,7 +676,11 @@ static void pl330_dmaend(PL330Chan *ch, uint8_t opcode,
+         }
+     }
+     trace_pl330_dmaend();
+-    pl330_fifo_tagged_remove(&s->fifo, ch->tag);
++    if (s->dmaend_flush) {
++        a6700_pl330_fifo_drop_tag(&s->fifo, ch->tag);
++    } else {
++        pl330_fifo_tagged_remove(&s->fifo, ch->tag);
++    }
+     pl330_queue_remove_tagged(&s->read_queue, ch->tag);
+     pl330_queue_remove_tagged(&s->write_queue, ch->tag);
+     ch->state = pl330_chan_stopped;
+@@ -1679,6 +1701,7 @@ static const Property pl330_properties[] = {
+     DEFINE_PROP_UINT8("rd_cap", PL330State, rd_cap, 8),
+     DEFINE_PROP_UINT8("rd_q_dep", PL330State, rd_q_dep, 16),
+     DEFINE_PROP_UINT16("data_buffer_dep", PL330State, data_buffer_dep, 256),
++    DEFINE_PROP_BOOL("x-a6700-dmaend-flush", PL330State, dmaend_flush, false),
+ 
+     DEFINE_PROP_LINK("memory", PL330State, mem_mr,
+                      TYPE_MEMORY_REGION, MemoryRegion *),

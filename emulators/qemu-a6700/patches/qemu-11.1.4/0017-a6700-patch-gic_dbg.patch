@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 17/18] a6700 patch gic_dbg
+
+---
+ hw/intc/arm_gic.c | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/hw/intc/arm_gic.c b/hw/intc/arm_gic.c
+index 0236f45..a5c076a 100644
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -30,6 +30,17 @@
+ #include "system/kvm.h"
+ #include "system/qtest.h"
+ 
++/* A6700 research aid: GIC debug prints are opt-in via A6700_GICDBG=1 (read once). */
++static bool a6700_gicdbg(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *v = getenv("A6700_GICDBG");
++        enabled = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
++    }
++    return enabled;
++}
++
+ /* #define DEBUG_GIC */
+ 
+ #ifdef DEBUG_GIC
+@@ -389,6 +400,14 @@ static void gic_set_irq(void *opaque, int irq, int level)
+      */
+     GICState *s = (GICState *)opaque;
+     int cm, target;
++    if (a6700_gicdbg() && irq == 22) {
++        fprintf(stderr, "A6700GICDBG set line 22 level %d\n", level);
++    }
++    if (a6700_gicdbg() && (irq == 200 || irq == 201 || irq == 202 || irq == 203 ||
++        irq == 232 || irq == 233)) {
++        fprintf(stderr, "A6700GICDBG set line %d (INTID %d) level %d\n",
++                irq, irq + 32, level);
++    }
+     if (irq < (s->num_irq - GIC_INTERNAL)) {
+         /* The first external input line is internal interrupt 32.  */
+         cm = ALL_CPU_MASK;
+@@ -417,6 +436,13 @@ static void gic_set_irq(void *opaque, int irq, int level)
+     trace_gic_set_irq(irq, level, cm, target);
+ 
+     gic_update(s);
++    if (a6700_gicdbg() && irq == 54) {
++        fprintf(stderr, "A6700GICDBG intid54 enabled=%d pending=%d level=%d target=%x ctlr=%x\n",
++                GIC_DIST_TEST_ENABLED(54, ALL_CPU_MASK),
++                gic_test_pending(s, 54, ALL_CPU_MASK),
++                GIC_DIST_TEST_LEVEL(54, ALL_CPU_MASK),
++                GIC_DIST_TARGET(54), s->ctlr);
++    }
+ }
+ 
+ static uint16_t gic_get_current_pending_irq(GICState *s, int cpu,
+@@ -1196,6 +1222,14 @@ static void gic_dist_writeb(void *opaque, hwaddr offset,
+     int i;
+     int cpu;
+ 
++    if (a6700_gicdbg() &&
++        ((offset >= 0x100 && offset < 0x124) ||
++        (offset >= 0x180 && offset < 0x1a4) ||
++        (offset >= 0x830 && offset < 0x838) ||
++        (offset >= 0xc00 && offset < 0xc10))) {
++        fprintf(stderr, "A6700GICDBG dist write off=%x val=%x\n",
++                (unsigned)offset, value);
++    }
+     cpu = gic_get_current_cpu(s);
+     if (offset < 0x100) {
+         if (offset == 0) {

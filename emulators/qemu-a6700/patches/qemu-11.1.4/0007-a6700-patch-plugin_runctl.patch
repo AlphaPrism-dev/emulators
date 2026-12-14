@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 07/18] a6700 patch plugin_runctl
+
+---
+ accel/tcg/plugin-gen.c        |  7 +++++--
+ include/plugins/qemu-plugin.h | 20 ++++++++++++++++++++
+ include/qemu/plugin-runctl.h  | 29 +++++++++++++++++++++++++++++
+ plugins/api.c                 | 24 ++++++++++++++++++++++++
+ 4 files changed, 78 insertions(+), 2 deletions(-)
+ create mode 100644 include/qemu/plugin-runctl.h
+
+diff --git a/accel/tcg/plugin-gen.c b/accel/tcg/plugin-gen.c
+index 1ffcb4b..8446c33 100644
+--- a/accel/tcg/plugin-gen.c
++++ b/accel/tcg/plugin-gen.c
+@@ -142,8 +142,11 @@ static TCGv_ptr gen_plugin_u64_ptr(qemu_plugin_u64 entry)
+     size_t entry_size = g_array_get_element_size(arr);
+ 
+     TCGv_i32 cpu_index = gen_cpu_index();
+-    tcg_gen_muli_i32(cpu_index, cpu_index, entry_size);
+-    tcg_gen_ext_i32_ptr(ptr, cpu_index);
++    /* a6700 patch: never write the (possibly shared constant) cpu_index temp */
++    TCGv_i32 cpu_off = tcg_temp_ebb_new_i32();
++    tcg_gen_muli_i32(cpu_off, cpu_index, entry_size);
++    tcg_gen_ext_i32_ptr(ptr, cpu_off);
++    tcg_temp_free_i32(cpu_off);
+     tcg_temp_free_i32(cpu_index);
+     tcg_gen_addi_ptr(ptr, ptr, (intptr_t) base_ptr);
+ 
+diff --git a/include/plugins/qemu-plugin.h b/include/plugins/qemu-plugin.h
+index 3e913cd..3f8845c 100644
+--- a/include/plugins/qemu-plugin.h
++++ b/include/plugins/qemu-plugin.h
+@@ -1367,4 +1367,24 @@ uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry);
+ } /* extern "C" */
+ #endif
+ 
++/**
++ * qemu_plugin_runctl_event() - report a run-control event to the machine (a6700 patch)
++ * @name: event name (copied by the receiver if it keeps it)
++ * @kind: 0 progress, 1 target, 2 fault, 3 refused
++ * @icount: executed-instruction count the plugin measured at the hit (reported, not used to stop)
++ * @pc: guest PC of the hit
++ * @tail_insns: instructions of the translation block that follow the hit instruction (the
++ *              plugin knows it at translation time: n_insns - 1 - index). The machine reads
++ *              the TB-granular instruction count (the whole TB is charged at its start) and
++ *              subtracts it, which gives the exact count through the hit instruction even
++ *              when the TB is aborted afterwards (I/O recompile, exception).
++ *
++ * Calls the hook a machine registered with qemu_plugin_runctl_set_hook() (include/qemu/
++ * plugin-runctl.h), then cpu_exit() on the calling vCPU so a stop requested by the hook takes
++ * effect at the next TB boundary. Runs in the vCPU thread without the BQL. No-op without a hook.
++ */
++QEMU_PLUGIN_API
++void qemu_plugin_runctl_event(const char *name, int kind, uint64_t icount,
++                              uint64_t pc, unsigned tail_insns);
++
+ #endif /* QEMU_QEMU_PLUGIN_H */
+diff --git a/include/qemu/plugin-runctl.h b/include/qemu/plugin-runctl.h
+new file mode 100644
+index 0000000..31676ab
+--- /dev/null
++++ b/include/qemu/plugin-runctl.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Internal side of qemu_plugin_runctl_event() (added by emulators/qemu-a6700/patch_plugin_runctl.py).
++ *
++ * A machine registers one hook; the plugin API call forwards (name, kind, icount, vcpu, pc) to it.
++ * kind: 0 progress, 1 target, 2 fault, 3 refused. The hook is called in the vCPU thread WITHOUT the
++ * BQL: it must be thread safe, must not take the BQL and must not touch other CPUs; record the event
++ * and defer the vm stop to a main-loop bottom half. After the hook returns the API call runs
++ * cpu_exit(current_cpu) so a stop requested by the hook lands at the next TB boundary.
++ * With no hook registered the API call returns at once.
++ */
++#ifndef QEMU_PLUGIN_RUNCTL_H
++#define QEMU_PLUGIN_RUNCTL_H
++
++#include <stdint.h>
++
++typedef void (*qemu_plugin_runctl_hook_fn)(const char *name, int kind, uint64_t icount,
++                                           unsigned vcpu_index, uint64_t pc,
++                                           unsigned tail_insns);
++
++#ifdef CONFIG_PLUGIN
++void qemu_plugin_runctl_set_hook(qemu_plugin_runctl_hook_fn fn);
++#else
++static inline void qemu_plugin_runctl_set_hook(qemu_plugin_runctl_hook_fn fn)
++{
++}
++#endif
++
++#endif /* QEMU_PLUGIN_RUNCTL_H */
+diff --git a/plugins/api.c b/plugins/api.c
+index 0d02a4f..4231b2b 100644
+--- a/plugins/api.c
++++ b/plugins/api.c
+@@ -48,6 +48,7 @@
+ #include "exec/translation-block.h"
+ #include "exec/translator.h"
+ #include "disas/disas.h"
++#include "qemu/plugin-runctl.h"
+ #include "plugin.h"
+ 
+ /* Uninstall and Reset handlers */
+@@ -401,6 +402,29 @@ void qemu_plugin_outs(const char *string)
+     qemu_log_mask(CPU_LOG_PLUGIN, "%s", string);
+ }
+ 
++/*
++ * Run-control event (a6700 patch): vCPU thread, no BQL. Only the registered hook runs here; the
++ * machine records the event and defers the stop. cpu_exit() makes the vCPU leave its TB loop.
++ */
++static qemu_plugin_runctl_hook_fn runctl_hook;
++
++void qemu_plugin_runctl_set_hook(qemu_plugin_runctl_hook_fn fn)
++{
++    qatomic_set(&runctl_hook, fn);
++}
++
++void qemu_plugin_runctl_event(const char *name, int kind, uint64_t icount,
++                              uint64_t pc, unsigned tail_insns)
++{
++    qemu_plugin_runctl_hook_fn fn = qatomic_read(&runctl_hook);
++
++    if (!fn || !current_cpu) {
++        return;
++    }
++    fn(name, kind, icount, current_cpu->cpu_index, pc, tail_insns);
++    cpu_exit(current_cpu);
++}
++
+ bool qemu_plugin_bool_parse(const char *name, const char *value, bool *ret)
+ {
+     return name && value && qapi_bool_parse(name, value, ret, NULL);

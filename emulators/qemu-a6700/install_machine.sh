@@ -1,4 +1,5 @@
 #!/bin/sh
+# Preferred: a6700-build (single build); this script stays for older rungs until step 7.
 # Copy the sony-a6700 machine into a QEMU source tree and register it (idempotent).
 # Supported trees (by their VERSION file): 10.0.0 (current build) and 11.1.x (port, E9430).
 # usage: install_machine.sh /path/to/qemu-<version>

@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 05/18] a6700 patch sdhci_crypt_wait
+
+---
+ hw/sd/sdhci.c         | 69 ++++++++++++++++++++++++++++++++++++++++++-
+ include/hw/sd/sdhci.h | 16 ++++++++++
+ 2 files changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index fc1de43..ff36a5a 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -306,6 +306,7 @@ static void sdhci_reset(SDHCIState *s)
+ 
+     s->data_count = 0;
+     s->stopped_state = sdhc_not_stopped;
++    s->dma_ready_deadline_ns = 0;
+     s->pending_insert_state = false;
+     if (object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_BE) ||
+             object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_LE)) {
+@@ -334,6 +335,12 @@ static void sdhci_data_transfer(void *opaque);
+ 
+ #define BLOCK_SIZE_MASK (4 * KiB - 1)
+ 
++/*
++ * Virtual-time bound for a card-bound ADMA descriptor whose producer has
++ * not filled the crypt window yet.  The normal path is one 100 ns retry.
++ */
++#define SDHC_DMA_READY_TIMEOUT_NS (10 * SCALE_MS)
++
+ static void sdhci_send_command(SDHCIState *s)
+ {
+     SDRequest request;
+@@ -343,6 +350,7 @@ static void sdhci_send_command(SDHCIState *s)
+ 
+     s->errintsts = 0;
+     s->acmd12errsts = 0;
++    s->dma_ready_deadline_ns = 0;
+     request.cmd = s->cmdreg >> 8;
+     request.arg = s->argument;
+ 
+@@ -393,6 +401,7 @@ static void sdhci_send_command(SDHCIState *s)
+ 
+ static void sdhci_end_transfer(SDHCIState *s)
+ {
++    s->dma_ready_deadline_ns = 0;
+     /* Automatically send CMD12 to stop transfer if AutoCMD12 enabled */
+     if ((s->trnmod & SDHC_TRNS_ACMD12) != 0) {
+         SDRequest request;
+@@ -784,11 +793,27 @@ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
+ 
+ /* Advanced DMA data transfer */
+ 
++/*
++ * SDHCI's ADMA accesses are marked MemTxAttrs.memory because the controller
++ * DMAs host memory.  QEMU rejects that attribute for a non-RAM window
++ * (flatview_access_allowed), so let the machine identify its own window and
++ * drop the attribute for those ranges only.
++ */
++static MemTxAttrs sdhci_dma_attrs(SDHCIState *s, hwaddr addr, uint32_t len)
++{
++    MemTxAttrs attrs = { .memory = true };
++
++    if (s->dma_window && s->dma_window(s->dma_ready_opaque, addr, len)) {
++        attrs.memory = false;
++    }
++    return attrs;
++}
++
+ static void sdhci_do_adma(SDHCIState *s)
+ {
+     unsigned int begin, length;
+     const uint16_t block_size = s->blksize & BLOCK_SIZE_MASK;
+-    const MemTxAttrs attrs = { .memory = true };
++    MemTxAttrs attrs = { .memory = true };
+     ADMADescr dscr = {};
+     MemTxResult res = MEMTX_ERROR;
+     int i;
+@@ -855,6 +880,8 @@ static void sdhci_do_adma(SDHCIState *s)
+                         s->data_count = block_size;
+                         length -= block_size - begin;
+                     }
++                    attrs = sdhci_dma_attrs(s, dscr.addr,
++                                             s->data_count - begin);
+                     res = dma_memory_write(s->dma_as, dscr.addr,
+                                            &s->fifo_buffer[begin],
+                                            s->data_count - begin,
+@@ -896,6 +923,46 @@ static void sdhci_do_adma(SDHCIState *s)
+                         s->data_count = block_size;
+                         length -= block_size - begin;
+                     }
++                    if (s->dma_ready &&
++                        !s->dma_ready(s->dma_ready_opaque, dscr.addr,
++                                      s->data_count - begin)) {
++                        /* Retry this element from its start next tick. */
++                        s->data_count = begin;
++                        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++                        if (!s->dma_ready_deadline_ns) {
++                            s->dma_ready_deadline_ns =
++                                now + SDHC_DMA_READY_TIMEOUT_NS;
++                            qemu_log_mask(LOG_UNIMP,
++                                          "sdhci: DMA source 0x%" HWADDR_PRIx
++                                          " not ready; descriptor deferred\n",
++                                          (hwaddr)dscr.addr);
++                        } else if (now >= s->dma_ready_deadline_ns) {
++                            qemu_log_mask(LOG_GUEST_ERROR,
++                                          "sdhci: DMA source 0x%" HWADDR_PRIx
++                                          " not ready at timeout; ADMA error\n",
++                                          (hwaddr)dscr.addr);
++                            s->admaerr &= ~SDHC_ADMAERR_STATE_MASK;
++                            s->admaerr |= SDHC_ADMAERR_STATE_ST_TFR;
++                            if (s->errintstsen & SDHC_EISEN_ADMAERR) {
++                                s->errintsts |= SDHC_EIS_ADMAERR;
++                                s->norintsts |= SDHC_NIS_ERR;
++                            }
++                            s->prnsts &= ~(SDHC_DOING_READ |
++                                           SDHC_DOING_WRITE |
++                                           SDHC_DAT_LINE_ACTIVE |
++                                           SDHC_DATA_INHIBIT);
++                            s->dma_ready_deadline_ns = 0;
++                            sdhci_update_irq(s);
++                            return;
++                        }
++                        timer_mod(s->transfer_timer,
++                                  now + SDHC_TRANSFER_DELAY);
++                        return;
++                    }
++                    s->dma_ready_deadline_ns = 0;
++                    attrs = sdhci_dma_attrs(s, dscr.addr,
++                                             s->data_count - begin);
+                     res = dma_memory_read(s->dma_as, dscr.addr,
+                                           &s->fifo_buffer[begin],
+                                           s->data_count - begin,
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index 68fd50d..0ea8994 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -99,6 +99,22 @@ struct SDHCIState {
+     uint8_t sd_spec_version;
+     uint8_t uhs_mode;
+     bool adma64_16byte;    /* Sony CXD90057: 16-byte ADMA2-64 stride */
++    /*
++     * Optional producer-readiness gate for card-bound ADMA descriptors
++     * (sony-a6700 crypt-window-wait).  The callback returns true when the
++     * source range may be read; when it returns false the descriptor is
++     * retried from transfer_timer.  NULL disables the gate.
++     */
++    bool (*dma_ready)(void *opaque, uint64_t addr, uint32_t len);
++    void *dma_ready_opaque;
++    /*
++     * True for a DMA range that is a device-backed window.  SDHCI's ADMA
++     * accesses carry MemTxAttrs.memory, which QEMU rejects for non-RAM
++     * regions; the machine clears it for such a window only.  NULL keeps
++     * the stock attributes.
++     */
++    bool (*dma_window)(void *opaque, uint64_t addr, uint32_t len);
++    int64_t dma_ready_deadline_ns;
+     /*
+      * Write Protect pin default active low for detecting SD card
+      * to be protected. Set wp_inverted to invert the signal.

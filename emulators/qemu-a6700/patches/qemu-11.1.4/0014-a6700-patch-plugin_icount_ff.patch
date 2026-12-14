@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 14/18] a6700 patch plugin_icount_ff
+
+---
+ include/plugins/qemu-plugin.h | 32 ++++++++++++++++++
+ plugins/api.c                 | 63 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 95 insertions(+)
+
+diff --git a/include/plugins/qemu-plugin.h b/include/plugins/qemu-plugin.h
+index 3f8845c..aa0e8a6 100644
+--- a/include/plugins/qemu-plugin.h
++++ b/include/plugins/qemu-plugin.h
+@@ -1387,4 +1387,36 @@ QEMU_PLUGIN_API
+ void qemu_plugin_runctl_event(const char *name, int kind, uint64_t icount,
+                               uint64_t pc, unsigned tail_insns);
+ 
++/**
++ * qemu_plugin_icount_ff() - account instructions of the current -icount slice without executing them
++ * @unit: instructions of one unit (for example one iteration of a verified busy-wait loop)
++ * @max_units: upper bound of units to account
++ *
++ * a6700 patch (patch_plugin_icount_ff.py, E9490).  Call from an instruction callback in the vCPU
++ * thread.  Removes n * @unit instructions from the calling vCPU's remaining slice budget, with
++ * n = min(@max_units, remaining / @unit), so the virtual clock reads as if they had been executed.
++ * The caller must have verified that executing n units from the current instruction leaves the
++ * guest in exactly the state it is in now.
++ *
++ * Returns: n (0 without -icount, outside a vCPU thread, or when less than one unit is left).
++ */
++QEMU_PLUGIN_API
++uint64_t qemu_plugin_icount_ff(uint64_t unit, uint64_t max_units);
++
++/**
++ * qemu_plugin_icount_slice() - position of the calling vCPU in its current -icount slice
++ * @executed: instructions charged in this slice so far (translation-block granular)
++ * @left: instructions left in this slice's budget
++ * @guest_ns: QEMU_CLOCK_VIRTUAL now, including this slice's executed instructions
++ * @exit_pending: an exit or interrupt request is pending (the next block start leaves the slice)
++ *
++ * a6700 patch (patch_plugin_icount_ff.py, E9505).  Read-only.  Call from a callback in the vCPU
++ * thread.  Two calls in one slice satisfy executed2 - executed1 == instructions run in between.
++ *
++ * Returns: false (outputs untouched) without -icount or outside a vCPU thread.
++ */
++QEMU_PLUGIN_API
++bool qemu_plugin_icount_slice(uint64_t *executed, uint64_t *left, int64_t *guest_ns,
++                              bool *exit_pending);
++
+ #endif /* QEMU_QEMU_PLUGIN_H */
+diff --git a/plugins/api.c b/plugins/api.c
+index 4231b2b..34523e3 100644
+--- a/plugins/api.c
++++ b/plugins/api.c
+@@ -49,6 +49,9 @@
+ #include "exec/translator.h"
+ #include "disas/disas.h"
+ #include "qemu/plugin-runctl.h"
++#include "exec/icount.h"
++#include "qemu/seqlock.h"
++#include "system/cpu-timers-internal.h"
+ #include "plugin.h"
+ 
+ /* Uninstall and Reset handlers */
+@@ -425,6 +428,66 @@ void qemu_plugin_runctl_event(const char *name, int kind, uint64_t icount,
+     cpu_exit(current_cpu);
+ }
+ 
++/*
++ * icount fast-forward (a6700 patch, patch_plugin_icount_ff.py, E9490): vCPU thread, inside an
++ * instruction callback.  The translation block that holds the callback was charged at its start;
++ * the budget that is left is icount_decr.u16.low + icount_extra.  Taking instructions from it is
++ * what executing them would have done (icount_get_executed() = budget - (low + extra)).
++ */
++uint64_t qemu_plugin_icount_ff(uint64_t unit, uint64_t max_units)
++{
++    CPUState *cpu = current_cpu;
++    uint64_t left, units, take, from_extra;
++
++    if (!cpu || !icount_enabled() || unit == 0 || cpu->icount_extra < 0) {
++        return 0;
++    }
++    left = (uint64_t)cpu->neg.icount_decr.u16.low + (uint64_t)cpu->icount_extra;
++    units = left / unit;
++    if (units > max_units) {
++        units = max_units;
++    }
++    if (units == 0) {
++        return 0;
++    }
++    take = units * unit;
++    from_extra = MIN(take, (uint64_t)cpu->icount_extra);
++    cpu->icount_extra -= from_extra;
++    cpu->neg.icount_decr.u16.low -= (uint16_t)(take - from_extra);
++    return units;
++}
++
++/*
++ * icount slice query (a6700 patch, patch_plugin_icount_ff.py, E9505): vCPU thread, read-only.
++ * guest_ns is icount_get() without its can_do_io check (a plugin callback runs with can_do_io
++ * false): bias + ((qemu_icount + executed) << shift), read under the vm_clock seqlock.
++ */
++bool qemu_plugin_icount_slice(uint64_t *executed, uint64_t *left, int64_t *guest_ns,
++                              bool *exit_pending)
++{
++    CPUState *cpu = current_cpu;
++    int64_t l, ex, raw, bias;
++    int shift;
++    unsigned start;
++
++    if (!cpu || !icount_enabled() || cpu->icount_extra < 0) {
++        return false;
++    }
++    l = (int64_t)cpu->neg.icount_decr.u16.low + cpu->icount_extra;
++    ex = cpu->icount_budget - l;
++    do {
++        start = seqlock_read_begin(&timers_state.vm_clock_seqlock);
++        raw = qatomic_read(&timers_state.qemu_icount);
++        bias = qatomic_read(&timers_state.qemu_icount_bias);
++        shift = qatomic_read(&timers_state.icount_time_shift);
++    } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
++    *executed = (uint64_t)ex;
++    *left = (uint64_t)l;
++    *guest_ns = bias + ((raw + ex) << shift);
++    *exit_pending = qatomic_read(&cpu->neg.icount_decr.u16.high) != 0;
++    return true;
++}
++
+ bool qemu_plugin_bool_parse(const char *name, const char *value, bool *ret)
+ {
+     return name && value && qapi_bool_parse(name, value, ret, NULL);

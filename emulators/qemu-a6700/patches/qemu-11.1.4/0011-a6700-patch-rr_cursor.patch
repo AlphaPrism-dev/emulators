@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 11/18] a6700 patch rr_cursor
+
+---
+ accel/tcg/tcg-accel-ops-rr.c | 77 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 4c83283..bcaca75 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -79,10 +79,22 @@ typedef struct RRResume {
+     int64_t round;
+     uint64_t exit_mask;
+     int64_t kick_expire;
++    /* a6700 (patch_rr_cursor.py, E9613): cursor and exit_request mask, subsection a6700-tcg-rr-cursor */
++    bool has_cursor;
++    int32_t cursor;
++    uint64_t flags;
+ } RRResume;
+ 
+ static RRResume rr_resume;
+ 
++/*
++ * a6700 (patch_rr_cursor.py, E9613): rr_cursor_now is the vCPU the round-robin loop stopped at
++ * (-1: the round had ended); rr_cursor_restore is set by a load without a resume point and
++ * consumed when the thread starts.
++ */
++static int rr_cursor_now = -1;
++static int rr_cursor_restore = -1;
++
+ static void rr_kick_thread(void *opaque);
+ 
+ void tcg_rr_note_stop_event(void)
+@@ -169,13 +181,36 @@ static bool rr_resume_due(void)
+ 
+ static int rr_resume_pre_save(void *opaque)
+ {
++    CPUState *cpu;
++    uint64_t mask = 0;
++
+     rr_resume.kick_expire = (rr_kick_vcpu_timer && timer_pending(rr_kick_vcpu_timer))
+         ? timer_expire_time_ns(rr_kick_vcpu_timer) : -1;
++    /* a6700 (patch_rr_cursor.py, E9613): the round-robin position of this stop */
++    CPU_FOREACH(cpu) {
++        if (cpu->cpu_index < 64 && qatomic_read(&cpu->exit_request)) {
++            mask |= 1ULL << cpu->cpu_index;
++        }
++    }
++    rr_resume.has_cursor = true;
++    rr_resume.cursor = rr_cursor_now;
++    rr_resume.flags = mask;
+     return 0;
+ }
+ 
+ static int rr_resume_post_load(void *opaque, int version_id)
+ {
++    /* a6700 (patch_rr_cursor.py, E9613): a stop without a resume point restores its cursor */
++    if (rr_resume.has_cursor && !rr_resume.valid) {
++        CPUState *cpu;
++
++        CPU_FOREACH(cpu) {
++            if (cpu->cpu_index < 64) {
++                qatomic_set(&cpu->exit_request, (rr_resume.flags >> cpu->cpu_index) & 1);
++            }
++        }
++        rr_cursor_restore = rr_resume.cursor;
++    }
+     if (rr_resume.kick_expire >= 0) {
+         if (!rr_kick_vcpu_timer && CPU_NEXT(first_cpu)) {
+             rr_kick_vcpu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rr_kick_thread, NULL);
+@@ -189,12 +224,50 @@ static int rr_resume_post_load(void *opaque, int version_id)
+     return 0;
+ }
+ 
++/*
++ * a6700 (patch_rr_cursor.py, E9613): the cursor subsection is always written by this binary; a
++ * snapshot without it (earlier binaries) loads with has_cursor = 0.
++ */
++static bool rr_cursor_needed(void *opaque)
++{
++    return true;
++}
++
++static const VMStateDescription vmstate_rr_cursor = {
++    .name = "a6700-tcg-rr-cursor",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = rr_cursor_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(has_cursor, RRResume),
++        VMSTATE_INT32(cursor, RRResume),
++        VMSTATE_UINT64(flags, RRResume),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++/* a6700 (patch_rr_cursor.py, E9613): the thread's first vCPU: the restored cursor, else vCPU 0 */
++static CPUState *rr_cursor_start(void)
++{
++    CPUState *cpu = NULL;
++
++    if (rr_cursor_restore >= 0) {
++        cpu = qemu_get_cpu(rr_cursor_restore);
++    }
++    rr_cursor_restore = -1;
++    return cpu ? cpu : first_cpu;
++}
++
+ static const VMStateDescription vmstate_rr_resume = {
+     .name = "a6700-tcg-rr",
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .pre_save = rr_resume_pre_save,
+     .post_load = rr_resume_post_load,
++    /* a6700 (patch_rr_cursor.py, E9613) */
++    .subsections = (const VMStateDescription *const []) {
++        &vmstate_rr_cursor, NULL
++    },
+     .fields = (const VMStateField[]) {
+         VMSTATE_BOOL(valid, RRResume),
+         VMSTATE_INT32(idx, RRResume),
+@@ -383,7 +456,7 @@ static void *rr_cpu_thread_fn(void *arg)
+ 
+     rr_start_kick_timer();
+ 
+-    cpu = first_cpu;
++    cpu = rr_cursor_start();   /* a6700 (patch_rr_cursor.py, E9613) */
+ 
+     while (1) {
+         /* Only used for icount_enabled() */
+@@ -497,6 +570,8 @@ static void *rr_cpu_thread_fn(void *arg)
+             cpu = CPU_NEXT(cpu);
+         } /* while (cpu && !cpu->exit_request).. */
+ 
++        /* a6700 (patch_rr_cursor.py, E9613): the position a stop would save */
++        rr_cursor_now = cpu ? cpu->cpu_index : -1;
+         /* Does not need a memory barrier because a spurious wakeup is okay.  */
+         qatomic_set(&rr_current_cpu, NULL);
+     }

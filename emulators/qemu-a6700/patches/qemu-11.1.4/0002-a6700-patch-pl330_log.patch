@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 02/18] a6700 patch pl330_log
+
+---
+ hw/dma/pl330.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
+index 5a8df39..85f8dda 100644
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -590,6 +590,8 @@ static inline void pl330_queue_remove_tagged(PL330Queue *s, uint8_t tag)
+ static inline void pl330_fault(PL330Chan *ch, uint32_t flags)
+ {
+     trace_pl330_fault(ch, flags);
++    qemu_log_mask(LOG_UNIMP, "pl330-reg: FAULT flags 0x%x pc 0x%x\n", (unsigned)flags,
++                  (unsigned)ch->pc);
+     ch->fault_type |= flags;
+     if (ch->state == pl330_chan_fault) {
+         return;
+@@ -1118,6 +1120,13 @@ static inline void pl330_exec_insn(PL330Chan *ch, const PL330InsnDesc *insn)
+     assert(insn->size <= PL330_INSN_MAXSIZE);
+     dma_memory_read(ch->parent->mem_as, ch->pc, buf, insn->size,
+                     MEMTXATTRS_UNSPECIFIED);
++    qemu_log_mask(LOG_UNIMP, "pl330-reg: exec pc 0x%x op 0x%02x\n", (unsigned)ch->pc,
++                  (unsigned)buf[0]);
++    if ((buf[0] & 0xfd) == 0x20 || buf[0] == 0xbc) {
++        qemu_log_mask(LOG_UNIMP, "pl330-args: pc 0x%x op 0x%02x size %d args %02x %02x %02x %02x %02x\n",
++                      (unsigned)ch->pc, (unsigned)buf[0], insn->size, buf[1], buf[2],
++                      buf[3], buf[4], buf[5]);
++    }
+     insn->exec(ch, buf[0], &buf[1], insn->size - 1);
+ }
+ 
+@@ -1343,6 +1352,8 @@ static void pl330_iomem_write(void *opaque, hwaddr offset,
+     int i;
+ 
+     trace_pl330_iomem_write((unsigned)offset, (unsigned)value);
++    qemu_log_mask(LOG_UNIMP, "pl330-reg: write +0x%x <- 0x%x\n", (unsigned)offset,
++                  (unsigned)value);
+ 
+     switch (offset) {
+     case PL330_REG_INTEN:
+@@ -1496,6 +1507,10 @@ static uint64_t pl330_iomem_read(void *opaque, hwaddr offset,
+ {
+     uint32_t ret = pl330_iomem_read_imp(opaque, offset);
+     trace_pl330_iomem_read((uint32_t)offset, ret);
++    if (offset < 0xFE0 && !(offset == 0x28 && ret == 0)) {
++        qemu_log_mask(LOG_UNIMP, "pl330-reg: read  +0x%x -> 0x%x\n", (unsigned)offset,
++                      (unsigned)ret);
++    }
+     return ret;
+ }
+ 
