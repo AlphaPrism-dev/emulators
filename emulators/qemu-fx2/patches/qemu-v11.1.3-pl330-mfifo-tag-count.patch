@@ -1,0 +1,143 @@
+PL330 MFIFO: per-tag byte counts and a head fast path (speed only, same behaviour)
+
+Applies after qemu-v11.1.3-pl330-mfifo-per-channel.patch (and the wmb/dmaend
+flush patches); the tree in ~/sony-fx2-qemu-cfx already has those.
+
+Why: on sony-fx2 the PL330 MFIFO is 4 KiB (data_width 64 / 4 * depth 256),
+and with the per-channel MFIFO patch every 8/16-byte beat scanned the whole
+FIFO up to three times (tag count for the write queue, tag count in get, then
+the compaction loop), each step with a modulo. Measured (speed track,
+2026-12-02, run sp1, multi-threaded TCG, `sample` 10 s during 50p REC): 90%
+of the time spent inside pl330_iomem_write was at pl330.c:1270 (the inlined
+exec_cycle FIFO loops), and pl330_iomem_write was the main holder of the BQL
+(732 of 17876 vCPU-thread samples; the vCPU threads waited on the BQL
+for 32-40% of their samples).
+
+What changes:
+- PL330Fifo gets tag_cnt[256] (bytes in the FIFO per tag). push adds, get
+  subtracts, reset and tagged_remove clear; pl330_fifo_tag_count returns it
+  instead of scanning. It is not migrated: vmstate_pl330_fifo gets a
+  post_load that rebuilds it from tag[]/head/num, so the migration format and
+  existing snapshots (savevm "prerec" in snaps/c1, f2, n1) are unchanged.
+- pl330_fifo_get: when the first LEN bytes from the head all carry TAG, they
+  are taken by moving the head (no compaction). The logical FIFO contents
+  (bytes and tags in order from the head) are the same as with the
+  compaction; only the physical start index differs, which nothing but
+  migration sees (and migration saves head with the buffer).
+- pl330_fifo_push: the per-byte modulo becomes a wrap check.
+Behaviour: identical by construction. Checked with a standalone test
+(~/fx2-work/build_speed/fifo_test.c: the old and new FIFO code extracted
+from pl330.c, 2,000,000 random push/get/remove/reset operations, every
+return value, every byte read and the logical contents identical, post_load
+rebuild compared every 9973 operations). -DPL330_FIFO_SELFTEST makes
+pl330_fifo_tag_count also do the old scan and assert it matches.
+
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -166,12 +166,31 @@
+     uint32_t head;
+     uint32_t num;
+     uint32_t buf_size;
++    /*
++     * Bytes in the MFIFO per tag (speed only, not migrated: rebuilt from TAG
++     * in post_load). Lets tag_count and get skip scanning up to buf_size
++     * bytes (4 KiB here) for every 8/16-byte beat.
++     */
++    uint32_t tag_cnt[256];
+ } PL330Fifo;
++
++static int pl330_fifo_post_load(void *opaque, int version_id)
++{
++    PL330Fifo *s = opaque;
++    uint32_t i;
++
++    memset(s->tag_cnt, 0, sizeof(s->tag_cnt));
++    for (i = 0; i < s->num && i < s->buf_size; i++) {
++        s->tag_cnt[s->tag[(s->head + i) % s->buf_size]]++;
++    }
++    return 0;
++}
+ 
+ static const VMStateDescription vmstate_pl330_fifo = {
+     .name = "pl330_chan",
+     .version_id = 1,
+     .minimum_version_id = 1,
++    .post_load = pl330_fifo_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_VBUFFER_UINT32(buf, PL330Fifo, 1, NULL, buf_size),
+         VMSTATE_VBUFFER_UINT32(tag, PL330Fifo, 1, NULL, buf_size),
+@@ -370,12 +389,17 @@
+     if (s->buf_size - s->num < len) {
+         return PL330_FIFO_STALL;
+     }
++    int push_idx = (s->head + s->num) % s->buf_size;
++
+     for (i = 0; i < len; i++) {
+-        int push_idx = (s->head + s->num + i) % s->buf_size;
+         s->buf[push_idx] = buf[i];
+         s->tag[push_idx] = tag;
++        if (++push_idx == s->buf_size) {
++            push_idx = 0;
++        }
+     }
+     s->num += len;
++    s->tag_cnt[tag] += len;
+     return PL330_FIFO_OK;
+ }
+ 
+@@ -400,6 +424,21 @@
+     if (pl330_fifo_tag_count(s, tag) < len) {
+         return PL330_FIFO_STALL;
+     }
++    s->tag_cnt[tag] -= len;
++    /*
++     * Fast path, same result: when the first LEN bytes are all TAG nothing
++     * has to close up, so taking them is just moving the head (the rest of
++     * the FIFO keeps its order; only the physical start index differs).
++     */
++    for (n = 0, i = s->head; n < len && s->tag[i] == tag; n++) {
++        buf[n] = s->buf[i];
++        i = pl330_fifo_inc(s, i);
++    }
++    if (n == len) {
++        s->head = i;
++        s->num -= len;
++        return PL330_FIFO_OK;
++    }
+     t = i = s->head;
+     for (n = 0; n < num; n++) {
+         if (got < len && s->tag[i] == tag) {
+@@ -421,12 +460,14 @@
+ {
+     s->head = 0;
+     s->num = 0;
++    memset(s->tag_cnt, 0, sizeof(s->tag_cnt));
+ }
+ 
+ /* Number of bytes tagged TAG in MFIFO */
+ 
+ static int pl330_fifo_tag_count(PL330Fifo *s, uint8_t tag)
+ {
++#ifdef PL330_FIFO_SELFTEST
+     int i, n, c = 0;
+ 
+     i = s->head;
+@@ -434,7 +475,9 @@
+         c += s->tag[i] == tag;
+         i = pl330_fifo_inc(s, i);
+     }
+-    return c;
++    assert(c == (int)s->tag_cnt[tag]);
++#endif
++    return s->tag_cnt[tag];
+ }
+ 
+ /* Remove all entry tagged with TAG from MFIFO */
+@@ -454,6 +497,7 @@
+         }
+         i = pl330_fifo_inc(s, i);
+     }
++    s->tag_cnt[tag] = 0;
+ }
+ 
+ /* Read-Write Queue implementation
