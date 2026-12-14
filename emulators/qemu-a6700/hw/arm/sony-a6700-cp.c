@@ -670,6 +670,7 @@ typedef struct SonyA6700CpState {
     bool cp_link_snap;       /* E9413: pair snapshots of a quiescent link (no blocker) */
     bool cp_link_dram_write; /* E9594: accept AP WRITE space CP_DRAM into guest RAM */
     uint32_t defon_explicit; /* E9605: CP_DEFON_* bits the command line set explicitly */
+    uint64_t defon2_explicit; /* 2026-12-13 owner decision: CP_DEFON2_* bits set explicitly */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
@@ -7531,6 +7532,9 @@ enum {
     CP_DEFON_VPH_PNL_FRAME = 1u << 5,
     CP_DEFON_VPH_LINE_FRAME = 1u << 6,
 };
+#define CP_DEFON2_SIO_WINDOW (1ull << 0)
+#define CP_DEFON2_SIO_XFER (1ull << 1)
+#define CP_DEFON2_SIO_PEER_BONOBO (1ull << 2)
 
 static void cp_defon_resolve(SonyA6700CpState *s)
 {
@@ -7558,6 +7562,16 @@ static void cp_defon_resolve(SonyA6700CpState *s)
     /* After cp-vph-sync: the VPH_LINE frame counter rides on the same tick, gated on its own enable. */
     CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VLF_INPUT, vph_line_frame,
                   CP_DEFON_VPH_LINE_FRAME, "cp-vph-line-frame");
+#define CP_DEFON2_DROP(cond, flag, bit, name)                                \
+    do {                                                                     \
+        if ((cond) && s->flag && !(s->defon2_explicit & (bit))) {            \
+            s->flag = false;                                                 \
+            g_string_append(inert, " " name);                                \
+        }                                                                    \
+    } while (0)
+    CP_DEFON2_DROP(!s->cp_sio_window, cp_sio_xfer, CP_DEFON2_SIO_XFER, "cp-sio-xfer");
+    CP_DEFON2_DROP(!s->cp_sio_xfer, cp_sio_peer_bonobo, CP_DEFON2_SIO_PEER_BONOBO, "cp-sio-peer-bonobo");
+#undef CP_DEFON2_DROP
 #undef CP_DEFON_DROP
     if (inert->len) {
         error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, "
@@ -9846,6 +9860,7 @@ static bool cp_get_sio_xfer(Object *obj, Error **errp)
 static void cp_set_sio_xfer(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer = value;
+    SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_XFER;
 }
 
 static void cp_get_sio_idle(Object *obj, Visitor *v, const char *name, void *opaque,
@@ -9878,6 +9893,7 @@ static bool cp_get_sio_peer_bonobo(Object *obj, Error **errp)
 static void cp_set_sio_peer_bonobo(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_sio_peer_bonobo = value;
+    SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_PEER_BONOBO;
 }
 
 static bool cp_get_vph_u2_compare(Object *obj, Error **errp)
@@ -9909,6 +9925,7 @@ static bool cp_get_sio_window(Object *obj, Error **errp)
 static void cp_set_sio_window(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_sio_window = value;
+    SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_WINDOW;
 }
 
 /* E9470 cp-jpeg */
@@ -10259,6 +10276,10 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0;   /* E9815: 0 = compute from the live tail */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
     SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
+    /* 2026-12-13 owner decision: every frontier option is default-on; inert without prerequisite (a6700_defon_resolve) */
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_window = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_peer_bonobo = true;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
@@ -10517,7 +10538,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "set; an ack write (bit 31/30) or a bit-29 clear drops "
                                           "it. Firmware-derived controller contract (E9862/E9865); "
                                           "bus idle level [A], ack self-clear [A], 8 bits per byte "
-                                          "[A], no peer attached (default: off)");
+                                          "[A], no peer attached (default: on)");
     object_class_property_add_bool(oc, "cp-sio-peer-bonobo", cp_get_sio_peer_bonobo,
                                    cp_set_sio_peer_bonobo);
     object_class_property_set_description(oc, "cp-sio-peer-bonobo",
@@ -10528,7 +10549,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0x0D frames, the values the CP reply parsers 0xA50490 and "
                                           "0xA50922 accept [A: not firmware-derived hardware]; other "
                                           "channels and unparsable frames keep the idle fill "
-                                          "(default: off)");
+                                          "(default: on)");
     object_class_property_add(oc, "cp-sio-idle", "uint32", cp_get_sio_idle, cp_set_sio_idle,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-sio-idle",
@@ -10647,7 +10668,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "and completion: cp-sio-xfer, E9865; the E9848 'driver "
                                           "never started' reading is superseded by E9862); "
                                           "per-register semantics stay [U], no protocol traffic "
-                                          "fabricated; default: off");
+                                          "fabricated; default: on");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
     object_class_property_set_description(oc, "cp-jpeg",
                                           "[model] E9470: CP hardware JPEG codec, decode path (units "

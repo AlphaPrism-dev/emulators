@@ -2242,6 +2242,7 @@ typedef struct A6700Scanout {
     FILE *draw_log;
     bool draw_log_failed;
     uint64_t draw_log_lines;
+    int64_t t0_wall_ns;         /* host monotonic ns at a6700_scanout_start (wall_ns origin, log-only) */
     char last_sha[A6700_SCANOUT_MAX_SURFACES][65];
 } A6700Scanout;
 
@@ -3995,7 +3996,8 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         "  \"tool\": \"a6700-scanout tap (E9271, design E9253)\",\n"
         "  \"labels\": [\n"
         "    \"diagnostic draw-destination tap, not a panel or scanout model\",\n"
-        "    \"pixels are guest DRAM bytes written by the model's execution of the guest GPE command\"\n"
+        "    \"pixels are guest DRAM bytes written by the model's execution of the guest GPE command\",\n"
+        "    \"wall_ns is host monotonic time since the tap was set up (microsecond resolution); not deterministic, not guest timing\"\n"
         "  ],\n"
         "  \"machine\": \"sony-a6700\",\n"
         "  \"geometry_source\": \"%s\",\n"
@@ -4012,6 +4014,7 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         "  \"draws_on_surface\": %" PRIu64 ",\n"
         "  \"capture_index\": %" PRIu64 ",\n"
         "  \"guest_time_ns\": %" PRId64 ",\n"
+        "  \"wall_ns\": %" PRId64 ",\n"
         "  \"trigger\": {\"op\": \"0x%02x\", \"kind\": \"%s\", "
         "\"dst_pa\": \"0x%08x\", \"w\": %u, \"h\": %u, \"dstride\": %u, "
         "\"sstride\": %u, \"src_pa\": \"0x%08x\"},\n"
@@ -4029,7 +4032,7 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         tap->fixed ? "operator[A] fixed window" : "guest draw descriptor",
         idx, surf->base, surf->width, surf->height, surf->stride_px, surf->bpp,
         fmt, surf->bytes, gpe, draw_count, surf->draws, tap->capture_index,
-        now_ns, op, kind, dst, w, h, dstride, sstride, src, raw_name, sha,
+        now_ns, g_get_monotonic_time() * 1000 - tap->t0_wall_ns, op, kind, dst, w, h, dstride, sstride, src, raw_name, sha,
         surf->bytes, a6700_scanout_json_bool(all_zero),
         a6700_scanout_json_bool(uniform), surf->bpp * 2, first, nonzero,
         (uint64_t)surf->width * surf->height,
@@ -4126,12 +4129,13 @@ static void a6700_scanout_record(A6700Scanout *tap, int idx, unsigned gpe,
             "\"dst_pa\": \"0x%08x\", \"w\": %u, \"h\": %u, \"clear\": %s, "
             "\"changed\": %s, \"all_zero\": %s, \"uniform\": %s, "
             "\"nonzero_pixels\": %" PRIu64 ", \"sha256\": \"%s\", "
-            "\"guest_time_ns\": %" PRId64 "}\n",
+            "\"guest_time_ns\": %" PRId64 ", \"wall_ns\": %" PRId64 "}\n",
             tap->draw_log_lines, gpe, draw_count, idx, surf->base, surf->width,
             surf->height, op, kind, dst, w, h, a6700_scanout_json_bool(clear),
             a6700_scanout_json_bool(changed), a6700_scanout_json_bool(all_zero),
             a6700_scanout_json_bool(uniform), nonzero, sha,
-            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+            g_get_monotonic_time() * 1000 - tap->t0_wall_ns);
     fflush(tap->draw_log);
     tap->draw_log_lines++;
 }
@@ -6032,6 +6036,7 @@ typedef struct SonyA6700MachineState {
     bool cp_link_pull_slots;    /* E9877: slot-keyed fallback table for the pull validator */
     bool cp_link_snap;          /* E9413: pair snapshots of a quiescent link (no blocker) */
     uint32_t defon_explicit;    /* E9605: A6700_DEFON_* bits the command line set explicitly */
+    uint64_t defon2_explicit;   /* 2026-12-13 owner decision: A6700_DEFON2_* bits set explicitly */
     DeviceState *gpio_dev;
     DeviceState *adc_dev;       /* adc-complete device, for ap-keys */
     char *ap_keys;              /* E9448 ap-keys: hardware key-level schedule file */
@@ -6145,7 +6150,7 @@ typedef struct SonyA6700MachineState {
  * messages into the AP's real page (slots, tail words, flags; never the AP's
  * head words or its +0x1CE0/+0x1CE4/+0x3CE0/+0x3CE4 words).
  *
- * Stage gate (runtime property cp-peer-stage, default 2):
+ * Stage gate (runtime property cp-peer-stage, default 3 since 2026-12-13):
  *   1  redirect + absorb, nothing is acked
  *   2  + acks for the allow-listed async upm requests (upm-cp-messages-contract)
  *       and the decoded fire-and-forget classes (E9216 allow-list rows)
@@ -6165,7 +6170,7 @@ typedef struct SonyA6700MachineState {
  *      and with cp-dmatx the bank-A queue-5 OSD data transfer that
  *      follows the resolve (E9249).
  */
-#define A6700_CP_PEER_STAGE_DEFAULT 2
+#define A6700_CP_PEER_STAGE_DEFAULT 3 /* 2026-12-13: the frontier stage is the default */
 
 #define A6700_CP_RING_N         62
 #define A6700_CP_PAGE_SIZE      0x20000U
@@ -17675,6 +17680,44 @@ enum {
     A6700_DEFON_PULL_SLOTS = 1u << 13,      /* E9877 */
     A6700_DEFON_XRESET_REQ = 1u << 14,      /* E6700005: xreset-req needs gpio-model */
 };
+#define A6700_DEFON2_CP_STUB (1ull << 0)
+#define A6700_DEFON2_CP_PEER (1ull << 1)
+#define A6700_DEFON2_DISPLAY_SCANOUT (1ull << 2)
+#define A6700_DEFON2_PCIE_RTSTA_W1C (1ull << 3)
+#define A6700_DEFON2_PCIE_LINK_GEN3 (1ull << 4)
+#define A6700_DEFON2_CP_OPT_REPLY (1ull << 5)
+#define A6700_DEFON2_CP_CAPID_REPLY (1ull << 6)
+#define A6700_DEFON2_CP_CAPIDTBL_REPLY (1ull << 7)
+#define A6700_DEFON2_CP_SEQ_REPLY (1ull << 8)
+#define A6700_DEFON2_CP_DMM_REPLY (1ull << 9)
+#define A6700_DEFON2_CP_OSD_REPLY (1ull << 10)
+#define A6700_DEFON2_CP_ICDT_REPLY (1ull << 11)
+#define A6700_DEFON2_CP_ADF_016A_REPLY (1ull << 12)
+#define A6700_DEFON2_CP_DMATX (1ull << 13)
+#define A6700_DEFON2_CP_ADF_ASYNC (1ull << 14)
+#define A6700_DEFON2_CP_IMG_SET_ACK (1ull << 15)
+#define A6700_DEFON2_CP_ADF_STATUS_REPLY (1ull << 16)
+#define A6700_DEFON2_CP_ADF_ST5 (1ull << 17)
+#define A6700_DEFON2_CP_ADF_ST6 (1ull << 18)
+#define A6700_DEFON2_CP_ADF_ST7 (1ull << 19)
+#define A6700_DEFON2_CP_ADF_SVC909C (1ull << 20)
+#define A6700_DEFON2_CP_ADF_SVC909A (1ull << 21)
+#define A6700_DEFON2_CP_ADF_SVC9284 (1ull << 22)
+#define A6700_DEFON2_CP_ADF_SVC9004 (1ull << 23)
+#define A6700_DEFON2_CP_ADF_IMG401C (1ull << 24)
+#define A6700_DEFON2_CP_ADF_IMG404E (1ull << 25)
+#define A6700_DEFON2_CP_ADF_IMG4043 (1ull << 26)
+#define A6700_DEFON2_CP_ADF_IMG4070 (1ull << 27)
+#define A6700_DEFON2_CP_ADF_IMG4028 (1ull << 28)
+#define A6700_DEFON2_CP_ADF_IMG409C (1ull << 29)
+#define A6700_DEFON2_CP_ADF_SVC9004_4037 (1ull << 30)
+#define A6700_DEFON2_CP_ADF_IMG4022 (1ull << 31)
+#define A6700_DEFON2_CP_ADF_IMG4023 (1ull << 32)
+#define A6700_DEFON2_CP_ADF_IMG4084 (1ull << 33)
+#define A6700_DEFON2_CP_ADF_IMG40FB (1ull << 34)
+#define A6700_DEFON2_CP_ADF_SVC909A_0127 (1ull << 35)
+#define A6700_DEFON2_CP_ADF_SVC0330 (1ull << 36)
+#define A6700_DEFON2_CP_VDF_TIMECODE (1ull << 37)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -17719,6 +17762,52 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "gpe-draw-spc");
     A6700_DEFON_DROP(!ms->gpio_model, xreset_req, A6700_DEFON_XRESET_REQ,
                      "xreset-req");
+#define A6700_DEFON2_DROP(cond, flag, bit, name)                             \
+    do {                                                                     \
+        if ((cond) && ms->flag && !(ms->defon2_explicit & (bit))) {          \
+            ms->flag = false;                                                \
+            g_string_append(inert, " " name);                                \
+        }                                                                    \
+    } while (0)
+    A6700_DEFON2_DROP(ms->ap_rom_boot, cp_stub, A6700_DEFON2_CP_STUB, "cp-stub");
+    A6700_DEFON2_DROP(link || ms->ap_rom_boot || !(ms->cp_stub && ms->pciedma && ms->pcie_ep), cp_peer, A6700_DEFON2_CP_PEER, "cp-peer");
+    A6700_DEFON2_DROP(!(ms->scanout_dir && *ms->scanout_dir), display_scanout, A6700_DEFON2_DISPLAY_SCANOUT, "display-scanout");
+    A6700_DEFON2_DROP(link || ms->ap_rom_boot, pcie_rtsta_w1c, A6700_DEFON2_PCIE_RTSTA_W1C, "pcie-rtsta-w1c");
+    A6700_DEFON2_DROP(link || ms->ap_rom_boot, pcie_link_gen3, A6700_DEFON2_PCIE_LINK_GEN3, "pcie-link-gen3");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_opt_reply, A6700_DEFON2_CP_OPT_REPLY, "cp-opt-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_capid_reply, A6700_DEFON2_CP_CAPID_REPLY, "cp-capid-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_capidtbl_reply, A6700_DEFON2_CP_CAPIDTBL_REPLY, "cp-capidtbl-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_seq_reply, A6700_DEFON2_CP_SEQ_REPLY, "cp-seq-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_dmm_reply, A6700_DEFON2_CP_DMM_REPLY, "cp-dmm-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_osd_reply, A6700_DEFON2_CP_OSD_REPLY, "cp-osd-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_icdt_reply, A6700_DEFON2_CP_ICDT_REPLY, "cp-icdt-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf016a_reply, A6700_DEFON2_CP_ADF_016A_REPLY, "cp-adf-016a-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_dmatx, A6700_DEFON2_CP_DMATX, "cp-dmatx");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_async, A6700_DEFON2_CP_ADF_ASYNC, "cp-adf-async");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_img_set_ack, A6700_DEFON2_CP_IMG_SET_ACK, "cp-img-set-ack");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_status_reply, A6700_DEFON2_CP_ADF_STATUS_REPLY, "cp-adf-status-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_st5, A6700_DEFON2_CP_ADF_ST5, "cp-adf-st5");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_st6, A6700_DEFON2_CP_ADF_ST6, "cp-adf-st6");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_st7, A6700_DEFON2_CP_ADF_ST7, "cp-adf-st7");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909c, A6700_DEFON2_CP_ADF_SVC909C, "cp-adf-svc909c");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909a, A6700_DEFON2_CP_ADF_SVC909A, "cp-adf-svc909a");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc9284, A6700_DEFON2_CP_ADF_SVC9284, "cp-adf-svc9284");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc9004, A6700_DEFON2_CP_ADF_SVC9004, "cp-adf-svc9004");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img401c, A6700_DEFON2_CP_ADF_IMG401C, "cp-adf-img401c");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img404e, A6700_DEFON2_CP_ADF_IMG404E, "cp-adf-img404e");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4043, A6700_DEFON2_CP_ADF_IMG4043, "cp-adf-img4043");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4070, A6700_DEFON2_CP_ADF_IMG4070, "cp-adf-img4070");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4028, A6700_DEFON2_CP_ADF_IMG4028, "cp-adf-img4028");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img409c, A6700_DEFON2_CP_ADF_IMG409C, "cp-adf-img409c");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc9004_4037, A6700_DEFON2_CP_ADF_SVC9004_4037, "cp-adf-svc9004-4037");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4022, A6700_DEFON2_CP_ADF_IMG4022, "cp-adf-img4022");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4023, A6700_DEFON2_CP_ADF_IMG4023, "cp-adf-img4023");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4084, A6700_DEFON2_CP_ADF_IMG4084, "cp-adf-img4084");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img40fb, A6700_DEFON2_CP_ADF_IMG40FB, "cp-adf-img40fb");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909a_0127, A6700_DEFON2_CP_ADF_SVC909A_0127, "cp-adf-svc909a-0127");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc0330, A6700_DEFON2_CP_ADF_SVC0330, "cp-adf-svc0330");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_vdf_timecode, A6700_DEFON2_CP_VDF_TIMECODE, "cp-vdf-timecode");
+#undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
         error_printf("a6700: default-on options inert (prerequisite absent, "
@@ -18186,6 +18275,7 @@ static void sony_a6700_set_cp_stub(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_stub = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_STUB;
 }
 
 static bool sony_a6700_get_crypt_window_wait(Object *obj, Error **errp)
@@ -18229,6 +18319,7 @@ static void sony_a6700_set_pcie_rtsta_w1c(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->pcie_rtsta_w1c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_RTSTA_W1C;
 }
 
 static void sony_a6700_get_ap_send_trace_dst(Object *obj, Visitor *v,
@@ -18303,6 +18394,7 @@ static void sony_a6700_set_pcie_link_gen3(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->pcie_link_gen3 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_LINK_GEN3;
 }
 
 static bool sony_a6700_get_pciedma(Object *obj, Error **errp)
@@ -18564,6 +18656,7 @@ static void sony_a6700_set_cp_peer(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_peer = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_PEER;
 }
 
 static void sony_a6700_get_cp_peer_stage(Object *obj, Visitor *v,
@@ -18606,6 +18699,7 @@ static void sony_a6700_set_cp_dmm_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_dmm_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_DMM_REPLY;
 }
 
 static bool sony_a6700_get_cp_opt_reply(Object *obj, Error **errp)
@@ -18620,6 +18714,7 @@ static void sony_a6700_set_cp_opt_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_opt_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_OPT_REPLY;
 }
 
 static bool sony_a6700_get_cp_capid_reply(Object *obj, Error **errp)
@@ -18634,6 +18729,7 @@ static void sony_a6700_set_cp_capid_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_capid_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_CAPID_REPLY;
 }
 
 static bool sony_a6700_get_cp_capidtbl_reply(Object *obj, Error **errp)
@@ -18649,6 +18745,7 @@ static void sony_a6700_set_cp_capidtbl_reply(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_capidtbl_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_CAPIDTBL_REPLY;
 }
 
 static bool sony_a6700_get_cp_seq_reply(Object *obj, Error **errp)
@@ -18663,6 +18760,7 @@ static void sony_a6700_set_cp_seq_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_seq_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_SEQ_REPLY;
 }
 
 static bool sony_a6700_get_cp_osd_reply(Object *obj, Error **errp)
@@ -18677,6 +18775,7 @@ static void sony_a6700_set_cp_osd_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_osd_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_OSD_REPLY;
 }
 
 static void sony_a6700_get_cp_front_media(Object *obj, Visitor *v, const char *name,
@@ -18759,6 +18858,7 @@ static void sony_a6700_set_cp_icdt_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_icdt_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ICDT_REPLY;
 }
 
 static bool sony_a6700_get_cp_adf016a_reply(Object *obj, Error **errp)
@@ -18774,6 +18874,7 @@ static void sony_a6700_set_cp_adf016a_reply(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf016a_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_016A_REPLY;
 }
 
 static bool sony_a6700_get_cp_adf_async(Object *obj, Error **errp)
@@ -18788,6 +18889,7 @@ static void sony_a6700_set_cp_adf_async(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_async = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ASYNC;
 }
 
 static bool sony_a6700_get_cp_img_set_ack(Object *obj, Error **errp)
@@ -18803,6 +18905,7 @@ static void sony_a6700_set_cp_img_set_ack(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_img_set_ack = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_IMG_SET_ACK;
 }
 
 static bool sony_a6700_get_cp_img_set_dispres0(Object *obj, Error **errp)
@@ -18833,6 +18936,7 @@ static void sony_a6700_set_cp_adf_img401c(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img401c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG401C;
 }
 
 static bool sony_a6700_get_cp_adf_img404e(Object *obj, Error **errp)
@@ -18848,6 +18952,7 @@ static void sony_a6700_set_cp_adf_img404e(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img404e = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG404E;
 }
 
 static bool sony_a6700_get_cp_adf_img4043(Object *obj, Error **errp)
@@ -18863,6 +18968,7 @@ static void sony_a6700_set_cp_adf_img4043(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4043 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4043;
 }
 
 static bool sony_a6700_get_cp_adf_img4070(Object *obj, Error **errp)
@@ -18878,6 +18984,7 @@ static void sony_a6700_set_cp_adf_img4070(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4070 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4070;
 }
 
 static bool sony_a6700_get_cp_adf_img4028(Object *obj, Error **errp)
@@ -18893,6 +19000,7 @@ static void sony_a6700_set_cp_adf_img4028(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4028 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4028;
 }
 
 static bool sony_a6700_get_cp_adf_img409c(Object *obj, Error **errp)
@@ -18908,6 +19016,7 @@ static void sony_a6700_set_cp_adf_img409c(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img409c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG409C;
 }
 
 static bool sony_a6700_get_cp_adf_img4022(Object *obj, Error **errp)
@@ -18923,6 +19032,7 @@ static void sony_a6700_set_cp_adf_img4022(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4022 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4022;
 }
 
 static bool sony_a6700_get_cp_adf_img4023(Object *obj, Error **errp)
@@ -18938,6 +19048,7 @@ static void sony_a6700_set_cp_adf_img4023(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4023 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4023;
 }
 
 static bool sony_a6700_get_cp_adf_img4084(Object *obj, Error **errp)
@@ -18953,6 +19064,7 @@ static void sony_a6700_set_cp_adf_img4084(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4084 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4084;
 }
 
 static bool sony_a6700_get_cp_adf_svc909a_0127(Object *obj, Error **errp)
@@ -18968,6 +19080,7 @@ static void sony_a6700_set_cp_adf_svc909a_0127(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc909a_0127 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC909A_0127;
 }
 
 static bool sony_a6700_get_cp_adf_img40fb(Object *obj, Error **errp)
@@ -18983,6 +19096,7 @@ static void sony_a6700_set_cp_adf_img40fb(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img40fb = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG40FB;
 }
 
 static bool sony_a6700_get_cp_adf_status_reply(Object *obj, Error **errp)
@@ -18998,6 +19112,7 @@ static void sony_a6700_set_cp_adf_status_reply(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_status_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_STATUS_REPLY;
 }
 
 /* E9298: the three per-row opt-ins (ST5 0x0429, ST6 0x0500, ST7 0x0147). */
@@ -19028,6 +19143,7 @@ static void sony_a6700_set_cp_adf_st5(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_st5 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ST5;
 }
 
 static bool sony_a6700_get_cp_adf_st6(Object *obj, Error **errp)
@@ -19042,6 +19158,7 @@ static void sony_a6700_set_cp_adf_st6(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_st6 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ST6;
 }
 
 static bool sony_a6700_get_cp_adf_st7(Object *obj, Error **errp)
@@ -19056,6 +19173,7 @@ static void sony_a6700_set_cp_adf_st7(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_st7 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ST7;
 }
 
 static bool sony_a6700_get_cp_adf_svc909c(Object *obj, Error **errp)
@@ -19070,6 +19188,7 @@ static void sony_a6700_set_cp_adf_svc909c(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc909c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC909C;
 }
 
 static bool sony_a6700_get_cp_adf_svc909a(Object *obj, Error **errp)
@@ -19084,6 +19203,7 @@ static void sony_a6700_set_cp_adf_svc909a(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc909a = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC909A;
 }
 
 static bool sony_a6700_get_cp_adf_svc9284(Object *obj, Error **errp)
@@ -19098,6 +19218,7 @@ static void sony_a6700_set_cp_adf_svc9284(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc9284 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC9284;
 }
 
 static bool sony_a6700_get_cp_vdf_timecode(Object *obj, Error **errp)
@@ -19113,6 +19234,7 @@ static void sony_a6700_set_cp_vdf_timecode(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_vdf_timecode = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_VDF_TIMECODE;
 }
 
 static bool sony_a6700_get_cp_adf_svc0330(Object *obj, Error **errp)
@@ -19127,6 +19249,7 @@ static void sony_a6700_set_cp_adf_svc0330(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc0330 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC0330;
 }
 
 static bool sony_a6700_get_cp_adf_so10(Object *obj, Error **errp)
@@ -19249,6 +19372,7 @@ static void sony_a6700_set_cp_adf_svc9004(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc9004 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC9004;
 }
 
 static bool sony_a6700_get_cp_adf_svc9004_4037(Object *obj, Error **errp)
@@ -19264,6 +19388,7 @@ static void sony_a6700_set_cp_adf_svc9004_4037(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc9004_4037 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC9004_4037;
 }
 
 static bool sony_a6700_get_cp_adf_vdf020b(Object *obj, Error **errp)
@@ -19293,6 +19418,7 @@ static void sony_a6700_set_cp_dmatx(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_dmatx = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_DMATX;
 }
 
 static bool sony_a6700_get_display_scanout(Object *obj, Error **errp)
@@ -19308,6 +19434,7 @@ static void sony_a6700_set_display_scanout(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->display_scanout = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_DISPLAY_SCANOUT;
 }
 
 static char *sony_a6700_get_scanout_dir(Object *obj, Error **errp)
@@ -19481,6 +19608,7 @@ static void a6700_scanout_start(SonyA6700MachineState *ms, uint64_t ram_size)
     A6700Scanout *tap = &ms->scanout;
 
     tap->enabled = true;
+    tap->t0_wall_ns = g_get_monotonic_time() * 1000;
     tap->dir = ms->scanout_dir;
     tap->max_frames = ms->scanout_max_frames;
     tap->console = ms->scanout_console;
@@ -19551,6 +19679,45 @@ static void sony_a6700_instance_init(Object *obj)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     a6700_runctl_init_defaults(&s->rc);
+    /* 2026-12-13 owner decision: every frontier option is default-on; inert without prerequisite (a6700_defon_resolve) */
+    s->cp_stub = true;
+    s->cp_peer = true;
+    s->display_scanout = true;
+    s->pcie_rtsta_w1c = true;
+    s->pcie_link_gen3 = true;
+    s->cp_opt_reply = true;
+    s->cp_capid_reply = true;
+    s->cp_capidtbl_reply = true;
+    s->cp_seq_reply = true;
+    s->cp_dmm_reply = true;
+    s->cp_osd_reply = true;
+    s->cp_icdt_reply = true;
+    s->cp_adf016a_reply = true;
+    s->cp_dmatx = true;
+    s->cp_adf_async = true;
+    s->cp_img_set_ack = true;
+    s->cp_adf_status_reply = true;
+    s->cp_adf_st5 = true;
+    s->cp_adf_st6 = true;
+    s->cp_adf_st7 = true;
+    s->cp_adf_svc909c = true;
+    s->cp_adf_svc909a = true;
+    s->cp_adf_svc9284 = true;
+    s->cp_adf_svc9004 = true;
+    s->cp_adf_img401c = true;
+    s->cp_adf_img404e = true;
+    s->cp_adf_img4043 = true;
+    s->cp_adf_img4070 = true;
+    s->cp_adf_img4028 = true;
+    s->cp_adf_img409c = true;
+    s->cp_adf_svc9004_4037 = true;
+    s->cp_adf_img4022 = true;
+    s->cp_adf_img4023 = true;
+    s->cp_adf_img4084 = true;
+    s->cp_adf_img40fb = true;
+    s->cp_adf_svc909a_0127 = true;
+    s->cp_adf_svc0330 = true;
+    s->cp_vdf_timecode = true;
     s->adc_released = A6700_ADC_RELEASED;
     s->cp_osd_bound = A6700_CP_OSD_BOUND;
     s->scanout_max_frames = A6700_SCANOUT_FRAMES_DEFAULT;
@@ -22199,7 +22366,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "completes the pcie-if handshake (P17.4/INTID 92) and "
                                           "answers only the decoded updater request "
                                           "{dst 0x912503D0, len 8, cmd 4} with {4, 0}; any other "
-                                          "request stops without a reply (default: off)");
+                                          "request stops without a reply (default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "crypt-window-wait",
                                    sony_a6700_get_crypt_window_wait,
                                    sony_a6700_set_crypt_window_wait);
@@ -22237,7 +22404,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "Status word (DBI 0x90) PCIe-spec: bit 16 PME Status "
                                           "is write-1-to-clear, bit 17 PME Pending is read-only; "
                                           "no PME is ever latched and no other DBI word changes "
-                                          "(requires pcie-ep=on; default: off)");
+                                          "(requires pcie-ep=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "ap-send-trace",
                                    sony_a6700_get_ap_send_trace,
                                    sony_a6700_set_ap_send_trace);
@@ -22277,13 +22444,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "sets the current speed (LNKSTA) to the lower of the "
                                           "LNKCTL2 target and the max, and the bit self-clears; "
                                           "the endpoint reports the same speed (requires "
-                                          "pcie-ep=on; default: off)");
+                                          "pcie-ep=on; default: on (inert without prerequisite))");
     object_class_property_add(oc, "cp-peer-stage", "uint32",
                               sony_a6700_get_cp_peer_stage,
                               sony_a6700_set_cp_peer_stage, NULL, NULL);
     object_class_property_set_description(oc, "cp-peer-stage",
                                           "[param] cp-peer behaviour level 1|2|3 (only with "
-                                          "cp-peer=on; default 2): 1 redirect and absorb, "
+                                          "cp-peer=on; default 3): 1 redirect and absorb, "
                                           "nothing acked; 2 acks allow-listed async upm "
                                           "requests; 3 also the cmd-4 reply (compiled, "
                                           "not exercised)");
@@ -22494,8 +22661,8 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "as a producer into the AP page; every other "
                                           "shape is refused visibly. Blocks snapshots "
                                           "(requires cp-stub=on, pcie-ep=on and "
-                                          "pciedma=on; default: "
-                                          "off)");
+                                          "pciedma=on; default: on (inert without "
+                                          "prerequisite))");
     object_class_property_add_bool(oc, "cp-dmm-reply",
                                    sony_a6700_get_cp_dmm_reply,
                                    sony_a6700_set_cp_dmm_reply);
@@ -22506,7 +22673,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "through the cp-peer producer path; every other "
                                           "0x9061003C request and any 0x92840747 ADF message "
                                           "is a visible tripwire with no ack and no reply "
-                                          "(requires cp-peer=on; stage 3 only; default: off)");
+                                          "(requires cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-opt-reply",
                                    sony_a6700_get_cp_opt_reply,
                                    sony_a6700_set_cp_opt_reply);
@@ -22521,7 +22688,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "send-only is_empty shape is acked, never "
                                           "answered, and every other shape is a visible "
                                           "tripwire with no ack and no reply (requires "
-                                          "cp-peer=on; stage 3 only; default: off)");
+                                          "cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-capid-reply",
                                    sony_a6700_get_cp_capid_reply,
                                    sony_a6700_set_cp_capid_reply);
@@ -22537,7 +22704,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "the request's one-shot 0x8030xxxx dynamic-id "
                                           "mailbox and every other shape is a visible "
                                           "tripwire with no ack and no reply (requires "
-                                          "cp-peer=on; stage 3 only; default: off)");
+                                          "cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-capidtbl-reply",
                                    sony_a6700_get_cp_capidtbl_reply,
                                    sony_a6700_set_cp_capidtbl_reply);
@@ -22555,7 +22722,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "src; every other shape is a visible "
                                           "tripwire with no ack and no reply "
                                           "(requires cp-peer=on and cp-capid-reply=on; "
-                                          "stage 3 only; default: off)");
+                                          "stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-seq-reply",
                                    sony_a6700_get_cp_seq_reply,
                                    sony_a6700_set_cp_seq_reply);
@@ -22569,7 +22736,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "request's src; every other command on these "
                                           "destinations is a visible tripwire with no ack "
                                           "and no reply (requires cp-peer=on; stage 3 "
-                                          "only; default: off)");
+                                          "only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-osd-reply",
                                    sony_a6700_get_cp_osd_reply,
                                    sony_a6700_set_cp_osd_reply);
@@ -22581,7 +22748,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "(src 0x8280074D) is acked only, both bounded "
                                           "at 8; every other shape is a visible tripwire "
                                           "with no ack and no reply (requires "
-                                          "cp-peer=on; stage 3 only; default: off)");
+                                          "cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add(oc, "cp-udate", "uint32",
                               sony_a6700_get_cp_udate,
                               sony_a6700_set_cp_udate, NULL, NULL);
@@ -22649,7 +22816,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply, and with the property off "
                                           "every request keeps today's "
                                           "refusal (requires cp-peer=on; "
-                                          "stage 3 only; default: off)");
+                                          "stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-016a-reply",
                                    sony_a6700_get_cp_adf016a_reply,
                                    sony_a6700_set_cp_adf016a_reply);
@@ -22670,7 +22837,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and every other 0x92840747 shape "
                                           "keeps the existing tripwire "
                                           "(requires cp-peer=on; stage 3 only; "
-                                          "default: off)");
+                                          "default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-async",
                                    sony_a6700_get_cp_adf_async,
                                    sony_a6700_set_cp_adf_async);
@@ -22689,7 +22856,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "at 16 completions and every other "
                                           "0x92840747 shape keeps the existing "
                                           "verdict (requires cp-peer=on; stage "
-                                          "3 only; default: off)");
+                                          "3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-img-set-ack",
                                    sony_a6700_get_cp_img_set_ack,
                                    sony_a6700_set_cp_img_set_ack);
@@ -22708,7 +22875,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and every other 0x90030001 shape is "
                                           "a visible tripwire with no ack "
                                           "(requires cp-peer=on; stage 3 only; "
-                                          "default: off)");
+                                          "default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-img-set-dispres0",
                                    sony_a6700_get_cp_img_set_dispres0,
                                    sony_a6700_set_cp_img_set_dispres0);
@@ -22755,7 +22922,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and every other 0x92840747 shape "
                                           "is a visible tripwire with no ack "
                                           "(requires cp-peer=on; stage 3 only; "
-                                          "default: off)");
+                                          "default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-st5",
                                    sony_a6700_get_cp_adf_st5,
                                    sony_a6700_set_cp_adf_st5);
@@ -22765,7 +22932,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0a 00 01 80 00 00) with the LOW "
                                           "send-ack only; no reply. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-st5-freq10",
                                    sony_a6700_get_cp_adf_st5_freq10,
                                    sony_a6700_set_cp_adf_st5_freq10);
@@ -22787,7 +22954,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0a 00 01 80 {00,01} 00) with the LOW "
                                           "send-ack only; no reply. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-st7",
                                    sony_a6700_get_cp_adf_st7,
                                    sony_a6700_set_cp_adf_st7);
@@ -22798,7 +22965,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "00, raw[11] 02) with the LOW send-ack "
                                           "and the 12-byte status-0 reply to "
                                           "src. Needs cp-adf-status-reply=on "
-                                          "(stage 3, cp-peer=on; default: off)");
+                                          "(stage 3, cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc909c",
                                    sony_a6700_get_cp_adf_svc909c,
                                    sony_a6700_set_cp_adf_svc909c);
@@ -22810,7 +22977,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply to src: status 0 at +0x08, "
                                           "echo of the flag at +0x0c. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc909a",
                                    sony_a6700_get_cp_adf_svc909a,
                                    sony_a6700_set_cp_adf_svc909a);
@@ -22822,7 +22989,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply to src: status 0 at +0x08 "
                                           "(mapper B -> 0). Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc9284",
                                    sony_a6700_get_cp_adf_svc9284,
                                    sony_a6700_set_cp_adf_svc9284);
@@ -22833,7 +23000,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "LOW send-ack and a 12-byte reply to "
                                           "src: status 0 at +0x08 (mapper A "
                                           "-> 0). Needs cp-adf-status-reply=on "
-                                          "(stage 3, cp-peer=on; default: off)");
+                                          "(stage 3, cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-so10",
                                    sony_a6700_get_cp_adf_so10,
                                    sony_a6700_set_cp_adf_so10);
@@ -22945,7 +23112,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and a 12-byte reply to src: body "
                                           "04 20 11 83 0c 00 01 00 00 00 00 00 "
                                           "(E9347; needs cp-adf-status-reply=on, "
-                                          "stage 3; default: off)");
+                                          "stage 3; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-vdf-timecode",
                                    sony_a6700_get_cp_vdf_timecode,
                                    sony_a6700_set_cp_vdf_timecode);
@@ -22957,7 +23124,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply to src: 2001 1205 000c 0001, "
                                           "status 0 (CP VdfSrvcCmdSetTimeCode "
                                           "always replies 0 for this body; needs "
-                                          "cp-peer=on, stage 3; default: off)");
+                                          "cp-peer=on, stage 3; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc9004",
                                    sony_a6700_get_cp_adf_svc9004,
                                    sony_a6700_set_cp_adf_svc9004);
@@ -22970,7 +23137,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "to src: type 1, pid 0x403d, +4 echoes "
                                           "the request value, status +8=0xF000. "
                                           "Needs cp-adf-status-reply=on (stage "
-                                          "3, cp-peer=on; default: off)");
+                                          "3, cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-vdf020b",
                                    sony_a6700_get_cp_adf_vdf020b,
                                    sony_a6700_set_cp_adf_vdf020b);
@@ -22997,7 +23164,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-svc9004=on (which needs "
                                           "cp-adf-status-reply=on; stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img401c",
                                    sony_a6700_get_cp_adf_img401c,
                                    sony_a6700_set_cp_adf_img401c);
@@ -23014,7 +23181,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img404e",
                                    sony_a6700_get_cp_adf_img404e,
                                    sony_a6700_set_cp_adf_img404e);
@@ -23029,7 +23196,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4043",
                                    sony_a6700_get_cp_adf_img4043,
                                    sony_a6700_set_cp_adf_img4043);
@@ -23044,7 +23211,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4070",
                                    sony_a6700_get_cp_adf_img4070,
                                    sony_a6700_set_cp_adf_img4070);
@@ -23060,7 +23227,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4028",
                                    sony_a6700_get_cp_adf_img4028,
                                    sony_a6700_set_cp_adf_img4028);
@@ -23078,7 +23245,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4022",
                                    sony_a6700_get_cp_adf_img4022,
                                    sony_a6700_set_cp_adf_img4022);
@@ -23093,7 +23260,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "NULL reply buffer, so no reply "
                                           "exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4023",
                                    sony_a6700_get_cp_adf_img4023,
                                    sony_a6700_set_cp_adf_img4023);
@@ -23108,7 +23275,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply buffer, so no reply exists "
                                           "or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4084",
                                    sony_a6700_get_cp_adf_img4084,
                                    sony_a6700_set_cp_adf_img4084);
@@ -23123,7 +23290,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply buffer, so no reply exists "
                                           "or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc909a-0127",
                                    sony_a6700_get_cp_adf_svc909a_0127,
                                    sony_a6700_set_cp_adf_svc909a_0127);
@@ -23134,7 +23301,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "2a 80, src 0x81CF dynamic qid), LOW "
                                           "send-ack only, nothing published; "
                                           "needs cp-adf-status-reply=on; "
-                                          "stage 3; default: off)");
+                                          "stage 3; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img40fb",
                                    sony_a6700_get_cp_adf_img40fb,
                                    sony_a6700_set_cp_adf_img40fb);
@@ -23149,7 +23316,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply buffer, so no reply exists "
                                           "or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img409c",
                                    sony_a6700_get_cp_adf_img409c,
                                    sony_a6700_set_cp_adf_img409c);
@@ -23164,7 +23331,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-dmatx",
                                    sony_a6700_get_cp_dmatx,
                                    sony_a6700_set_cp_dmatx);
@@ -23185,7 +23352,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "refusal with error bit 16+5 and "
                                           "nothing copied (requires "
                                           "cp-icdt-reply=on and cp-peer=on; "
-                                          "stage 3 only; default: off)");
+                                          "stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "display-scanout",
                                    sony_a6700_get_display_scanout,
                                    sony_a6700_set_display_scanout);
@@ -23199,7 +23366,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "raw+JSON (E9271, design E9253). Adds "
                                           "no MMIO, IRQ, DMA or guest write; not "
                                           "a panel/scanout model (requires "
-                                          "scanout-dir; default: off)");
+                                          "scanout-dir; default: on (inert without prerequisite))");
     object_class_property_add_str(oc, "scanout-dir",
                                   sony_a6700_get_scanout_dir,
                                   sony_a6700_set_scanout_dir);

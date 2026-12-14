@@ -35,9 +35,11 @@ The device tree exists only on the camera (not in the update).
 
 ## The machine (`hw/arm/sony-a6700.c`, QEMU 11.1.4 by default; 10.0.0 trees are frozen)
 
-Everything comes from the camera's device tree: DRAM at `0x4_0000_0000`, GIC-400 (GICv2,
-480 interrupts) at `0xF13A1000`, five `arm,pl011` UARTs from `0xF1000000` (SPI `0xDA`..),
-generic timer at 2 MHz. The SoC windows `0xF0000000-0xF1FFFFFF` and `0xFE000000-0xFEFFFFFF`
+Most of it comes from the camera's device tree: DRAM at `0x4_0000_0000`, GIC-400 (GICv2,
+DT: 480 interrupts) at `0xF13A1000`, five `arm,pl011` UARTs from `0xF1000000` (SPI `0xDA`..),
+generic timer at 2 MHz. The live camera differs in several of these values (GIC TYPER 288
+INTIDs, 4 GiB live DRAM with carve-outs, 15 GPIO ports); see
+[Live reference data](#live-reference-data-camera-2026-12-13). The SoC windows `0xF0000000-0xF1FFFFFF` and `0xFE000000-0xFEFFFFFF`
 are unimplemented devices that read as zero and log every access (`-d unimp`). The first
 stateful models are the PBL timer at `0xF1042000` (16 channels, control/compare/counter), the
 SCU PLL lock bit at `0xF1388100`, and the GPE0/GPE1 C-FIFO/S-FIFO/IRQ blocks at
@@ -60,7 +62,9 @@ since E9605; `sysv-tick-ns=<u64>` sets the tick). It provides the INTID 69 (SPI 
 status/enable pair, the 64-bit counter at `+0x108/+0x10c`, the 16-bit phase at `+0x94`, and the
 field parity at `+0x28`. Its `16666667` ns default tick is **[A] a placeholder, not a verified
 a6700 frame period and not a 60 Hz camera claim**; the period register `+0x3c` is stored and
-logged but its unit is unknown. The source enable at `+0x008` resets to `0x100` (bit 8): the
+logged but its unit is unknown. Live CP frame counters run at 59.94 Hz from a 54 MHz source
+[O, 2026-12-13]; that is a different counter and does not identify this register, so the
+placeholder stays. The source enable at `+0x008` resets to `0x100` (bit 8): the
 first interrupt is one-shot and acknowledged by the guest, so no storm occurs. That reset
 value is a run-derived contract, not a hardware measurement. A 200 us per-tick pulse
 variant was tested and reverted: it lost the one-shot bootstrap (`liro-69` stayed 0 at
@@ -96,7 +100,9 @@ own 4-byte-strided slot, so one 32-bit word never carries two ports. With
 
 `gpio-model` (a `[model]`, default on since the E9605 owner decision; `gpio-model=off` is the
 flag-off control) maps `a6700-gpio` over the 0xF0000000 catch-all
-at `0xF101D000 + 0x1000*port` for 19 ports (0..18). The layout is the Sony GPL
+at `0xF101D000 + 0x1000*port` for 19 ports (0..18). The camera has 15 ports (0-8, 10-13, 17, 18); ports 9, 14, 15 and 16 are
+absent there and raise a bus error on access, while this model maps them as normal latch
+ports (a silent fake, not yet changed; see the live reference). The layout is the Sony GPL
 `platform.h`/`regs-gpio.h` one: DIR `+0x00/+0x04/+0x08`, RDATA `+0x10`, INEN
 `+0x20/+0x24/+0x28`, FUNC `+0x30/+0x34/+0x38`, WDATA `+0x40/+0x44/+0x48`. RDATA reads
 the WDATA latch on DIR=1 (output) pins and the external qdev level on DIR=0 (input)
@@ -183,6 +189,60 @@ notice, kept under `artifacts/sony-gpl/`, not in this repository). Its UDIF plat
 (`drivers/udif/mach-cxd900xx`) gives the SoC map used by the machine: DDRC at `0xF105A000 +
 0x1000*n` (INTSTAT is `+0x44C`), SCU at `0xF1388000` (16-byte DATA/SET/CLR groups), eSRAM at
 `0xFE000000` (16 MiB), DMA330 interrupt bases, and the `memrsv=...:uc` non-cached windows.
+
+## Live reference data (camera, 2026-12-13)
+
+Read-only observations from the ILCE-6700 captured on 2026-12-13. They are post-boot snapshots of
+a running camera, not power-on reset values. Labels: [O] observed, [I] inference, [U] unknown.
+The AP live hardware map is filed as E6700012 in `prism-research` `docs/evidence/`; CP records
+from the same captures (lane 67) are not yet filed, so the CP figures below cite no ID. The raw
+dumps, and the working notes that summarise them, stay out of this repository.
+
+AP (`sony-a6700`):
+
+- PCIe: `pcie_i` DBI `+0x900..` reads all-ones, so the DesignWare driver selects the unrolled iATU
+  at `0xF7300000` [O]. Its live slots are an outbound MEM window `0xDFFE0000..0xDFFEFFFF` and an
+  outbound CFG0 window `0xDFFC0000..0xDFFCFFFF` (0x200 bytes per slot) [O].
+- PCIe link: x4, 2.5 GT/s, DLL active (LnkSta `0xF041`); LnkCap advertises 8 GT/s x4 [O].
+- GIC: GICD_TYPER `0x0000FC68`, so 288 INTIDs and four CPUs [O]. Enabled SPIs target CPU0, with
+  a small set routed to CPU1, CPU2 or CPU3 [O].
+- SCU (`0xF1388000`): an 8 KiB window; 92 non-zero words, all below `+0x1000` (for example
+  BOOTMODE `+0xF10 = 0x171`, media detect `+0xF44 = 0x0C010000`) [O].
+- GPIO: 15 ports (0-8, 10-13, 17, 18). Reads of ports 9, 14, 15 and 16 raise a bus error [O].
+- PL330 (DMA330 #0 and #1): events on INTIDs 112-119 and 145-152; abort lines on INTIDs 144 and
+  177 [O].
+- DRAM: System RAM `0x4_0000_0000..0x4_FFFF_FFFF` (4 GiB, `mem=4G`), with 13 `memrsv` carve-outs
+  leaving about 297 MiB to the allocator [O]. This model's default is 512 MiB with no carve-outs.
+
+CP (`sony-a6700-cp`):
+
+- Timebase: CNTPCT runs at 2 MHz, matching `cntfrq = 2000000` [O]. Frame counters run at 59.94 Hz
+  from 54 MHz, and the camV cadence at 29.97 Hz from 27 MHz [O].
+- DRAM: at least 1 GiB observed live [O]; 2 GiB is inferred [I]. The default CP DRAM is 256 MiB.
+- Live MMU windows [O]: `0x10000000..0x1B7FFFFF` Normal WB (not mapped by default);
+  `0x40000000..0x7FFFFFFF` Normal WB; `0xC0000000..0xC7FFFFFF` Normal WB; `0xC8000000..0xCFFFFFFF`
+  Device; `0xD0000000..0xD3FFFFFF` Device, read-only; `0xD4000000..0xF5FFFFFF` Device, XN,
+  privileged RW (this model maps `0xD4000000` as RAM); `0xF6000000` and `0xF8000000` Normal NC;
+  `0xFC000000..0xFDFFFFFF` Device; `0xFE000000..0xFFFFFFFF` Normal NC.
+
+Known gaps, from the 2026-12-13 emulator backlog (24 items in `prism-research`; P0: none). The
+top 10 by priority:
+
+| # | ID | Gap | Priority |
+| --- | --- | --- | --- |
+| 1 | AP-01 | Unrolled iATU at `0xF7300000`; DBI `+0x900..` reads all-ones | P1 |
+| 2 | AP-02 | SCU size 0x2000 and seeded PLL and clock words (BOOTMODE kept at its property) | P1 |
+| 3 | AP-03 | GPIO ports 9, 14, 15 and 16 bus-error instead of reading as latch ports | P1 |
+| 4 | AP-04 | PL330 abort lines on INTIDs 144 and 177 (now collide with event 0) | P1 |
+| 5 | CP-01 | CP DRAM `0x10000000..0x1B7FFFFF` is live WB but unmapped by default | P1 |
+| 6 | CP-02 | CP windows `0x40000000..0x7FFFFFFF`, `0xC0000000..0xCFFFFFFF`, `0xD0000000..0xD3FFFFFF` not modelled | P2 |
+| 7 | AP-07 | `pcie_i` capability chain and x4 link width (emulator: x1, no PM/MSI) | P2 |
+| 8 | AP-05 | Per-INTID GIC targets (the emulator sends every SPI to CPU0) | P2 |
+| 9 | AP-06 | SMP default: the camera has four CPUs, the emulator defaults to one | P2 |
+| 10 | AP-10 | DRAM: 4 GiB with carve-outs, the emulator defaults to 512 MiB | P2 |
+
+Status: **every item above is untested in QEMU.** Each needs a boot run before it is treated as
+behaviour. Each change must keep its `=off` control (AGENTS.md section 10).
 
 ## Boot contract (from the updater partition and `kemco.txt`)
 
@@ -273,12 +333,15 @@ reads and `pci_ep_cp.ko`. Contracts found by disassembling the modules and by tr
   `0x400000004` (preloaded first page verified by `/dev/mem`); the missing piece is the
   bootloader/WBI fixed-area hand-off, not the eMMC read or the page mapping.
 - The PCIe controller window `0xF6000000..0xF7FFFFFF` and the `pcie_i` config windows are logging
-  read-zero scaffold devices. With them, `dw-pcie f7000000.pcie_i` creates a host bridge and
+  read-zero scaffold devices. The live `pcie_i` DBI reads all-ones at `+0x900` and the live driver
+  uses the unrolled iATU at `0xF7300000`, which this scaffold does not model (live reference
+  below). With the scaffold, `dw-pcie f7000000.pcie_i` creates a host bridge and
   `pcie_if`, `pcieatu`, `osal_uipc`, `osal_utm` and `ldec` load; init starts `im.elf` (pid 455,
   `libIMDB.so`, `libjemalloc_ds.so.2`, `ld-2.25.so`).
 
 Not yet explained: `GIC CPU mask not found`; CPU 1-3 fail to come online (use `maxcpus=1`); the
-`osal_set_cpuset_cpus` cpuset write returns `-28`.
+`osal_set_cpuset_cpus` cpuset write returns `-28`. The live camera brings all four Cortex-A35
+CPUs up (live GICD_TYPER CPUNumber 3), so `maxcpus=1` is a control, not the camera's setup.
 
 ## crypt-eMMC write-order model (opt-in, default off)
 

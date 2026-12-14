@@ -8,15 +8,15 @@ repositories side by side (`prism-research/` and `emulators/`) and run the tools
 prism-research. Its root file `AGENTS.MD` (uppercase) applies too. Where a rule here conflicts with
 it, that file wins and this file needs fixing.
 
-Tests that need only this directory (patch scripts on synthetic QEMU files, source-contract checks,
-the panel) are in `emulators/qemu-a6700/tests/`: `python -m unittest discover -s emulators/qemu-a6700/tests`.
-Tests that also need the research tools stay in prism-research.
+Directory-only tests (patch scripts on synthetic QEMU files, source-contract checks, the panel) live in
+`emulators/qemu-a6700/tests/` (`python -m unittest discover -s emulators/qemu-a6700/tests`); tests that
+need the research tools stay in prism-research.
 
 Machine code, QEMU patches, plugins and the panel change here; runners, tests, records and the
 knowledge map change in prism-research. A change that spans both is two linked pull requests:
 merge the emulators one first, then the prism-research one that cites its commit.
 
-Start with [docs/A6700_SESSION_SETUP.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md) (checklist,
+Start with [A6700_SESSION_SETUP.md][s51] (checklist,
 Ghidra ports, strmap, probe conventions, parallel agents) and
 [docs/a6700-cp/NEXT_SESSION.md](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/a6700-cp/NEXT_SESSION.md) (current frontier). Run
 `python -m tools.research.a6700_preflight` first (QEMU binary age, running QEMU, Ghidra ports).
@@ -53,7 +53,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - AP runs start from the snapshot ladder (auto in runctl mode); `--cold` only when the boot itself is
   under test, with the reason in the record. Lockstep co-sims (`a6700_link_harness --timebase
   lockstep`) start from the latest matching pair rung (E9413, auto); save one per QEMU build
-  (details: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md)).
+  (details: [setup 5.1][s51]).
 - Deterministic cold boots (E9463): binaries with `patch_icount_det.py` (`bins/current` is
   `det-b69f3fc7`) give identical cold and loaded runs, so a mismatch is a finding. Runners pin
   `-rtc base=2026-01-01T00:00:00,clock=vm`; the RTC base is part of every snapshot and pair identity.
@@ -67,7 +67,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   QEMU); SIGKILL on a runner orphans QEMU. After each run, verify with `ps`.
 - Host RAM is not a blocker: full guest RAM, parallel QEMU is fine; never shorten or memory-limit a run.
 - Short run-directory names (AF_UNIX limit about 104 bytes), `-serial file:`, bounded logs, about 6 GiB
-  free, no gdb single-stepping over hot breakpoints: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
+  free, no gdb single-stepping over hot breakpoints: [setup 5.1][s51].
 - Build in your own tree, never the shared one (parallel ninja runs corrupt it). QEMU 11.1.4 is the
   default (`bins/current`, E9460); 10.0.0 trees are frozen. Rerun `sh emulators/qemu-a6700/build_qemu.sh
   ~/qemu-a6700-build/qemu-11.1.4 <private dir>` (the script lists the trees it finds and locates the base tree itself); a copied tree needs a fresh `build/` (its build.ninja
@@ -78,8 +78,8 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 
 ## 3. Emulator contract rules (`sony-a6700.c`)
 
-- A new contract is an opt-in property, default off, until it is a pure hardware model (section 10). With
-  the flag off, the boot must still stop at the same head as before (the regression control, e.g. `r32-ctl`, E9338).
+- A new contract is default ON with an `=off` control (section 10). With it `=off`, the boot must still
+  stop at the same head as before (the regression control, e.g. `r32-ctl`, E9338).
 - ACK-only and fail-closed. Match exact words: pid, length, dst, src, type, `w1`, `w2`. A
   neighbouring or mixed word refuses. Refusal is a stop, not a guess.
 - Only a sender that is decoded as send-only (NULL reply, no wait) may be acked. Decode the
@@ -89,7 +89,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Sequence rows: accept exactly the expected sequence word. Do not accept a range or
   an increasing family (E9326).
 - Row handler order: match, then act. The action stays out of `need_msg`. Keep an ack bound and
-  a default-off property check.
+  a property check with an `=off` control.
 - The CP ring has 62 slots and wraps. Count heads across the wrap; a second-lap head is not the
   first-lap head (E9320 head-index offset).
 - Write the expected next row (pid, length, w1, sender) into the record before the run, then
@@ -147,22 +147,25 @@ a contract change or a retraction; preserve failed receipts.
   documented stall: decode the driver, model its register contract, cite the driver address. Sensor
   and lens use a host-side source. Every model is fail-closed and labelled (default per section 10)
   [O]/[I]/[A]; no canned replies or fabricated status; a software wait is not a device wait.
-  Full text: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
+  Full text: [setup 5.1][s51].
 
-## 10. Default-on hardware models (owner decision 2026-12-08, E9605; ILCE-6700 only)
+## 10. Default-on hardware models (owner decisions; ILCE-6700 only)
 
-- Pure hardware models (behaviour derived from the firmware's own register accesses: `gpe-*`, `hwtimer-irq`,
-  `sysv-clock`, `adc-complete`, `gpio-model`, `pcie-ep`, `pciedma*`, `ldec`, `cp-link-*` transport, `cp-gpe`,
-  `cp-ospi-model`, `cp-vph-*`, `cp-hs-latch`, ...) are default ON; `=off` is the flag-off control (E9211 applies).
-- Stand-ins, host-made replies, PROBE/LOOKAHEAD, debug/trace, boot-mode alternatives (`cp-loader*`, `cp-dma330`)
-  and input-bound options stay opt-in, default off. Classification: `tests/test_a6700_default_on.py`.
-- Early-phase rule (owner decision 2026-12-10): a new hardware model needs one firmware-derived contract, not
-  repeated proof, and is integrated default ON at once (with `=off`). Revert when the emulator matures.
+- Pure hardware models (behaviour derived from the firmware's own register accesses) are default ON;
+  `=off` is the flag-off control (E9211 applies). What the real camera has on is default ON,
+  stand-ins and the scanout tap included (inert without prerequisite). Off: PROBE/LOOKAHEAD,
+  debug/trace, boot-mode alternatives, unused stand-ins. Classification:
+  `tests/test_a6700_default_on.py`.
+- Early-phase rule: a new hardware model needs one firmware-derived contract, not repeated proof,
+  and is integrated default ON at once (with `=off`). Revert when the emulator matures.
 - A defaulted option whose prerequisite is absent stays inert (one log line); an explicit `=on` still refuses.
-- Rungs saved before a flip load through their `layout-rebind.json`.
-- Keep a model change layout-neutral (E9771, F-206): output derived from saved state needs no new struct
-  field or qdev property (either one makes every pinned rung refuse); use a file-scope variable. A new
-  default-on option is still "not inert" for older rungs: load them with
+- Rungs saved before a flip load through their `layout-rebind.json`. Keep a model change
+  layout-neutral (E9771, F-206): saved-state-derived output needs no new struct field or qdev
+  property (either makes every pinned rung refuse); use a file-scope variable. A new default-on
+  option is still "not inert" for older rungs: load them with
   `A6700_REBIND_QEMU=<rung qemu sha256>`, then save and pin a new rung.
 - Option groups (`a6700_options.json`), `models=verified|none`, the `a6700-options:` start line and the
   subsection rule for opt-in state (E2): README.md "Option groups and snapshot subsections".
+- Decision history and the model list: docs/archives/agents-default-on-history.md.
+
+[s51]: https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md
