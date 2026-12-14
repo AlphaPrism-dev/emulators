@@ -1565,6 +1565,8 @@ static bool a6700_tca_on;          /* tca, default on */
 static bool a6700_xreset_on;       /* xreset-req, default on */
 static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 2026-12-13 live dumps) */
 static bool a6700_gpio_seed_live;   /* gpio-seed-live, default on (AP-13, 2026-12-13 udm_gpio snapshot) */
+static bool a6700_gpio_rom_reset;   /* gpio-rom-reset, default on (plan N; inert without gpio-seed-live) */
+static bool a6700_gpio_rom_boot;    /* ap-rom-boot copy for the GPIO reset (plan N, file scope) */
 /*
  * AP-01 (pcie-iatu-unrolled, default on): the live camera reads DBI +0x900..0xFFF as
  * 0xFFFFFFFF (except +0xB40=0x1, +0xB44=0xD2; EMULATOR_BACKLOG appendix 4a), which makes
@@ -5719,6 +5721,59 @@ static void a6700_gpio_update(A6700GpioState *s, unsigned p, uint32_t out_before
     a6700_gpio_update_irq(s);
 }
 
+/*
+ * plan N (gpio-rom-reset, default on): observability of the seven pad pins whose seeded level
+ * changes on the ROM path (table above a6700_gpio_reset). Bit b of a port is pin b. One line per
+ * pin and reset, and only while the pin's DIR is clear: an RDATA read of an output is its latch.
+ * File scope (one a6700-gpio per machine): no struct field and no vmstate change.
+ */
+static const uint32_t a6700_gpio_rom_pins[A6700_GPIO_NPORT] = {
+    [5] = 0x00000090, [7] = 0x00000080, [11] = 0x00000002, [18] = 0x00000901,
+};
+static uint32_t a6700_gpio_rom_logged[A6700_GPIO_NPORT];
+
+static uint64_t a6700_gpio_guest_pc(void)
+{
+    CPUState *cs = current_cpu;
+    CPUARMState *env;
+    uint64_t pc, data[8];   /* >= TARGET_INSN_START_WORDS (3 on ARM) */
+
+    if (!cs || !object_dynamic_cast(OBJECT(cs), TYPE_ARM_CPU)) {
+        return 0;
+    }
+    env = cpu_env(cs);
+    pc = env->pc;
+    if (cs->mem_io_pc && cpu_unwind_state_data(cs, cs->mem_io_pc, data)) {
+        pc = data[0];
+        if (pc < 0x1000) {   /* CF_PCREL: page offset only */
+            pc |= env->pc & ~0xfffULL;
+        }
+    }
+    return pc;
+}
+
+static void a6700_gpio_rom_read_log(A6700GpioState *s, unsigned p, uint32_t v)
+{
+    uint32_t todo = a6700_gpio_rom_pins[p] & ~s->dir[p] & ~a6700_gpio_rom_logged[p];
+    unsigned b;
+
+    for (b = 0; todo; b++, todo >>= 1) {
+        if (!(todo & 1)) {
+            continue;
+        }
+        a6700_gpio_rom_logged[p] |= 1u << b;
+        if (p == 18 && s->p18_latch_rdata && ((s->p18_bell_mask >> b) & 1)) {
+            error_printf("gpio-rom-reset: P%u.%u RDATA is the cp-link-bell latch (p18-latch-rdata), "
+                         "not the pad level: %u (pc~0x%016" PRIx64 ")\n",
+                         p, b, (v >> b) & 1, a6700_gpio_guest_pc());
+        } else {
+            error_printf("gpio-rom-reset [A] pad level read: P%u.%u [%s] DIR=0 RDATA=%u "
+                         "(pc~0x%016" PRIx64 ")\n", p, b, (p == 18 && b == 8) ? "I" : "A",
+                         (v >> b) & 1, a6700_gpio_guest_pc());
+        }
+    }
+}
+
 static uint64_t a6700_gpio_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700GpioState *s = opaque;
@@ -5743,6 +5798,9 @@ static uint64_t a6700_gpio_read(void *opaque, hwaddr off, unsigned size)
              * external input (0) and the driver would only ever SET.
              */
             v = (v & ~s->p18_bell_mask) | (s->out[p] & s->p18_bell_mask);
+        }
+        if (a6700_gpio_rom_reset) {
+            a6700_gpio_rom_read_log(s, p, v);
         }
 
         /*
@@ -5945,18 +6003,52 @@ static const uint32_t a6700_gpio_seed_ext[A6700_GPIO_NPORT] = {
      * abort handler this raw-level model cannot deassert.  See the AP-13 block. */
 };
 
+/*
+ * plan N (gpio-rom-reset, default on; inert without gpio-seed-live). The gate trace (build
+ * 6ed46cf) shows the ROM-path loader reading P18.8 through RDATA (0xFE05228C, Backup
+ * 0xF909D7/D8 -> map A: DIR clear, INEN set, RDATA = 0x97B). That bit sets UPDATE_MIRA, and the
+ * predicate 0xFE0519FC then returns 1, so the CP-push steps ("ld mini-ldr.bin", "snd bin BootRom")
+ * are skipped. The seed above was taken from a RUNNING camera, so the ROM path starts the block
+ * from the state the loader would have left, not from that snapshot:
+ *
+ * (a) Pad input level, identical on every boot path (board wiring): ext = (seed ext & ~seed DIR)
+ *     | ext_reset. Only pins that were INPUTS in the live snapshot keep their observed level [O
+ *     runtime, I power-on]; pins that were outputs read their reset level. The seven pins that
+ *     change, each with its own basis label:
+ *       P5.4, P5.7, P7.7, P11.1   [A] undriven AP output pad, board level unknown -> 0
+ *       P18.0, P18.11             [A] same -> 0
+ *       P18.8                     [I] the camera boots the CP through the loader push, which needs
+ *                                     UPDATE_MIRA = 0 (predicate 0xFE0519FC) -> 0
+ *     Port 18 ext becomes 0x07A (reset bit 6 kept). Port 17 ext stays unseeded.
+ * (b) Register state the loader programs (DIR/INEN/PORTSEL/WDATA): only when ap-rom-boot (the loader
+ *     runs, as on the camera) dir, ien, func and out are 0, the hardware reset of the GPL
+ *     gpio-sn register set [I]; the seed stood in for what the loader would have set up. The
+ *     preload path (no loader) keeps the seeded dir/ien/out. On the ROM path this also drops the
+ *     port-17 WDATA output seed (pins 0/6/13, the edge-marked GIC lines); the loader and kernel
+ *     drive those pins.
+ * Observability: a6700_gpio_rom_read_log() logs once per pin and reset any RDATA read of the pins
+ * above while DIR = 0 ("gpio-rom-reset [A] pad level read"); a cp-link-bell latch on P18.8/9 is
+ * logged as the latch instead.
+ */
 static void a6700_gpio_reset(DeviceState *dev)
 {
     A6700GpioState *s = A6700_GPIO(dev);
     unsigned i, p;
 
     if (a6700_gpio_seed_live) {
+        bool rom = a6700_gpio_rom_reset && a6700_gpio_rom_boot;
+
         for (p = 0; p < A6700_GPIO_NPORT; p++) {
-            s->dir[p] = a6700_gpio_seed_dir[p];
-            s->ien[p] = a6700_gpio_seed_ien[p];
+            uint32_t ext = a6700_gpio_seed_ext[p];
+
+            if (a6700_gpio_rom_reset) {
+                ext &= ~a6700_gpio_seed_dir[p];   /* plan N (a): outputs read their reset level */
+            }
+            s->dir[p] = rom ? 0 : a6700_gpio_seed_dir[p];
+            s->ien[p] = rom ? 0 : a6700_gpio_seed_ien[p];
             s->func[p] = 0;
-            s->out[p] = a6700_gpio_seed_out[p];
-            s->ext[p] = a6700_gpio_seed_ext[p] | s->ext_reset[p];
+            s->out[p] = rom ? 0 : a6700_gpio_seed_out[p];
+            s->ext[p] = ext | s->ext_reset[p];
         }
     } else {
         memset(s->dir, 0, sizeof(s->dir));
@@ -5966,6 +6058,7 @@ static void a6700_gpio_reset(DeviceState *dev)
         memcpy(s->ext, s->ext_reset, sizeof(s->ext));
     }
     memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
+    memset(a6700_gpio_rom_logged, 0, sizeof(a6700_gpio_rom_logged));
     s->doorbell_logged = false;
     a6700_xreset_pending = false;
     for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
@@ -6347,6 +6440,7 @@ typedef struct SonyA6700MachineState {
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
     bool gpio_seed_live;        /* AP-13 default on: seed the 15 live GPIO ports + mark the port-17 SPIs edge */
+    bool gpio_rom_reset;        /* plan N default on: ROM-path GPIO reset + pad levels (needs gpio-seed-live) */
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
@@ -18508,6 +18602,7 @@ enum {
 #define A6700_DEFON2_GPIO_SEED_LIVE (1ull << 42)
 #define A6700_DEFON2_PCIE_PHY_SRAM_READY (1ull << 43)
 #define A6700_DEFON2_PCIE_OB_APERTURE (1ull << 44)
+#define A6700_DEFON2_GPIO_ROM_RESET (1ull << 45)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18611,6 +18706,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-phy-sram-ready");
     A6700_DEFON2_DROP(!(ms->pcie_ep && ms->pcie_iatu_unrolled), pcie_ob_aperture, A6700_DEFON2_PCIE_OB_APERTURE,
                      "pcie-ob-aperture");
+    A6700_DEFON2_DROP(!ms->gpio_seed_live, gpio_rom_reset, A6700_DEFON2_GPIO_ROM_RESET,
+                     "gpio-rom-reset");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -19015,6 +19112,17 @@ static bool sony_a6700_get_ap_dram_lo_alias(Object *obj, Error **errp)
 static void sony_a6700_set_ap_dram_lo_alias(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->ap_dram_lo_alias = value;
+}
+
+static bool sony_a6700_get_gpio_rom_reset(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gpio_rom_reset;
+}
+
+static void sony_a6700_set_gpio_rom_reset(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gpio_rom_reset = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ROM_RESET;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -20752,6 +20860,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_phy_sram_ready = true; /* plan E; drops (one line) when pcie-ep=off */
     s->pcie_ob_aperture = true;    /* plan I; drops (one line) when pcie-ep or pcie-iatu-unrolled is off */
     s->ap_dram_lo_alias = true;    /* plan L; =off leaves PA 0.. unassigned for the AP cores */
+    s->gpio_rom_reset = true;      /* plan N; drops (one line) when gpio-seed-live=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -22949,6 +23058,8 @@ static void sony_a6700_init(MachineState *machine)
     a6700_xreset_on = ms->xreset_req;
     a6700_gpio_absent_fault = ms->gpio_absent_fault;
     a6700_gpio_seed_live = ms->gpio_seed_live;
+    a6700_gpio_rom_reset = ms->gpio_rom_reset && ms->gpio_seed_live;
+    a6700_gpio_rom_boot = ms->ap_rom_boot;
     a6700_pcie_phy_sram_ready = ms->pcie_phy_sram_ready;
     {
         /*
@@ -23674,6 +23785,17 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "at 0x4_0000_0000, as the DMA masters already do (dma-view-lo); "
                                           "CPU view only, the other masters keep their decode; default: on; "
                                           "=off leaves PA 0.. unmapped for the cores");
+    object_class_property_add_bool(oc, "gpio-rom-reset",
+                                   sony_a6700_get_gpio_rom_reset,
+                                   sony_a6700_set_gpio_rom_reset);
+    object_class_property_set_description(oc, "gpio-rom-reset",
+                                          "[model] plan N (ROM-path power-on, UPDATE_MIRA gate): with "
+                                          "ap-rom-boot the AP GPIO block starts DIR/INEN/PORTSEL/WDATA "
+                                          "from its hardware reset, and the seeded pad levels of the "
+                                          "outputs and of P18.8 (CP-push gate) read 0 on both boot paths "
+                                          "(needs gpio-seed-live: a defaulted gpio-rom-reset is dropped "
+                                          "with one line when gpio-seed-live=off; default: on; =off "
+                                          "restores the runtime seed on every path)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

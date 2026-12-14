@@ -408,6 +408,10 @@
     "group": "param",
     "type": "str"
    },
+   "gpio-rom-reset": {
+    "group": "model",
+    "type": "bool"
+   },
    "gpio-seed-live": {
     "group": "model",
     "type": "bool"
