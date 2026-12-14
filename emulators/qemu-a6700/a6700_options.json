@@ -718,12 +718,20 @@
     "group": "harness",
     "type": "str"
    },
+   "cp-live-windows": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-loader": {
     "group": "stand-in",
     "type": "bool"
    },
    "cp-loader-exec": {
     "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-memcfg4-device": {
+    "group": "model",
     "type": "bool"
    },
    "cp-mtg-recv-period-ns": {

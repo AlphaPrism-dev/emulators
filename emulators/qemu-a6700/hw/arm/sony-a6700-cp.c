@@ -49,6 +49,7 @@
 #include "hw/char/pl011.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/sysbus.h"
+#include "hw/misc/unimp.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
@@ -660,6 +661,8 @@ typedef struct SonyA6700CpState {
     char *spi0_ack;          /* E6700003 cp-spi0-ack: CP GPIO port.pin of the ACK output */
     bool pc_sample;
     bool cp_dram_ext;
+    bool cp_live_windows;   /* CP-02: the live MMU windows at 0xC0000000..0xD3FFFFFF */
+    bool cp_memcfg4_device; /* CP-03: 0xD4000000..0xDFFFFFFF is Device live, not RAM */
     char *pc_sample_probe;
     char *pc_sample_window;
     char *cp_link;
@@ -7770,6 +7773,23 @@ static void cp_standin_wake_fire(void *opaque)
 }
 
 /*
+ * A log-only window (backlog CP-02/CP-03 pattern, "like the AP catch-all"): QEMU's
+ * unimplemented-device ops -- reads answer zero and are logged under LOG_UNIMP,
+ * writes are dropped and logged.  Mapped at priority -100, above the cp.unmapped
+ * catch-all (-1000) so the fail-closed catch-all still wins everywhere else, and
+ * below every modelled device (priority 0).
+ */
+static void cp_add_logonly_window(const char *name, hwaddr base, hwaddr size)
+{
+    DeviceState *dev = qdev_new(TYPE_UNIMPLEMENTED_DEVICE);
+
+    qdev_prop_set_string(dev, "name", name);
+    qdev_prop_set_uint64(dev, "size", size);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, base, -100);
+}
+
+/*
  * E9817 standin-wake-cmd2: SECOND opt-in stand-in fire.  At guest
  * standin_wake_ms2 the model re-arms the wake-guard byte pair the B7
  * receiver 0x731962 writes on a successful poll ([0x01A17846] = 1 and
@@ -8006,7 +8026,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     memory_region_add_subregion_overlap(sysmem, 0, catchall, -1000);
 
     for (size_t i = 0; i < ARRAY_SIZE(cp_ram); i++) {
-        MemoryRegion *mr = g_new0(MemoryRegion, 1);
+        MemoryRegion *mr;
+
+        if (i == 3 && s->cp_memcfg4_device) {
+            continue; /* CP-03: the log-only window below replaces the RAM row. */
+        }
+        mr = g_new0(MemoryRegion, 1);
 
         memory_region_init_ram(mr, NULL, cp_ram[i].name, cp_ram[i].size,
                                &error_fatal);
@@ -8029,6 +8054,36 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
         memory_region_init_ram(ext, NULL, "cp.dram-window", 0x70000000ULL, &error_fatal);
         memory_region_add_subregion_overlap(sysmem, 0x10000000ULL, ext, -1);
+    }
+    if (s->cp_memcfg4_device) {
+        /*
+         * [O] CP-03 (cp_mmu_live.md section 3): 0xD4000000..0xDFFFFFFF is Device,
+         * XN, privileged RW live -- not cached normal memory.  The [A] RAM mapping
+         * (cp.memcfg4) is replaced by a log-only window: reads answer zero and are
+         * logged, writes are dropped and logged, like the a6700-soc catch-all.
+         * The firmware makes no read of this window today (backlog impact note),
+         * so no run-visible change; =off restores the [A] RAM row.
+         */
+        cp_add_logonly_window("cp.memcfg4-dev", 0xD4000000ULL, 0x0C000000ULL);
+    }
+    if (s->cp_live_windows) {
+        /*
+         * [O] CP-02 (cp_mmu_live.md section 3 item 2): the live CP MMU maps
+         * 0xC0000000..0xC7FFFFFF (128 MiB WB), 0xC8000000..0xCFFFFFFF (128 MiB
+         * Device) and 0xD0000000..0xD3FFFFFF (64 MiB RO Device).  The WB span is
+         * RAM like the other DRAM rows; the Device span and the RO Device span are
+         * log-only windows (reads zero, writes dropped and logged).  The RO span's
+         * writes are the fail-closed trap: they never take effect and every one is
+         * logged, so a run reveals firmware writing a read-only window.  =off
+         * leaves all three fail-closed unmapped (the pre-CP-02 behaviour).
+         */
+        MemoryRegion *wb = g_new0(MemoryRegion, 1);
+
+        memory_region_init_ram(wb, NULL, "cp.win-c000-wb", 0x08000000ULL,
+                               &error_fatal);
+        memory_region_add_subregion(sysmem, 0xC0000000ULL, wb);
+        cp_add_logonly_window("cp.win-c800-dev", 0xC8000000ULL, 0x08000000ULL);
+        cp_add_logonly_window("cp.win-d000-ro", 0xD0000000ULL, 0x04000000ULL);
     }
     if (s->loader_exec) {
         /*
@@ -9405,6 +9460,26 @@ static void cp_set_dram_ext(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = value;
 }
 
+static bool cp_get_live_windows(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_live_windows;
+}
+
+static void cp_set_live_windows(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_live_windows = value;
+}
+
+static bool cp_get_memcfg4_device(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_memcfg4_device;
+}
+
+static void cp_set_memcfg4_device(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_memcfg4_device = value;
+}
+
 static bool cp_get_pc_sample(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->pc_sample;
@@ -10240,6 +10315,8 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
     SONY_A6700_CP_MACHINE(obj)->pc_sample = false;
     SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_live_windows = true;   /* CP-02, E9605 pattern */
+    SONY_A6700_CP_MACHINE(obj)->cp_memcfg4_device = true; /* CP-03, E9605 pattern */
     SONY_A6700_CP_MACHINE(obj)->pc_sample_probe = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->pc_sample_window = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->ospi_flash_image = g_strdup("");
@@ -10812,6 +10889,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-dram-window",
                                           "[model] E9358 opt-in: back PA [0x10000000, 0x80000000) as RAM "
                                           "(window table row 1); default: on (E9605), =off for a control");
+    object_class_property_add_bool(oc, "cp-live-windows", cp_get_live_windows, cp_set_live_windows);
+    object_class_property_set_description(oc, "cp-live-windows",
+                                          "[model] CP-02: map 0xC0000000..0xC7FFFFFF (WB RAM), "
+                                          "0xC8000000..0xCFFFFFFF (Device) and 0xD0000000..0xD3FFFFFF "
+                                          "(RO Device, writes trapped) from the live CP MMU table; "
+                                          "default: on (E9605), =off leaves them fail-closed unmapped");
+    object_class_property_add_bool(oc, "cp-memcfg4-device", cp_get_memcfg4_device, cp_set_memcfg4_device);
+    object_class_property_set_description(oc, "cp-memcfg4-device",
+                                          "[model] CP-03: 0xD4000000..0xDFFFFFFF is Device (XN) per the "
+                                          "live CP MMU table, mapped log-only instead of RAM; "
+                                          "default: on (E9605), =off restores the [A] RAM row");
     object_class_property_add_bool(oc, "cp-pc-sample", cp_get_pc_sample, cp_set_pc_sample);
     object_class_property_set_description(oc, "cp-pc-sample",
                                           "[diagnostic] E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
