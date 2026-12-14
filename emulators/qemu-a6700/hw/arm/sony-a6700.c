@@ -1475,6 +1475,16 @@ static const struct { uint16_t off; uint32_t val; } a6700_scu_seed[] = {
 static bool a6700_tca_on;          /* tca, default on */
 static bool a6700_xreset_on;       /* xreset-req, default on */
 static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 2026-12-13 live dumps) */
+/*
+ * AP-01 (pcie-iatu-unrolled, default on): the live camera reads DBI +0x900..0xFFF as
+ * 0xFFFFFFFF (except +0xB40=0x1, +0xB44=0xD2; EMULATOR_BACKLOG appendix 4a), which makes
+ * dw_pcie_setup_rc set iatu_unroll_enabled and program the unrolled ATU block at
+ * ctrlreg+0x300000 = 0xF7300000 instead of the classic +0x900 viewport. a6700_pcie_iatu
+ * is that window's storage (created only with pcie-ep=on); file-scope so the machine
+ * layout stays neutral (same rule as a6700_darwin_link).
+ */
+static bool a6700_pcie_iatu_unrolled;
+static struct A6700Regs *a6700_pcie_iatu;
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
 /* E6700003 spi0-link (opt-in): the AP SPI0 master; SCU +0xF1C/+0xF20 writes are forwarded */
@@ -1520,6 +1530,22 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
                           "0x%08x (bit 24 = 0: SD inserted, bit 25 = 0: not protected)\n",
                           a6700_sd_detect_reads, v);
         }
+    }
+    if (a6700_pcie_iatu_unrolled && abs >= 0xF7000900 && abs < 0xF7001000) {
+        /*
+         * AP-01: the live camera's DBI +0x900..0xFFC reads all ones except +0xB40/+0xB44
+         * (appendix 4a). dw_pcie_setup_rc derives iatu_unroll_enabled from +0x900 ==
+         * 0xffffffff (vmlinux 0x8570-0x8580); with the override the guest programs the
+         * unrolled block at 0xF7300000 like the camera, and the EP config matching in
+         * a6700_pcie_ep_owns follows the unrolled slot 1 instead of the viewport.
+         */
+        if (abs == 0xF7000B40ULL) {
+            return 0x1;
+        }
+        if (abs == 0xF7000B44ULL) {
+            return 0xD2;
+        }
+        return 0xFFFFFFFF;
     }
     if (abs == A6700_CRYPT_EMMC_BASE + 4) {
         /*
@@ -6071,6 +6097,7 @@ typedef struct SonyA6700MachineState {
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
+    bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
@@ -13819,8 +13846,11 @@ static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
  *  0x608c..0x60b4 5x read of 0x908, bit 31 = accepted
  * The other ATU block (0x60e0: 0x300000 + index*0x200) is only used when
  * pci->iatu_unroll_enabled is set, which dw_pcie_setup_rc derives from
- * DBI+0x900 reading 0xffffffff (0x8570-0x8580); the storage here reads 0,
- * so the DBI window above is what the guest programs.
+ * DBI+0x900 reading 0xffffffff (0x8570-0x8580). AP-01 (pcie-iatu-unrolled, default
+ * on): the live camera's +0x900..0xFFF reads all ones, so the guest takes the
+ * unrolled path at 0xF7300000 and a6700_pcie_ep_owns matches unrolled slot 1;
+ * =off restores the pre-AP-01 behaviour where the storage at +0x900 reads 0 and
+ * the guest programs the DBI viewport window above.
  *
  * dw_pcie_host_init splits the DT "config" reg (0xDFFC0000+0x20000) in half:
  * cfg0_base 0xDFFC0000 and cfg1_base 0xDFFD0000 (0x7ad0-0x7b20).
@@ -13836,6 +13866,38 @@ static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
 
     if (!s->dbi) {
         return false;
+    }
+    if (a6700_pcie_iatu_unrolled && a6700_pcie_iatu) {
+        /*
+         * AP-01 unrolled matching: the guest programs the CFG0 region into unrolled
+         * slot 1 (0xF7300200; live dump: CTRL1 0x4, enabled, base 0xDFFC0000, target
+         * 0x01000000) and reprograms its base to 0xDFFD0000 for a deeper-bus type-5
+         * access, exactly as the viewport path switched type/base per access. Match
+         * on enable + target + base; the slot position carries the region index, so
+         * CTRL1 needs no decode.
+         */
+        A6700Regs *itu = a6700_pcie_iatu;
+        uint32_t ctrl2 = a6700_regs_word(itu, 0x204);
+        uint32_t base_lo = a6700_regs_word(itu, 0x208);
+        uint32_t base_hi = a6700_regs_word(itu, 0x20C);
+        uint32_t tgt_lo = a6700_regs_word(itu, 0x214);
+        uint32_t tgt_hi = a6700_regs_word(itu, 0x218);
+        hwaddr uwhere;
+
+        if (!(ctrl2 & BIT(31)) || tgt_lo != 0x01000000 || tgt_hi != 0 || base_hi != 0) {
+            return false;
+        }
+        if (base_lo == (uint32_t)A6700_PCIE_I_CFG_BASE) {
+            uwhere = off;
+        } else if (base_lo == (uint32_t)(A6700_PCIE_I_CFG_BASE + A6700_PCIE_I_CFG_HALF)) {
+            if (off < A6700_PCIE_I_CFG_HALF) {
+                return false;
+            }
+            uwhere = off - A6700_PCIE_I_CFG_HALF;
+        } else {
+            return false;
+        }
+        return uwhere < 0x1000;
     }
     viewport = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_VIEWPORT);
     type     = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TYPE);
@@ -14148,7 +14210,7 @@ static const MemoryRegionOps a6700_pcie_phy_ops = {
 };
 
 static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
-                                 bool link_gen3)
+                                 bool link_gen3, bool iatu_unrolled)
 {
     A6700PcieEp *s = g_new0(A6700PcieEp, 1);
     A6700PciePhy *phy = g_new0(A6700PciePhy, 1);
@@ -14175,6 +14237,43 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
     /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435]; pcie-link-gen3 max 8 GT/s [A] */
     dbi->r[0x7C / 4] = link_gen3 ? 0x00100013 : 0x00100011;
     dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    /* AP-01 (appendix 4a): the live DBI holds 0x1 at +0xB40 and 0xD2 at +0xB44; the
+     * pcie-iatu-unrolled read override also serves these two words in +0x900..0xFFF. */
+    dbi->r[0xB40 / 4] = 0x1;
+    dbi->r[0xB44 / 4] = 0xD2;
+    if (iatu_unrolled) {
+        /*
+         * AP-01: the unrolled iATU window at ctrlreg+0x300000 (0xF7300000), 16 KiB,
+         * 0x200 per slot with OB at slot+0x000 and IB at slot+0x100. Plain storage;
+         * the 26 non-zero words of the 2026-12-13 live dump (appendix 4b) are
+         * preloaded so the window matches the camera byte for byte until the guest
+         * programs it. Register layout from the dump: +0x00 CTRL1, +0x04 CTRL2,
+         * +0x08/+0x0C base lo/hi, +0x10 limit lo, +0x14/+0x18 target lo/hi; untouched
+         * slots read 0 except their LIMIT words, which the live hardware shows as
+         * 0xFFFF (reset pattern of this controller, not a programmed value).
+         */
+        static const struct { uint16_t off; uint32_t val; } iatu_preload[] = {
+            {0x004, 0x80000000U}, {0x008, 0xDFFE0000U}, {0x010, 0xDFFEFFFFU},
+            {0x014, 0xDFFE0000U}, {0x110, 0x0000FFFFU},
+            {0x200, 0x00000004U}, {0x204, 0x80000000U}, {0x208, 0xDFFC0000U},
+            {0x210, 0xDFFCFFFFU}, {0x214, 0x01000000U},
+            {0x308, 0xD8000000U}, {0x310, 0xDFFFFFFFU}, {0x314, 0x00100000U},
+            {0x318, 0x00000008U},
+            {0x410, 0x0000FFFFU}, {0x510, 0x0000FFFFU}, {0x610, 0x0000FFFFU},
+            {0x710, 0x0000FFFFU}, {0x810, 0x0000FFFFU}, {0x910, 0x0000FFFFU},
+            {0xA10, 0x0000FFFFU}, {0xB10, 0x0000FFFFU}, {0xC10, 0x0000FFFFU},
+            {0xD10, 0x0000FFFFU}, {0xE10, 0x0000FFFFU}, {0xF10, 0x0000FFFFU},
+        };
+
+        a6700_pcie_iatu = a6700_create_regs(sysmem, "a6700-pcie-i-iatu", 0xF7300000,
+                                            0x4000, false);
+        for (size_t i = 0; i < G_N_ELEMENTS(iatu_preload); i++) {
+            a6700_pcie_iatu->r[iatu_preload[i].off >> 2] = iatu_preload[i].val;
+        }
+        error_printf("a6700-pcie-ep: pcie-iatu-unrolled: unrolled iATU storage at "
+                     "0xF7300000 +0x4000, %u live words preloaded (AP-01)\n",
+                     (unsigned)G_N_ELEMENTS(iatu_preload));
+    }
     /*
      * Link-up gates bus-1 config: dw_pcie_valid_config refuses every bus other
      * than the root bus while the link is down (vmlinux 0xffffff80082c74b0 ->
@@ -17802,6 +17901,7 @@ enum {
 #define A6700_DEFON2_CP_ADF_SVC0330 (1ull << 36)
 #define A6700_DEFON2_CP_VDF_TIMECODE (1ull << 37)
 #define A6700_DEFON2_GPIO_ABSENT_FAULT (1ull << 38)
+#define A6700_DEFON2_PCIE_IATU_UNROLLED (1ull << 39)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -17893,6 +17993,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
     A6700_DEFON2_DROP(!ms->cp_peer, cp_vdf_timecode, A6700_DEFON2_CP_VDF_TIMECODE, "cp-vdf-timecode");
     A6700_DEFON2_DROP(!ms->gpio_model, gpio_absent_fault, A6700_DEFON2_GPIO_ABSENT_FAULT,
                      "gpio-absent-fault");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_iatu_unrolled, A6700_DEFON2_PCIE_IATU_UNROLLED,
+                     "pcie-iatu-unrolled");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -18211,6 +18313,17 @@ static void sony_a6700_set_gpio_absent_fault(Object *obj, bool value, Error **er
 {
     ((SonyA6700MachineState *)obj)->gpio_absent_fault = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ABSENT_FAULT;
+}
+
+static bool sony_a6700_get_pcie_iatu_unrolled(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_iatu_unrolled;
+}
+
+static void sony_a6700_set_pcie_iatu_unrolled(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_iatu_unrolled = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_IATU_UNROLLED;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -19880,6 +19993,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->tca = true;             /* E6700002 */
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
     s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
+    s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
@@ -20806,6 +20920,12 @@ static void sony_a6700_init(MachineState *machine)
                      "in the a6700-gpio access path");
         exit(1);
     }
+    if (ms->pcie_iatu_unrolled && !ms->pcie_ep) {
+        /* AP-01: only an explicit pcie-iatu-unrolled=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-iatu-unrolled=on requires pcie-ep=on: the unrolled iATU window and the "
+                     "DBI +0x900 read override live in the pcie_i controller the endpoint backs");
+        exit(1);
+    }
     if (ms->cp_peer_stage && !ms->cp_peer) {
         error_report("cp-peer-stage is only accepted with cp-peer=on");
         exit(1);
@@ -21635,7 +21755,8 @@ static void sony_a6700_init(MachineState *machine)
         exit(1);
     }
     if (ms->pcie_ep) {
-        a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3);
+        a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
+                             ms->pcie_iatu_unrolled);
         if (ms->pciedma) {
             A6700Pciedma *dma = a6700_create_pciedma(sysmem, gic,
                                                      machine->ram_size);
@@ -22410,6 +22531,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "gpio-model: a defaulted gpio-absent-fault is dropped with one line "
                                           "when gpio-model=off, an explicit =on refuses; default: on; =off "
                                           "restores the old silent latch ports)");
+    object_class_property_add_bool(oc, "pcie-iatu-unrolled",
+                                   sony_a6700_get_pcie_iatu_unrolled,
+                                   sony_a6700_set_pcie_iatu_unrolled);
+    object_class_property_set_description(oc, "pcie-iatu-unrolled",
+                                          "[model] AP-01 (2026-12-13 live dump): pcie_i DBI +0x900..0xFFF "
+                                          "reads 0xFFFFFFFF (except +0xB40=0x1/+0xB44=0xD2) so the guest "
+                                          "selects unrolled iATU at 0xF7300000 (0x200/slot, OB +0x0, IB "
+                                          "+0x100), preloaded with the 26 live words; EP config matching "
+                                          "follows unrolled slot 1 (needs pcie-ep: a defaulted "
+                                          "pcie-iatu-unrolled is dropped with one line when pcie-ep=off, an "
+                                          "explicit =on refuses; default: on; =off restores the classic "
+                                          "viewport path)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

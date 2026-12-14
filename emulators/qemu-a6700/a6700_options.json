@@ -408,6 +408,10 @@
     "group": "model",
     "type": "bool"
    },
+   "pcie-iatu-unrolled": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-link-gen3": {
     "group": "stand-in",
     "type": "bool"
