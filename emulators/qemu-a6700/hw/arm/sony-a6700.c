@@ -6351,6 +6351,7 @@ typedef struct SonyA6700MachineState {
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
     bool pcie_ob_aperture;      /* plan I default on: outbound window 0xD8000000 follows the iATU regions */
+    bool ap_dram_lo_alias;      /* plan L default on: the AP cores see DRAM at its 32-bit bus address (CPU view) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool i2c_designware;        /* AP-09 default on: two DW_apb_i2c masters at 0xF1012000/0xF1013000 */
@@ -19006,6 +19007,16 @@ static void sony_a6700_set_pcie_ob_aperture(Object *obj, bool value, Error **err
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_OB_APERTURE;
 }
 
+static bool sony_a6700_get_ap_dram_lo_alias(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ap_dram_lo_alias;
+}
+
+static void sony_a6700_set_ap_dram_lo_alias(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ap_dram_lo_alias = value;
+}
+
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->timer_count_reset;
@@ -20740,6 +20751,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
     s->pcie_phy_sram_ready = true; /* plan E; drops (one line) when pcie-ep=off */
     s->pcie_ob_aperture = true;    /* plan I; drops (one line) when pcie-ep or pcie-iatu-unrolled is off */
+    s->ap_dram_lo_alias = true;    /* plan L; =off leaves PA 0.. unassigned for the AP cores */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -22229,13 +22241,40 @@ static void sony_a6700_init(MachineState *machine)
         qemu_add_vm_change_state_handler(a6700_gic_spi_targets, gh);
     }
 
+    /*
+     * plan L, CPU view (ap-dram-lo-alias, default on). [O] The loader's secondary release waits in
+     * wfe (0xFE0494A0-0xFE049508) and then branches to a 32-bit slot written at 0xFE052BB0, which
+     * holds 0x800B0 (Image text_offset 0x80000 + 0xB0): a DRAM address below 4 GiB, the same
+     * bus address the DMA masters get (a6700.dma-view-lo). [I] The real AP bus decodes that window
+     * for CPU fetches too; [A] not verified on the camera. Only the CPUs link this view: sysmem and
+     * the DMA view keep their decode. The sysmem alias (priority 0) wins wherever sysmem decodes
+     * anything; the DRAM alias (priority -2000) fills only the unassigned addresses below 0xD8000000.
+     */
+    MemoryRegion *cpu_view = sysmem;
+
+    if (ms->ap_dram_lo_alias) {
+        MemoryRegion *cpu = g_new(MemoryRegion, 1);
+        MemoryRegion *cpu_all = g_new(MemoryRegion, 1);
+        MemoryRegion *cpu_dram_lo = g_new(MemoryRegion, 1);
+        uint64_t cpu_lo_size = MIN(memory_region_size(machine->ram), 0xD8000000ULL);
+
+        memory_region_init(cpu, NULL, "a6700.cpu-view", 1ULL << 40);
+        memory_region_init_alias(cpu_all, NULL, "a6700.cpu-view-all", sysmem, 0, 1ULL << 40);
+        memory_region_add_subregion_overlap(cpu, 0, cpu_all, 0);
+        memory_region_init_alias(cpu_dram_lo, NULL, "a6700.dram-lo", machine->ram, 0, cpu_lo_size);
+        memory_region_add_subregion_overlap(cpu, 0, cpu_dram_lo, -2000);
+        cpu_view = cpu;
+        error_printf("a6700-dram-lo: ap-dram-lo-alias: AP cores see DRAM at 0x0..0x%" PRIx64
+                     " (plan L)\n", cpu_lo_size);
+    }
+
     for (i = 0; i < ncpus; i++) {
         Object *cpuobj = object_new(machine->cpu_type);
         DeviceState *cpudev = DEVICE(cpuobj);
         int ppibase = A6700_NUM_SPI + i * GIC_INTERNAL + GIC_NR_SGIS;
 
         object_property_set_int(cpuobj, "mp-affinity", i, &error_abort);
-        object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
+        object_property_set_link(cpuobj, "memory", OBJECT(cpu_view), &error_abort);
         object_property_set_bool(cpuobj, "has_el3", true, &error_abort);
         object_property_set_bool(cpuobj, "has_el2", true, &error_abort);
         object_property_set_int(cpuobj, "cntfrq", 2000000, &error_abort);
@@ -23626,6 +23665,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "pcie-ob-aperture is dropped with one line when either is off, "
                                           "an explicit =on refuses; default: on; =off leaves the window "
                                           "unmapped, a decode error)");
+    object_class_property_add_bool(oc, "ap-dram-lo-alias",
+                                   sony_a6700_get_ap_dram_lo_alias,
+                                   sony_a6700_set_ap_dram_lo_alias);
+    object_class_property_set_description(oc, "ap-dram-lo-alias",
+                                          "[model] plan L (2026-12-14 loader decode): the AP cores see "
+                                          "DRAM at its 32-bit bus address (PA 0..0xD8000000) as well as "
+                                          "at 0x4_0000_0000, as the DMA masters already do (dma-view-lo); "
+                                          "CPU view only, the other masters keep their decode; default: on; "
+                                          "=off leaves PA 0.. unmapped for the cores");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

@@ -24,6 +24,10 @@
     "group": "param",
     "type": "str"
    },
+   "ap-dram-lo-alias": {
+    "group": "model",
+    "type": "bool"
+   },
    "ap-keys": {
     "group": "param",
     "type": "str"
