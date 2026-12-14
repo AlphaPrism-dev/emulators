@@ -22544,7 +22544,9 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
      * the control for the pre-AP-06 single-CPU default. */
     mc->default_cpus = 4;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a35");
-    mc->default_ram_size = 512 * MiB;
+    /* AP-10: the live window is 4 GiB (kernel mem=4G, System RAM 0x400000000-0x4FFFFFFFF,
+     * 13 memrsv carve-outs via the kemco cmdline override); -m stays the control. */
+    mc->default_ram_size = 4 * GiB;
     mc->default_ram_id = "a6700.ram";
     mc->no_cdrom = true;
     mc->no_floppy = true;
