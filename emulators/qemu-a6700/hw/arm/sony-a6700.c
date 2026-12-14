@@ -6216,6 +6216,7 @@ typedef struct SonyA6700MachineState {
     bool scu_seed;              /* AP-02 default on: live SCU words (2a) as reset state */
     bool scu_size_2k;           /* AP-02 default on: decode the live DTB window 0x2000 */
     bool pcie_phy_size_256k;    /* AP-15 default on: the live 0x40000 pcie_i PHY window */
+    bool pcie_phy_sram_ready;   /* plan E default on: PHY +0x200AC SRAM init status (needs pcie-ep) */
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
@@ -14308,6 +14309,44 @@ static const MemoryRegionOps a6700_pcie_cfg_ops = {
 #define A6700_PCIE_I_PHY_ASPM    0x264
 #define A6700_PCIE_LTSSM_L0      0x11u         /* [O] dw_pcie_lanes_dynamic_change */
 
+/*
+ * plan E pcie-phy-sram-ready (default on; a defaulted option is dropped with one line when pcie-ep=off):
+ * the SRAM firmware-load status word at +0x200AC [O: the ROM-boot loader polls bit 2 at
+ * 0xFE05EDC8/0xFE05EDCC and writes bits 0..1]. Bits 0..1 are plain storage; bit 2 is read-only and
+ * computed on each read; other bits are RAZ/WI. File-scope state, so the device struct gains no field
+ * (AGENTS.md section 10).
+ */
+#define A6700_PCIE_I_PHY_SRAM    0xAC           /* +0x200AC [O plan E] */
+static bool a6700_pcie_phy_sram_ready;          /* sony_a6700_init copies the state field here */
+static uint32_t a6700_pcie_phy_sram_ctl;        /* +0x200AC bits 0..1 storage */
+static A6700Regs *a6700_scu_regs;               /* SCU storage that bit 2 reads (set in sony_a6700_init) */
+static bool a6700_pcie_phy_sram_wr_logged;
+static bool a6700_pcie_phy_sram_razwi_logged;
+static bool a6700_pcie_phy_sram_done_logged;
+
+static uint32_t a6700_pcie_phy_sram_word(void)
+{
+    /*
+     * [A] bit 2 (SRAM init done) = ((SCU DATA 0x310 & 0xF) == 0), coupled to SCU 0x310, not gating on
+     * today's path (the seeded 0x310 already has the nibble clear). [I] the low nibble of the
+     * {DATA 0x310, SET 0x314, CLR 0x318} group is the PHY reset set that the loader clears with CLR
+     * 0x318 (8, then 0xF) [O]; the done sample follows the release with no delay [A]. The word comes
+     * from a6700_regs_word, the storage the SCU read path returns. Without SCU storage bit 2 reads 0
+     * (fail-closed: the loader spins).
+     */
+    uint32_t done = 0;
+
+    if (a6700_scu_regs && (a6700_regs_word(a6700_scu_regs, 0x310) & 0xF) == 0) {
+        done = BIT(2);
+    }
+    if (done && !a6700_pcie_phy_sram_done_logged) {
+        a6700_pcie_phy_sram_done_logged = true;
+        error_printf("a6700-pcie-phy: SRAM init done +0x200AC bit 2 = 1 (coupled to SCU 0x310, not "
+                     "gating on today's path (the seeded 0x310 already has the nibble clear))\n");
+    }
+    return (a6700_pcie_phy_sram_ctl & 0x3) | done;
+}
+
 static uint32_t a6700_pcie_phy_word(A6700PciePhy *s, hwaddr reg)
 {
     switch (reg) {
@@ -14336,6 +14375,8 @@ static uint32_t a6700_pcie_phy_word(A6700PciePhy *s, hwaddr reg)
                          A6700_PCIE_I_PHY_ASPM, s->aspm_ctrl);
         }
         return s->aspm_ctrl;
+    case A6700_PCIE_I_PHY_SRAM:
+        return a6700_pcie_phy_sram_word();
     }
     return 0;
 }
@@ -14350,7 +14391,8 @@ static uint64_t a6700_pcie_phy_read(void *opaque, hwaddr off, unsigned size)
         reg != A6700_PCIE_I_PHY_LINKUP &&
         reg != A6700_PCIE_I_PHY_LTSSM &&
         reg != A6700_PCIE_I_PHY_PERST &&
-        reg != A6700_PCIE_I_PHY_ASPM) {
+        reg != A6700_PCIE_I_PHY_ASPM &&
+        !(reg == A6700_PCIE_I_PHY_SRAM && a6700_pcie_phy_sram_ready)) {
         s->unknown_reads++;
         if (s->unknown_reads == 1 || s->unknown_reads % 1000 == 0) {
             error_printf("a6700-pcie-phy: undecoded read +0x%x (count %u); "
@@ -14371,6 +14413,20 @@ static void a6700_pcie_phy_write(void *opaque, hwaddr off, uint64_t val,
     uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
     uint32_t v = ((uint32_t)val << shift) & mask;
 
+    if (reg == A6700_PCIE_I_PHY_SRAM && a6700_pcie_phy_sram_ready) {
+        a6700_pcie_phy_sram_ctl = (a6700_pcie_phy_sram_ctl & ~(mask & 0x3)) | (v & 0x3);
+        if (!a6700_pcie_phy_sram_wr_logged) {
+            a6700_pcie_phy_sram_wr_logged = true;
+            error_printf("a6700-pcie-phy: SRAM ctl +0x200AC <- 0x%08x (bits 0..1 stored, bit 2 "
+                         "read-only)\n", v);
+        }
+        if ((v & ~0x7u) && !a6700_pcie_phy_sram_razwi_logged) {
+            a6700_pcie_phy_sram_razwi_logged = true;
+            error_printf("a6700-pcie-phy: SRAM ctl +0x200AC bits 3..31 are RAZ/WI, write 0x%08x "
+                         "ignored there\n", v);
+        }
+        return;
+    }
     switch (reg) {
     case A6700_PCIE_I_PHY_LTSSM_EN:
         s->ltssm_ctrl = (s->ltssm_ctrl & ~mask) | v;
@@ -18150,6 +18206,7 @@ enum {
 #define A6700_DEFON2_PCIE_RC_CAPS_LIVE (1ull << 40)
 #define A6700_DEFON2_PCIE_EP_CAPS_LIVE (1ull << 41)
 #define A6700_DEFON2_GPIO_SEED_LIVE (1ull << 42)
+#define A6700_DEFON2_PCIE_PHY_SRAM_READY (1ull << 43)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18249,6 +18306,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-rc-caps-live");
     A6700_DEFON2_DROP(!ms->pcie_ep, pcie_ep_caps_live, A6700_DEFON2_PCIE_EP_CAPS_LIVE,
                      "pcie-ep-caps-live");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_phy_sram_ready, A6700_DEFON2_PCIE_PHY_SRAM_READY,
+                     "pcie-phy-sram-ready");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -18621,6 +18680,17 @@ static void sony_a6700_set_pcie_ep_caps_live(Object *obj, bool value, Error **er
 {
     ((SonyA6700MachineState *)obj)->pcie_ep_caps_live = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_EP_CAPS_LIVE;
+}
+
+static bool sony_a6700_get_pcie_phy_sram_ready(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_phy_sram_ready;
+}
+
+static void sony_a6700_set_pcie_phy_sram_ready(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_phy_sram_ready = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_PHY_SRAM_READY;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -20355,6 +20425,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
     s->pcie_rc_caps_live = true; /* AP-07; drops (one line) when pcie-ep=off */
     s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
+    s->pcie_phy_sram_ready = true; /* plan E; drops (one line) when pcie-ep=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -22518,6 +22589,7 @@ static void sony_a6700_init(MachineState *machine)
     a6700_xreset_on = ms->xreset_req;
     a6700_gpio_absent_fault = ms->gpio_absent_fault;
     a6700_gpio_seed_live = ms->gpio_seed_live;
+    a6700_pcie_phy_sram_ready = ms->pcie_phy_sram_ready;
     {
         /*
          * AP-02: the live DTB gives the SCU reg 0x2000 (0xF1388000..0xF1389FFF); every
@@ -22530,6 +22602,8 @@ static void sony_a6700_init(MachineState *machine)
          */
         A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE,
                                            ms->scu_size_2k ? 0x2000 : 0x1000, true);
+
+        a6700_scu_regs = scu;           /* plan E: PHY +0x200AC bit 2 reads SCU 0x310 */
         if (ms->scu_seed) {
             for (size_t i = 0; i < G_N_ELEMENTS(a6700_scu_seed); i++) {
                 scu->r[a6700_scu_seed[i].off >> 2] = a6700_scu_seed[i].val;
@@ -23203,6 +23277,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "live is dropped with one line when pcie-ep=off, an explicit "
                                           "=on refuses; default: on; =off restores the pre-AP-08 PCIe "
                                           "cap at 0x40 with the x1 link)");
+    object_class_property_add_bool(oc, "pcie-phy-sram-ready",
+                                   sony_a6700_get_pcie_phy_sram_ready,
+                                   sony_a6700_set_pcie_phy_sram_ready);
+    object_class_property_set_description(oc, "pcie-phy-sram-ready",
+                                          "[stand-in] plan E (2026-12-14 ROM-boot run p-261214180342): PHY "
+                                          "+0x200AC SRAM init status; bits 0..1 stored, bit 2 read-only "
+                                          "SRAM init done = SCU 0x310 low nibble clear (coupled to SCU "
+                                          "0x310, not gating on today's path; the PHY SRAM copy at "
+                                          "0xF11D8000 stays in the a6700-soc catch-all) (needs pcie-ep: a "
+                                          "defaulted pcie-phy-sram-ready is dropped with one line when "
+                                          "pcie-ep=off; default: on; =off leaves reg 0xAC undecoded, "
+                                          "reads 0)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

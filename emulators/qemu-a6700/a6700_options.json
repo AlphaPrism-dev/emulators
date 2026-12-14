@@ -448,6 +448,10 @@
     "group": "model",
     "type": "bool"
    },
+   "pcie-phy-sram-ready": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "pcie-rc-caps-live": {
     "group": "model",
     "type": "bool"
