@@ -198,10 +198,13 @@ static void a6700_load_boot(MachineState *machine)
 
 
 /* arm,pl330 DMA controllers from the device tree: mdma@F1056000 (disabled in the DT, SPI 0x50..)
- * and mdma@F1057000 (enabled, SPI 0x71..0x78). The first interrupt is wired to the abort line and
- * every event line; the real event-to-SPI split of the SoC is not known yet. */
+ * and mdma@F1057000 (enabled, SPI 0x71..0x78). Event line k is spi0+k. The abort line goes to a
+ * dedicated SPI per the live GICD (2026-12-13 dumps, EMULATOR_BACKLOG AP-04): ISENABLER carries
+ * 112-119 (DMA330 #0 events), 144 (#0 abort), 145-152 (#1 events) and 177 (#1 abort); INTID =
+ * SPI + 32, so the aborts are SPI 0x70 and 0x91. abort_spi = spi0 restores the pre-AP-04 shared
+ * wiring (the pl330-abort-line=off control). */
 static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base, unsigned spi0,
-                               bool dmaend_flush)
+                               unsigned abort_spi, bool dmaend_flush)
 {
     DeviceState *dev = qdev_new("pl330");
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -233,7 +236,7 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
     object_property_set_link(OBJECT(dev), "memory", OBJECT(dma), &error_abort);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, base);
-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, abort_spi));
     for (i = 0; i < 8; i++) {
         sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
     }
@@ -1429,6 +1432,7 @@ static void a6700_sd_irq_set(void *opaque, int n, int level)
 static bool a6700_scu_decode;      /* scu-decode, default on */
 static bool a6700_tca_on;          /* tca, default on */
 static bool a6700_xreset_on;       /* xreset-req, default on */
+static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 2026-12-13 live dumps) */
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
 /* E6700003 spi0-link (opt-in): the AP SPI0 master; SCU +0xF1C/+0xF20 writes are forwarded */
@@ -5639,11 +5643,44 @@ static void a6700_gpio_write(void *opaque, hwaddr off, uint64_t val,
      */
 }
 
+/*
+ * AP-03 (2026-12-13 live dumps, EMULATOR_BACKLOG): the camera has 15 GPIO ports
+ * (0-8, 10-13, 17, 18; /proc/udm/gpio in hwinv2/drv/udm_gpio). An access to ports 9, 14, 15 or
+ * 16 SIGBUSes on the real camera (0-byte raw dumps under hw3/; hw3/pmr_path.txt is the reader
+ * used). Refusing them here turns a guest access into an external abort, as on the camera;
+ * gpio-absent-fault=off restores the old silent latch ports (=off control). The log array is
+ * function-static and layout-neutral (AGENTS section 10, E9771).
+ */
+static bool a6700_gpio_accepts(void *opaque, hwaddr off, unsigned size,
+                               bool is_write, MemTxAttrs attrs)
+{
+    static const uint8_t absent[] = { 9, 14, 15, 16 };
+    static bool logged[4];
+    unsigned p = off / A6700_GPIO_STRIDE;
+    unsigned i;
+
+    if (!a6700_gpio_absent_fault || p >= A6700_GPIO_NPORT) {
+        return true;
+    }
+    for (i = 0; i < ARRAY_SIZE(absent); i++) {
+        if (absent[i] == p) {
+            if (!logged[i]) {
+                logged[i] = true;
+                qemu_log_mask(LOG_UNIMP, "a6700-gpio%u: port absent on the camera, "
+                              "access refused as a bus error\n", p);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 static const MemoryRegionOps a6700_gpio_ops = {
     .read = a6700_gpio_read,
     .write = a6700_gpio_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 4, .max_access_size = 4,
+               .accepts = a6700_gpio_accepts },
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
@@ -5989,6 +6026,7 @@ typedef struct SonyA6700MachineState {
     bool scu_decode;            /* E6700002 default on: per-offset SCU decode (a6700_scu_aliased) */
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
+    bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
@@ -6008,6 +6046,7 @@ typedef struct SonyA6700MachineState {
     bool usb_phy_cr;            /* E6700004 opt-in: USB3 PHY CR space 0xF10A0000 as plain storage */
     bool ldec;                  /* default off: no a6700-ldec device (E9421) */
     bool pl330_dmaend_flush;    /* E9441 opt-in: PL330 DMAEND flushes the MFIFO (TRM) */
+    bool pl330_abort_line;      /* AP-04 default on: PL330 aborts on dedicated SPI 0x70/0x91 */
     bool cp_stub;
     bool pcie_ep;
     bool pciedma;
@@ -17718,6 +17757,7 @@ enum {
 #define A6700_DEFON2_CP_ADF_SVC909A_0127 (1ull << 35)
 #define A6700_DEFON2_CP_ADF_SVC0330 (1ull << 36)
 #define A6700_DEFON2_CP_VDF_TIMECODE (1ull << 37)
+#define A6700_DEFON2_GPIO_ABSENT_FAULT (1ull << 38)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -17807,6 +17847,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
     A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909a_0127, A6700_DEFON2_CP_ADF_SVC909A_0127, "cp-adf-svc909a-0127");
     A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc0330, A6700_DEFON2_CP_ADF_SVC0330, "cp-adf-svc0330");
     A6700_DEFON2_DROP(!ms->cp_peer, cp_vdf_timecode, A6700_DEFON2_CP_VDF_TIMECODE, "cp-vdf-timecode");
+    A6700_DEFON2_DROP(!ms->gpio_model, gpio_absent_fault, A6700_DEFON2_GPIO_ABSENT_FAULT,
+                     "gpio-absent-fault");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -18094,6 +18136,17 @@ static void sony_a6700_set_xreset_req(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->xreset_req = value;
     ((SonyA6700MachineState *)obj)->defon_explicit |= A6700_DEFON_XRESET_REQ;
+}
+
+static bool sony_a6700_get_gpio_absent_fault(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gpio_absent_fault;
+}
+
+static void sony_a6700_set_gpio_absent_fault(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gpio_absent_fault = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ABSENT_FAULT;
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -19306,6 +19359,16 @@ static void sony_a6700_set_pl330_dmaend_flush(Object *obj, bool value, Error **e
     ((SonyA6700MachineState *)obj)->pl330_dmaend_flush = value;
 }
 
+static bool sony_a6700_get_pl330_abort_line(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pl330_abort_line;
+}
+
+static void sony_a6700_set_pl330_abort_line(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pl330_abort_line = value;
+}
+
 static bool sony_a6700_get_cp_seq_probe_zero_sync(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->cp_seq_probe_zero_sync;
@@ -19750,11 +19813,13 @@ static void sony_a6700_instance_init(Object *obj)
     s->scu_decode = true;      /* E6700002 */
     s->tca = true;             /* E6700002 */
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
+    s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
     s->ldec = true;
     s->pl330_dmaend_flush = true;
+    s->pl330_abort_line = true;   /* AP-04; =off restores the abort shared with event 0 */
     s->pcie_ep = true;
     s->pciedma = true;
     s->pciedma_irq_mask = true;
@@ -20667,6 +20732,12 @@ static void sony_a6700_init(MachineState *machine)
         /* E6700005: only an explicit xreset-req=on reaches here (a defaulted one was dropped) */
         error_report("xreset-req=on requires gpio-model=on: XRESET_REQ is GPIO P0.9 and is "
                      "only seen by the a6700-gpio write path");
+        exit(1);
+    }
+    if (ms->gpio_absent_fault && !ms->gpio_model) {
+        /* AP-03: only an explicit gpio-absent-fault=on reaches here (a defaulted one was dropped) */
+        error_report("gpio-absent-fault=on requires gpio-model=on: the absent-port refusal lives "
+                     "in the a6700-gpio access path");
         exit(1);
     }
     if (ms->cp_peer_stage && !ms->cp_peer) {
@@ -21683,6 +21754,7 @@ static void sony_a6700_init(MachineState *machine)
     a6700_scu_decode = ms->scu_decode;
     a6700_tca_on = ms->tca;
     a6700_xreset_on = ms->xreset_req;
+    a6700_gpio_absent_fault = ms->gpio_absent_fault;
     {
         A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE, 0x1000, true);
 
@@ -21840,8 +21912,10 @@ static void sony_a6700_init(MachineState *machine)
     memory_region_init_alias(dram_lo, NULL, "a6700.dma-view-lo", machine->ram, 0, lo_size);
     memory_region_add_subregion_overlap(dma, 0, dram_lo, 1);
 
-    a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50, ms->pl330_dmaend_flush);
-    a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71, ms->pl330_dmaend_flush);
+    a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50,
+                       ms->pl330_abort_line ? 0x70 : 0x50, ms->pl330_dmaend_flush);
+    a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71,
+                       ms->pl330_abort_line ? 0x91 : 0x71, ms->pl330_dmaend_flush);
 
     /*
      * ldec (E9421, opt-in, default off): regs 0xF1055000, INTID 224 (GIC input 192), 64 KiB input
@@ -22226,6 +22300,16 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "xreset-req is dropped with one line when gpio-model=off, an "
                                           "explicit =on refuses; default: on; =off keeps the "
                                           "guest spinning in wfi)");
+    object_class_property_add_bool(oc, "gpio-absent-fault",
+                                   sony_a6700_get_gpio_absent_fault,
+                                   sony_a6700_set_gpio_absent_fault);
+    object_class_property_set_description(oc, "gpio-absent-fault",
+                                          "[model] AP-03 (2026-12-13 live dumps): the camera has 15 GPIO ports "
+                                          "(0-8, 10-13, 17, 18); accesses to ports 9, 14, 15 and 16 SIGBUS there. "
+                                          "Refusing them turns the guest access into an external abort (needs "
+                                          "gpio-model: a defaulted gpio-absent-fault is dropped with one line "
+                                          "when gpio-model=off, an explicit =on refuses; default: on; =off "
+                                          "restores the old silent latch ports)");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);
@@ -23049,6 +23133,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "instead of QEMU's stall + LOCKUP fault "
                                           "(dma330.ko over-reads tail bursts; "
                                           "default: on (E9605), =off for a control)");
+    object_class_property_add_bool(oc, "pl330-abort-line",
+                                   sony_a6700_get_pl330_abort_line,
+                                   sony_a6700_set_pl330_abort_line);
+    object_class_property_set_description(oc, "pl330-abort-line",
+                                          "[model] AP-04 (2026-12-13 live GICD): the DMA330 abort lines sit on "
+                                          "dedicated SPI 0x70/0x91 (INTID 144/177, live ISENABLER), separated "
+                                          "from event 0 (default: on; =off restores the old wiring that shared "
+                                          "INTID 112/145 with event 0)");
     object_class_property_add_bool(oc, "cp-seq-probe-zero-sync",
                                    sony_a6700_get_cp_seq_probe_zero_sync,
                                    sony_a6700_set_cp_seq_probe_zero_sync);

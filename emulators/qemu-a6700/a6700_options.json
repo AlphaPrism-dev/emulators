@@ -372,6 +372,10 @@
     "group": "model",
     "type": "bool"
    },
+   "gpio-absent-fault": {
+    "group": "model",
+    "type": "bool"
+   },
    "gpio-key-idle-high": {
     "group": "model",
     "type": "bool"
@@ -421,6 +425,10 @@
     "type": "bool"
    },
    "pciedma-strict": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pl330-abort-line": {
     "group": "model",
     "type": "bool"
    },
