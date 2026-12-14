@@ -999,6 +999,10 @@
    "darwin-pins": {
     "group": "param",
     "type": "str"
+   },
+   "timebase-boundary": {
+    "group": "harness",
+    "type": "str"
    }
   }
  },

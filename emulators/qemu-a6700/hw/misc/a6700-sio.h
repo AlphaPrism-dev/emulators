@@ -24,4 +24,12 @@
 #define DW_ROLE_AP         1
 #define DW_ROLE_DARWIN     2
 
+/*
+ * Frames that crossed the SIO link in this process, for the lockstep drift guard (a6700-timebase.h,
+ * tools/research/a6700.py): tx = XFER / XFER_RESP frames sent here, rx = those received here.  The
+ * AP sends XFER and receives XFER_RESP; Darwin receives XFER and sends XFER_RESP.
+ */
+void a6700_sio_frame_counts(uint64_t *tx, uint64_t *rx);
+void a6700_sio_count_frame(bool sent);
+
 #endif

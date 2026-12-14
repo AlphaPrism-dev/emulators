@@ -53,6 +53,7 @@
 #include "migration/vmstate.h"
 #include "system/replay.h"
 #include "../misc/a6700-spi0.h"   /* G.1: SPI0 frame counters in the boundary JSON */
+#include "../misc/a6700-sio.h"    /* J.2: SIO frame counters in the boundary JSON */
 
 typedef struct A6700Timebase {
     uint64_t quantum_ns;   /* 0 = off */
@@ -243,22 +244,25 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
  * query-replay icount (replay_get_current_icount), "link" is the cp-link-status object verbatim.
  * G.1: "spi0" is {"tx", "rx"}, the SPI0 frames sent and received by this process (a6700-spi0.c),
  * which the launcher's drift guard reads at each boundary.
+ * J.2: "sio" is {"tx", "rx"} the same way for the SIO link (a6700-sio.c): XFER/XFER_RESP frames
+ * sent and received by this process (the AP is master, Darwin the slave; zero on the CP).
  * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
  * Takes ownership of link_json.
  */
 static inline char *a6700_timebase_boundary_json(char *link_json)
 {
-    uint64_t spi0_tx, spi0_rx;
+    uint64_t spi0_tx, spi0_rx, sio_tx, sio_rx;
     char *out;
 
     a6700_spi0_frame_counts(&spi0_tx, &spi0_rx);
+    a6700_sio_frame_counts(&sio_tx, &sio_rx);
     out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
                           ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64
-                          ",\"rx\":%" PRIu64 "}}",
+                          ",\"rx\":%" PRIu64 "},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "}}",
                           RunState_str(runstate_get()),
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                           (uint64_t)replay_get_current_icount(),
-                          link_json ? link_json : "null", spi0_tx, spi0_rx);
+                          link_json ? link_json : "null", spi0_tx, spi0_rx, sio_tx, sio_rx);
 
     g_free(link_json);
     return out;

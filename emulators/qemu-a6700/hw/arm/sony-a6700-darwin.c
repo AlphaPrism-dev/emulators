@@ -126,17 +126,14 @@ typedef struct DwState {
     uint8_t txf[DW_FIFO], rxf[DW_FIFO];
     unsigned tx_n, rx_n;
     bool rdr_empty_logged;
-    uint64_t arms;
-    bool armed, was_on;
+    /* J.1 case counts (XFERs answered with the slave off, with a TX underrun, with an RX overrun) */
+    uint64_t off_xfers, under_xfers, ore_xfers;
     /* link */
     CharBackend chr;
     bool linked;
     uint8_t rbuf[DW_LINK_HDR + DW_LINK_MAX_PAYLOAD];
     unsigned rlen;
     bool hello_ok, link_dead;
-    bool pending;
-    uint32_t pend_seq, pend_n;
-    uint8_t pend[DW_LINK_MAX_DATA];
     uint64_t xfers;
     Error *blocker;
 } DwState;
@@ -476,11 +473,13 @@ static bool crc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * +0x20 / +0x24 stored.  [O harness] SioOpen 0xB404 / SioStart 0xBA04 arm the slave: FIFOs
  * cleared, SMR 0x41, FBYTE2 0x80, 128 TDR writes (the status frame), SCR 0x5B last; the RX ISR
  * 0xBB47 needs RDRF with 128 bytes (FBYTE2 trigger) and reads them from RDR; the TX ISR 0xBBF3
- * needs TDRE.  Transmit and receive FIFOs hold 128 bytes; overflow is a REFUSE.
- * One AP XFER is one frame clocked by the master: it is served when the slave is armed (SMR
- * mode 2, SCR MS and RXE|TXE) and at most once per arming (the firmware re-arms per frame [O
- * harness]); until then it is held, the AP blocked in its START write.  Underrun bytes (TX FIFO
- * empty while clocked) shift out 0xFF [A, logged].
+ * needs TDRE.  Transmit and receive FIFOs hold 128 bytes.
+ * J.1: an AP XFER is never held.  It is answered at once from the hardware enable state
+ * (mfs5_slave_on: SMR mode 2 and SCR MS, RXE and TXE [I]).  Slave on: the AP's bytes enter the RX
+ * FIFO, a byte that does not fit sets SSR ORE and is dropped (cleared by SCR CRE [I]), and the
+ * reply shifts out the TX FIFO; an empty TX FIFO shifts out 0xFF (underrun [A]).  Slave off: the
+ * reply is 0xFF and nothing is delivered to Darwin [A].  The AP's checks reject an all-0xFF reply,
+ * so an underrun or an off slave is a visible firmware retry, never a faked success.
  */
 static unsigned mfs5_trigger(void)
 {
@@ -489,19 +488,39 @@ static unsigned mfs5_trigger(void)
     return (dw.io[0x38514] & 2) && t ? t : 1;
 }
 
-static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
+/* J.1 hardware enable state [I FM3 MFS CSIO]: SMR mode 2 (CSIO), SCR MS (slave), RXE and TXE. */
+static bool mfs5_slave_on(void)
+{
+    uint8_t smr = dw.io[0x38500], scr = dw.io[0x38501];
 
-static void mfs5_serve(void)
+    return (smr & 0xE0) == 0x40 && (scr & 0x40) && (scr & 3) == 3;
+}
+
+static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
+static void mfs5_update(void);
+
+/*
+ * J.1: answer one AP XFER from the slave's current state (see the MFS5 comment above).  Called
+ * from the chardev read handler, so it also runs while Darwin is paused at a lockstep boundary.
+ * Overrun and underrun are counted; their logs are bounded like the XFER log.
+ */
+static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
 {
     uint8_t body[DW_LINK_MAX_PAYLOAD];
-    uint32_t n = dw.pend_n, under = 0;
+    bool on = mfs5_slave_on();
+    uint32_t under = 0, lost = 0;
 
-    if (dw.rx_n + n > DW_FIFO) {
-        dw_refuse("mfs5: receive FIFO overflow (%u held + %u from the AP)", dw.rx_n, n);
-        return;
-    }
-    stl_le_p(body, dw.pend_seq);
+    stl_le_p(body, seq);
     for (uint32_t i = 0; i < n; i++) {
+        if (!on) {
+            body[4 + i] = 0xFF;
+            continue;
+        }
+        if (dw.rx_n < DW_FIFO) {
+            dw.rxf[dw.rx_n++] = in[i];
+        } else {
+            lost++;
+        }
         if (dw.tx_n) {
             body[4 + i] = dw.txf[0];
             memmove(dw.txf, dw.txf + 1, --dw.tx_n);
@@ -510,51 +529,45 @@ static void mfs5_serve(void)
             under++;
         }
     }
-    memcpy(dw.rxf + dw.rx_n, dw.pend, n);
-    dw.rx_n += n;
-    dw.pending = false;
-    dw.armed = false;                      /* one frame per arming */
+    if (lost) {
+        dw.io[0x38505] |= 0x08;                  /* SSR ORE [I] */
+        if (dw.ore_xfers++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: mfs5 receive overrun: %u AP bytes dropped, ORE set "
+                         "[I] (icount %" PRId64 ")\n", lost, dw_icount());
+        }
+    }
+    if (!on) {
+        if (dw.off_xfers++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: SIO slave off (SMR 0x%02x SCR 0x%02x): XFER seq %u "
+                         "answered with 0xFF, nothing delivered [A] (icount %" PRId64 ")\n",
+                         dw.io[0x38500], dw.io[0x38501], seq, dw_icount());
+        }
+    } else if (under) {
+        if (dw.under_xfers++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: mfs5 TX underrun: %u of %u bytes shifted out as 0xFF "
+                         "[A] (icount %" PRId64 ")\n", under, n, dw_icount());
+        }
+    }
+    mfs5_update();
     dw.xfers++;
     if (dw.xfers <= DW_LOG_MAX || dw.xfers % 100 == 0) {
-        error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes: AP byte0 0x%02x, "
-                     "Darwin byte0 0x%02x crc field 0x%04x%s (icount %" PRId64 ")\n", dw.xfers,
-                     dw.pend_seq, n, dw.pend[0], body[4],
-                     n == DW_FIFO ? lduw_le_p(body + 4 + 0x7E) : 0,
-                     under ? " UNDERRUN (0xFF shifted out)" : "", dw_icount());
+        error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes, %s: AP byte0 0x%02x, "
+                     "Darwin byte0 0x%02x crc field 0x%04x (icount %" PRId64 ")\n", dw.xfers, seq,
+                     n, !on ? "slave off, not delivered" :
+                     under ? "received, TX underrun" : "received", in[0], body[4],
+                     n == DW_FIFO ? lduw_le_p(body + 4 + 0x7E) : 0, dw_icount());
     }
     dw_link_send(DW_LINK_XFER_RESP, body, 4 + n);
+    a6700_sio_count_frame(true);
 }
 
 static void mfs5_update(void)
 {
-    uint8_t smr = dw.io[0x38500], scr = dw.io[0x38501];
+    uint8_t scr = dw.io[0x38501];
     bool rdrf = dw.rx_n >= mfs5_trigger();
-    bool on = (smr & 0xE0) == 0x40 && (scr & 0x40) && (scr & 3) == 3;
 
     qemu_set_irq(dw.nvic[DW_IRQ_MFS5_RX], (scr & 0x10) && rdrf);
     qemu_set_irq(dw.nvic[DW_IRQ_MFS5_TX], (scr & 0x08) && dw.tx_n == 0);
-    if (!on) {
-        dw.armed = false;
-        dw.was_on = false;
-        return;
-    }
-    if (dw.was_on) {
-        return;                            /* still the same arming */
-    }
-    dw.was_on = true;
-    dw.armed = true;
-    dw.arms++;
-    if (dw.arms <= DW_LOG_MAX || dw.arms % 100 == 0) {
-        error_printf("sony-a6700-darwin: SIO slave armed #%" PRIu64 ": %u bytes queued (byte0 "
-                     "0x%02x byte1 0x%02x), RX trigger %u; %s (icount %" PRId64 ")\n", dw.arms,
-                     dw.tx_n, dw.tx_n ? dw.txf[0] : 0, dw.tx_n > 1 ? dw.txf[1] : 0,
-                     mfs5_trigger(), dw.pending ? "serving the held AP XFER" :
-                     dw.linked ? "waiting for the AP" : "no AP link", dw_icount());
-    }
-    if (dw.pending) {
-        mfs5_serve();
-        mfs5_update();
-    }
 }
 
 static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
@@ -583,7 +596,8 @@ static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
         uint8_t b = dw.io[off + i];
 
         if (r == 0x05) {
-            b = (dw.rx_n >= mfs5_trigger() ? 0x04 : 0) | (dw.tx_n == 0 ? 0x03 : 0);
+            b = (dw.rx_n >= mfs5_trigger() ? 0x04 : 0) | (dw.tx_n == 0 ? 0x03 : 0) |
+                (dw.io[0x38505] & 0x08);            /* ORE [I] */
         } else if (r == 0x18) {
             b = dw.tx_n;
         } else if (r == 0x19) {
@@ -614,8 +628,12 @@ static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 
         if (r == 0x01) {
             b &= 0x7F;                     /* UPCL reads 0 [I] */
+            if (b & 0x04) {
+                dw.io[0x38505] &= ~0x08;   /* CRE clears ORE [I] */
+            }
+            b &= ~0x04;                    /* CRE reads 0 [I] */
         } else if (r == 0x05) {
-            continue;                      /* SSR: REC clears errors; ORE is never set */
+            continue;                      /* SSR: writes ignored [I]; ORE is cleared by SCR CRE */
         } else if (r == 0x14) {
             if (b & 0x04) {
                 dw.tx_n = 0;
@@ -718,22 +736,12 @@ static void dw_link_frame(uint8_t type, const uint8_t *p, uint32_t len)
         return;
     }
     if (type == DW_LINK_XFER) {
-        if (!dw.hello_ok || len < 5 || len - 4 > DW_LINK_MAX_DATA || dw.pending) {
-            dw_refuse("link: XFER out of protocol (hello %d, length %u, one already held %d)",
-                      dw.hello_ok, len, dw.pending);
+        if (!dw.hello_ok || len < 5 || len - 4 > DW_LINK_MAX_DATA) {
+            dw_refuse("link: XFER out of protocol (hello %d, length %u)", dw.hello_ok, len);
             return;
         }
-        dw.pend_seq = ldl_le_p(p);
-        dw.pend_n = len - 4;
-        memcpy(dw.pend, p + 4, dw.pend_n);
-        dw.pending = true;
-        if (dw.armed) {
-            mfs5_serve();
-            mfs5_update();
-        } else if (dw.xfers < DW_LOG_MAX) {
-            error_printf("sony-a6700-darwin: AP XFER seq %u (%u bytes) held until the SIO slave "
-                         "is armed (icount %" PRId64 ")\n", dw.pend_seq, dw.pend_n, dw_icount());
-        }
+        a6700_sio_count_frame(false);
+        dw_serve_xfer(ldl_le_p(p), p + 4, len - 4);
         return;
     }
     if (type == DW_LINK_ERROR) {
@@ -776,7 +784,6 @@ static void dw_link_event(void *opaque, QEMUChrEvent event)
     } else if (event == CHR_EVENT_CLOSED) {
         dw.linked = false;
         dw.hello_ok = false;
-        dw.pending = false;
         dw.rlen = 0;
         error_printf("sony-a6700-darwin: AP disconnected after %" PRIu64 " XFERs\n", dw.xfers);
     }
@@ -1105,6 +1112,15 @@ DW_STR_PROP(adc)
 DW_STR_PROP(pins)
 #undef DW_STR_PROP
 
+/*
+ * J.3: the lockstep boundary sample (a6700-timebase.h), the same JSON as the AP and CP machines.
+ * Darwin has no cp-link, so "link" is null.  Read-only: no setter, not in the snapshot layout.
+ */
+static char *dw_get_timebase_boundary(Object *obj, Error **errp)
+{
+    return a6700_timebase_boundary_json(NULL);
+}
+
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_darwin, SonyA6700DarwinState)
 
 static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
@@ -1141,6 +1157,11 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[param] E6700011: input pin levels P<port><pin>:<0|1> "
                                           "separated by '/' (default: empty = pull-up enable "
                                           "only); P5B:1 = AP XPWR_OFF high [I]");
+    object_class_property_add_str(oc, "timebase-boundary", dw_get_timebase_boundary, NULL);
+    object_class_property_set_description(oc, "timebase-boundary",
+                                          "[harness] Read-only JSON (E9880, J.3): run state, "
+                                          "vclock-ns, icount, spi0 and sio frame counts, the "
+                                          "lockstep boundary sample");
     sony_a6700_darwin_tb_class_props(oc);
 }
 
