@@ -22781,6 +22781,12 @@ static void sony_a6700_init(MachineState *machine)
         if (ms->emmc_live_regs) {
             /* plan D: the live part advertises HS200, so the loader tunes it (CMD21 block, patch_sdhci_tuning.py) */
             qdev_prop_set_bit(sd, "a6700-tuning-read", true);
+            /*
+             * SDHCI 3.00 Host Control 2 (UHS mode select, Execute Tuning) is writable: the boot loader
+             * writes UHS mode 3 and then Execute Tuning (0x40) before CMD21 [O run p-261214180031].
+             * QEMU keeps Host Control 2 read-only unless the controller declares UHS-I support.
+             */
+            qdev_prop_set_uint8(sd, "uhs", UHS_I);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
         /*
