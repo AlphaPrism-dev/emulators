@@ -94,6 +94,23 @@ int main(void)
             scanf("%u", &ch);
             mfs_irq_lines(&mfs[ch], &rx, &tx);
             printf("%d %d\n", rx ? 1 : 0, tx ? 1 : 0);
+        } else if (!strcmp(cmd, "rmw")) {
+            /* the driver's read-modify-write of one register: reg = (reg & and) | or */
+            unsigned and_m = 0, or_m = 0;
+
+            scanf("%u %x %x %x", &ch, &off, &and_m, &or_m);
+            mfs_write_reg(&mfs[ch].csio, &mfs[ch].x, off, (uint8_t)((mfs_read_reg(&mfs[ch].csio, off) & and_m) | or_m));
+            printf("ok\n");
+        } else if (!strcmp(cmd, "pump")) {
+            /* the glue's character timer: bytes start and end until the bus waits for an INT */
+            unsigned n = 0;
+
+            scanf("%u", &ch);
+            while (mfs_tx_start(&mfs[ch])) {
+                mfs_char_end(&mfs[ch], ch, 0xFF);
+                n++;
+            }
+            printf("%u\n", n);
         } else if (!strcmp(cmd, "clk")) {
             scanf("%lld", &clk);
             t_now = clk;
@@ -128,33 +145,35 @@ def crc8(data) -> int:
 
 
 def i2c_setup(ch=3):
-    """SMR I2C, ISMK EN, ISBA 0, FCR0 flush then FE1 FE2, FBYTE2 = 2"""
-    return ["init", f"reg {ch} 00 80", f"reg {ch} 11 ff", f"reg {ch} 10 00", f"reg {ch} 14 0c",
-            f"reg {ch} 14 03", f"reg {ch} 19 02"]
+    """the 0xC0C2 init (facts section 0): SMR I2C, ISMK 0, BGR, IBCR ACKE, ISBA 0, ISMK 0xFF (interface enabled [CM p.269])"""
+    return ["init", f"reg {ch} 00 80", f"reg {ch} 11 00", f"reg {ch} 0c 63", f"reg {ch} 0d 00", f"reg {ch} 01 20",
+            f"reg {ch} 10 00", f"reg {ch} 11 ff"]
+
+
+def start_queue(ch=3):
+    """the 0xBE92 start before its TDR loop: SSR 0, IBCR &= ~0x50 and |= 0x20, FCR0/FCR1 flush, FBYTE1/2 0, FCR0 = 3"""
+    return [f"reg {ch} 05 00", f"rmw {ch} 01 af 00", f"rmw {ch} 01 ff 20", f"reg {ch} 14 00", f"reg {ch} 15 00",
+            f"reg {ch} 14 0c", f"reg {ch} 18 00", f"reg {ch} 19 00", f"reg {ch} 14 03"]
 
 
 def write_tx(data, ch=3):
-    """one write transfer [addr<<1, bytes...] and its STOP: one START, then one byte per INT, as the driver's queued write"""
-    ev = [f"tdr {ch} {b:02x}" for b in data]
-    ev += [f"reg {ch} 01 84", f"start {ch}", f"end {ch} {data[0]:02x}"]
-    for b in data[1:]:
-        ev += [f"reg {ch} 01 84", f"start {ch}", f"end {ch} {b:02x}"]
-    ev += [f"reg {ch} 01 08"]
+    """the driver's queued write: [addr<<1, bytes...] are queued, START, the bus runs them to the INT of the empty send
+    FIFO (no clear between bytes), then the completion STOP (IBCR = (IBCR & ~0xA0) | 0x08)"""
+    ev = start_queue(ch) + [f"tdr {ch} {b:02x}" for b in data]
+    ev += [f"rmw {ch} 01 ff 84", f"pump {ch}", f"rmw {ch} 01 5f 08"]
     return ev
 
 
 def read_tx(tag, wdata, n, ch=3):
-    """the address and register bytes, a repeated START, then n dummy 0xFF bytes; the replies are read as tag0..tagN-1"""
+    """the 0xBFDE and 0xBF32 flow: the address and register bytes, the INT after the last one, then FBYTE2 = n, FCR0 |= 3,
+    [addr<<1|1, 0xFF x n], IBCR |= 0xC4 (repeated START); the reply bytes are read as tag0..tagN-1, then FCR0 &= ~3 and STOP"""
     hdr = wdata[0] | 1
-    ev = [f"tdr {ch} {b:02x}" for b in wdata]
-    ev += [f"reg {ch} 01 84", f"start {ch}", f"end {ch} {wdata[0]:02x}"]
-    for b in wdata[1:]:
-        ev += [f"reg {ch} 01 84", f"start {ch}", f"end {ch} {b:02x}"]
-    ev += [f"tdr {ch} {hdr:02x}"] + [f"tdr {ch} ff"] * n
-    ev += [f"reg {ch} 19 {n:02x}", f"reg {ch} 01 c4", f"start {ch}", f"end {ch} {hdr:02x}"]
-    for i in range(n):
-        ev += [f"reg {ch} 01 84", f"start {ch}", f"end {ch} ff", (f"rdr {ch}", f"{tag}{i}")]
-    ev += [f"reg {ch} 01 08"]
+    ev = start_queue(ch) + [f"tdr {ch} {b:02x}" for b in wdata]
+    ev += [f"rmw {ch} 01 ff 84", f"pump {ch}"]
+    ev += [f"reg {ch} 19 {n:02x}", f"rmw {ch} 14 ff 03", f"tdr {ch} {hdr:02x}"] + [f"tdr {ch} ff"] * n
+    ev += [f"rmw {ch} 01 ff c4", f"pump {ch}"]
+    ev += [(f"rdr {ch}", f"{tag}{i}") for i in range(n)]
+    ev += [f"rmw {ch} 14 fc 00", f"rmw {ch} 01 5f 08"]
     return ev
 
 

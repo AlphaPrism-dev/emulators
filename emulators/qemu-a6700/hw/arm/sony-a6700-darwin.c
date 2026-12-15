@@ -41,6 +41,8 @@
 #include "target/arm/cpu-qom.h"
 #include "chardev/char-fe.h"
 #include "migration/blocker.h"
+#include "qemu/notify.h"
+#include "system/system.h"
 #include "system/runstate.h"
 #include "exec/address-spaces.h"
 #include "../misc/a6700-sio.h"
@@ -671,7 +673,10 @@ static uint8_t dw_crc8(uint8_t crc, uint8_t b)
     return crc;
 }
 
-/* The board's battery value as volts: 0xB00 (12 bits) -> 8250 mV [A]; it is the only battery input of the model. */
+/*
+ * The board's battery value as millivolts: the 12-bit ADC code over a 12 V full scale [A, the full-scale voltage is an
+ * assumption, not decoded]: 0xB00 -> 8250 mV. It is the only battery input of the model.
+ */
 static unsigned dw_board_batt_mv(void)
 {
     return dw_board_adc12(0, 0) * 12000u / 4096u;
@@ -710,10 +715,12 @@ static const struct DwPmCmd {
     { 0x47, 1, false, { { 0xC0, 0xC0, 0xC0, 0xC0 }, { 0xC0, 0xC0, 0xC0, 0xC0 } } },   /* [I] */
     { 0x60, 2, false, { { 0x04, 0x00, 0x02, 0x01 }, { 0x03, 0x02, 0x02, 0x01 } } },   /* [I] */
     { 0x61, 2, false, { { 0x03, 0x03, 0x05, 0x05 }, { 0x03, 0x05, 0x05, 0x05 } } },   /* [I] */
+    { 0x64, 2, false, { { 0x0000, 0x0005, 0x0000, 0x0002 }, { 0x0000, 0x0002, 0x0002, 0x0002 } } },  /* [O] record C, value table 0x38340 (length: record list 0x3831C) */
     { 0x65, 2, false, { { 0x08, 0x08, 0x08, 0x08 }, { 0x08, 0x08, 0x08, 0x08 } } },   /* [I] */
     { 0x79, 2, true,  { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } },                           /* STATUS_WORD [A] */
     { 0xC4, 1, false, { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } },                           /* [I] */
     { 0xC5, 1, false, { { 6, 6, 6, 6 }, { 6, 6, 6, 6 } } },                           /* [I] */
+    { 0xC9, 2, false, { { 0x0135, 0x0135, 0x0135, 0x0135 }, { 0x0135, 0x0135, 0x0135, 0x0135 } } },  /* [O] record C */
     { 0xCB, 1, false, { { 1, 0, 0, 1 }, { 0, 0, 0, 1 } } },                           /* [I] */
     { 0xCC, 1, false, { { 1, 1, 1, 1 }, { 1, 1, 1, 1 } } },                           /* [I] */
     { 0xCD, 1, false, { { 3, 1, 1, 1 }, { 1, 1, 1, 1 } } },                           /* [I] */
@@ -1424,14 +1431,16 @@ static uint8_t dw_wire_sin(bool connected, bool single, bool pull_hi, bool drv, 
     if (!single) {
         return pull;
     }
-    return drv ? (uint8_t)~out : pull;
+    /* open-drain: the wire is ~out while driven and the pull level otherwise, so SIN = ~out & pull [A] */
+    return pull & (drv ? (uint8_t)~out : 0xFF);
 }
 
 /*
  * The SIN byte of MFS2 for one character (Z.3). pfr, ddr and pdor are the port 4 words (PFR4 bits 8/9, DDR4 bits 8/9,
  * PDOR4 bit 9). SOT2 (P49, PFR4.9 = 1) drives the wire while SOE is set and a character shifts (sh is that byte); with P49
- * released (PFR4.9 = 0) a GPIO output (DDR4.9 = 1) drives it with PDOR4.9 [C2, MP p.492-506]. The pin is connected to SIN
- * when PFR4.8 = 1 or DDR4.8 = 0 [MP Table 2-2 p.492].
+ * released (PFR4.9 = 0) a GPIO output (DDR4.9 = 1) drives it with PDOR4.9 [C2, MP p.492-506]. SIN (P48) reads the pin
+ * while PFR4.8 = 1, or while PFR4.8 = 0 and DDR4.8 = 0 (GPIO input: the peripheral input stays valid, footnote *1 of
+ * MP Table 2-2, printed p.492 = PDF 494); a GPIO output (DDR4.8 = 1) disconnects it.
  */
 static uint8_t mfs2_sin_byte(uint32_t pfr, uint32_t ddr, uint32_t pdor, const DwCsio *c, uint8_t sh, bool single,
                              bool pull_hi)
@@ -1541,11 +1550,69 @@ static __attribute__((unused)) void uart_rx_feed(DwCsio *c, uint8_t b, bool fre,
     csio_rx_char(c, b, &lost);
 }
 
+/*
+ * I2C transaction log (Z.3 fix, item 6). A segment runs from its address byte to the next repeated START or to the STOP.
+ * One line per segment and address: the first DW_I2C_LOG lines per address, then one summary per address at exit (the
+ * glue calls dw_i2c_summary). The outcome is ACK when the address and every data byte were ACKed. Logging only.
+ */
+#define DW_I2C_LOG      8
+static struct {
+    bool open, rd, addr_ack, data_nack;
+    uint8_t a7;
+    unsigned len;
+} dw_i2c_seg;
+static struct {
+    unsigned segs, ack, lines;
+} dw_i2c_tally[128];
+
+static void i2c_seg_open(uint8_t a7, bool rd, bool addr_ack)
+{
+    dw_i2c_seg.open = true;
+    dw_i2c_seg.a7 = a7 & 0x7F;
+    dw_i2c_seg.rd = rd;
+    dw_i2c_seg.addr_ack = addr_ack;
+    dw_i2c_seg.data_nack = false;
+    dw_i2c_seg.len = 0;
+}
+
+static void i2c_seg_end(void)
+{
+    unsigned a;
+    bool ack;
+
+    if (!dw_i2c_seg.open) {
+        return;
+    }
+    a = dw_i2c_seg.a7;
+    ack = dw_i2c_seg.addr_ack && !dw_i2c_seg.data_nack;
+    dw_i2c_seg.open = false;
+    dw_i2c_tally[a].segs++;
+    dw_i2c_tally[a].ack += ack ? 1 : 0;
+    if (dw_i2c_tally[a].lines < DW_I2C_LOG) {
+        dw_i2c_tally[a].lines++;
+        error_printf("sony-a6700-darwin: i2c 0x%02x %s len %u %s\n", a, dw_i2c_seg.rd ? "R" : "W",
+                     dw_i2c_seg.len, ack ? "ACK" : "NACK");
+    }
+}
+
+/* the exit summary (glue): one line per address that had a segment, with the segments not printed above */
+static void dw_i2c_summary(void)
+{
+    for (unsigned a = 0; a < 128; a++) {
+        if (dw_i2c_tally[a].segs) {
+            error_printf("sony-a6700-darwin: i2c summary 0x%02x: %u transactions, %u ACK, %u NACK, %u lines "
+                         "logged above\n", a, dw_i2c_tally[a].segs, dw_i2c_tally[a].ack,
+                         dw_i2c_tally[a].segs - dw_i2c_tally[a].ack, dw_i2c_tally[a].lines);
+        }
+    }
+}
+
 /* I2C: a STOP (MSS 0 written with INT = 1 on an active bus): the device sees stop, SPC is set [CM p.259-260] */
 static void i2c_stop(DwCsio *c, DwMfsX *x)
 {
     const DwI2cOps *ops = x->addressed ? i2c_dev_ops(x->a7) : NULL;
 
+    i2c_seg_end();
     if (ops) {
         ops->stop();
     }
@@ -1599,7 +1666,9 @@ static void i2c_ibcr_write(DwCsio *c, DwMfsX *x, uint8_t b)
         }
     } else if (was_mss && now_mss && act && was_int && scc) {       /* SCC: repeated START, clears INT [CM p.249-250] */
         c->reg[0x01] &= ~IBCR_INT;
-        c->reg[0x04] = (c->reg[0x04] & ~(IBSR_FBT | IBSR_TRX)) | IBSR_FBT | IBSR_TRX;
+        /* the iteration start is a condition on the bus: RSC is set as SPC is set at a STOP [CM p.259] */
+        c->reg[0x04] = (c->reg[0x04] & ~(IBSR_FBT | IBSR_TRX)) | IBSR_FBT | IBSR_TRX | IBSR_RSC;
+        i2c_seg_end();
         x->go = true;
         x->addressed = false;
         x->nack_rest = false;
@@ -1623,18 +1692,23 @@ static void i2c_ismk_write(DwCsio *c, DwMfsX *x, uint8_t b)
     }
 }
 
-/* One I2C byte has been shifted (its 9 bit times are over): the addressed device answers, RACK and INT are set [CM p.256,
- * p.252-253, p.258]. The first byte is the address; a data byte goes to a write device, a dummy byte of a master receive
- * is clocked and the device's byte enters the receive FIFO (FBYTE2 = rx length, RDRF at the threshold [CM p.263, p.278]). */
+/*
+ * One I2C byte has been shifted (9 bit times). INT is raised only as the DMA = 0 flow of the CM says [CM p.251-253,
+ * Figs 2-18/2-20 p.212-213, Figs 2-32/2-33 p.223]: when the send FIFO is empty after the byte (TDRE = 1), on a NACK
+ * (of the address or of a data byte), and on a reserved address in the first byte (RSA). Any other byte leaves INT clear,
+ * the bus does not wait, and the next queued byte goes on (the glue starts it). RACK holds the answer of the addressed
+ * device (1 = NACK) [CM p.256].
+ */
 static void i2c_byte_end(DwCsio *c, DwMfsX *x, uint8_t sent, uint32_t *lost)
 {
     uint8_t ibsr = c->reg[0x04];
     const DwI2cOps *ops = NULL;
-    bool ack = false;
+    bool ack = false, slave_nack = false, intr = false;
 
-    if (ibsr & IBSR_FBT) {
+    if (ibsr & IBSR_FBT) {                                          /* the address byte [CM p.256-258] */
         uint8_t hi = sent & 0xF0;
 
+        i2c_seg_end();
         x->a7 = sent >> 1;
         x->rd = sent & 1;
         x->addressed = false;
@@ -1642,6 +1716,7 @@ static void i2c_byte_end(DwCsio *c, DwMfsX *x, uint8_t sent, uint32_t *lost)
         ibsr &= ~(IBSR_FBT | IBSR_RSA | IBSR_TRX);
         if (hi == 0x00 || hi == 0xF0) {
             ibsr |= IBSR_RSA;                                       /* reserved address [CM p.257] */
+            intr = true;                                            /* RSA in the first byte: INT [CM p.251] */
         }
         if (!x->rd) {
             ibsr |= IBSR_TRX;                                       /* master transmit [CM p.258] */
@@ -1652,23 +1727,44 @@ static void i2c_byte_end(DwCsio *c, DwMfsX *x, uint8_t sent, uint32_t *lost)
             x->addressed = true;
         } else {
             x->nack_rest = true;
+            slave_nack = true;
         }
-    } else if (x->addressed && !x->nack_rest) {
+        i2c_seg_open(x->a7, x->rd, ack);
+    } else if (!x->addressed || x->nack_rest) {                     /* no device acknowledged: NACK, nothing delivered */
+        slave_nack = true;
+    } else if (!x->rd) {                                            /* a data byte to a write device */
         ops = i2c_dev_ops(x->a7);
-        if (!x->rd) {
-            ack = ops && ops->write(sent);
-            if (!ack) {
-                x->nack_rest = true;
-            }
-        } else if (ops) {
-            /* a dummy byte: the device's byte is received, the master's ACK is the RX FIFO state [CM p.253 item 4] */
-            csio_rx_char(c, ops->read(), lost);
-            ack = (csio_fe2(c) && !(c->reg[0x01] & IBCR_WSEL)) ? c->tx_n > 0 : (c->reg[0x01] & IBCR_ACKE);
+        ack = ops && ops->write(sent);
+        if (!ack) {
+            x->nack_rest = true;
+            slave_nack = true;
+            dw_i2c_seg.data_nack = true;
+        } else {
+            dw_i2c_seg.len++;
         }
+    } else {                                                        /* a dummy byte of a master receive */
+        ops = i2c_dev_ops(x->a7);
+        if (ops) {
+            csio_rx_char(c, ops->read(), lost);
+            dw_i2c_seg.len++;
+            /* the master's ACK: with the RX FIFO on and WSEL 0, ACK while the TX FIFO holds dummy bytes [CM p.253, item 4] */
+            ack = (csio_fe2(c) && !(c->reg[0x01] & IBCR_WSEL)) ? c->tx_n > 0 : (c->reg[0x01] & IBCR_ACKE);
+        } else {
+            slave_nack = true;
+        }
+    }
+    if (slave_nack) {
+        intr = true;                                                /* a NACK: INT [CM p.252, 9th bit] */
+    }
+    if (c->tx_n == 0) {
+        intr = true;                                                /* the send FIFO is empty: TDRE = 1 [CM Fig 2-18] */
     }
     ibsr = (ibsr & ~IBSR_RACK) | (ack ? 0 : IBSR_RACK);
     c->reg[0x04] = ibsr;
-    c->reg[0x01] |= IBCR_INT;
+    if (intr) {
+        c->reg[0x01] |= IBCR_INT;
+    }
+    x->go = !intr;                                                  /* no INT: the next queued byte goes on at once */
 }
 
 /*
@@ -3660,6 +3756,14 @@ static void dw_parse_pins(const char *s)
     g_strfreev(tok);
 }
 
+/* the I2C transaction summary at exit (Z.3 fix, item 6): a file-scope notifier, the segment lines are logged as they end */
+static Notifier dw_i2c_exit;
+
+static void dw_i2c_exit_fn(Notifier *n, void *data)
+{
+    dw_i2c_summary();
+}
+
 /* the board hooks of the I2C devices (plan Z.2): the virtual clock, the effective battery ADC value, the P06 pin */
 static int64_t dw_clock_ns(void)
 {
@@ -3795,6 +3899,8 @@ static void sony_a6700_darwin_init(MachineState *machine)
         }
     }
     if (dw_mfs_fm3 && dw_mfs3_i2c) {                         /* the 0x6B charger on the bus (=off: absent, NACK) */
+        dw_i2c_exit.notify = dw_i2c_exit_fn;
+        qemu_add_exit_notifier(&dw_i2c_exit);
         dw_i2c_register(DW_I2C_SLAVE, &dw_0x6b_ops, dw_i2c_0x6b);
         dw_i2c_devices_init();                               /* plan Z.2: the other I2C devices */
     } else {
