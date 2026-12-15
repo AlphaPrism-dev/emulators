@@ -694,6 +694,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-ddrc-cmd": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-disp-latch": {
     "group": "model",
     "type": "bool"

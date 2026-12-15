@@ -5229,8 +5229,16 @@ static bool cp_is_scu_plain(hwaddr abs)
  * DDRC block at 0xF105A000 (plain storage, the DDRC latches and the 0xF105A2CC seed), the DDR PHY
  * 0xF105E000..0xF1061FFF and the eFuse 0xF13B8000..0xF13B8013 (a6700-ddr.c). =off restores the
  * cp.unmapped refusal of these windows.
+ *
+ * cp-ddrc-cmd (plan W.1; default on, needs cp-ddr-phy): the CP DDRC command model of a6700-ddr.c
+ * (WRMODE completion, INTACK bit 4, LPCMD/LPSTATE), with its own state here, as the AP's is in
+ * sony-a6700.c. The state is saved as the E9413 blob "a6700-cp-ddrc-cmd" only when on. =off keeps the
+ * DDRC plain storage (the cp-ddr-phy behaviour before plan W).
  */
 static bool cp_ddr_phy = true;
+static bool cp_ddrc_cmd = true;
+static bool cp_ddrc_cmd_explicit;   /* cp-ddrc-cmd set by QOM (an explicit =on needs cp-ddr-phy) */
+static A6700DdrcCmdState cp_ddrc_cmd_st;
 
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -5252,6 +5260,9 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_vout_ready_read(s, off & ~3ULL, v);      /* E9883: no-op unless cp-vout-ready=on */
     v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
+    if (cp_ddrc_cmd && s->base == A6700_DDRC_BASE) {
+        v = a6700_ddrc_cmd_read(&cp_ddrc_cmd_st, s->r, off & ~3ULL, v);   /* plan W.1 */
+    }
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -5277,6 +5288,12 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         s->r[word >> 2] = v;
         if (cp_ddr_phy && s->base == A6700_DDRC_BASE) {
             a6700_ddrc_latch_write(s->r, word);     /* cp-ddr-phy: DDRC +0x44C latches (a6700-ddr.c) */
+        }
+        if (cp_ddrc_cmd && s->base == A6700_DDRC_BASE) {
+            unsigned shift = (off & 3) * 8;
+            uint32_t lane = (uint32_t)(MAKE_64BIT_MASK(0, size * 8) << shift);
+
+            a6700_ddrc_cmd_write(&cp_ddrc_cmd_st, s->r, word, ((uint32_t)val << shift) & lane);   /* plan W.1 */
         }
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
@@ -8306,11 +8323,29 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
     /* [A] SCU at the main machine's 0xF1388000 (RESET(4) SET/CLR seen at 0x344/0x348). */
     cp_create_regs(sysmem, "cp-scu", 0xF1388000, 0x1000, true);
+    if (cp_ddrc_cmd && !cp_ddr_phy) {
+        /* plan W.1: cp-ddrc-cmd runs on the DDRC block of cp-ddr-phy; a defaulted option is inert (one line) */
+        if (cp_ddrc_cmd_explicit) {
+            error_report("sony-a6700-cp: cp-ddrc-cmd=on needs cp-ddr-phy=on (plan W.1)");
+            exit(1);
+        }
+        error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                     "explicitly): cp-ddrc-cmd\n");
+        cp_ddrc_cmd = false;
+    }
     if (cp_ddr_phy) {
         /* cp-ddr-phy (a6700-ddr.c): DDRC 0xF105A000 (+latches, +0x2CC seed), PHY and eFuse */
         cp_create_regs(sysmem, "cp-ddrc", A6700_DDRC_BASE, A6700_DDRC_SIZE, false);
-        a6700_ddr_phy_map(true);
+        a6700_ddr_phy_map(true, cp_ddrc_cmd);   /* plan W.1.2/W.1.3: this PHY's SREF tail and +0x9F0 */
         a6700_efuse_map(true);
+        if (cp_ddrc_cmd) {
+            /*
+             * plan W.1.4: the CP DDRC command state as its own E9413 blob. No pointer fields (no keep
+             * ranges); registered only with cp-ddrc-cmd on (F-054), so cp-ddrc-cmd=off keeps the old layout.
+             */
+            a6700_snap_register("a6700-cp-ddrc-cmd", (int)(A6700_DDRC_BASE >> 12), &cp_ddrc_cmd_st,
+                                sizeof(cp_ddrc_cmd_st));
+        }
     }
     /*
      * [O] Clock/reset controller at 0xF5400000..0xF540FFFF. The accessors
@@ -10090,6 +10125,18 @@ static void cp_set_cp_ddr_phy(Object *obj, bool value, Error **errp)
     cp_ddr_phy = value;
 }
 
+/* cp-ddrc-cmd (default on; file-scope cp_ddrc_cmd, needs cp-ddr-phy): plan W.1 */
+static bool cp_get_cp_ddrc_cmd(Object *obj, Error **errp)
+{
+    return cp_ddrc_cmd;
+}
+
+static void cp_set_cp_ddrc_cmd(Object *obj, bool value, Error **errp)
+{
+    cp_ddrc_cmd = value;
+    cp_ddrc_cmd_explicit = true;
+}
+
 /* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
 static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
 {
@@ -11066,6 +11113,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "byte 0x05), DDR PHY 0xF105E000..0xF1061FFF (4 channels, B+0x400 status driven by B+0x050, "
         "readback seeds from the CP nor_ldr MIS) and eFuse 0xF13B8000..0xF13B8013 (read-only). Labels "
         "per a6700-ddr.c. =off leaves these windows in the cp.unmapped refusal (default: on)");
+    object_class_property_add_bool(oc, "cp-ddrc-cmd", cp_get_cp_ddrc_cmd, cp_set_cp_ddrc_cmd);
+    object_class_property_set_description(oc, "cp-ddrc-cmd",
+        "[model] plan W.1 CP DDRC command model (2026-12-15, the AP model of ddrc-cmd on the CP DDRC "
+        "0xF105A000): WRMODE EXEC completes bit 26 after 10 ns, INTACK write-1-to-clear of bits 26, 5 "
+        "and 4 (bit 4 is the group-C latch of each channel), LPCMD ENTER+SREF and LPSTATE; with the "
+        "CP DDR PHY, B+0x9F0 bits 4 and 5 and the SREF tail rule (labels per a6700-ddr.c). Needs "
+        "cp-ddr-phy=on (a defaulted option is inert without it). =off keeps the DDRC as plain storage "
+        "(default: on)");
     object_class_property_add_bool(oc, "cp-scu-straps", cp_get_cp_scu_straps, cp_set_cp_scu_straps);
     object_class_property_set_description(oc, "cp-scu-straps",
         "[model] E6700002: SCU 0xF1388F10..F2F are plain words, +0xF10 BOOTMODE read-only (= cp-bootmode); "

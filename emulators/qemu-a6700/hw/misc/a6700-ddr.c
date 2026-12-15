@@ -1,12 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * ILCE-6700 DDR controller/PHY access contract, shared by the AP eMMC loader (Wake DDR, step 8)
- * and the CP DGU script (SPI push path).  Three parts:
+ * and the CP DGU script (SPI push path).  Four parts:
  *
  *  - DDRC latches (a6700_ddrc_latch_write, called by the DDRC block of sony-a6700 ddr-phy and of
  *    sony-a6700-cp cp-ddr-phy): INTSTAT +0x44C bit 4 per channel and bit 23 of channel 0.
+ *  - DDRC command model (plan R/R2/W.1, a6700_ddrc_cmd_*): one state per DDRC instance, used by the
+ *    AP (sony-a6700 ddrc-cmd) and the CP (sony-a6700-cp cp-ddrc-cmd). WRMODE completion, INTACK,
+ *    LPCMD ENTER+SREF and LPSTATE; plan W.1.2: INTACK bit 4 is write-1-to-clear of the latch.
  *  - DDR PHY, 4 channels at 0xF105E000 + n * 0x1000 (a6700_ddr_phy_map): status B+0x400 driven by
- *    writes to B+0x050; per-channel readback seeds; every other offset is plain storage.
+ *    writes to B+0x050; per-channel readback seeds; every other offset is plain storage. With the
+ *    instance's ddrc-cmd on (plan W.1.3, [I]): B+0x9F0 bit 4 is set by a write of 1 to B+0x054
+ *    bit 0 (sticky until PHY reset, [A]), bit 5 is 1 while B+0x050[29:28] == 3, and the SREF tail
+ *    rule of plan R2.2 applies.
  *  - eFuse, 0xF13B8000..0xF13B8013 read-only (a6700_efuse_map).
  *
  * Source: the decoded contract in artifacts/a6700-boot/analysis/notes/ddr-20261214/ (CP:
@@ -17,6 +23,7 @@
  *
  * Off (ddr-phy=off / cp-ddr-phy=off): none of this is mapped and the DDRC block behaves as before.
  * No VMStateDescription: the PHY and eFuse state is not part of the snapshot (see the plan notes).
+ * The DDRC command state is saved by its machine (AP: vmstate "a6700-ddrc-cmd"; CP: E9413 blob).
  */
 
 #include "qemu/osdep.h"
@@ -24,6 +31,7 @@
 #include "hw/sysbus.h"
 #include "qemu/bitops.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qom/object.h"
@@ -35,6 +43,8 @@
 #define A6700_DDR_PHY_WORDS     (A6700_DDR_PHY_CH_SIZE / 4)
 #define A6700_DDR_PHY_STATUS    0x400   /* B+0x400: completion status (read-only) */
 #define A6700_DDR_PHY_TRIG      0x050   /* B+0x050: group A/B trigger register */
+#define A6700_DDR_PHY_CTRL      0x054   /* B+0x054: bit 0 = START (plan W.1.3) */
+#define A6700_DDR_PHY_EXT       0x9F0   /* B+0x9F0: bit 4 sticky latch, bit 5 derived (plan W.1.3) */
 
 /*
  * Readback seeds [A, synthetic]: the DDR source of each copy into MIS.  Training results are per board,
@@ -73,6 +83,7 @@ typedef struct A6700DdrPhyState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     bool cp;                                                     /* seed table side */
+    bool cmd;                                                    /* plan W.1.2/W.1.3: this side's ddrc-cmd */
     uint32_t reg[A6700_DDR_PHY_CHANNELS * A6700_DDR_PHY_WORDS];  /* per channel, word offset */
     bool unimp[A6700_DDR_PHY_CHANNELS * A6700_DDR_PHY_WORDS];    /* readback LOG_UNIMP done */
 } A6700DdrPhyState;
@@ -142,20 +153,27 @@ static void a6700_ddr_phy_trigger(uint32_t *status, uint32_t old, uint32_t new)
 }
 
 /*
- * plan R2.2 (ddrc-cmd on, AP only): a B+0x050 write whose only change is bit 4 going 1 -> 0 (the SREF
- * tail clear of R_SRE_IO_N) is stored as data and does not re-run the trigger rule. A bit-4-only set
- * and every write that changes another bit run the rule as before. The flag is set at AP init only.
+ * plan R2.2 (ddrc-cmd on): a B+0x050 write whose only change is bit 4 going 1 -> 0 (the SREF tail
+ * clear of R_SRE_IO_N) is stored as data and does not re-run the trigger rule. A bit-4-only set and
+ * every write that changes another bit run the rule as before. plan W.1.2: per PHY instance (the
+ * AP and the CP each take it from their own ddrc-cmd option), replacing the AP-only file flag.
  */
-static bool a6700_ddr_sre_io_data;
-
-void a6700_ddr_set_sre_io_data(bool on)
-{
-    a6700_ddr_sre_io_data = on;
-}
-
 static bool a6700_ddr_sre_tail(A6700DdrPhyState *s, uint32_t old, uint32_t new)
 {
-    return a6700_ddr_sre_io_data && !s->cp && (old ^ new) == BIT(4) && !(new & BIT(4));
+    return s->cmd && (old ^ new) == BIT(4) && !(new & BIT(4));
+}
+
+/*
+ * plan W.1.3 [I, labels per field]: with ddrc-cmd on, B+0x9F0 bit 5 is 1 while B+0x050[29:28] == 3
+ * (the script writes 3, then polls bit 5) and bit 4 is the latch set by a write of 1 to B+0x054 bit 0
+ * (the script writes START, then polls bit 4). Bit 4 is stored in reg[] and stays set until the PHY is
+ * reset [A]; a guest write does not change bits 5:4. Other bits are storage.
+ */
+static uint32_t a6700_ddr_phy_ext_read(A6700DdrPhyState *s, unsigned ch, uint32_t v)
+{
+    uint32_t trig = s->reg[ch * A6700_DDR_PHY_WORDS + (A6700_DDR_PHY_TRIG >> 2)];
+
+    return (v & ~BIT(5)) | ((((trig >> 28) & 3) == 3) ? BIT(5) : 0);
 }
 
 static uint64_t a6700_ddr_phy_read(void *opaque, hwaddr off, unsigned size)
@@ -168,6 +186,8 @@ static uint64_t a6700_ddr_phy_read(void *opaque, hwaddr off, unsigned size)
 
     if (word == A6700_DDR_PHY_STATUS) {
         v &= 0x3;                               /* [A] bits 31:2 read 0 */
+    } else if (s->cmd && word == A6700_DDR_PHY_EXT) {
+        v = a6700_ddr_phy_ext_read(s, ch, v);   /* plan W.1.3 */
     } else if (a6700_ddr_unseeded_word(word) && !s->unimp[idx]) {
         s->unimp[idx] = true;
         qemu_log_mask(LOG_UNIMP, "a6700-ddr-phy: first read of channel %u +0x%x (multi-valued "
@@ -192,7 +212,13 @@ static void a6700_ddr_phy_write(void *opaque, hwaddr off, uint64_t val, unsigned
                       "(status is read-only)\n", ch, word, (uint32_t)val);
         return;
     }
+    if (s->cmd && word == A6700_DDR_PHY_EXT) {
+        new = (new & ~(BIT(5) | BIT(4))) | (old & (BIT(5) | BIT(4)));   /* plan W.1.3: sticky bits */
+    }
     s->reg[idx] = new;
+    if (s->cmd && word == A6700_DDR_PHY_CTRL && (new & BIT(0))) {
+        s->reg[ch * A6700_DDR_PHY_WORDS + (A6700_DDR_PHY_EXT >> 2)] |= BIT(4);   /* plan W.1.3 [I] */
+    }
     if (word == A6700_DDR_PHY_TRIG && !a6700_ddr_sre_tail(s, old, new)) {
         a6700_ddr_phy_trigger(&s->reg[ch * A6700_DDR_PHY_WORDS + (A6700_DDR_PHY_STATUS >> 2)],
                               old, new);
@@ -341,11 +367,12 @@ static void a6700_ddr_register_types(void)
 
 type_init(a6700_ddr_register_types)
 
-void a6700_ddr_phy_map(bool cp)
+void a6700_ddr_phy_map(bool cp, bool cmd)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_DDR_PHY);
 
     A6700_DDR_PHY(dev)->cp = cp;
+    A6700_DDR_PHY(dev)->cmd = cmd;
     a6700_ddr_phy_seed(A6700_DDR_PHY(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, A6700_DDR_PHY_BASE, 1);
@@ -390,4 +417,164 @@ void a6700_ddrc_latch_write(uint32_t *r, hwaddr off)
      * [A] DDRC+0x454 := 0x800000 before each group-D poll is plain storage; it is not a clear or an
      * ack of bit 23 (no firmware record states one).
      */
+}
+
+/*
+ * plan R.2 ddrc-cmd, plan R2 and plan W.1 (per DDRC instance; the machine calls these only when its
+ * ddrc-cmd option is on). Registers from the GPL regs-ddrc.h (drivers/udif/mach-cxd900xx/include/mach/
+ * regs-ddrc.h) [O names, bit positions]: WRMODE +0x2C4 (EXEC bit 25, CS_ALL bit 24, SINGLE bit 23, CS
+ * bit 8, MR bits 7:0), MRSINGLE0 +0x314 bits 7:0 (CS0), MRSINGLE1 +0x334 bits 23:16 (CS1), INTSTAT
+ * +0x44C (WRMODE bit 26, LPCMD_DONE bit 5, group-C bit 4), INTACK +0x454 (write 1 to clear), LPCMD
+ * +0x248 (command bits 14:8), LPSTATE_CS0 +0x270 bits 30:24 and LPSTATE_CS1 +0x274 bits 6:0 (LPSTATE_IDLE
+ * 0x40 [O name]); START is DDRC+0x000 bit 0 of each channel. Channel n is at +0x1000*n of the block.
+ *
+ * T_MRW = 10 ns [O LPDDR4 tMRW = max(10 nCK, 10 ns); 10 nCK is below 10 ns at this clock] on
+ * QEMU_CLOCK_VIRTUAL; completion is compared on each INTSTAT read (no timer). A WRMODE EXEC sets the
+ * pending state, bit 26 is set after the deadline and stays until INTACK writes bit 26.
+ *
+ * plan R2: ENTER with SREF (any MCKG/MCCKG) puts both chip selects into SREF and latches INTSTAT bit 5
+ * (no datasheet or GPL timing is known [A]). Any other LP command is logged once per channel and leaves
+ * the state unchanged. LPSTATE reads the model state: 0 before START, IDLE 0x40 after START [I], SREF
+ * 0x44 after ENTER+SREF [A]; the other bits of those words keep their storage.
+ *
+ * plan W.1.2 [O]: INTACK bit 4 is write-1-to-clear of the group-C latch DDRC+0x44C bit 4. The script
+ * polls bit 4 after each START and acknowledges it with 0x10 (CP sub 0x5B, AP sub 0x52 and the others;
+ * ddrc_recs.txt). The group-D write 0x800000 to INTACK is not an ack (see a6700_ddrc_latch_write).
+ */
+#define A6700_DDRC_CMD_TMRW  10
+#define A6700_DDRC_CMD_IDLE  0x40
+#define A6700_DDRC_CMD_SREF  0x44     /* plan R2 [A]: IDLE valid bit | LPCMD_SREF state code 4 */
+
+bool a6700_ddrc_cmd_dirty(void *opaque)
+{
+    A6700DdrcCmdState *st = opaque;
+
+    for (unsigned n = 0; n < A6700_DDRC_CMD_NCH; n++) {
+        A6700DdrcCmdCh *c = &st->ch[n];
+
+        if (c->mrw_pending || c->mrw_done || c->lp_cmd || c->mrw_deadline ||
+            c->mr_num[0] || c->mr_num[1] || c->mr_val[0] || c->mr_val[1] ||
+            c->sref[0] || c->sref[1] || c->lp_done) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* WRMODE write of the lanes `wr` (already in position) on the DDRC block storage `r`, at block offset `word`. */
+void a6700_ddrc_cmd_write(A6700DdrcCmdState *st, uint32_t *r, hwaddr word, uint32_t wr)
+{
+    unsigned n = word >> 12;
+    unsigned base = n << 12;
+    A6700DdrcCmdCh *c = &st->ch[n];
+
+    switch (word & 0xFFF) {
+    case 0x2C4:                             /* WRMODE: EXEC starts the write */
+        if (wr & BIT(25)) {
+            uint32_t w = r[word >> 2];
+            unsigned cs = (w >> 8) & 1;
+
+            for (unsigned k = 0; k < 2; k++) {
+                if ((w & BIT(24)) || k == cs) {
+                    c->mr_num[k] = w & 0xFF;
+                    c->mr_val[k] = k ? (r[(base + 0x334) >> 2] >> 16) & 0xFF
+                                     : r[(base + 0x314) >> 2] & 0xFF;
+                }
+            }
+            c->mrw_pending = true;
+            c->mrw_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_DDRC_CMD_TMRW;
+        }
+        break;
+    case 0x454:                             /* INTACK: write 1 to clear, bits 26, 5 and 4 */
+        if (wr & BIT(26)) {
+            c->mrw_done = false;
+        }
+        if (wr & BIT(5)) {
+            c->lp_done = false;
+        }
+        if (wr & BIT(4)) {                  /* plan W.1.2: group-C latch of this channel */
+            r[(base + 0x44C) >> 2] &= ~BIT(4);
+        }
+        break;
+    case 0x248: {                           /* LPCMD: command field bits 14:8 (regs-ddrc.h LPCMD_*) */
+        unsigned cmd = (wr >> 8) & 0x7F;
+
+        if (!cmd) {
+            break;
+        }
+        c->lp_cmd = true;
+        if ((cmd & 0x03) == 0x01 && (cmd & 0x1C) == 0x10) {    /* ENTER + SREF, any MCKG/MCCKG */
+            c->sref[0] = true;
+            c->sref[1] = true;
+            c->lp_done = true;
+        } else if (!c->lp_logged) {
+            c->lp_logged = true;
+            error_printf("ddrc-cmd: LP command 0x%x on channel %u not modelled (LPSTATE and INTSTAT "
+                         "bit 5 unchanged)\n", cmd, n);
+        }
+        break;
+    }
+    }
+}
+
+/*
+ * INTSTAT +0x44C read of channel n: storage value `v` plus bit 26 once the WRMODE has completed, and
+ * bit 5 while the LPCMD latch is set.
+ */
+uint32_t a6700_ddrc_cmd_intstat(A6700DdrcCmdState *st, uint32_t v, unsigned n)
+{
+    A6700DdrcCmdCh *c = &st->ch[n];
+
+    if (c->mrw_pending && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= c->mrw_deadline) {
+        c->mrw_pending = false;
+        c->mrw_done = true;
+    }
+    if (c->mrw_done) {
+        v |= BIT(26);
+    }
+    if (c->lp_done) {
+        v |= BIT(5);
+    }
+    return v;
+}
+
+/*
+ * LPSTATE_CS0 (+0x270 bits 30:24) or LPSTATE_CS1 (+0x274 bits 6:0) of channel n: the model state,
+ * read-only (the stored bits are not returned).
+ */
+uint32_t a6700_ddrc_cmd_lpstate(A6700DdrcCmdState *st, uint32_t *r, unsigned n, hwaddr reg,
+                                uint32_t v)
+{
+    A6700DdrcCmdCh *c = &st->ch[n];
+    unsigned cs = (reg == 0x270) ? 0 : 1;
+    uint32_t state = 0;
+
+    if (c->sref[cs]) {
+        state = A6700_DDRC_CMD_SREF;
+    } else if (r[(n << 12) >> 2] & BIT(0)) {         /* START */
+        state = A6700_DDRC_CMD_IDLE;
+    }
+    if (reg == 0x270) {
+        return (v & ~(0x7Fu << 24)) | (state << 24);
+    }
+    return (v & ~0x7Fu) | state;
+}
+
+/*
+ * Read of the DDRC block word `word` (aligned, block offset) with the command model on: INTSTAT +0x44C
+ * and LPSTATE +0x270/+0x274 are computed, every other word returns the storage `v`.
+ */
+uint32_t a6700_ddrc_cmd_read(A6700DdrcCmdState *st, uint32_t *r, hwaddr word, uint32_t v)
+{
+    unsigned n = word >> 12;
+
+    switch (word & 0xFFF) {
+    case 0x44C:
+        return a6700_ddrc_cmd_intstat(st, v, n);
+    case 0x270:
+    case 0x274:
+        return a6700_ddrc_cmd_lpstate(st, r, n, word & 0xFFF, v);
+    default:
+        return v;
+    }
 }

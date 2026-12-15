@@ -1634,45 +1634,8 @@ static bool a6700_ddr_latches;
  *    value has the bit set. The R INTSTAT diagnostic is gone: bit 5 is now a real latch.
  *  - LPCMD readback and LP_AUTO_ENTRY_EN are plain storage [I: no automatic entry is modelled].
  */
-#define A6700_DDRC_CMD_NCH   4
-#define A6700_DDRC_CMD_TMRW  10
-#define A6700_DDRC_CMD_IDLE  0x40
-#define A6700_DDRC_CMD_SREF  0x44     /* plan R2 [A]: IDLE valid bit | LPCMD_SREF state code 4 */
-
-typedef struct A6700DdrcCmdCh {
-    bool mrw_pending;           /* WRMODE EXEC issued, completes at mrw_deadline */
-    int64_t mrw_deadline;       /* QEMU_CLOCK_VIRTUAL ns */
-    bool mrw_done;              /* INTSTAT bit 26 latch: completed and not acked by INTACK */
-    uint8_t mr_num[2];          /* last WRMODE MR number per CS (bits 7:0) */
-    uint8_t mr_val[2];          /* last MR value per CS (CS0 MRSINGLE0 bits 7:0, CS1 MRSINGLE1 bits 23:16) */
-    bool lp_cmd;                /* an LPCMD with a non-zero command field was written (v1) */
-    bool sref[2];               /* plan R2: per CS, ENTER+SREF written, LPSTATE reads SREF (v2) */
-    bool lp_done;               /* plan R2: INTSTAT bit 5 latch, set by ENTER+SREF, cleared by INTACK (v2) */
-    bool lp_logged;             /* not-modelled LP command logged once per channel (not saved) */
-} A6700DdrcCmdCh;
-
-typedef struct A6700DdrcCmdState {
-    A6700DdrcCmdCh ch[A6700_DDRC_CMD_NCH];
-} A6700DdrcCmdState;
-
 static bool a6700_ddrc_cmd_on;      /* ddrc-cmd, set at init from the machine option */
-static A6700DdrcCmdState a6700_ddrc_cmd_st;
-
-static bool a6700_ddrc_cmd_dirty(void *opaque)
-{
-    A6700DdrcCmdState *st = opaque;
-
-    for (unsigned n = 0; n < A6700_DDRC_CMD_NCH; n++) {
-        A6700DdrcCmdCh *c = &st->ch[n];
-
-        if (c->mrw_pending || c->mrw_done || c->lp_cmd || c->mrw_deadline ||
-            c->mr_num[0] || c->mr_num[1] || c->mr_val[0] || c->mr_val[1] ||
-            c->sref[0] || c->sref[1] || c->lp_done) {
-            return true;
-        }
-    }
-    return false;
-}
+static A6700DdrcCmdState a6700_ddrc_cmd_st;     /* the AP instance (a6700-ddr.h, plan W.1) */
 
 static const VMStateDescription vmstate_a6700_ddrc_cmd_ch = {
     .name = "a6700-ddrc-cmd-ch",
@@ -1703,101 +1666,6 @@ static const VMStateDescription vmstate_a6700_ddrc_cmd = {
     }
 };
 
-/* WRMODE write of the lanes `wr` (already in position) on the DDRC block storage `r`, at block offset `word`. */
-static void a6700_ddrc_cmd_write(uint32_t *r, hwaddr word, uint32_t wr)
-{
-    unsigned n = word >> 12;
-    unsigned base = n << 12;
-    A6700DdrcCmdCh *c = &a6700_ddrc_cmd_st.ch[n];
-
-    switch (word & 0xFFF) {
-    case 0x2C4:                             /* WRMODE: EXEC starts the write */
-        if (wr & BIT(25)) {
-            uint32_t w = r[word >> 2];
-            unsigned cs = (w >> 8) & 1;
-
-            for (unsigned k = 0; k < 2; k++) {
-                if ((w & BIT(24)) || k == cs) {
-                    c->mr_num[k] = w & 0xFF;
-                    c->mr_val[k] = k ? (r[(base + 0x334) >> 2] >> 16) & 0xFF
-                                     : r[(base + 0x314) >> 2] & 0xFF;
-                }
-            }
-            c->mrw_pending = true;
-            c->mrw_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_DDRC_CMD_TMRW;
-        }
-        break;
-    case 0x454:                             /* INTACK: write 1 to clear, bits 26 and 5 */
-        if (wr & BIT(26)) {
-            c->mrw_done = false;
-        }
-        if (wr & BIT(5)) {
-            c->lp_done = false;
-        }
-        break;
-    case 0x248: {                           /* LPCMD: command field bits 14:8 (regs-ddrc.h LPCMD_*) */
-        unsigned cmd = (wr >> 8) & 0x7F;
-
-        if (!cmd) {
-            break;
-        }
-        c->lp_cmd = true;
-        if ((cmd & 0x03) == 0x01 && (cmd & 0x1C) == 0x10) {    /* ENTER + SREF, any MCKG/MCCKG */
-            c->sref[0] = true;
-            c->sref[1] = true;
-            c->lp_done = true;
-        } else if (!c->lp_logged) {
-            c->lp_logged = true;
-            error_printf("ddrc-cmd: LP command 0x%x on channel %u not modelled (LPSTATE and INTSTAT "
-                         "bit 5 unchanged)\n", cmd, n);
-        }
-        break;
-    }
-    }
-}
-
-/*
- * INTSTAT +0x44C read of channel n: storage value `v` plus bit 26 once the WRMODE has completed, and
- * bit 5 while the LPCMD latch is set.
- */
-static uint32_t a6700_ddrc_cmd_intstat(uint32_t v, unsigned n)
-{
-    A6700DdrcCmdCh *c = &a6700_ddrc_cmd_st.ch[n];
-
-    if (c->mrw_pending && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= c->mrw_deadline) {
-        c->mrw_pending = false;
-        c->mrw_done = true;
-    }
-    if (c->mrw_done) {
-        v |= BIT(26);
-    }
-    if (c->lp_done) {
-        v |= BIT(5);
-    }
-    return v;
-}
-
-/*
- * LPSTATE_CS0 (+0x270 bits 30:24) or LPSTATE_CS1 (+0x274 bits 6:0) of channel n: the model state,
- * read-only (the stored bits are not returned).
- */
-static uint32_t a6700_ddrc_cmd_lpstate(uint32_t *r, unsigned n, hwaddr reg, uint32_t v)
-{
-    A6700DdrcCmdCh *c = &a6700_ddrc_cmd_st.ch[n];
-    unsigned cs = (reg == 0x270) ? 0 : 1;
-    uint32_t state = 0;
-
-    if (c->sref[cs]) {
-        state = A6700_DDRC_CMD_SREF;
-    } else if (r[(n << 12) >> 2] & BIT(0)) {         /* START */
-        state = A6700_DDRC_CMD_IDLE;
-    }
-    if (reg == 0x270) {
-        return (v & ~(0x7Fu << 24)) | (state << 24);
-    }
-    return (v & ~0x7Fu) | state;
-}
-
 static bool a6700_scu_aliased(hwaddr word)
 {
     if (!a6700_scu_decode) {
@@ -1819,14 +1687,14 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
 
     if (abs >= 0xF105A000 && abs < 0xF105E000 && (abs & 0xFFF) == 0x44C) {
         if (a6700_ddrc_cmd_on) {
-            v = a6700_ddrc_cmd_intstat(v, (abs - 0xF105A000) >> 12);   /* plan R.2 */
+            v = a6700_ddrc_cmd_intstat(&a6700_ddrc_cmd_st, v, (abs - 0xF105A000) >> 12);   /* plan R.2 */
         } else {
             v |= BIT(26) | BIT(5);
         }
     }
     if (a6700_ddrc_cmd_on && abs >= 0xF105A000 && abs < 0xF105E000 &&
         ((abs & 0xFFF) == 0x270 || (abs & 0xFFF) == 0x274)) {
-        v = a6700_ddrc_cmd_lpstate(s->r, (abs - 0xF105A000) >> 12, off & 0xFFF, v);   /* plan R.2 */
+        v = a6700_ddrc_cmd_lpstate(&a6700_ddrc_cmd_st, s->r, (abs - 0xF105A000) >> 12, off & 0xFFF, v);   /* plan R.2 */
     }
     if (abs == 0xF1080020) {
         v |= BIT(18);
@@ -2493,7 +2361,7 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         unsigned shift = (off & 3) * 8;
         uint32_t lane = (uint32_t)(MAKE_64BIT_MASK(0, size * 8) << shift);
 
-        a6700_ddrc_cmd_write(s->r, word, ((uint32_t)val << shift) & lane);   /* plan R.2 */
+        a6700_ddrc_cmd_write(&a6700_ddrc_cmd_st, s->r, word, ((uint32_t)val << shift) & lane);   /* plan R.2 */
     }
     if (s->base == A6700_SCU_BASE && a6700_spi0_dev && (word == 0xF1C || word == 0xF20)) {
         /*
@@ -23551,9 +23419,8 @@ static void sony_a6700_init(MachineState *machine)
      * default), since the AP value has (v & 0x3C) == 0 (ap/wake_ddr_findings_head.md section 7.3).
      */
     a6700_ddr_latches = ms->ddr_phy;
-    a6700_ddr_set_sre_io_data(a6700_ddrc_cmd_on);   /* plan R2.2: AP PHY only; the CP never calls it */
     if (ms->ddr_phy) {
-        a6700_ddr_phy_map(false);     /* 0xF105E000..0xF1061FFF, 4 channels */
+        a6700_ddr_phy_map(false, a6700_ddrc_cmd_on);   /* 0xF105E000..0xF1061FFF, 4 channels; plan R2.2, W.1.3 */
         a6700_efuse_map(false);       /* 0xF13B8000..0xF13B8013 */
     }
     {
