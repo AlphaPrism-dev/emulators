@@ -27,6 +27,7 @@
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/units.h"
+#include "qemu/host-utils.h"
 #include "hw/boards.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
@@ -98,6 +99,7 @@ typedef struct DwCsio {
     unsigned tx_n, rx_n;
     bool fm3;                       /* darwin-mfs-fm3: the CM rules below; =off: the pre-X.1 model */
     bool idle;                      /* idle detection fired [W CM p.120] */
+    bool shifting;                  /* plan Y.2: a character is between its start (TDR pop) and its end (RX push) */
     bool escr_logged, fsetld_logged;
 } DwCsio;
 
@@ -136,9 +138,10 @@ static unsigned csio_idle_ticks(const DwCsio *c)
     return 8u * ((c->reg[0x0C] | (c->reg[0x0D] << 8)) + 1u);
 }
 
-/* TDRE and TBI: no transmit data held [W CM p.85: the FIFO interrupt occurs when it holds no data] */
+/* TDRE and TBI: no transmit data held [W CM p.85: the FIFO interrupt occurs when it holds no data]; TBI also waits
+ * for the character in the shift register to end [W CM p.84-87, plan Y.2: after the last bit] */
 static bool csio_tdre(const DwCsio *c) { return c->tx_n == 0; }
-static bool csio_tbi(const DwCsio *c) { return c->tx_n == 0; }
+static bool csio_tbi(const DwCsio *c) { return c->tx_n == 0 && !c->shifting; }
 
 /* UPCL [W CM p.113]: the CSIO state is initialised, all interrupt factors (ORE) cleared; the FIFO contents are kept
  * [A: the CM does not say they are cleared]. */
@@ -207,9 +210,27 @@ static uint8_t csio_tx_char(DwCsio *c, uint32_t *under)
 }
 
 /*
+ * plan Y.2: one character's start (its TX byte leaves TDR, the shift register takes it) and end (the AP byte enters
+ * FIFO2). Per character, the start of character k comes before its end, as the Darwin apply schedules them; RX and TX
+ * are separate FIFOs, so the order only fixes when TBI and the interrupt lines move.
+ */
+static uint8_t csio_char_start(DwCsio *c, uint32_t *under)
+{
+    c->shifting = true;
+    return csio_tx_char(c, under);
+}
+
+static void csio_char_end(DwCsio *c, uint8_t v, uint32_t *lost)
+{
+    c->shifting = false;
+    csio_rx_char(c, v, lost);
+}
+
+/*
  * One AP frame through the slave (plan U shared path, plan X.1): the n bytes in enter RX, the n bytes out are shifted
  * from TX. With the slave off nothing moves and the reply is 0xFF [A]. The answer shifts a copy of the state, the apply
- * (at the stamp) and the =off path shift the real state with this function, so they cannot diverge.
+ * (at the stamp) and the =off path shift the real state with this function, so they cannot diverge. The per-character
+ * apply (plan Y.2) calls the same two functions at its events.
  */
 static void csio_shift(DwCsio *c, const uint8_t *in, unsigned n, uint8_t *out, uint32_t *lost, uint32_t *under)
 {
@@ -220,8 +241,8 @@ static void csio_shift(DwCsio *c, const uint8_t *in, unsigned n, uint8_t *out, u
         return;
     }
     for (unsigned i = 0; i < n; i++) {
-        csio_rx_char(c, in[i], lost);
-        out[i] = csio_tx_char(c, under);
+        out[i] = csio_char_start(c, under);
+        csio_char_end(c, in[i], lost);
     }
 }
 
@@ -319,11 +340,15 @@ static bool csio_write_byte(DwCsio *c, unsigned r, uint8_t b)
             c->reg[0x15] |= 0x04;               /* FIFO1 empty: FDRQ [W CM p.85] */
         }
         return true;
-    case 0x15:                                  /* FCR1: FSEL 0 only; FDRQ is set by the hardware */
+    case 0x15:                                  /* FCR1: FSEL 0 only; FDRQ is set by the hardware [W CM p.129, plan Y.2.4] */
         if (b & 0x01) {
             return false;
         }
-        c->reg[0x15] = b & 0x1E;
+        if (c->fm3) {
+            c->reg[0x15] = (b & 0x1A) | (c->reg[0x15] & 0x04);
+        } else {
+            c->reg[0x15] = b & 0x1E;
+        }
         return true;
     case 0x18:                                  /* FBYTE1: count, read only */
         return true;
@@ -1069,13 +1094,21 @@ static void mfs5_idle_arm(void);
  * (sio-stale-answer).  Darwin also cuts its stop to stamp + A6700_SIO_CUT_NS (U.1.2), the AP's cut.  Other stops:
  * sio-unstaggered (an XFER while Darwin runs, or Darwin past the stamp), sio-offset-unset, sio-pending-at-answer
  * (a frame not applied when the next asks for its answer).
+ * plan Y.2 (per character): the XFER carries T (ns, 0 = one frame at the stamp). With darwin-mfs-fm3 on and T > 0 the
+ * frame is applied in events: character k starts at stamp + muldiv(k, T, n) (its TX byte leaves TDR) and ends at
+ * stamp + muldiv(k + 1, T, n) (its AP byte enters FIFO2), so the last event lands at stamp + T. The stale check is
+ * per character, and the frame counts as applied after its last event. =off (either option): one frame at the stamp.
  */
 #define DW_SIO_GRAIN_NS 31      /* [I] icount shift 5: a stop overshoots its boundary by 0..31 ns */
 
 typedef struct DwSioRec {
-    int64_t stamp;              /* Darwin ns at which the frame is applied */
+    int64_t stamp;              /* Darwin ns at which the frame starts (character 0) */
+    int64_t t_ns;               /* plan Y.1: the frame's duration T (0 = one frame) */
     uint32_t seq, n;
+    unsigned ev;                /* plan Y.2: events done (2 per character, or 1 for a whole frame) */
     bool on;                    /* slave enable at the answer */
+    bool chars;                 /* plan Y.2: applied per character (darwin-mfs-fm3 on, T > 0, slave on) */
+    uint32_t lost, under;       /* plan Y.2: overrun and underrun counts of the events so far */
     uint8_t in[DW_FIFO], ans[DW_FIFO];
 } DwSioRec;
 
@@ -1104,18 +1137,39 @@ static char *dw_sio_hex(const uint8_t *b, uint32_t n)
 
 static void dw_sio_arm(void);
 static void dw_sio_apply(DwSioRec *r);
+static void dw_sio_event(DwSioRec *r);
+static void dw_sio_finish(const DwSioRec *r, uint32_t lost, uint32_t under);
 
-/* Applies the queued frames whose stamp is due by limit, in stamp order. */
+/*
+ * plan Y.2: the events of one frame. A whole frame has one event at the stamp. A per-character frame has two per
+ * character k: 2k is its start at muldiv(k, T, n), 2k + 1 its end at muldiv(k + 1, T, n).
+ */
+static unsigned dw_sio_nev(const DwSioRec *r)
+{
+    return r->chars ? 2 * r->n : 1;
+}
+
+static int64_t dw_sio_ev_at(const DwSioRec *r)
+{
+    if (!r->chars) {
+        return r->stamp;
+    }
+    return r->stamp + muldiv64(r->ev / 2 + (r->ev & 1), r->t_ns, r->n);
+}
+
+/* Applies the queued events due by limit, in stamp order; a frame leaves the queue after its last event. */
 static void dw_sio_drain(int64_t limit)
 {
     DwSioRec *r;
 
-    while ((r = g_queue_peek_head(&dw_sioq)) && r->stamp <= limit) {
-        g_queue_pop_head(&dw_sioq);
+    while ((r = g_queue_peek_head(&dw_sioq)) && dw_sio_ev_at(r) <= limit) {
         if (!dw.refused) {
-            dw_sio_apply(r);
+            dw_sio_event(r);
         }
-        g_free(r);
+        if (dw.refused || r->ev >= dw_sio_nev(r)) {
+            g_queue_pop_head(&dw_sioq);
+            g_free(r);
+        }
     }
     dw_sio_arm();
 }
@@ -1138,7 +1192,7 @@ static void dw_sio_arm(void)
     if (!dw_sio_timer) {
         dw_sio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_sio_fire, NULL);
     }
-    timer_mod(dw_sio_timer, head->stamp);
+    timer_mod(dw_sio_timer, dw_sio_ev_at(head));
 }
 
 /* A resume fires the frames whose stamp is already past (the stop overshoot, plan U notes 2). */
@@ -1172,6 +1226,12 @@ static void dw_sio_apply(DwSioRec *r)
         g_free(have);
         return;
     }
+    dw_sio_finish(r, lost, under);
+}
+
+/* plan Y.2: the frame is applied (whole or after its last character): logs, IRQ lines, idle timer, the queue counter. */
+static void dw_sio_finish(const DwSioRec *r, uint32_t lost, uint32_t under)
+{
     if (lost) {
         if (dw.ore_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: mfs5 receive overrun: %u AP bytes dropped, ORE set "
@@ -1179,7 +1239,7 @@ static void dw_sio_apply(DwSioRec *r)
                          r->seq, r->stamp, dw_icount());
         }
     }
-    if (!on) {
+    if (!r->on) {
         if (dw.off_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: SIO slave off: XFER seq %u not delivered, answered with "
                          "0xFF [A] (icount %" PRId64 ")\n", r->seq, dw_icount());
@@ -1196,10 +1256,55 @@ static void dw_sio_apply(DwSioRec *r)
 }
 
 /*
+ * plan Y.2: one event of a per-character frame. The slave must still be the one the answer was computed with (checked at
+ * every event). A start pops the TX byte the answer carries for this character (a mismatch is sio-stale-answer); an end
+ * moves the AP byte into FIFO2. The shared csio_char_start / csio_char_end do the register rules.
+ */
+static void dw_sio_char_event(DwSioRec *r)
+{
+    unsigned k = r->ev / 2;
+
+    if (mfs5_slave_on() != r->on) {
+        dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) was answered with the slave %s and "
+                  "character %u is applied with it %s", r->seq, r->stamp, r->on ? "on" : "off", k,
+                  r->on ? "off" : "on");
+        return;
+    }
+    if (!(r->ev & 1)) {
+        uint8_t got = csio_char_start(&dw.csio, &r->under);
+
+        if (got != r->ans[k]) {
+            dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered 0x%02x for character %u, "
+                      "the TX FIFO shifted 0x%02x at its start", r->seq, r->stamp, r->ans[k], k, got);
+            return;
+        }
+    } else {
+        csio_char_end(&dw.csio, r->in[k], &r->lost);
+        mfs5_idle_arm();
+    }
+    mfs5_update();
+    r->ev++;
+    if (r->ev == dw_sio_nev(r)) {
+        dw_sio_finish(r, r->lost, r->under);
+    }
+}
+
+/* plan Y.2: the next event of a frame: a character's event, or the whole frame's apply at its stamp. */
+static void dw_sio_event(DwSioRec *r)
+{
+    if (r->chars) {
+        dw_sio_char_event(r);
+        return;
+    }
+    dw_sio_apply(r);
+    r->ev = 1;
+}
+
+/*
  * plan U.1: a stamped XFER from the AP (dw_link_frame).  Darwin must be paused (a running Darwin is a stop), its
  * clock must not be past the stamp by more than the grain, and no earlier frame may still be held.
  */
-static void dw_sio_receive(uint32_t seq, int64_t stamp, const uint8_t *in, uint32_t n)
+static void dw_sio_receive(uint32_t seq, int64_t stamp, int64_t t_ns, const uint8_t *in, uint32_t n)
 {
     uint8_t body[4 + DW_FIFO];
     DwSioRec *r;
@@ -1216,6 +1321,11 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, const uint8_t *in, uint3
     }
     if (n > DW_FIFO) {
         dw_refuse("link: stamped XFER of %u bytes exceeds the %u-byte MFS5 FIFO", n, DW_FIFO);
+        return;
+    }
+    if (t_ns >= A6700_SIO_CUT_NS) {     /* plan Y.1.2 not implemented: one frame must fit the epoch's cut */
+        dw_refuse("sio-frame-past-cut: XFER seq %u duration %" PRId64 " ns reaches the SIO cut (plan Y.1)",
+                  seq, t_ns);
         return;
     }
     at = stamp + dw_sio_offset;
@@ -1236,9 +1346,11 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, const uint8_t *in, uint3
     }
     r = g_new0(DwSioRec, 1);
     r->stamp = at;
+    r->t_ns = t_ns;
     r->seq = seq;
     r->n = n;
     r->on = mfs5_slave_on();
+    r->chars = dw_mfs_fm3 && t_ns > 0 && r->on;   /* plan Y.2: per character; =off or T = 0: one frame at the stamp */
     memcpy(r->in, in, n);
     {
         DwCsio peek = dw.csio;      /* plan X.1: the answer is the shift of a copy; the apply shifts the real state */
@@ -1256,8 +1368,9 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, const uint8_t *in, uint3
     dw.xfers++;
     if (dw.xfers <= DW_LOG_MAX || dw.xfers % 100 == 0) {
         error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes, stamp %" PRId64 " ns "
-                     "(Darwin %" PRId64 " ns), %s: AP byte0 0x%02x, answer byte0 0x%02x (icount %"
-                     PRId64 ")\n", dw.xfers, seq, n, stamp, at, r->on ? "answered" : "slave off",
+                     "(Darwin %" PRId64 " ns), T %" PRId64 " ns %s, %s: AP byte0 0x%02x, answer byte0 0x%02x "
+                     "(icount %" PRId64 ")\n", dw.xfers, seq, n, stamp, at, t_ns,
+                     r->chars ? "per character" : "one frame", r->on ? "answered" : "slave off",
                      in[0], r->ans[0], dw_icount());
     }
     a6700_timebase_cut(at + A6700_SIO_CUT_NS);   /* plan U.1.2: the AP's cut, in Darwin's clock */
@@ -1770,7 +1883,7 @@ static void dw_link_frame(uint8_t type, const uint8_t *p, uint32_t len)
             return;
         }
         a6700_sio_count_frame(false);
-        dw_sio_receive(ldl_le_p(p), (int64_t)ldq_le_p(p + 4), p + hdr, len - hdr);
+        dw_sio_receive(ldl_le_p(p), (int64_t)ldq_le_p(p + 4), ldl_le_p(p + 12), p + hdr, len - hdr);
         return;
     }
     if (type == DW_LINK_XFER) {

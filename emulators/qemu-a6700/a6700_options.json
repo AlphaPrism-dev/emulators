@@ -564,6 +564,10 @@
     "group": "model",
     "type": "bool"
    },
+   "sio-xfer-time": {
+    "group": "model",
+    "type": "bool"
+   },
    "spacc-engine": {
     "group": "stand-in",
     "type": "bool"

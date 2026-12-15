@@ -44,6 +44,14 @@
  * A6700_SIO_CUT_NS later (U.1.2, the epoch then holds one frame).  Darwin answers from its paused TX FIFO
  * and applies the frame at its stamp (sony-a6700-darwin.c dw_sio_receive / dw_sio_apply).  HELLO version 2
  * when on.  =off: the on-arrival exchange above, HELLO version 1.
+ * plan Y.1 (sio-xfer-time, default on, needs darwin-link and sio-boundary-apply): the answer is still taken at the
+ * START, but BUSY (bit 29) stays set for T = 8 * n * 2 * (div + 1) / 47 MHz, div = B+0x14 >> 24, and the done
+ * latch and the IRQ follow at the end of T, as the kernel driver expects (the AP keeps its self-clearing bit 29: the
+ * loader polls it until clear).  The formula is the CP's cp-sio-xfer contract (sony-a6700-cp.c, E9865, the
+ * "Open conflict" block): [I] the same Sony SIO macro on the AP.  A zero +0x14 word takes the 100 us fallback
+ * (logged once).  T goes to Darwin in the stamped XFER, which applies the frame character by character.  A write
+ * while the transfer is in flight (bit 29 cleared, or set again) stops the VM: "sio-abort-mid-frame".  =off: T = 0,
+ * BUSY clears at the START as in plan U.
  * Snapshots are blocked while the device exists.
  */
 #include "qemu/osdep.h"
@@ -59,6 +67,7 @@
 #include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "qom/object.h"
 #include "exec/memory.h"
 #include "io/channel.h"
@@ -79,6 +88,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700SioState, A6700_SIO)
 #define SIO_LOG_MAX     32
 /* J.2 [A]: host wall budget for the peer's answers to one START (HELLO, then XFER), a safety stop. */
 #define SIO_WAIT_US     (10 * G_USEC_PER_SEC)
+/* plan Y.1 [I]: the CP's SIO clock (E9865 CP_SIO_CLK_HZ) and fallback (B+0x14 = 0); the AP loader writes +0x14 = 0x03000000 */
+#define SIO_CLK_HZ      47000000ULL
+#define SIO_FALLBACK_NS 100000
 
 /*
  * Drift-guard counters (a6700-sio.h, tools/research/a6700.py lockstep): the XFER and XFER_RESP
@@ -95,6 +107,9 @@ static uint64_t sio_frames_tx, sio_frames_rx;
 static bool sio_bapply;
 static A6700SioCutFn sio_cut_fn;
 static uint64_t sio_queue_in, sio_queue_out;
+/* plan Y.1 sio-xfer-time (file scope, set by the machine before the device is realized), and its one-time fallback log */
+static bool sio_xtime;
+static bool sio_fallback_logged;
 
 struct A6700SioState {
     SysBusDevice parent_obj;
@@ -106,6 +121,8 @@ struct A6700SioState {
     uint32_t ctrl, ctrl2, r08, len, cfg, rate0, rate1;
     uint8_t data[DW_LINK_MAX_DATA];
     bool done, error;
+    bool inflight;              /* plan Y.1: BUSY is held for the frame's duration T (busy_timer pending) */
+    QEMUTimer *busy_timer;
 
     bool connected, hello_ok, failed, nopeer_logged;
     uint32_t seq;
@@ -280,7 +297,7 @@ static bool sio_hello(A6700SioState *s, int64_t deadline)
     return true;
 }
 
-static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t deadline)
+static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t t_ns, int64_t deadline)
 {
     uint8_t body[DW_LINK_MAX_PAYLOAD];
     uint8_t tx0 = s->data[0];
@@ -293,6 +310,7 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t deadline)
         int64_t stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
         stq_le_p(body + 4, stamp);
+        stl_le_p(body + 12, (uint32_t)t_ns);     /* plan Y.1: T, 0 = one frame at the stamp */
         hdr += DW_LINK_STAMP;
         if (sio_cut_fn) {
             sio_cut_fn(stamp + A6700_SIO_CUT_NS);
@@ -324,10 +342,32 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t deadline)
     return true;
 }
 
+/*
+ * plan Y.1: the frame duration in ns, 0 = BUSY clears at the START (plan U).  Needs the stamped link (the Darwin side
+ * learns T from the XFER).  A zero +0x14 word is the CP's 100 us fallback (E9865), logged once; otherwise
+ * 8 * n * 2 * (div + 1) bit times at 47 MHz with div = +0x14 bits 31:24.
+ */
+static int64_t sio_duration_ns(A6700SioState *s, uint32_t n)
+{
+    uint32_t div = s->rate0 >> 24;
+
+    if (!sio_xtime || !sio_bapply) {
+        return 0;
+    }
+    if (!s->rate0) {
+        if (!sio_fallback_logged) {
+            sio_fallback_logged = true;
+            error_printf("a6700-sio ch%u: +0x14 is 0, frame time is the 100 us fallback (E9865) [A]\n", s->ch);
+        }
+        return SIO_FALLBACK_NS;
+    }
+    return muldiv64(8ULL * n * 2 * (div + 1), NANOSECONDS_PER_SECOND, SIO_CLK_HZ);
+}
+
 static void sio_start(A6700SioState *s)
 {
     uint32_t n = ((s->len >> 24) & 0xFF) + 1;
-    int64_t deadline;
+    int64_t deadline, t_ns;
 
     if (!s->connected || s->failed) {
         if (!s->nopeer_logged) {
@@ -341,11 +381,32 @@ static void sio_start(A6700SioState *s)
     if (!s->hello_ok && !sio_hello(s, deadline)) {
         return;
     }
-    if (!sio_exchange(s, n, deadline)) {
+    t_ns = sio_duration_ns(s, n);
+    if (t_ns >= A6700_SIO_CUT_NS) {     /* plan Y.1.2 not implemented: one frame must fit the epoch's cut */
+        sio_fail(s, "sio-frame-past-cut: the frame takes longer than the SIO cut (plan Y.1)");
         return;
     }
+    if (!sio_exchange(s, n, t_ns, deadline)) {
+        return;
+    }
+    if (!t_ns) {
+        s->ctrl &= ~SIO_CTRL_BUSY;
+        s->done = true;
+        return;
+    }
+    s->inflight = true;
+    timer_mod(s->busy_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + t_ns);
+}
+
+/* plan Y.1: the end of T. BUSY self-clears; the done latch and the IRQ follow (the answer was taken at the START). */
+static void sio_busy_fire(void *opaque)
+{
+    A6700SioState *s = opaque;
+
+    s->inflight = false;
     s->ctrl &= ~SIO_CTRL_BUSY;
     s->done = true;
+    sio_update_irq(s);
 }
 
 static void sio_event(void *opaque, QEMUChrEvent event)
@@ -388,6 +449,12 @@ void a6700_sio_set_boundary_apply(bool on)
 void a6700_sio_set_cut(A6700SioCutFn fn)
 {
     sio_cut_fn = fn;
+}
+
+/* plan Y.1: the machine sets sio-xfer-time before the device is realized (the XFER carries T only when on). */
+void a6700_sio_set_xfer_time(bool on)
+{
+    sio_xtime = on;
 }
 
 /* plan U.1: XFER held for its stamp (in) or answered / applied (out); counted only with sio-boundary-apply. */
@@ -461,6 +528,12 @@ static void sio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     case 0x00: {
         bool start = (v & SIO_CTRL_BUSY) && !(s->ctrl & SIO_CTRL_BUSY);
 
+        if (s->inflight) {
+            /* plan Y.1: Darwin already holds the whole frame, so no write may end or repeat it (fail-closed) */
+            sio_fail(s, (v & SIO_CTRL_BUSY) ? "sio-abort-mid-frame: START while busy"
+                                            : "sio-abort-mid-frame: bit 29 cleared during the transfer");
+            break;
+        }
         if (v & SIO_CTRL_ACK) {
             s->done = false;
         }
@@ -509,6 +582,10 @@ static void sio_reset(DeviceState *dev)
     s->ctrl = s->ctrl2 = s->r08 = s->len = s->cfg = s->rate0 = s->rate1 = 0;
     memset(s->data, 0, sizeof(s->data));
     s->done = s->error = false;
+    s->inflight = false;
+    if (s->busy_timer) {
+        timer_del(s->busy_timer);
+    }
     sio_update_irq(s);
 }
 
@@ -526,6 +603,7 @@ static void sio_realize(DeviceState *dev, Error **errp)
     }
     /* no read handler: the XFER_RESP is read synchronously in sio_start() (sio_read_exact) */
     qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, sio_event, NULL, s, NULL, true);
+    s->busy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sio_busy_fire, s);   /* plan Y.1: BUSY for T */
     error_setg(&s->blocker, "a6700-sio: the Darwin link state is not migrated");
     migrate_add_blocker(&s->blocker, errp);
 }

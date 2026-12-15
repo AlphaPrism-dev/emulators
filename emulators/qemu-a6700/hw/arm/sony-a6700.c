@@ -6550,6 +6550,7 @@ typedef struct SonyA6700MachineState {
     bool pcie_prsnt_net;        /* plan Q.1 default on: CP PRSNT net on AP P17.7 (needs spi0-boundary-apply) */
     bool pcie_mem_link;         /* plan Q.3 default on: MEM outbound region to the CP (needs the aperture, the link) */
     bool sio_boundary_apply;    /* plan U.1 default on: stamped SIO link, paused-time (needs darwin-link and timebase-quantum-ns) */
+    bool sio_xfer_time;         /* plan Y.1 default on: AP SIO BUSY for the frame time (needs darwin-link and sio-boundary-apply) */
     bool ddrc_cmd;              /* plan R.2 default on: command-driven AP DDRC (WRMODE, INTSTAT, LPSTATE) */
     bool ap_dram_lo_alias;      /* plan L default on: the AP cores see DRAM at its 32-bit bus address (CPU view) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
@@ -18752,6 +18753,7 @@ enum {
 #define A6700_DEFON2_PCIE_PRSNT_NET (1ull << 47)
 #define A6700_DEFON2_PCIE_MEM_LINK (1ull << 48)
 #define A6700_DEFON2_SIO_BOUNDARY_APPLY (1ull << 49)
+#define A6700_DEFON2_SIO_XFER_TIME (1ull << 50)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18865,6 +18867,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-mem-link");
     A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->tb.quantum_ns, sio_boundary_apply, A6700_DEFON2_SIO_BOUNDARY_APPLY,
                      "sio-boundary-apply");
+    A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->sio_boundary_apply, sio_xfer_time, A6700_DEFON2_SIO_XFER_TIME,
+                     "sio-xfer-time");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -19326,6 +19330,18 @@ static void sony_a6700_set_sio_boundary_apply(Object *obj, bool value, Error **e
 {
     ((SonyA6700MachineState *)obj)->sio_boundary_apply = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SIO_BOUNDARY_APPLY;
+}
+
+/* plan Y.1 sio-xfer-time (default on, needs darwin-link and sio-boundary-apply) */
+static bool sony_a6700_get_sio_xfer_time(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->sio_xfer_time;
+}
+
+static void sony_a6700_set_sio_xfer_time(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->sio_xfer_time = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SIO_XFER_TIME;
 }
 
 /* plan R.2 ddrc-cmd (default on, no prerequisite): read the value; the set is an explicit choice */
@@ -21112,6 +21128,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_prsnt_net = true;      /* plan Q.1; drops (one line) without the link, boundary-apply or gpio-model */
     s->pcie_mem_link = true;       /* plan Q.3; drops (one line) without the link, boundary-apply or the aperture */
     s->sio_boundary_apply = true;  /* plan U.1; drops (one line) without darwin-link or timebase-quantum-ns */
+    s->sio_xfer_time = true;       /* plan Y.1; drops (one line) without darwin-link or sio-boundary-apply */
     s->ddrc_cmd = true;            /* plan R.2; no prerequisite (the DDRC block is always mapped); =off keeps the forced bits */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
@@ -23391,6 +23408,11 @@ static void sony_a6700_init(MachineState *machine)
         error_report("sio-boundary-apply=on needs darwin-link and timebase-quantum-ns (plan U.1)");
         exit(1);
     }
+    if (ms->sio_xfer_time && (ms->defon2_explicit & A6700_DEFON2_SIO_XFER_TIME) &&
+        !(a6700_darwin_link && *a6700_darwin_link && ms->sio_boundary_apply)) {
+        error_report("sio-xfer-time=on needs darwin-link and sio-boundary-apply=on (plan Y.1)");
+        exit(1);
+    }
     if (ms->spi0_link && *ms->spi0_link) {
         a6700_spi0_set_boundary_apply(ms->spi0_boundary_apply);   /* the HELLO version depends on it */
         a6700_spi0_set_prsnt(ms->pcie_prsnt_net);                 /* plan Q.1 */
@@ -23401,7 +23423,8 @@ static void sony_a6700_init(MachineState *machine)
         exit(1);
     }
     if (a6700_darwin_link && *a6700_darwin_link) {
-        a6700_sio_set_boundary_apply(ms->sio_boundary_apply);   /* plan U.1: HELLO version 2 and the stamped XFER */
+        a6700_sio_set_boundary_apply(ms->sio_boundary_apply);   /* plan U.1: HELLO version 3 and the stamped XFER */
+        a6700_sio_set_xfer_time(ms->sio_xfer_time);             /* plan Y.1: T in the stamped XFER, BUSY for T */
         a6700_sio_set_cut(a6700_sio_cut_stop);                  /* plan U.1.2: the AP's cut of the stop */
         a6700_create_darwin_sio(gic);   /* E6700011 */
     }
@@ -24134,6 +24157,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "the answer is applied by Darwin at its stamp; needs darwin-link and "
                                           "timebase-quantum-ns (a defaulted option is dropped with one line "
                                           "otherwise); default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "sio-xfer-time",
+                                   sony_a6700_get_sio_xfer_time,
+                                   sony_a6700_set_sio_xfer_time);
+    object_class_property_set_description(oc, "sio-xfer-time",
+                                          "[model] plan Y.1 (AP SIO frame time): the START holds BUSY for the frame "
+                                          "time 8 * n * 2 * (div + 1) / 47 MHz (E9865 contract, +0x14 div) and the "
+                                          "stamped XFER carries it, so Darwin applies the frame character by character "
+                                          "(plan Y.2); needs darwin-link and sio-boundary-apply (a defaulted option is "
+                                          "dropped with one line otherwise); default: on; =off: BUSY clears at the START");
     object_class_property_add_bool(oc, "ddrc-cmd",
                                    sony_a6700_get_ddrc_cmd,
                                    sony_a6700_set_ddrc_cmd);

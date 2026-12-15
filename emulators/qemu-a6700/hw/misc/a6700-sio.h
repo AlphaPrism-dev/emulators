@@ -14,16 +14,20 @@
  */
 #define DW_LINK_MAGIC      0x44   /* 'D' (the SPI0 link uses 'S': a cross-wired socket fails at once) */
 #define DW_LINK_VERSION    1
-/* plan U.1 sio-boundary-apply on: HELLO version 2 and stamped XFER frames (a version-1 peer fails the link) */
-#define DW_LINK_VERSION_STAMPED 2
+/*
+ * plan U.1 sio-boundary-apply on: HELLO version 2 and stamped XFER frames (a version-1 peer fails the link).
+ * plan Y.1: version 3 adds the frame duration T to the stamped XFER (a version-2 peer fails the link).
+ */
+#define DW_LINK_VERSION_STAMPED 3
 #define DW_LINK_HDR        4
 #define DW_LINK_HELLO      0x01   /* {u8 version, u8 role (1 AP master, 2 Darwin slave), u8 0, u8 0} */
 #define DW_LINK_XFER       0x10   /* AP -> Darwin: {u32 seq, n bytes clocked with XCS low}, 1 <= n <= 256;
-                                     stamped (plan U.1): {u32 seq, u64 stamp, n bytes}, stamp = AP guest ns */
+                                     stamped (plan U.1, Y.1): {u32 seq, u64 stamp, u32 T, n bytes}, stamp = AP guest
+                                     ns, T = the frame's duration in ns (0: applied at the stamp as one frame) */
 #define DW_LINK_XFER_RESP  0x11   /* Darwin -> AP: {u32 seq, the n bytes Darwin shifted out} */
 #define DW_LINK_ERROR      0x7F   /* text; the receiver applies no further frame */
 #define DW_LINK_MAX_DATA   256
-#define DW_LINK_STAMP      8
+#define DW_LINK_STAMP      12     /* stamped XFER: u64 stamp and u32 T, after the seq */
 #define DW_LINK_MAX_PAYLOAD (4 + DW_LINK_STAMP + DW_LINK_MAX_DATA)
 #define DW_ROLE_AP         1
 #define DW_ROLE_DARWIN     2
@@ -37,6 +41,8 @@ typedef void (*A6700SioCutFn)(int64_t ns);
 /* plan U.1 (file scope, set before the device is realized, like spi0-boundary-apply): stamped link and cut hook */
 void a6700_sio_set_boundary_apply(bool on);
 void a6700_sio_set_cut(A6700SioCutFn fn);
+/* plan Y.1 (file scope, same rule): sio-xfer-time, the START takes the duration T and BUSY stays set for it */
+void a6700_sio_set_xfer_time(bool on);
 /* plan U.1 counters: an XFER held for its stamp (in: sent by the AP, received by Darwin) and answered or applied (out) */
 void a6700_sio_count_queue(bool in);
 bool a6700_sio_queue_counts(uint64_t *queued, uint64_t *applied);

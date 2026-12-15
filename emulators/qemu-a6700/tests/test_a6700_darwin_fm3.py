@@ -86,6 +86,13 @@ int main(void)
             printf("%u\n", csio_idle_ticks(&c));
         } else if (!strcmp(cmd, "irq")) {
             printf("%u %u\n", (unsigned)csio_rx_irq(&c), (unsigned)csio_tx_irq(&c));
+        } else if (!strcmp(cmd, "cstart")) {
+            uint8_t v = csio_char_start(&c, &under);
+            printf("%02x %u\n", v, (unsigned)under);
+        } else if (!strcmp(cmd, "cend")) {
+            scanf("%x", &a);
+            csio_char_end(&c, (uint8_t)a, &lost);
+            printf("%u\n", (unsigned)lost);
         } else if (!strcmp(cmd, "ew")) {
             unsigned long off, val;
             scanf("%lx %lx", &off, &val);
@@ -250,6 +257,80 @@ class DarwinFm3Core(unittest.TestCase):
         self.assertEqual(_csio_line(out[9]), (b"\x01", 0, 0))
         self.assertEqual(out[10], "0 1")                       # FDRQ set (FIFO ran empty) and TIE
         self.assertEqual(int(out[11], 16) & 0x04, 0x04)
+
+    def test_fcr1_write_does_not_set_fdrq(self):
+        # plan Y.2.4: FDRQ is set by the hardware (FIFO1 empty), not by an FCR1 write [W CM p.129]
+        out, _ = self.run_cmds(["init 1", "wr 15 04", "rd 15", "wr 15 02", "rd 15"])
+        self.assertEqual(out[2], "00")
+        self.assertEqual(out[4], "02")
+
+    # --- MFS5 per-character apply (plan Y.2, Y.3): the events of one 128-byte frame ----------------
+
+    @staticmethod
+    def frame_script(events):
+        """SioStart's FIFO (128 status bytes, FBYTE2 0x80, FE2, SCR 0x5B) then the per-character events.
+        events: a list of (command, tag); returns the command lines and the line index of each tag."""
+        cmds = ["init 1", "wr 0 41", "wr 19 80", "wr 14 02", "wr 1 5B"]
+        cmds += [f"tdr {k:02x}" for k in range(128)]
+        tags = {}
+        for cmd, tag in events:
+            if tag:
+                tags[tag] = len(cmds)
+            cmds.append(cmd)
+        return cmds, tags
+
+    def test_per_character_events_raise_tx_one_character_before_rx(self):
+        # the TX start of the last character raises TDRE/TBI-low; RDRF and TBI rise only at the last RX end [W CM p.84-87]
+        events = []
+        for k in range(128):
+            events.append(("cstart", f"start{k}"))
+            if k == 127:
+                events.append(("rd 5", "ssr_last_start"))
+                events.append(("irq", "irq_last_start"))
+            events.append((f"cend {k ^ 0xA5:02x}", None))
+            if k == 127:
+                events.append(("rd 5", "ssr_last_end"))
+                events.append(("irq", "irq_last_end"))
+        cmds, tags = self.frame_script(events)
+        out, _ = self.run_cmds(cmds)
+        for k in range(128):
+            self.assertEqual(out[tags[f"start{k}"]], f"{k:02x} 0")     # character k leaves TDR at its start
+        self.assertEqual(out[tags["ssr_last_start"]], "02")          # TDRE, shifting: TBI low, RDRF low
+        self.assertEqual(out[tags["irq_last_start"]], "0 1")         # TX line only
+        self.assertEqual(out[tags["ssr_last_end"]], "07")            # RDRF (128 held) and TBI (after the last bit)
+        self.assertEqual(out[tags["irq_last_end"]], "1 1")           # RX line at the last RX end
+
+    def test_firmware_two_flag_completion_once_under_the_equal_priority_tie(self):
+        # The TX ISR has not run when the last RX end comes: TDRE stays set and TIE is never cleared, so both lines
+        # are pending. The RX ISR (IRQ 21 wins the equal-priority tie) sets FA2 and returns without completing (FA3 is
+        # 0), so RDRF and RIE stay set and IRQ 21 re-pends. The TX ISR then sets FA3; the next RX ISR sees FA2 and FA3
+        # and completes once (0xBB46, 0xBBF2, 0xBAD4: RDR read x128, RIE and TIE cleared).
+        events = []
+        for k in range(128):
+            events.append(("cstart", None))
+            events.append((f"cend {k:02x}", None))
+        events += [("irq", "pending_both"), ("irq", "rx_isr_no_complete")]
+        events += [("irq", "tx_isr_flag")]
+        cmds, tags = self.frame_script(events)
+        fa2, fa3, completions = 1, 0, 0                     # RX ISR #1 set FA2; FA3 is 0, so it does not complete
+        fa3 = 1                                             # TX ISR: sets FA3, never clears TIE
+        if fa2 and fa3:                                     # RX ISR #2: completes once
+            completions += 1
+            cmds += ["rdr"] * 128
+            tags["rdr_end"] = len(cmds)
+            cmds += ["wr 1 43", "irq", "rd 5"]
+        out, _ = self.run_cmds(cmds)
+        self.assertEqual(out[tags["pending_both"]], "1 1")
+        self.assertEqual(out[tags["rx_isr_no_complete"]], "1 1")   # RX re-pended: RDRF and RIE still set
+        self.assertEqual(out[tags["tx_isr_flag"]], "1 1")
+        self.assertEqual(completions, 1)
+        self.assertEqual(out[tags["rdr_end"] + 1], "0 0")          # RIE and TIE cleared by the completion
+        self.assertEqual(out[tags["rdr_end"] + 2], "03")           # RDRF cleared by the 128 reads
+
+    def test_whole_frame_apply_raises_both_lines_at_once(self):
+        # darwin-mfs-fm3=on, sio-xfer-time=off or the =off control: the frame is one shift, so RX and TX rise together
+        out, _ = self.run_slave(["shift " + "00" * 128, "irq"])
+        self.assertEqual(out[-1], "1 1")
 
     # --- EXTI, darwin-exti-fm3 (MP chapter 8, the firmware pin table) ------------------------------
 
