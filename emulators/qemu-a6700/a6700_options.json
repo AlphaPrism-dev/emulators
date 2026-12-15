@@ -1044,6 +1044,10 @@
    }
   },
   "sony-a6700-darwin": {
+   "board-pin": {
+    "group": "harness",
+    "type": "str"
+   },
    "board-power-on": {
     "group": "model",
     "type": "bool"
@@ -1051,6 +1055,10 @@
    "darwin-adc": {
     "group": "param",
     "type": "str"
+   },
+   "darwin-exti-fm3": {
+    "group": "model",
+    "type": "bool"
    },
    "darwin-i2c-0x6b": {
     "group": "stand-in",
@@ -1063,6 +1071,10 @@
    "darwin-link": {
     "group": "harness",
     "type": "str"
+   },
+   "darwin-mfs-fm3": {
+    "group": "model",
+    "type": "bool"
    },
    "darwin-mfs3-i2c": {
     "group": "model",

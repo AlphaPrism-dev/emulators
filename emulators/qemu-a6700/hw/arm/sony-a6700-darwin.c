@@ -79,10 +79,428 @@ typedef struct SonyA6700DarwinState {
 #define DW_POWER_STATE  0x200026D4u  /* [O] Darwin power state: 0 Init, 1 Seton, 2 On (E6700011) */
 #define DW_LOG_MAX      16
 
+/* test-block-begin: darwin-fm3-core */
+/*
+ * plan X (model X1): the MFS5 CSIO slave and the EXTI register rules as pure C, so that the answer and the apply of
+ * an XFER share one shift (csio_shift) and tests/test_a6700_darwin_fm3.py compiles this block alone (no QEMU type).
+ * Sources: CM = FM3 Peripheral Manual Communication Macro Part, Doc. 002-04843 Rev. *C; MP = FM3 Family Peripheral
+ * Manual Main Part, Doc. 002-05586 Rev. *C; page numbers are PDF pages (printed page = PDF page - 2). [W] manual,
+ * [O] firmware evidence, [I] inference, [A] assumption.
+ */
+#define DW_CSIO_REGS    0x100       /* [W MP 1.19 p.711] the MFS block: 0x100 bytes; CSIO registers +0x00..+0x1F */
+#define DW_BAUD_NS      25          /* [A] idle count: 8 baud clocks of (BGR + 1) MFS clocks, 40 MHz = 25 ns */
+#define DW_EXTI_CH      32          /* [W MP §4 p.427] INT00..INT31 */
+
+typedef struct DwCsio {
+    uint8_t reg[DW_CSIO_REGS];      /* SMR +0x00, SCR +0x01, ESCR +0x04, SSR +0x05, BGR +0x0C/+0x0D, FCR0 +0x14,
+                                       FCR1 +0x15, FBYTE1 +0x18, FBYTE2 +0x19 [W CM Table 5-2 p.114] */
+    uint8_t txf[DW_FIFO], rxf[DW_FIFO];    /* FIFO1 (transmit) and FIFO2 (receive) [W CM p.128] */
+    unsigned tx_n, rx_n;
+    bool fm3;                       /* darwin-mfs-fm3: the CM rules below; =off: the pre-X.1 model */
+    bool idle;                      /* idle detection fired [W CM p.120] */
+    bool escr_logged, fsetld_logged;
+} DwCsio;
+
+/* SCR: UPCL 7, MS 6, SPI 5, RIE 4, TIE 3, TBIE 2, RXE 1, TXE 0 [W CM p.113-114]. FCR0: FLST 6, FLD 5, FSET 4,
+ * FCL2 3, FCL1 2, FE2 1, FE1 0 [W CM p.128]. FCR1: FLSTE 4, FRIIE 3, FDRQ 2, FTIE 1, FSEL 0 [W CM p.127]. */
+static bool csio_fe1(const DwCsio *c) { return c->reg[0x14] & 0x01; }
+static bool csio_fe2(const DwCsio *c) { return c->reg[0x14] & 0x02; }
+
+/* [I FM3 MFS CSIO] slave enable: SMR mode 2 (CSIO), SCR MS, RXE and TXE (the enable state of J.1) */
+static bool csio_slave_on(const DwCsio *c)
+{
+    return (c->reg[0x00] & 0xE0) == 0x40 && (c->reg[0x01] & 0x40) && (c->reg[0x01] & 0x03) == 0x03;
+}
+
+/* RX threshold: FBYTE2 with FIFO2 enabled, else one character [W CM p.120 RDRF, p.128 FBYTE] */
+static unsigned csio_trigger(const DwCsio *c)
+{
+    return (csio_fe2(c) && c->reg[0x19]) ? c->reg[0x19] : 1;
+}
+
+/* RDRF [W CM p.120]: the threshold is reached, or idle detection fired with characters held */
+static bool csio_rdrf(const DwCsio *c)
+{
+    return c->rx_n >= csio_trigger(c) || (c->fm3 && c->idle && c->rx_n);
+}
+
+/* idle detection counts [W CM p.120, p.127]: FRIIE, FIFO2 on, characters held but fewer than the threshold */
+static bool csio_idle_wanted(const DwCsio *c)
+{
+    return c->fm3 && (c->reg[0x15] & 0x08) && csio_fe2(c) && c->rx_n > 0 && c->rx_n < csio_trigger(c);
+}
+
+/* 8 baud clocks [W CM p.120] of BGR + 1 MFS clocks [A] (BGR0 +0x0C, BGR1 +0x0D [A]) */
+static unsigned csio_idle_ticks(const DwCsio *c)
+{
+    return 8u * ((c->reg[0x0C] | (c->reg[0x0D] << 8)) + 1u);
+}
+
+/* TDRE and TBI: no transmit data held [W CM p.85: the FIFO interrupt occurs when it holds no data] */
+static bool csio_tdre(const DwCsio *c) { return c->tx_n == 0; }
+static bool csio_tbi(const DwCsio *c) { return c->tx_n == 0; }
+
+/* UPCL [W CM p.113]: the CSIO state is initialised, all interrupt factors (ORE) cleared; the FIFO contents are kept
+ * [A: the CM does not say they are cleared]. */
+static void csio_upcl(DwCsio *c)
+{
+    c->reg[0x05] &= ~0x08;
+    c->idle = false;
+}
+
+/* One received character [W CM Fig 2-2 p.81, Fig 2-4 p.83, p.119 ORE]. FIFO2 on: a character that arrives with the
+ * FIFO full sets ORE, clears FE2 and is dropped. FIFO2 off: a character that arrives while RDRF = 1 sets ORE and is
+ * dropped. While ORE is set, characters are dropped until SSR REC clears it. */
+static void csio_rx_char(DwCsio *c, uint8_t v, uint32_t *lost)
+{
+    if (!c->fm3) {                  /* =off: the pre-X.1 model, overrun only past DW_FIFO bytes */
+        if (c->rx_n < DW_FIFO) {
+            c->rxf[c->rx_n++] = v;
+            c->idle = false;
+        } else {
+            c->reg[0x05] |= 0x08;
+            (*lost)++;
+        }
+        return;
+    }
+    if (c->reg[0x05] & 0x08) {
+        (*lost)++;
+        return;
+    }
+    if (csio_fe2(c)) {
+        if (c->rx_n < DW_FIFO) {
+            c->rxf[c->rx_n++] = v;
+            c->idle = false;
+            return;
+        }
+        c->reg[0x05] |= 0x08;       /* ORE [W CM p.119] */
+        c->reg[0x14] &= ~0x02;      /* FIFO2 disabled by the overrun [W CM p.119] */
+        (*lost)++;
+        return;
+    }
+    if (c->rx_n == 0) {
+        c->rxf[c->rx_n++] = v;
+        c->idle = false;
+        return;
+    }
+    c->reg[0x05] |= 0x08;
+    (*lost)++;
+}
+
+/* One byte shifted out of FIFO1: 0xFF past the FIFO [A: the CM does not define the underrun value]. FDRQ is set when
+ * the transmit FIFO runs empty [W CM p.85]. */
+static uint8_t csio_tx_char(DwCsio *c, uint32_t *under)
+{
+    uint8_t v;
+
+    if (!c->tx_n) {
+        (*under)++;
+        return 0xFF;
+    }
+    v = c->txf[0];
+    c->tx_n--;
+    memmove(c->txf, c->txf + 1, c->tx_n);
+    if (!c->tx_n && c->fm3 && csio_fe1(c)) {
+        c->reg[0x15] |= 0x04;
+    }
+    return v;
+}
+
+/*
+ * One AP frame through the slave (plan U shared path, plan X.1): the n bytes in enter RX, the n bytes out are shifted
+ * from TX. With the slave off nothing moves and the reply is 0xFF [A]. The answer shifts a copy of the state, the apply
+ * (at the stamp) and the =off path shift the real state with this function, so they cannot diverge.
+ */
+static void csio_shift(DwCsio *c, const uint8_t *in, unsigned n, uint8_t *out, uint32_t *lost, uint32_t *under)
+{
+    *lost = 0;
+    *under = 0;
+    if (!csio_slave_on(c)) {
+        memset(out, 0xFF, n);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        csio_rx_char(c, in[i], lost);
+        out[i] = csio_tx_char(c, under);
+    }
+}
+
+/* TDR write into FIFO1: false when the FIFO is full. FDRQ is cleared when data arrives [W CM p.85]. */
+static bool csio_tdr_write(DwCsio *c, uint8_t v)
+{
+    if (c->tx_n >= DW_FIFO) {
+        return false;
+    }
+    c->txf[c->tx_n++] = v;
+    c->reg[0x15] &= ~0x04;
+    return true;
+}
+
+/* RDR read from FIFO2: the idle count restarts [W CM p.120] */
+static uint8_t csio_rdr_read(DwCsio *c, bool *empty)
+{
+    uint8_t v = 0;
+
+    *empty = c->rx_n == 0;
+    if (c->rx_n) {
+        v = c->rxf[0];
+        c->rx_n--;
+        memmove(c->rxf, c->rxf + 1, c->rx_n);
+    }
+    c->idle = false;
+    return v;
+}
+
+/* A register byte read. SSR: REC reads 0, ORE is stored, RDRF / TDRE / TBI are computed. FBYTE1 and FBYTE2 read the
+ * held counts [W CM p.128-132]. */
+static uint8_t csio_read_byte(const DwCsio *c, unsigned r)
+{
+    switch (r) {
+    case 0x05:
+        return (c->reg[0x05] & 0x08) | (csio_rdrf(c) ? 0x04 : 0) | (csio_tdre(c) ? 0x02 : 0) |
+               (csio_tbi(c) ? 0x01 : 0);
+    case 0x18:
+        return c->tx_n;
+    case 0x19:
+        return c->rx_n;
+    default:
+        return c->reg[r];
+    }
+}
+
+/*
+ * A register byte written [W CM §5.1-5.8 p.113-133]. Returns false for a write the model does not implement (FCR1
+ * FSEL = 1, FIFO2 transmit). TDR and RDR are csio_tdr_write and csio_rdr_read.
+ */
+static bool csio_write_byte(DwCsio *c, unsigned r, uint8_t b)
+{
+    switch (r) {
+    case 0x01:                                  /* SCR */
+        if (!c->fm3) {                          /* =off: bit 2 read as CRE (pre-X.1) */
+            if (b & 0x04) {
+                c->reg[0x05] &= ~0x08;
+            }
+            c->reg[0x01] = b & 0x7B;
+            return true;
+        }
+        if (b & 0x80) {
+            csio_upcl(c);
+        }
+        c->reg[0x01] = b & 0x7F;
+        return true;
+    case 0x04:                                  /* ESCR: L2:L0 = 000 is the 8-bit length [W CM p.122] */
+        if (c->fm3 && (b & 0x07) && !c->escr_logged) {
+            c->escr_logged = true;
+            error_printf("sony-a6700-darwin: mfs5 ESCR 0x%02x: only the 8-bit data length is modelled "
+                         "[A]\n", b);
+        }
+        c->reg[0x04] = b;
+        return true;
+    case 0x05:                                  /* SSR: REC (bit 7) clears ORE, the other bits are read only */
+        if (c->fm3 && (b & 0x80)) {
+            c->reg[0x05] &= ~0x08;
+        }
+        return true;
+    case 0x14:                                  /* FCR0: FCL reads 0 and resets the FIFO, FLST reads 0 */
+        if (c->fm3 && (b & 0x30) && !c->fsetld_logged) {
+            c->fsetld_logged = true;
+            error_printf("sony-a6700-darwin: mfs5 FCR0 FSET/FLD re-transmit pointer is not modelled "
+                         "[A]\n");
+        }
+        if (b & 0x04) {
+            c->tx_n = 0;
+        }
+        if (b & 0x08) {
+            c->rx_n = 0;
+            c->idle = false;
+        }
+        c->reg[0x14] = b & 0x33;
+        if ((b & 0x04) && c->fm3 && csio_fe1(c)) {
+            c->reg[0x15] |= 0x04;               /* FIFO1 empty: FDRQ [W CM p.85] */
+        }
+        return true;
+    case 0x15:                                  /* FCR1: FSEL 0 only; FDRQ is set by the hardware */
+        if (b & 0x01) {
+            return false;
+        }
+        c->reg[0x15] = b & 0x1E;
+        return true;
+    case 0x18:                                  /* FBYTE1: count, read only */
+        return true;
+    case 0x19:                                  /* FBYTE2: RX threshold on write [W CM p.128-132] */
+        c->reg[0x19] = b;
+        return true;
+    default:                                    /* SMR, SCR bits already handled, BGR, the rest stored */
+        c->reg[r] = b;
+        return true;
+    }
+}
+
+/* RX interrupt: RIE and (RDRF or ORE) [W CM p.115]; =off: RIE and RDRF (pre-X.1) */
+static bool csio_rx_irq(const DwCsio *c)
+{
+    bool rie = c->reg[0x01] & 0x10, ore = c->fm3 && (c->reg[0x05] & 0x08);
+
+    return rie && (csio_rdrf(c) || ore);
+}
+
+/* TX interrupt: TIE and TDRE, TBIE and TBI, FTIE and FDRQ [W CM p.115, p.85]; =off: TIE and an empty FIFO (pre-X.1) */
+static bool csio_tx_irq(const DwCsio *c)
+{
+    uint8_t scr = c->reg[0x01], fcr1 = c->reg[0x15];
+
+    if (!c->fm3) {
+        return (scr & 0x08) && c->tx_n == 0;
+    }
+    return ((scr & 0x08) && csio_tdre(c)) || ((scr & 0x04) && csio_tbi(c)) ||
+           ((fcr1 & 0x02) && (fcr1 & 0x04));
+}
+
+/*
+ * EXTI 0x40030000 [W MP §4.1-4.7 p.427-435]: ENIR +0x00, EIRR +0x04 (read only), EICL +0x08, ELVR +0x0C (INT00..15),
+ * ELVR1 +0x10 (INT16..31), NMIRR +0x14, NMICL +0x18. Two bits per channel where the field is LB:LA at 2n+1:2n.
+ */
+typedef struct DwExti {
+    uint32_t enir, eirr;
+    uint32_t elvr[2];               /* [W MP p.430-431] LB:LA 00 L level, 01 H level, 10 rising, 11 falling */
+    uint32_t eintns[2];             /* EPFR06 (INT00..15) and EPFR15 (INT16..31): EINTnS at 2n+1:2n [W MP p.539-542] */
+    uint32_t unk_logged;            /* per channel: the "pin unknown" line was printed */
+    uint8_t lvl[DW_EXTI_CH];        /* last sampled level of INTxx; 0xFF = not sampled (the edge reference) */
+} DwExti;
+
+/*
+ * (INTnn, EINTnS) -> pin. The firmware's pin table 0x39240 (8-byte entries; pin code at +4, EXTI channel at +6) gives
+ * the pin of each channel that its EPFR writes leave at EINTnS 00 (the reset stores at 0x5C06 / 0x5C12, the only EPFR
+ * writes in the image [O]); the pin code is 0x80 * port + 4 * pin, the PDIR bit-band offset [O, 0x536E]. Each of
+ * these pins is INTnn_0 [O]. EINTnS 01 reads as 00 [W MP p.542]. INTnn_1 and INTnn_2 (EINTnS 10 and 11) and channels
+ * without a table entry are unknown [U] (the package is not the data sheet's MB9A100A).
+ */
+static const struct DwExtiPin {
+    uint8_t ch, port, pin;
+} dw_exti_alt0[] = {
+    { 6, 0x2, 0xA }, { 7, 0x2, 0xB }, { 8, 0x3, 0x0 }, { 10, 0x3, 0x2 }, { 11, 0x3, 0x3 }, { 13, 0x3, 0xD },
+    { 14, 0x3, 0xE }, { 15, 0x3, 0xF }, { 18, 0x6, 0x2 }, { 19, 0x6, 0x3 }, { 23, 0x6, 0x7 }, { 24, 0x5, 0x9 },
+    { 25, 0x5, 0xA }, { 26, 0x5, 0xB }, { 28, 0x5, 0xD }, { 31, 0x0, 0xD },
+};
+
+static unsigned exti_field(const uint32_t *w, unsigned ch)
+{
+    return (w[ch >> 4] >> (2 * (ch & 15))) & 3;
+}
+
+static bool exti_pin(unsigned ch, unsigned alt, unsigned *port, unsigned *pin)
+{
+    if (alt > 1) {
+        return false;
+    }
+    for (unsigned i = 0; i < sizeof(dw_exti_alt0) / sizeof(dw_exti_alt0[0]); i++) {
+        if (dw_exti_alt0[i].ch == ch) {
+            *port = dw_exti_alt0[i].port;
+            *pin = dw_exti_alt0[i].pin;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* routing changed (EPFR write): the edge reference is re-sampled [W MP p.541-542] */
+static void exti_routing_changed(DwExti *e)
+{
+    memset(e->lvl, 0xFF, sizeof(e->lvl));
+}
+
+/*
+ * Input sample (every pad change and every EXTI or EPFR write). inp[port] is the digital level of the port's pins.
+ * Level detection holds EIRR while the level is active (EICL clears it, the next sample sets it again) [W MP p.429-430].
+ * Edges latch on the transition from the last sampled level. A channel whose pin is unknown has no input and logs
+ * once while enabled [U, fail-visible].
+ */
+static void exti_sample(DwExti *e, const uint16_t inp[16])
+{
+    for (unsigned ch = 0; ch < DW_EXTI_CH; ch++) {
+        uint32_t bit = 1u << ch;
+        unsigned port = 0, pin = 0, cur, prev, mode, alt = exti_field(e->eintns, ch);
+
+        if (!exti_pin(ch, alt, &port, &pin)) {
+            if ((e->enir & bit) && !(e->unk_logged & bit)) {
+                e->unk_logged |= bit;
+                error_printf("sony-a6700-darwin: darwin-exti: INT%u alternative %u pin unknown [U] (the "
+                             "channel sees no input)\n", ch, alt);
+            }
+            continue;
+        }
+        cur = (inp[port] >> pin) & 1;
+        prev = e->lvl[ch];
+        mode = exti_field(e->elvr, ch);
+        if ((mode == 0 && !cur) || (mode == 1 && cur) || (mode == 2 && prev == 0 && cur) ||
+            (mode == 3 && prev == 1 && !cur)) {
+            e->eirr |= bit;
+        }
+        e->lvl[ch] = cur;
+    }
+}
+
+/*
+ * NVIC line of INTxx [W MP Table 1-2 p.271-273]: IRQCMODE 0: INT00..07 -> IRQ4, INT08..31 -> IRQ5; IRQCMODE 1:
+ * INT00..07 -> IRQ12, INT08..31 -> IRQ13. RCINTSEL (single channels to IRQ3..10) is refused when non-zero, so no
+ * channel is moved elsewhere.
+ */
+static unsigned exti_line_of(bool cmode1, unsigned ch)
+{
+    if (cmode1) {
+        return ch < 8 ? 12 : 13;
+    }
+    return ch < 8 ? 4 : 5;
+}
+
+/* IRQnnMON batch of a line [W MP §1.20 p.711-716]: bit k = the k-th channel of the line with ENIR and EIRR set */
+static uint32_t exti_batch(const DwExti *e, bool cmode1, unsigned line)
+{
+    uint32_t pend = e->enir & e->eirr;
+
+    if (line == exti_line_of(cmode1, 0)) {
+        return pend & 0xFF;
+    }
+    if (line == exti_line_of(cmode1, 8)) {
+        return (pend >> 8) & 0xFFFFFF;
+    }
+    return 0;
+}
+
+static bool exti_line(const DwExti *e, bool cmode1, unsigned line)
+{
+    return exti_batch(e, cmode1, line) != 0;
+}
+
+static uint32_t exti_reg_read(const DwExti *e, uint32_t reg)
+{
+    switch (reg) {
+    case 0x00: return e->enir;
+    case 0x04: return e->eirr;
+    case 0x08: return 0xFFFFFFFFu;              /* EICL reads 1 [W MP p.429] */
+    case 0x0C: return e->elvr[0];
+    case 0x10: return e->elvr[1];
+    case 0x14: return 0;                        /* NMIRR: the NMI pin is not modelled [U] */
+    default:   return 1;                        /* NMICL reads 1 [W MP p.433] */
+    }
+}
+
+static void exti_reg_write(DwExti *e, uint32_t reg, uint32_t v)
+{
+    switch (reg) {
+    case 0x00: e->enir = v; break;
+    case 0x08: e->eirr &= v; break;             /* write 0 clears the factor, write 1 has no effect [W MP p.429] */
+    case 0x0C: e->elvr[0] = v; break;
+    case 0x10: e->elvr[1] = v; break;
+    default:   break;                           /* EIRR is read only; NMI is not modelled */
+    }
+}
+/* test-block-end: darwin-fm3-core */
+
 /* ------------------------------------------------------------------ file-scope state */
 
 enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
-       BK_MFS3, BK_DMAC, BK_LVD };
+       BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI };
 
 typedef struct DwBlock {
     uint32_t base, size;
@@ -101,7 +519,7 @@ static DwBlock dw_blocks[] = {
     { 0x40027000, 0x0200, BK_ADC,    "adc" },
     { 0x4002E000, 0x1000, BK_STORE,  "cr-trim" },
     { 0x4002F000, 0x1000, BK_RAZ,    "blk-2f000" },
-    { 0x40030000, 0x1000, BK_STORE,  "ext-int" },
+    { 0x40030000, 0x1000, BK_EXTI,   "ext-int" },
     { 0x40031000, 0x1000, BK_IRQMON, "irq-batch" },
     { 0x40033000, 0x1000, BK_GPIO,   "gpio" },
     { 0x40035000, 0x1000, BK_LVD,    "lvd-dstb" },
@@ -126,9 +544,9 @@ typedef struct DwState {
     unsigned adc_n[2], adc_convs, adc_empty_logs;
     /* CRC unit */
     uint16_t crc;
-    /* MFS5 FIFOs */
-    uint8_t txf[DW_FIFO], rxf[DW_FIFO];
-    unsigned tx_n, rx_n;
+    /* MFS5 CSIO slave (plan X.1: registers and FIFOs in csio) and EXTI (plan X.2) */
+    DwCsio csio;
+    DwExti exti;
     bool rdr_empty_logged;
     /* J.1 case counts (XFERs answered with the slave off, with a TX underrun, with an RX overrun) */
     uint64_t off_xfers, under_xfers, ore_xfers;
@@ -232,12 +650,41 @@ static uint32_t dw_power_state(void)
 }
 
 /*
- * IRQ batch-read block 0x40031000: [O] DRQSEL +0x00 (read, written 0 by SioStart) is stored;
- * IRQ14MON +0x4C bit 0 = dual timer 1, bit 1 = dual timer 2 interrupt [O handler 0x1AE97 reads it,
- * I FM3 layout].  Any other offset is a REFUSE.
+ * IRQ batch-read block 0x40031000 [W MP ch.1-20 p.711-716]: DRQSEL +0x00 (read, written 0 by SioStart [O]) is stored;
+ * IRQ14MON +0x4C bit 0 = dual timer 1, bit 1 = dual timer 2 interrupt [O handler 0x1AE97 reads it, I FM3 layout].
+ * plan X.2: IRQCMODE +0x0C (bit 0, reset 0 [W MP p.382]; the firmware never writes it [O]); RCINTSEL0 +0x210 and
+ * RCINTSEL1 +0x214 (stored; non-zero is refused, the single-channel selection is not modelled [W MP §4.32-4.33
+ * p.383-386]); IRQ04MON +0x24, IRQ05MON +0x28 (the EXTI lines of IRQCMODE 0) and IRQ12MON +0x44, IRQ13MON +0x48
+ * (IRQCMODE 1). Under IRQCMODE 1, IRQ4/5 carry only RCINTSEL factors, so they read 0. Under IRQCMODE 0, IRQ12/13
+ * carry other sources, which are not modelled: REFUSE. Any other offset is a REFUSE.
  */
+static bool dw_exti_fm3 = true;         /* darwin-exti-fm3 */
+
+static void dw_exti_update(void);
+
+static bool irqmon_line(unsigned line, uint32_t *v)
+{
+    bool cmode1 = dw.io[0x3100C] & 1;
+
+    if (!dw_exti_fm3) {
+        return false;
+    }
+    if (cmode1 == (line >= 12)) {
+        *v = exti_batch(&dw.exti, cmode1, line);
+        return true;
+    }
+    if (cmode1) {
+        *v = 0;
+        return true;
+    }
+    return false;
+}
+
 static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 {
+    uint32_t wo = o & ~3u;
+    unsigned line = 0;
+
     if (o >= 0x4C && o + size <= 0x50) {
         *v = word_part(dtim_mis(0) | (dtim_mis(1) << 1), 0x4C, o, size);
         return true;
@@ -246,7 +693,113 @@ static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
         *v = st_get(off, size);
         return true;
     }
+    if (o >= 0x0C && o + size <= 0x10) {
+        *v = st_get(off, size);
+        return true;
+    }
+    if (o >= 0x210 && o + size <= 0x218) {
+        *v = st_get(off, size);
+        return true;
+    }
+    if (dw_exti_fm3 && o + size <= wo + 4) {
+        switch (wo) {
+        case 0x24: line = 4; break;
+        case 0x28: line = 5; break;
+        case 0x44: line = 12; break;
+        case 0x48: line = 13; break;
+        default: break;
+        }
+    }
+    if (!line) {
+        return false;
+    }
+    {
+        uint32_t w = 0;
+
+        if (!irqmon_line(line, &w)) {
+            return false;
+        }
+        *v = word_part(w, wo, o, size);
+    }
+    return true;
+}
+
+static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    if (o + size <= 4) {                                  /* DRQSEL */
+        st_put(off, size, val);
+        return true;
+    }
+    if (o >= 0x0C && o + size <= 0x10) {                  /* IRQCMODE: selects the EXTI lines */
+        st_put(off, size, val);
+        dw_exti_update();
+        return true;
+    }
+    if (o >= 0x210 && o + size <= 0x218) {                /* RCINTSEL0/1 */
+        for (unsigned i = 0; i < size; i++) {
+            if ((val >> (8 * i)) & 0xFF) {
+                dw_refuse("irq-batch: RCINTSEL 0x%08x selects an interrupt factor (not modelled, "
+                          "plan X.2)", val);
+                return true;
+            }
+        }
+        st_put(off, size, 0);
+        return true;
+    }
     return false;
+}
+
+/*
+ * EXTI 0x40030000 (plan X.2, model X1) [W MP ch.8 p.427-435]. The registers are the pure block above; this is the
+ * glue. The pad inputs are the GPIO input level of each pin: the PCR pull-up baseline, overridden by darwin-pins and
+ * board-pin [I, as PDIR]. The IRQ lines follow IRQCMODE. =off (darwin-exti-fm3): the registers are stored only, as
+ * before plan X.2.
+ */
+static void dw_exti_update(void)
+{
+    uint16_t inp[16];
+    bool cmode1 = dw.io[0x3100C] & 1;
+
+    if (!dw_exti_fm3) {
+        return;
+    }
+    for (unsigned p = 0; p < 16; p++) {
+        uint32_t in = st_get(0x33100 + 4 * p, 4);
+
+        in = (in & ~dw.pin_mask[p]) | (dw.pin_level[p] & dw.pin_mask[p]);
+        inp[p] = in & 0xFFFF;
+    }
+    exti_sample(&dw.exti, inp);
+    qemu_set_irq(dw.nvic[4], exti_line(&dw.exti, cmode1, 4));
+    qemu_set_irq(dw.nvic[5], exti_line(&dw.exti, cmode1, 5));
+    qemu_set_irq(dw.nvic[12], exti_line(&dw.exti, cmode1, 12));
+    qemu_set_irq(dw.nvic[13], exti_line(&dw.exti, cmode1, 13));
+}
+
+static bool exti_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    uint32_t reg = o & ~3u;
+
+    if (!dw_exti_fm3 || reg > 0x18 || o + size > reg + 4) {
+        *v = st_get(off, size);             /* stored: the pre-X.2 model, or a register the EXTI does not define */
+        return true;
+    }
+    *v = word_part(exti_reg_read(&dw.exti, reg), reg, o, size);
+    return true;
+}
+
+static bool exti_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    uint32_t reg = o & ~3u, sh = 8 * (o - reg), mask;
+
+    if (!dw_exti_fm3 || reg > 0x18 || o + size > reg + 4) {
+        st_put(off, size, val);
+        return true;
+    }
+    mask = (size == 4 ? 0xFFFFFFFFu : ((1u << (8 * size)) - 1)) << sh;
+    exti_reg_write(&dw.exti, reg, (exti_reg_read(&dw.exti, reg) & ~mask) | ((val << sh) & mask));
+    dw_exti_update();
+    return true;
 }
 
 /*
@@ -479,38 +1032,27 @@ static bool crc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 /* ------------------------------------------------------------------ MFS5: CSIO slave to the AP */
 
 /*
- * MFS5 0x40038500 [I FM3 MFS CSIO]: SMR +0x00 (7:5 mode, 2 = CSIO), SCR +0x01 (7 UPCL, 6 MS =
- * slave, 4 RIE, 3 TIE, 1 RXE, 0 TXE), ESCR +0x04, SSR +0x05 (3 ORE, 2 RDRF, 1 TDRE, 0 TBI),
- * TDR/RDR +0x08, BGR +0x0C, FCR0 +0x14 (3 FCL2, 2 FCL1, 1 FE2, 0 FE1), FCR1 +0x15 (0 FSEL: 0 =
- * FIFO1 transmit), FBYTE1 +0x18 / FBYTE2 +0x19 (write: trigger level, read: bytes held),
- * +0x20 / +0x24 stored.  [O harness] SioOpen 0xB404 / SioStart 0xBA04 arm the slave: FIFOs
- * cleared, SMR 0x41, FBYTE2 0x80, 128 TDR writes (the status frame), SCR 0x5B last; the RX ISR
- * 0xBB47 needs RDRF with 128 bytes (FBYTE2 trigger) and reads them from RDR; the TX ISR 0xBBF3
- * needs TDRE.  Transmit and receive FIFOs hold 128 bytes.
- * J.1: an AP XFER is never held.  It is answered at once from the hardware enable state
- * (mfs5_slave_on: SMR mode 2 and SCR MS, RXE and TXE [I]).  Slave on: the AP's bytes enter the RX
- * FIFO, a byte that does not fit sets SSR ORE and is dropped (cleared by SCR CRE [I]), and the
- * reply shifts out the TX FIFO; an empty TX FIFO shifts out 0xFF (underrun [A]).  Slave off: the
- * reply is 0xFF and nothing is delivered to Darwin [A].  The AP's checks reject an all-0xFF reply,
- * so an underrun or an off slave is a visible firmware retry, never a faked success.
+ * MFS5 0x40038500 [I FM3 MFS CSIO]: the register and FIFO rules are the pure block (plan X.1, model X1); this is the
+ * glue (IRQ lines, the idle timer and the register access). [O harness] SioOpen 0xB404 / SioStart 0xBA04 arm the slave:
+ * FIFOs cleared, SMR 0x41, FBYTE2 0x80, 128 TDR writes (the status frame), SCR last (UPCL 0x80, then 0x5B). The RX ISR
+ * 0xBB46 needs RDRF with 128 bytes (FBYTE2 trigger) and reads them from RDR; the TX ISR 0xBBF2 needs TDRE; the ISRs
+ * test SSR ORE (bit 11 of the 16-bit SSR, bit 3 of the byte at +0x05) [O, dw_sio.lst].
+ * J.1: an AP XFER is never held. It is answered at once from the hardware enable state (csio_slave_on). Slave off:
+ * the reply is 0xFF and nothing is delivered to Darwin [A]. The AP's checks reject an all-0xFF reply, so an underrun or
+ * an off slave is a visible firmware retry, never a faked success.
+ * darwin-mfs-fm3 (plan X.1): =on the CM rules; =off the pre-X.1 slave (the ORE lock of the uv-gates run).
  */
-static unsigned mfs5_trigger(void)
-{
-    uint8_t t = dw.io[0x38519];
+static bool dw_mfs_fm3 = true;          /* darwin-mfs-fm3 */
+static QEMUTimer *dw_idle_timer;        /* FRIIE idle detection: 8 baud clocks after the last character */
 
-    return (dw.io[0x38514] & 2) && t ? t : 1;
-}
-
-/* J.1 hardware enable state [I FM3 MFS CSIO]: SMR mode 2 (CSIO), SCR MS (slave), RXE and TXE. */
 static bool mfs5_slave_on(void)
 {
-    uint8_t smr = dw.io[0x38500], scr = dw.io[0x38501];
-
-    return (smr & 0xE0) == 0x40 && (scr & 0x40) && (scr & 3) == 3;
+    return csio_slave_on(&dw.csio);
 }
 
 static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
 static void mfs5_update(void);
+static void mfs5_idle_arm(void);
 
 /*
  * plan U.1 sio-boundary-apply (file scope, resolved at init like the other options).  The AP's XFER carries its
@@ -614,34 +1156,18 @@ static void dw_sio_apply(DwSioRec *r)
                   "and applied with it %s", r->seq, r->stamp, r->on ? "on" : "off", on ? "on" : "off");
         return;
     }
-    if (on) {
-        for (uint32_t i = 0; i < r->n; i++) {
-            if (dw.rx_n < DW_FIFO) {
-                dw.rxf[dw.rx_n++] = r->in[i];
-            } else {
-                lost++;
-            }
-            if (dw.tx_n) {
-                got[i] = dw.txf[0];
-                memmove(dw.txf, dw.txf + 1, --dw.tx_n);
-            } else {
-                got[i] = 0xFF;
-                under++;
-            }
-        }
-        if (memcmp(got, r->ans, r->n)) {
-            char *want = dw_sio_hex(r->ans, r->n), *have = dw_sio_hex(got, r->n);
+    csio_shift(&dw.csio, r->in, r->n, got, &lost, &under);   /* plan X.1: the same shift as the answer */
+    if (on && memcmp(got, r->ans, r->n)) {
+        char *want = dw_sio_hex(r->ans, r->n), *have = dw_sio_hex(got, r->n);
 
-            dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered %s, the TX FIFO "
-                      "shifted %s at its stamp (the answer and the applied bytes differ)",
-                      r->seq, r->stamp, want, have);
-            g_free(want);
-            g_free(have);
-            return;
-        }
+        dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered %s, the TX FIFO "
+                  "shifted %s at its stamp (the answer and the applied bytes differ)",
+                  r->seq, r->stamp, want, have);
+        g_free(want);
+        g_free(have);
+        return;
     }
     if (lost) {
-        dw.io[0x38505] |= 0x08;                  /* SSR ORE [I]: RX genuinely full at the stamp */
         if (dw.ore_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: mfs5 receive overrun: %u AP bytes dropped, ORE set "
                          "[I] (XFER seq %u, stamp %" PRId64 " ns, icount %" PRId64 ")\n", lost,
@@ -660,6 +1186,7 @@ static void dw_sio_apply(DwSioRec *r)
         }
     }
     mfs5_update();
+    mfs5_idle_arm();
     a6700_sio_count_queue(false);
 }
 
@@ -708,8 +1235,11 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, const uint8_t *in, uint3
     r->n = n;
     r->on = mfs5_slave_on();
     memcpy(r->in, in, n);
-    for (uint32_t i = 0; i < n; i++) {
-        r->ans[i] = (r->on && i < dw.tx_n) ? dw.txf[i] : 0xFF;   /* underrun 0xFF only past the FIFO */
+    {
+        DwCsio peek = dw.csio;      /* plan X.1: the answer is the shift of a copy; the apply shifts the real state */
+        uint32_t lost = 0, under = 0;
+
+        csio_shift(&peek, in, n, r->ans, &lost, &under);
     }
     g_queue_push_tail(&dw_sioq, r);
     dw_sio_last_at = at;
@@ -741,26 +1271,8 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
     uint32_t under = 0, lost = 0;
 
     stl_le_p(body, seq);
-    for (uint32_t i = 0; i < n; i++) {
-        if (!on) {
-            body[4 + i] = 0xFF;
-            continue;
-        }
-        if (dw.rx_n < DW_FIFO) {
-            dw.rxf[dw.rx_n++] = in[i];
-        } else {
-            lost++;
-        }
-        if (dw.tx_n) {
-            body[4 + i] = dw.txf[0];
-            memmove(dw.txf, dw.txf + 1, --dw.tx_n);
-        } else {
-            body[4 + i] = 0xFF;
-            under++;
-        }
-    }
+    csio_shift(&dw.csio, in, n, body + 4, &lost, &under);     /* plan X.1: the same shift as the stamped path */
     if (lost) {
-        dw.io[0x38505] |= 0x08;                  /* SSR ORE [I] */
         if (dw.ore_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: mfs5 receive overrun: %u AP bytes dropped, ORE set "
                          "[I] (icount %" PRId64 ")\n", lost, dw_icount());
@@ -770,7 +1282,7 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
         if (dw.off_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: SIO slave off (SMR 0x%02x SCR 0x%02x): XFER seq %u "
                          "answered with 0xFF, nothing delivered [A] (icount %" PRId64 ")\n",
-                         dw.io[0x38500], dw.io[0x38501], seq, dw_icount());
+                         dw.csio.reg[0x00], dw.csio.reg[0x01], seq, dw_icount());
         }
     } else if (under) {
         if (dw.under_xfers++ < DW_LOG_MAX) {
@@ -779,6 +1291,7 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
         }
     }
     mfs5_update();
+    mfs5_idle_arm();
     dw.xfers++;
     if (dw.xfers <= DW_LOG_MAX || dw.xfers % 100 == 0) {
         error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes, %s: AP byte0 0x%02x, "
@@ -793,28 +1306,48 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
 
 static void mfs5_update(void)
 {
-    uint8_t scr = dw.io[0x38501];
-    bool rdrf = dw.rx_n >= mfs5_trigger();
+    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_RX], csio_rx_irq(&dw.csio));
+    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_TX], csio_tx_irq(&dw.csio));
+}
 
-    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_RX], (scr & 0x10) && rdrf);
-    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_TX], (scr & 0x08) && dw.tx_n == 0);
+/*
+ * Idle detection (plan X.1, CM p.120): a virtual timer of 8 baud clocks from the last received character or RDR read.
+ * Armed only while csio_idle_wanted holds; it fires RDRF with characters held below the threshold.
+ */
+static void mfs5_idle_fire(void *opaque)
+{
+    if (csio_idle_wanted(&dw.csio)) {
+        dw.csio.idle = true;
+        mfs5_update();
+    }
+}
+
+static void mfs5_idle_arm(void)
+{
+    if (!dw_idle_timer) {
+        return;
+    }
+    if (csio_idle_wanted(&dw.csio)) {
+        timer_mod(dw_idle_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)csio_idle_ticks(&dw.csio) * DW_BAUD_NS);
+    } else {
+        timer_del(dw_idle_timer);
+    }
 }
 
 static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 {
     if (o == 0x08 && size <= 2) {
-        if (dw.rx_n) {
-            *v = dw.rxf[0];
-            memmove(dw.rxf, dw.rxf + 1, --dw.rx_n);
-        } else {
-            *v = 0;
-            if (!dw.rdr_empty_logged) {
-                dw.rdr_empty_logged = true;
-                error_printf("sony-a6700-darwin: mfs5 RDR read with an empty receive FIFO "
-                             "reads 0 [A] (logged once)\n");
-            }
+        bool empty;
+
+        *v = csio_rdr_read(&dw.csio, &empty);
+        if (empty && !dw.rdr_empty_logged) {
+            dw.rdr_empty_logged = true;
+            error_printf("sony-a6700-darwin: mfs5 RDR read with an empty receive FIFO "
+                         "reads 0 [A] (logged once)\n");
         }
         mfs5_update();
+        mfs5_idle_arm();
         return true;
     }
     if (o < 0x0A && o + size > 0x08) {
@@ -822,18 +1355,7 @@ static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
     }
     *v = 0;
     for (unsigned i = 0; i < size; i++) {
-        unsigned r = o + i;
-        uint8_t b = dw.io[off + i];
-
-        if (r == 0x05) {
-            b = (dw.rx_n >= mfs5_trigger() ? 0x04 : 0) | (dw.tx_n == 0 ? 0x03 : 0) |
-                (dw.io[0x38505] & 0x08);            /* ORE [I] */
-        } else if (r == 0x18) {
-            b = dw.tx_n;
-        } else if (r == 0x19) {
-            b = dw.rx_n;
-        }
-        *v |= (uint32_t)b << (8 * i);
+        *v |= (uint32_t)csio_read_byte(&dw.csio, o + i) << (8 * i);
     }
     return true;
 }
@@ -843,11 +1365,10 @@ static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
     static bool enable_logged;
 
     if (o == 0x08 && size <= 2) {
-        if (dw.tx_n >= DW_FIFO) {
+        if (!csio_tdr_write(&dw.csio, val)) {
             dw_refuse("mfs5: transmit FIFO overflow");
             return true;
         }
-        dw.txf[dw.tx_n++] = val;
         mfs5_update();
         return true;
     }
@@ -855,39 +1376,20 @@ static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
         return false;                      /* TDR/RDR: byte or halfword only */
     }
     for (unsigned i = 0; i < size; i++) {
-        unsigned r = o + i;
-        uint8_t b = val >> (8 * i);
-
-        if (r == 0x01) {
-            b &= 0x7F;                     /* UPCL reads 0 [I] */
-            if (b & 0x04) {
-                dw.io[0x38505] &= ~0x08;   /* CRE clears ORE [I] */
-            }
-            b &= ~0x04;                    /* CRE reads 0 [I] */
-        } else if (r == 0x05) {
-            continue;                      /* SSR: writes ignored [I]; ORE is cleared by SCR CRE */
-        } else if (r == 0x14) {
-            if (b & 0x04) {
-                dw.tx_n = 0;
-            }
-            if (b & 0x08) {
-                dw.rx_n = 0;
-            }
-            b &= ~0x0C;
-        } else if (r == 0x15 && (b & 1)) {
+        if (!csio_write_byte(&dw.csio, o + i, val >> (8 * i))) {
             dw_refuse("mfs5: FCR1 FSEL = 1 (FIFO2 transmit) is not modelled");
             return true;
         }
-        dw.io[off + i] = b;
     }
     mfs5_update();
+    mfs5_idle_arm();
     if (!enable_logged && mfs5_slave_on()) {
         /* K.2 log: the power word at the first slave enable (the power gate of the owner decision) */
         uint32_t ps = dw_power_state();
 
         enable_logged = true;
         error_printf("sony-a6700-darwin: mfs5 CSIO slave armed #1 (SMR 0x%02x SCR 0x%02x), power "
-                     "state 0x%08x = %u (icount %" PRId64 ")\n", dw.io[0x38500], dw.io[0x38501],
+                     "state 0x%08x = %u (icount %" PRId64 ")\n", dw.csio.reg[0x00], dw.csio.reg[0x01],
                      ps, ps, dw_icount());
     }
     return true;
@@ -1358,6 +1860,7 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_RAZ:    v = 0; break;
     case BK_CRG:    v = crg_read(off, o, size); break;
     case BK_IRQMON: ok = irqmon_read(off, o, size, &v); break;
+    case BK_EXTI:   ok = exti_read(off, o, size, &v); break;
     case BK_GPIO:   ok = gpio_read(off, o, size, &v); break;
     case BK_ADC:    ok = adc_read(off, o, size, &v); break;
     case BK_CRC:    ok = crc_read(off, o, size, &v); break;
@@ -1396,8 +1899,16 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     switch (b->kind) {
     case BK_RAZ:    ok = false; break;
     case BK_CRG:    ok = !(o < 8 && o + size > 4); if (ok) { st_put(off, size, val); } break;
-    case BK_IRQMON: ok = o + size <= 4; if (ok) { st_put(off, size, val); } break;
+    case BK_IRQMON: ok = irqmon_write(off, o, size, val); break;
+    case BK_EXTI:   ok = exti_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
+                    if (ok && dw_exti_fm3 && ((o >= 0x618 && o < 0x61C) || (o >= 0x63C && o < 0x640))) {
+                        /* EPFR06 / EPFR15: the EINTnS routing of the EXTI channels (plan X.2) */
+                        dw.exti.eintns[0] = st_get(0x33618, 4);
+                        dw.exti.eintns[1] = st_get(0x3363C, 4);
+                        exti_routing_changed(&dw.exti);
+                        dw_exti_update();
+                    }
                     break;
     case BK_ADC:    ok = adc_write(off, o, size, val); break;
     case BK_CRC:    ok = crc_write(off, o, size, val); break;
@@ -1685,6 +2196,13 @@ static void sony_a6700_darwin_init(MachineState *machine)
                                         sysbus_mmio_get_region(SYS_BUS_DEVICE(dtim), 0), 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dtim), 0, dw.nvic[DW_IRQ_DTIM]);
 
+    dw.csio.fm3 = dw_mfs_fm3;                                  /* plan X.1: darwin-mfs-fm3 */
+    if (dw_mfs_fm3) {
+        dw_idle_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mfs5_idle_fire, NULL);
+    }
+    memset(dw.exti.lvl, 0xFF, sizeof(dw.exti.lvl));            /* plan X.2: the first sample seeds, no edge */
+    dw_exti_update();                                          /* the level present at power-on (EIRR) */
+
     if (dw_sio_bapply && !(ms->link && *ms->link && ms->tb.quantum_ns)) {
         if (dw_sio_bapply_set) {
             error_report("sio-boundary-apply=on needs darwin-link and timebase-quantum-ns (plan U.1)");
@@ -1815,6 +2333,57 @@ static void dw_set_board_power_on(Object *obj, bool value, Error **errp)
     dw_board_power_on = value;
 }
 
+static bool dw_get_mfs_fm3(Object *obj, Error **errp)
+{
+    return dw_mfs_fm3;
+}
+
+static void dw_set_mfs_fm3(Object *obj, bool value, Error **errp)
+{
+    dw_mfs_fm3 = value;
+}
+
+static bool dw_get_exti_fm3(Object *obj, Error **errp)
+{
+    return dw_exti_fm3;
+}
+
+static void dw_set_exti_fm3(Object *obj, bool value, Error **errp)
+{
+    dw_exti_fm3 = value;
+}
+
+static char *dw_get_board_pin(Object *obj, Error **errp)
+{
+    return g_strdup("");
+}
+
+/* plan X.2.3: runtime pad levels, board-pin=P2A=1/P3F=0 (the EXTI sees them through the routing) */
+static void dw_set_board_pin(Object *obj, const char *value, Error **errp)
+{
+    char **tok = g_strsplit(value ? value : "", "/", -1);
+
+    for (int i = 0; tok[i]; i++) {
+        const char *t = tok[i];
+        int port, pin;
+
+        if (!*t) {
+            continue;
+        }
+        port = g_ascii_xdigit_value(t[1]);
+        pin = (t[0] == 'P' && port >= 0) ? g_ascii_xdigit_value(t[2]) : -1;
+        if (pin < 0 || t[3] != '=' || (t[4] != '0' && t[4] != '1') || t[5]) {
+            error_setg(errp, "board-pin: '%s' is not P<port><pin>=<0|1> (hex digits, e.g. P2A=1), "
+                       "tokens separated by '/'", t);
+            g_strfreev(tok);
+            return;
+        }
+        dw_pin_set(port, pin, t[4] - '0');
+    }
+    g_strfreev(tok);
+    dw_exti_update();
+}
+
 /*
  * J.3: the lockstep boundary sample (a6700-timebase.h), the same JSON as the AP and CP machines.
  * Darwin has no cp-link, so "link" is null.  Read-only: no setter, not in the snapshot layout.
@@ -1866,6 +2435,21 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[model] E6700011 T.1: physical board inputs of the last "
                                           "real boot (power switch ON, battery and adapter ADC, pin "
                                           "levels; default on, =off: the values before T.1)");
+    object_class_property_add_bool(oc, "darwin-mfs-fm3", dw_get_mfs_fm3, dw_set_mfs_fm3);
+    object_class_property_set_description(oc, "darwin-mfs-fm3",
+                                          "[model] E6700011 X.1: MFS5 CSIO slave per FM3 CM (UPCL, REC/ORE, "
+                                          "FIFO2 overrun, FRIIE idle detection; default: on, =off: the "
+                                          "pre-X.1 slave with the ORE lock)");
+    object_class_property_add_bool(oc, "darwin-exti-fm3", dw_get_exti_fm3, dw_set_exti_fm3);
+    object_class_property_set_description(oc, "darwin-exti-fm3",
+                                          "[model] E6700011 X.2: EXTI per FM3 MP ch.8 with the EPFR pin "
+                                          "routing and the IRQ batch block (IRQCMODE, RCINTSEL, IRQ04/05/12/13MON; "
+                                          "default: on, =off: EXTI stored only)");
+    object_class_property_add_str(oc, "board-pin", dw_get_board_pin, dw_set_board_pin);
+    object_class_property_set_description(oc, "board-pin",
+                                          "[harness] E6700011 X.2.3: runtime pad levels P<port><pin>=<0|1> "
+                                          "separated by '/' (P2A=1: power switch released [I]); EXTI sees them "
+                                          "through the routing");
     object_class_property_add_str(oc, "darwin-adc", dw_get_adc, dw_set_adc);
     object_class_property_set_description(oc, "darwin-adc",
                                           "[param] E6700011: ADC inputs unit.channel:value "
