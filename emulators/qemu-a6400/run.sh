@@ -195,8 +195,13 @@ for o in json.load(open(sys.argv[1])).get("outputs", []):
     for v in CRCDC_MODEL PCIE_LINKUP DFE_DDR_READY DFE_DDR_LP PCIE_ROOTPORT              REAR_CONTROLS PCIE_CARD_READER; do
         recipe_default "$v" 1
     done
+    # Complete the clock switch requested on S1 before the self-timer fires.
+    recipe_default DFS_CONTROL 1
+    # Latch the two short shutter IRQ pulses until the guest can service them.
+    recipe_default SHUTTER_EDGE_IRQ 1
     # Keep sony-a7c's default PCIe card-reader ID (do NOT override to 0x8750+0x8751).
     recipe_default IDT_CAM "$A6400_PACKAGED_DATA_DIR/idt_cam.bin"
+    recipe_default AUDIO_INPUT silence
     recipe_default LIVEVIEW_SOURCE bars
     recipe_default EVSEL_LATE_US 500
     for v in STILL_CAPTURE FE_DMAC_POLL ZMA1_STARTUP ZMA1_JPEG_FILL ZMA1_JPEG_DECODE              CLKRST_MODEL CAIF_CAPTURE_SYNC; do
@@ -399,7 +404,15 @@ elif [ -n "${A6400_PACKAGED_DATA_DIR:-}" ]; then
 elif [ -f "$D/manifest.json" ]; then
     PACKAGED=1
 fi
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["qemu"]["version"])' "$E/../../tools/toolchain.json")"
+TOOLCHAIN_JSON=""
+for _tj in "$E/../../tools/toolchain.json" "$E/../../../bionz-x-research/tools/toolchain.json" "$E/../../../bionz-x-research-tier1/tools/toolchain.json"; do
+    if [ -f "$_tj" ]; then TOOLCHAIN_JSON="$_tj"; break; fi
+done
+if [ -n "$TOOLCHAIN_JSON" ]; then
+    VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["qemu"]["version"])' "$TOOLCHAIN_JSON")"
+else
+    VERSION="${A6400_QEMU_VERSION:-11.1.3}"
+fi
 Q="${A6400_QEMU_DIR:-$HOME/sony-a6400-qemu-$VERSION}"
 R="${RUN_DIR:-$HOME/a6400-runs}"
 if [ "$PREPARED" = 1 ]; then

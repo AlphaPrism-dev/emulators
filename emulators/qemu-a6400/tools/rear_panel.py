@@ -151,6 +151,11 @@ def press_control(qmp, name):
             {"type": "key", "data": {"key": key, "down": down}}
             for down in (True, False)
         ])
+    elif name == "shutter-full" and qmp.command(
+            "qom-get", path="/machine", property="camera-model") == "ilce_7c":
+        # QEMU spaces the contacts in virtual time, then releases S2 before S1.
+        half = {"type": "qcode", "data": KEYS["shutter-half"]}
+        qmp.command("send-key", keys=[half, key], **{"hold-time": 600})
     else:
         qmp.command("send-key", keys=[key], **{"hold-time": 180})
 

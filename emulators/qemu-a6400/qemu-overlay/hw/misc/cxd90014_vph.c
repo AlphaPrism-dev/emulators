@@ -622,6 +622,23 @@ static bool vph_aif_busy_needed(void *opaque)
     return s->aif_busy_us > 0;
 }
 
+static bool vph_sysv_1v_needed(void *opaque)
+{
+    VphState *s = opaque;
+    return s->sysv_1v_timer && timer_pending(s->sysv_1v_timer);
+}
+
+static const VMStateDescription vmstate_cxd_vph_sysv_1v = {
+    .name = "cxd90014-vph/sysv-1v",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vph_sysv_1v_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(sysv_1v_timer, VphState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd_vph_aif_busy = {
     .name = "cxd90014-vph/aif-busy",
     .version_id = 1,
@@ -656,6 +673,7 @@ static const VMStateDescription vmstate_cxd_vph = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd_vph_aif_busy,
+        &vmstate_cxd_vph_sysv_1v,
         NULL
     }
 };

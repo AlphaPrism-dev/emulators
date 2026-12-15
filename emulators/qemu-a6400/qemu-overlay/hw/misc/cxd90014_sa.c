@@ -70,6 +70,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/cxd90045_cam.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -153,8 +154,11 @@ struct CxdSaState {
     uint32_t venc_es_size;
     uint32_t venc_es_wp;
     uint32_t venc_frames;
+    DeviceState *movie_clock;
     QEMUTimer *aud_enc_timer;
     bool aud_enc_active;
+    bool aud_lpcm_be;
+    uint64_t aud_stop_sample;
     bool aud_stop_pending;
     uint8_t aud_stop_ticks;
     uint32_t aud_shm_pa;
@@ -1084,7 +1088,11 @@ static void sa_movie_video_hle(CxdSaState *s, uint32_t cmd, uint32_t arg_pa)
 
 #define SA_AUD_AU_SAMPLES 1440u
 #define SA_AUD_AU_BYTES   (SA_AUD_AU_SAMPLES * 4u) /* 0x1680 = 5760 B */
-#define SA_AUD_TICK_NS    (30 * SCALE_MS)
+static int64_t sa_aud_tick_ns(CxdSaState *s)
+{
+    return (int64_t)SA_AUD_AU_SAMPLES * NANOSECONDS_PER_SECOND /
+           cxd90045_movie_pcm_rate(s->movie_clock);
+}
 
 static void sa_aud_post_report(CxdSaState *s, uint32_t report_id)
 {
@@ -1121,7 +1129,7 @@ static void sa_aud_write_sa_info(CxdSaState *s)
 }
 
 static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa);
-static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf);
+static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf, uint32_t bytes);
 
 static void sa_aud_enc_tick(void *opaque)
 {
@@ -1162,9 +1170,16 @@ static void sa_aud_enc_tick(void *opaque)
                        MEMTXATTRS_UNSPECIFIED, rp_buf, 4);
     avcon_aaug_rp = ldl_le_p(rp_buf);
 
+    uint32_t samples = SA_AUD_AU_SAMPLES;
+    if (s->aud_stop_sample > s->aud_pts_48k) {
+        samples = MIN(samples, s->aud_stop_sample - s->aud_pts_48k);
+    }
+    bool eos = s->aud_stop_sample && s->aud_stop_sample - s->aud_pts_48k == samples;
+    uint32_t bytes = samples * 4;
+
     next_es = s->aud_es_base +
               (uint32_t)(((uint64_t)(s->aud_es_wp - s->aud_es_base) +
-                          SA_AUD_AU_BYTES) % s->aud_es_size);
+                          bytes) % s->aud_es_size);
     next_aaug = s->aud_aaug_base +
                 (uint32_t)(((uint64_t)(s->aud_aaug_wp - s->aud_aaug_base) +
                             0x20u) % s->aud_aaug_size);
@@ -1178,36 +1193,42 @@ static void sa_aud_enc_tick(void *opaque)
     }
 
     if (next_aaug != avcon_aaug_rp &&
-        (s->aud_es_size - used) > SA_AUD_AU_BYTES) {
+        (s->aud_es_size - used) > bytes) {
         uint8_t au_buf[SA_AUD_AU_BYTES] = {0};
         uint8_t aaug[0x20] = {0};
 
-        if (s->aud_pcm_base && s->aud_pcm_size >= SA_AUD_AU_BYTES &&
+        if (s->aud_pcm_base && s->aud_pcm_size >= bytes &&
             s->aud_pcm_size <= (64u << 20) &&
             sa_ram_range(s->aud_pcm_base, s->aud_pcm_size, false)) {
             uint32_t pcm_off = (s->aud_pcm_rp - s->aud_pcm_base) %
                                s->aud_pcm_size;
-            uint32_t first = MIN(SA_AUD_AU_BYTES, s->aud_pcm_size - pcm_off);
+            uint32_t first = MIN(bytes, s->aud_pcm_size - pcm_off);
             address_space_read(&address_space_memory,
                                s->aud_pcm_base + pcm_off,
                                MEMTXATTRS_UNSPECIFIED, au_buf, first);
-            if (first < SA_AUD_AU_BYTES) {
+            if (first < bytes) {
                 address_space_read(&address_space_memory, s->aud_pcm_base,
                                    MEMTXATTRS_UNSPECIFIED, au_buf + first,
-                                   SA_AUD_AU_BYTES - first);
+                                   bytes - first);
             }
             s->aud_pcm_rp = s->aud_pcm_base +
-                            (uint32_t)(((uint64_t)pcm_off + SA_AUD_AU_BYTES) %
+                            (uint32_t)(((uint64_t)pcm_off + bytes) %
                                        s->aud_pcm_size);
         }
 
-        sa_aud_write_es_au(s, au_buf);
+        /* XAVC S LPCM carries big-endian samples from the little-endian DMA ring. */
+        if (s->aud_lpcm_be) {
+            for (size_t i = 0; i < bytes; i += 2) {
+                stw_be_p(au_buf + i, lduw_le_p(au_buf + i));
+            }
+        }
+        sa_aud_write_es_au(s, au_buf, bytes);
 
-        stl_le_p(aaug + 0x00, 0x00000000u);
+        stl_le_p(aaug + 0x00, eos ? 0x80000000u : 0);
         stl_le_p(aaug + 0x04, (uint32_t)s->aud_pts_48k);
         stl_le_p(aaug + 0x08, (uint32_t)(s->aud_pts_48k >> 32));
         stl_le_p(aaug + 0x10, s->aud_es_wp);
-        stl_le_p(aaug + 0x14, SA_AUD_AU_BYTES);
+        stl_le_p(aaug + 0x14, bytes);
         if (sa_ram_range(s->aud_aaug_wp, sizeof(aaug), true)) {
             address_space_write(&address_space_memory, s->aud_aaug_wp,
                                 MEMTXATTRS_UNSPECIFIED, aaug, sizeof(aaug));
@@ -1215,28 +1236,34 @@ static void sa_aud_enc_tick(void *opaque)
 
         s->aud_es_wp = next_es;
         s->aud_aaug_wp = next_aaug;
-        s->aud_pts_48k += SA_AUD_AU_SAMPLES;
+        s->aud_pts_48k += samples;
+        if (eos) {
+            s->aud_stop_sample = 0;
+            s->aud_enc_active = false;
+            s->aud_stop_pending = true;
+            s->aud_stop_ticks = 0;
+        }
         sa_aud_write_sa_info(s);
     }
 
 rearm:
     timer_mod(s->aud_enc_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SA_AUD_TICK_NS);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sa_aud_tick_ns(s));
 }
 
-static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf)
+static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf, uint32_t bytes)
 {
     if (!sa_ram_range(s->aud_es_base, s->aud_es_size, true)) {
         return;
     }
     uint32_t es_off = (s->aud_es_wp - s->aud_es_base) % s->aud_es_size;
-    uint32_t first = MIN(SA_AUD_AU_BYTES, s->aud_es_size - es_off);
+    uint32_t first = MIN(bytes, s->aud_es_size - es_off);
     address_space_write(&address_space_memory, s->aud_es_base + es_off,
                         MEMTXATTRS_UNSPECIFIED, au_buf, first);
-    if (first < SA_AUD_AU_BYTES) {
+    if (first < bytes) {
         address_space_write(&address_space_memory, s->aud_es_base,
                             MEMTXATTRS_UNSPECIFIED, au_buf + first,
-                            SA_AUD_AU_BYTES - first);
+                            bytes - first);
     }
 }
 
@@ -1251,7 +1278,7 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
     s->aud_shm_pa = shm_pa;
     if (!timer_pending(s->aud_enc_timer)) {
         timer_mod(s->aud_enc_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SA_AUD_TICK_NS);
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sa_aud_tick_ns(s));
     }
     address_space_read(&address_space_memory, shm_pa + 0x100u,
                        MEMTXATTRS_UNSPECIFIED, qbuf, sizeof(qbuf));
@@ -1313,6 +1340,8 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                     (start_addr - s->aud_pcm_base) < s->aud_pcm_size) {
                     s->aud_pcm_rp = start_addr;
                 }
+                s->aud_lpcm_be = len >= 0x18 && ldl_le_p(qbuf + off + 20) == 6;
+                s->aud_stop_sample = 0;
                 s->aud_pts_48k = start_smp;
                 s->aud_enc_active = true;
                 s->aud_stop_pending = false;
@@ -1321,7 +1350,7 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                 sa_aud_post_report(s, 0x42u);
                 timer_mod(s->aud_enc_timer,
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                          SA_AUD_TICK_NS);
+                          sa_aud_tick_ns(s));
             }
             break;
         case 0x43: /* COMMAND_STOP_ENCODE */
@@ -1331,9 +1360,19 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                 s->aud_aaug_base && s->aud_aaug_size >= 0x40u &&
                 s->aud_aaug_size <= (64u << 20) &&
                 (s->aud_aaug_size & 0x1Fu) == 0u) {
+                /* A7C XAVC S supplies the exclusive PCM stop position. Drain
+                 * captured samples to it, including the final partial AU. */
+                if (s->movie_clock && s->aud_lpcm_be && len >= 16) {
+                    uint64_t stop = ldq_le_p(qbuf + off + 8);
+                    if (stop > s->aud_pts_48k &&
+                        stop - s->aud_pts_48k <= s->aud_pcm_size / 4) {
+                        s->aud_stop_sample = stop;
+                        break;
+                    }
+                }
                 uint8_t zero_au[SA_AUD_AU_BYTES] = {0};
                 uint8_t aaug[0x20] = {0};
-                sa_aud_write_es_au(s, zero_au);
+                sa_aud_write_es_au(s, zero_au, SA_AUD_AU_BYTES);
                 stl_le_p(aaug + 0x00, 0x80000000u);
                 stl_le_p(aaug + 0x04, (uint32_t)s->aud_pts_48k);
                 stl_le_p(aaug + 0x08, (uint32_t)(s->aud_pts_48k >> 32));
@@ -1357,7 +1396,7 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                 s->aud_stop_ticks = 0;
                 timer_mod(s->aud_enc_timer,
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                          SA_AUD_TICK_NS);
+                          sa_aud_tick_ns(s));
             } else {
                 s->aud_enc_active = false;
                 s->aud_stop_pending = false;
@@ -1868,6 +1907,8 @@ static void sa_reset(DeviceState *dev)
     s->aud_aaug_wp = 0;
     s->aud_rep_idx = 0;
     s->aud_pts_48k = 0;
+    s->aud_stop_sample = 0;
+    s->aud_lpcm_be = false;
     sa_update(s);
 }
 
@@ -1913,6 +1954,8 @@ static void sa_init(Object *obj)
 }
 
 static const Property sa_props[] = {
+    DEFINE_PROP_LINK("movie-clock", CxdSaState, movie_clock,
+                     "cxd90045-imola", DeviceState *),
     DEFINE_PROP_UINT32("index", CxdSaState, index, 0),
     DEFINE_PROP_UINT64("base", CxdSaState, base, 0),    /* log only */
     DEFINE_PROP_STRING("core-id", CxdSaState, core_id),
@@ -1975,7 +2018,7 @@ static bool sa_aud_enc_needed(void *opaque)
 
 static const VMStateDescription vmstate_cxd_sa_aud_enc = {
     .name = "cxd90014-sa/aud-enc",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = sa_aud_enc_needed,
     .fields = (const VMStateField[]) {
@@ -1995,6 +2038,8 @@ static const VMStateDescription vmstate_cxd_sa_aud_enc = {
         VMSTATE_UINT32(aud_rep_idx, CxdSaState),
         VMSTATE_UINT64(aud_pts_48k, CxdSaState),
         VMSTATE_TIMER_PTR(aud_enc_timer, CxdSaState),
+        VMSTATE_BOOL_V(aud_lpcm_be, CxdSaState, 2),
+        VMSTATE_UINT64_V(aud_stop_sample, CxdSaState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
