@@ -1157,6 +1157,24 @@ static int64_t dw_sio_ev_at(const DwSioRec *r)
     return r->stamp + muldiv64(r->ev / 2 + (r->ev & 1), r->t_ns, r->n);
 }
 
+/*
+ * plan Y follow-up: frames with an event before the current clock that has not fired ("due" in the boundary JSON). Read
+ * only. An event at the clock itself is not due: it fires at the resume, at its stamp, so a stop on it is not a fault.
+ * A frame in flight across a full boundary keeps its later events and is not due.
+ */
+static uint64_t dw_sio_due(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t due = 0;
+
+    for (GList *l = g_queue_peek_head_link(&dw_sioq); l; l = l->next) {
+        if (dw_sio_ev_at(l->data) < now) {
+            due++;
+        }
+    }
+    return due;
+}
+
 /* Applies the queued events due by limit, in stamp order; a frame leaves the queue after its last event. */
 static void dw_sio_drain(int64_t limit)
 {
@@ -2330,7 +2348,8 @@ static void sony_a6700_darwin_init(MachineState *machine)
         error_printf("sony-a6700-darwin: default-on options inert (prerequisite absent, not set "
                      "explicitly): sio-boundary-apply\n");
     }
-    a6700_sio_set_boundary_apply(dw_sio_bapply);   /* plan U.1: HELLO version 2 and the stamped XFER */
+    a6700_sio_set_boundary_apply(dw_sio_bapply);   /* plan U.1: HELLO version 3 and the stamped XFER */
+    a6700_sio_set_due(dw_sio_due);                 /* plan Y follow-up: "due" in the boundary JSON */
     if (dw_sio_bapply) {
         qemu_add_vm_change_state_handler(dw_sio_vm_change, NULL);
     }

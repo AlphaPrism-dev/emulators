@@ -46,6 +46,14 @@ void a6700_sio_set_xfer_time(bool on);
 /* plan U.1 counters: an XFER held for its stamp (in: sent by the AP, received by Darwin) and answered or applied (out) */
 void a6700_sio_count_queue(bool in);
 bool a6700_sio_queue_counts(uint64_t *queued, uint64_t *applied);
+/*
+ * plan Y follow-up: "due" = frames the Darwin side holds with an event before its virtual clock that has not fired
+ * (the boundary JSON). A frame in flight across a full boundary has its later events not due and is not counted.
+ * The machine that holds the queue sets the counter; the other end reports 0.
+ */
+typedef uint64_t (*A6700SioDueFn)(void);
+void a6700_sio_set_due(A6700SioDueFn fn);
+uint64_t a6700_sio_queue_due(void);
 
 /*
  * Frames that crossed the SIO link in this process, for the lockstep drift guard (a6700-timebase.h,

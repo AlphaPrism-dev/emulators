@@ -289,6 +289,7 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
  * J.2: "sio" is {"tx", "rx"} the same way for the SIO link (a6700-sio.c): XFER/XFER_RESP frames
  * sent and received by this process (the AP is master, Darwin the slave; zero on the CP).
  * U.1: with sio-boundary-apply, "sio" adds "queued" (XFERs held for their stamp) and "applied".
+ * plan Y follow-up: "sio" also adds "due" (frames with an event before this clock not yet fired; 0 on the AP).
  * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
  * Takes ownership of link_json.
  */
@@ -304,7 +305,8 @@ static inline char *a6700_timebase_boundary_json_x(char *link_json, char *extra_
     }
     a6700_sio_frame_counts(&sio_tx, &sio_rx);
     if (a6700_sio_queue_counts(&sio_queued, &sio_applied)) {   /* plan U.1: the stamped link's queue */
-        sio_extra = g_strdup_printf(",\"queued\":%" PRIu64 ",\"applied\":%" PRIu64, sio_queued, sio_applied);
+        sio_extra = g_strdup_printf(",\"queued\":%" PRIu64 ",\"applied\":%" PRIu64 ",\"due\":%" PRIu64,
+                                    sio_queued, sio_applied, a6700_sio_queue_due());
     }
     out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
                           ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64

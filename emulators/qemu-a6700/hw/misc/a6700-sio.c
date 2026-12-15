@@ -478,6 +478,19 @@ bool a6700_sio_queue_counts(uint64_t *queued, uint64_t *applied)
     return sio_bapply;
 }
 
+/* plan Y follow-up: the Darwin side's due counter (set by its machine; unset means nothing is held). */
+static A6700SioDueFn sio_due_fn;
+
+void a6700_sio_set_due(A6700SioDueFn fn)
+{
+    sio_due_fn = fn;
+}
+
+uint64_t a6700_sio_queue_due(void)
+{
+    return sio_due_fn ? sio_due_fn() : 0;
+}
+
 /* ------------------------------------------------------------------ registers */
 
 static uint64_t sio_read(void *opaque, hwaddr off, unsigned size)
