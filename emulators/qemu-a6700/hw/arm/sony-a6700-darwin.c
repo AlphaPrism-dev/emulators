@@ -1418,7 +1418,7 @@ static void dw_pwr_reset(void)
  * bit while SOT drives it, else the pull level. On a single wire SIN samples the wire, so the SIN byte is the inverse of
  * the transmitted byte [I, the echo]; on two wires SIN sees the pull level (no peer [U]). A SIN pin the MFS does not reach
  * reads the idle level [A]. Reach: PFR bit 1 is the peripheral function, PFR 0 is GPIO [MP p.503 (PDF 505)]; a
- * GPIO input (DDR 0) stays connected to a peripheral input, a GPIO output (DDR 1) disconnects it [MP Table 2-2 p.492
+ * GPIO input (DDR 0) stays connected to a peripheral input, a GPIO output (DDR 1) feeds back its own level [MP Table 2-2 p.492
  * (PDF 494)]; the DDR of a peripheral pin is ignored [MP p.506 (PDF 508)].
  */
 static uint8_t dw_wire_sin(bool connected, bool single, bool pull_hi, bool drv, uint8_t out)
@@ -1440,14 +1440,18 @@ static uint8_t dw_wire_sin(bool connected, bool single, bool pull_hi, bool drv, 
  * PDOR4 bit 9). SOT2 (P49, PFR4.9 = 1) drives the wire while SOE is set and a character shifts (sh is that byte); with P49
  * released (PFR4.9 = 0) a GPIO output (DDR4.9 = 1) drives it with PDOR4.9 [C2, MP p.492-506]. SIN (P48) reads the pin
  * while PFR4.8 = 1, or while PFR4.8 = 0 and DDR4.8 = 0 (GPIO input: the peripheral input stays valid, footnote *1 of
- * MP Table 2-2, printed p.492 = PDF 494); a GPIO output (DDR4.8 = 1) disconnects it.
+ * MP Table 2-2, printed p.492 = PDF 494); with a GPIO output (DDR4.8 = 1) it reads the pin's own output PDOR4.8 ("(FB)").
  */
 static uint8_t mfs2_sin_byte(uint32_t pfr, uint32_t ddr, uint32_t pdor, const DwCsio *c, uint8_t sh, bool single,
                              bool pull_hi)
 {
-    bool connected = (pfr & (1u << 8)) || !(ddr & (1u << 8)), drv = false;
+    bool drv = false;
     uint8_t out = 0xFF;
 
+    if (!(pfr & (1u << 8)) && (ddr & (1u << 8))) {
+        /* P48 is a GPIO output: the peripheral input reads the pin's own output level, "(FB)" in MP Table 2-2 */
+        return (pdor & (1u << 8)) ? 0xFF : 0x00;
+    }
     if (pfr & (1u << 9)) {
         drv = (c->reg[0x00] & 0x01) && c->shifting;
         out = sh;
@@ -1455,7 +1459,7 @@ static uint8_t mfs2_sin_byte(uint32_t pfr, uint32_t ddr, uint32_t pdor, const Dw
         drv = true;
         out = (pdor & (1u << 9)) ? 0xFF : 0x00;
     }
-    return dw_wire_sin(connected, single, pull_hi, drv, out);
+    return dw_wire_sin(true, single, pull_hi, drv, out);
 }
 
 /* a channel's access class (R4): the generic core, the pre-Z.1 MFS3 model, the stored-only guards, or refused */
