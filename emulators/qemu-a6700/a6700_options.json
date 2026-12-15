@@ -1080,6 +1080,18 @@
     "group": "model",
     "type": "bool"
    },
+   "darwin-mfs2-pull": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-mfs2-wire": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "darwin-mfs2-wiring": {
+    "group": "param",
+    "type": "str"
+   },
    "darwin-mfs3-i2c": {
     "group": "model",
     "type": "bool"

@@ -525,12 +525,574 @@ static void exti_reg_write(DwExti *e, uint32_t reg, uint32_t v)
     default:   break;                           /* EIRR is read only; NMI is not modelled */
     }
 }
+
+/*
+ * plan Z.1 (model X6): one generic MFS core per channel ch0..ch7 at 0x40038000 + 0x100 * ch [W MP ch.8 p.711]. The mode is
+ * SMR.MD [W CM p.254]: 000 UART normal and 001 UART multiprocessor (TX to a per-channel log line, RX from an optional
+ * input, else an idle line), 010 CSIO (master with SCR.MS = 0 and its internal clock, slave with MS = 1, the rules above),
+ * 011 LIN (refused on enable [A]), 100 I2C master. The FIFOs, FBYTE and the FCR rules are the CSIO rules in every mode. One
+ * character time (mfs_char_ns) and one pair of interrupt factors (mfs_irq_lines) serve every mode. A bit is (BGR + 1) MFS
+ * clocks [A, DW_BAUD_NS].
+ */
+#define DW_MFS_CH       8           /* [W MP p.711] MFS ch.0..ch.7 */
+#define DW_MFS_LINE     96          /* [A] UART TX log line: flushed at LF or when full */
+#define DW_MFS_LOG      16          /* [A] per-kind log bound */
+#define DW_I2C_SLOTS    8           /* [A] bus device slots */
+#define DW_I2C_BITS     9           /* [A] one byte = 8 data bits and the ACK slot, 9 bit times [task Z.1 5] */
+#define DW_MFS_MODE_UART    0
+#define DW_MFS_MODE_UART_MP 1
+#define DW_MFS_MODE_CSIO    2
+#define DW_MFS_MODE_LIN     3
+#define DW_MFS_MODE_I2C     4
+
+/* How the glue reaches a channel (R4): the generic core, the pre-Z.1 MFS3 I2C model, stored with guards, or refused. */
+enum { MFS_REFUSE, MFS_CORE, MFS_LEGACY_I2C, MFS_STORE };
+
+/* I2C register bits, byte offsets from the channel base: IBCR +0x01 [W CM p.247-253], IBSR +0x04 [W CM p.256-261],
+ * ISMK +0x11 [W CM p.269], ISBA +0x10 [W CM p.270]. IBSR and SSR share the 16-bit register at +0x04. */
+#define IBCR_MSS    0x80            /* master/slave select, write 0 with INT = 1 generates a STOP [CM p.247-248] */
+#define IBCR_ACT    0x40            /* read: ACT; write: SCC (iteration start, repeated START) [CM p.248-249] */
+#define IBCR_ACKE   0x20            /* acknowledge enable [CM p.249] */
+#define IBCR_WSEL   0x10            /* wait selection [CM p.250] */
+#define IBCR_CNDE   0x08            /* condition (START/STOP) interrupt enable [CM p.250] */
+#define IBCR_INTE   0x04            /* interrupt enable [CM p.250] */
+#define IBCR_BER    0x02            /* bus error [CM p.251] (never set: no bus error source is modelled [A]) */
+#define IBCR_INT    0x01            /* interrupt flag: set after each byte, cleared by a written 0 [CM p.251-253] */
+#define IBSR_FBT    0x80            /* first byte [CM p.256] */
+#define IBSR_RACK   0x40            /* acknowledge flag, 1 = NACK [CM p.256] */
+#define IBSR_RSA    0x20            /* reserved address [CM p.257] */
+#define IBSR_TRX    0x10            /* data direction, 1 = transmit [CM p.258] */
+#define IBSR_AL     0x08            /* arbitration lost: never set (single master [A]) */
+#define IBSR_RSC    0x04            /* iteration start check [CM p.259] */
+#define IBSR_SPC    0x02            /* stop condition check [CM p.259-260] */
+#define IBSR_BB     0x01            /* bus busy [CM p.260] */
+#define ISMK_EN     0x80            /* interface enable, 1 = enabled [CM p.269] */
+#define ISBA_SAEN   0x80            /* slave address enable [CM p.270] */
+
+/* Per-channel state beyond the registers and FIFOs (DwCsio). */
+typedef struct DwMfsX {
+    uint8_t sh;                     /* the byte in the shift register: a TX character or an I2C byte */
+    uint8_t a7;                     /* I2C: 7-bit address of the transfer */
+    bool go;                        /* I2C: a queued byte may start (START, repeated START, or INT acknowledged) */
+    bool rd;                        /* I2C: the transfer is a master receive */
+    bool addressed;                 /* I2C: the device ACKed the address */
+    bool nack_rest;                 /* I2C: a NACK: the rest of the transfer is NACKed [A] */
+    unsigned line_n;                /* UART: TX log line length */
+    char line[DW_MFS_LINE + 1];
+} DwMfsX;
+
+typedef struct DwMfs {
+    DwCsio csio;                    /* registers and FIFOs (the rules depend on SMR.MD) */
+    DwMfsX x;
+} DwMfs;
+
+/*
+ * I2C bus device interface (Z.1): an address maps to one device's ops. start() answers the address byte (true = ACK),
+ * write() takes a master data byte (true = ACK), read() returns the device's next data byte, stop() ends the transfer.
+ * A slot with on = false is an absent address (NACK, one line) [R4].
+ */
+typedef struct DwI2cOps {
+    bool (*start)(uint8_t a7, bool read);
+    bool (*write)(uint8_t b);
+    uint8_t (*read)(void);
+    void (*stop)(void);
+} DwI2cOps;
+
+typedef struct DwI2cSlot {
+    uint8_t a7;
+    bool on;
+    const DwI2cOps *ops;
+} DwI2cSlot;
+
+static DwI2cSlot dw_i2c_bus[DW_I2C_SLOTS];
+static unsigned dw_i2c_nslots;
+static bool dw_i2c_logged[128];     /* one address line per 7-bit address */
+
+static void dw_i2c_register(uint8_t a7, const DwI2cOps *ops, bool on)
+{
+    if (dw_i2c_nslots < DW_I2C_SLOTS) {
+        dw_i2c_bus[dw_i2c_nslots].a7 = a7;
+        dw_i2c_bus[dw_i2c_nslots].on = on;
+        dw_i2c_bus[dw_i2c_nslots].ops = ops;
+        dw_i2c_nslots++;
+    }
+}
+
+static void dw_i2c_note(uint8_t wire, const char *what)
+{
+    unsigned a7 = wire >> 1;
+
+    if (dw_i2c_logged[a7]) {
+        return;
+    }
+    dw_i2c_logged[a7] = true;
+    error_printf("sony-a6700-darwin: i2c address 0x%02x (wire 0x%02x): %s\n", a7, wire, what);
+}
+
+/* the ops of a present device at a 7-bit address, no log */
+static const DwI2cOps *i2c_dev_ops(uint8_t a7)
+{
+    for (unsigned i = 0; i < dw_i2c_nslots; i++) {
+        if (dw_i2c_bus[i].a7 == a7) {
+            return dw_i2c_bus[i].on ? dw_i2c_bus[i].ops : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* the device of an address on the bus; an absent address is logged once and NACKed */
+static const DwI2cOps *dw_i2c_find(uint8_t a7)
+{
+    const DwI2cOps *ops = i2c_dev_ops(a7);
+
+    if (!ops) {
+        dw_i2c_note(a7 << 1, "no device at this address: NACK [A]");
+    }
+    return ops;
+}
+
+/*
+ * darwin-i2c-0x6b [A] (the pre-Z.1 stand-in, ported unchanged): ACKs a write address, NACKs a read; the first data byte is
+ * the register pointer and the rest are stored with auto-increment. Reads are not served.
+ */
+static struct {
+    uint8_t reg;
+    bool reg_set;
+    uint8_t regs[256];
+    unsigned logs;
+} dw_0x6b;
+
+static bool dw_0x6b_start(uint8_t a7, bool read)
+{
+    if (read) {
+        dw_i2c_note((a7 << 1) | 1, "read transfer not served: NACK [A]");
+        return false;
+    }
+    dw_i2c_note(a7 << 1, "0x6B stand-in ACKs the address [A]");
+    dw_0x6b.reg_set = false;
+    return true;
+}
+
+static bool dw_0x6b_write(uint8_t b)
+{
+    if (!dw_0x6b.reg_set) {
+        dw_0x6b.reg = b;
+        dw_0x6b.reg_set = true;
+        return true;
+    }
+    dw_0x6b.regs[dw_0x6b.reg++] = b;
+    if (dw_0x6b.logs++ < DW_MFS_LOG) {
+        error_printf("sony-a6700-darwin: 0x6B stand-in: reg 0x%02x <- 0x%02x [A]\n", dw_0x6b.reg - 1, b);
+    }
+    return true;
+}
+
+static uint8_t dw_0x6b_read(void)
+{
+    return 0xFF;                    /* not reached: the address is NACKed for a read */
+}
+
+static void dw_0x6b_stop(void)
+{
+    dw_0x6b.reg_set = false;
+}
+
+static const DwI2cOps dw_0x6b_ops = { dw_0x6b_start, dw_0x6b_write, dw_0x6b_read, dw_0x6b_stop };
+
+/*
+ * MFS2 line (Z.3 R1, R3.3, C2). The SOT driver is an inverting open-drain driver [A]: the wire is the inverse of the SOT
+ * bit while SOT drives it, else the pull level. On a single wire SIN samples the wire, so the SIN byte is the inverse of
+ * the transmitted byte [I, the echo]; on two wires SIN sees the pull level (no peer [U]). A SIN pin the MFS does not reach
+ * reads the idle level [A]. Reach: PFR bit 1 is the peripheral function, PFR 0 is GPIO [MP p.503 (PDF 505)]; a
+ * GPIO input (DDR 0) stays connected to a peripheral input, a GPIO output (DDR 1) disconnects it [MP Table 2-2 p.492
+ * (PDF 494)]; the DDR of a peripheral pin is ignored [MP p.506 (PDF 508)].
+ */
+static uint8_t dw_wire_sin(bool connected, bool single, bool pull_hi, bool drv, uint8_t out)
+{
+    uint8_t pull = pull_hi ? 0xFF : 0x00;
+
+    if (!connected) {
+        return 0xFF;
+    }
+    if (!single) {
+        return pull;
+    }
+    return drv ? (uint8_t)~out : pull;
+}
+
+/*
+ * The SIN byte of MFS2 for one character (Z.3). pfr, ddr and pdor are the port 4 words (PFR4 bits 8/9, DDR4 bits 8/9,
+ * PDOR4 bit 9). SOT2 (P49, PFR4.9 = 1) drives the wire while SOE is set and a character shifts (sh is that byte); with P49
+ * released (PFR4.9 = 0) a GPIO output (DDR4.9 = 1) drives it with PDOR4.9 [C2, MP p.492-506]. The pin is connected to SIN
+ * when PFR4.8 = 1 or DDR4.8 = 0 [MP Table 2-2 p.492].
+ */
+static uint8_t mfs2_sin_byte(uint32_t pfr, uint32_t ddr, uint32_t pdor, const DwCsio *c, uint8_t sh, bool single,
+                             bool pull_hi)
+{
+    bool connected = (pfr & (1u << 8)) || !(ddr & (1u << 8)), drv = false;
+    uint8_t out = 0xFF;
+
+    if (pfr & (1u << 9)) {
+        drv = (c->reg[0x00] & 0x01) && c->shifting;
+        out = sh;
+    } else if (ddr & (1u << 9)) {
+        drv = true;
+        out = (pdor & (1u << 9)) ? 0xFF : 0x00;
+    }
+    return dw_wire_sin(connected, single, pull_hi, drv, out);
+}
+
+/* a channel's access class (R4): the generic core, the pre-Z.1 MFS3 model, the stored-only guards, or refused */
+static int mfs_access(unsigned ch, bool fm3, bool mfs3_i2c, bool wire)
+{
+    switch (ch) {
+    case 0:
+        return fm3 ? MFS_CORE : MFS_STORE;                     /* =off: the MFS0 guards */
+    case 2:
+        return (fm3 && wire) ? MFS_CORE : MFS_REFUSE;           /* =off: refused, as before Z.3 */
+    case 3:
+        if (!mfs3_i2c) {
+            return MFS_STORE;
+        }
+        return fm3 ? MFS_CORE : MFS_LEGACY_I2C;
+    case 5:
+        return MFS_CORE;                                        /* the AP link: the slave with fm3 on or off */
+    case 1: case 4: case 6: case 7:
+        return fm3 ? MFS_CORE : MFS_REFUSE;
+    default:
+        return MFS_REFUSE;
+    }
+}
+
+static unsigned mfs_mode(const DwCsio *c)
+{
+    return (c->reg[0x00] >> 5) & 7;
+}
+
+/* power-on values [W CM p.278 FBYTE 0x08, p.269 ISMK 0x7F]; the registers the CM gives no value for are 0 [A] */
+static void mfs_reset(DwMfs *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->csio.reg[0x19] = 0x08;
+    m->csio.reg[0x11] = 0x7F;
+}
+
+/* One character time, all modes [A]: UART 1 start + 8 data + 1 or 2 stop bits (SMR SBL), CSIO 8 bits, I2C 9 bit times */
+static uint64_t mfs_char_ns(const DwCsio *c)
+{
+    unsigned mode = mfs_mode(c), bits = 8, bgr = c->reg[0x0C] | (c->reg[0x0D] << 8);
+
+    if (mode == DW_MFS_MODE_UART || mode == DW_MFS_MODE_UART_MP) {
+        bits = 1 + 8 + ((c->reg[0x00] & 0x08) ? 2 : 1);
+    } else if (mode == DW_MFS_MODE_I2C) {
+        bits = DW_I2C_BITS;
+    }
+    return (uint64_t)bits * (bgr + 1u) * DW_BAUD_NS;
+}
+
+/* RX and TX interrupt factors of a channel. The I2C mode raises its factors on the RX line [CM p.251, p.259]. */
+static void mfs_irq_lines(const DwMfs *m, bool *rx, bool *tx)
+{
+    const DwCsio *c = &m->csio;
+
+    if (mfs_mode(c) == DW_MFS_MODE_I2C) {
+        uint8_t ibcr = c->reg[0x01], ibsr = c->reg[0x04];
+
+        *rx = ((ibcr & IBCR_INTE) && (ibcr & IBCR_INT)) || ((ibcr & IBCR_CNDE) && (ibsr & (IBSR_SPC | IBSR_RSC)));
+        *tx = false;
+        return;
+    }
+    *rx = csio_rx_irq(c);
+    *tx = csio_tx_irq(c);
+}
+
+/* A UART TX character is logged at its end: printable bytes into the channel's line, flushed at LF or when full. */
+static void uart_tx_log(DwMfsX *x, unsigned ch, uint8_t b)
+{
+    if (b != '\n') {
+        x->line[x->line_n++] = (b >= 0x20 && b < 0x7F) ? (char)b : '?';
+    }
+    if (b == '\n' || x->line_n == DW_MFS_LINE) {
+        x->line[x->line_n] = '\0';
+        error_printf("sony-a6700-darwin: mfs%u UART TX: %s\n", ch, x->line);
+        x->line_n = 0;
+    }
+}
+
+/* The UART receiver: a byte from the optional input (no input = the line is idle, RDRF stays clear) [A]. FRE and PE per
+ * CM p.61-62 (SSR bits 4 and 5), set by the caller when the frame has them. The hook has no input source yet (Z.1). */
+static __attribute__((unused)) void uart_rx_feed(DwCsio *c, uint8_t b, bool fre, bool pe)
+{
+    uint32_t lost = 0;
+
+    if (fre) {
+        c->reg[0x05] |= 0x10;
+    }
+    if (pe) {
+        c->reg[0x05] |= 0x20;
+    }
+    csio_rx_char(c, b, &lost);
+}
+
+/* I2C: a STOP (MSS 0 written with INT = 1 on an active bus): the device sees stop, SPC is set [CM p.259-260] */
+static void i2c_stop(DwCsio *c, DwMfsX *x)
+{
+    const DwI2cOps *ops = x->addressed ? i2c_dev_ops(x->a7) : NULL;
+
+    if (ops) {
+        ops->stop();
+    }
+    c->reg[0x01] &= ~(IBCR_MSS | IBCR_ACT | IBCR_INT);
+    c->reg[0x04] = (c->reg[0x04] & ~(IBSR_FBT | IBSR_RSA | IBSR_TRX | IBSR_BB)) | IBSR_SPC;
+    x->addressed = false;
+    x->nack_rest = false;
+    x->go = false;
+}
+
+/*
+ * IBCR (+0x01) write [CM p.247-253, flows p.246-247]. START (MSS 0 -> 1) needs ISMK EN = 1 and a queued byte; the
+ * repeated START is SCC with MSS, ACT and INT set; INT cleared by a written 0 starts the next queued byte; STOP is MSS
+ * 0 with INT = 1 on an active bus. The write only moves state: the byte timing is the caller's (mfs_tx_start).
+ */
+static void i2c_ibcr_write(DwCsio *c, DwMfsX *x, uint8_t b)
+{
+    uint8_t old = c->reg[0x01];
+    bool was_mss = old & IBCR_MSS, act = old & IBCR_ACT, was_int = old & IBCR_INT;
+    bool now_mss = b & IBCR_MSS, scc = b & IBCR_ACT;
+    static bool logged;
+
+    /* ACT and BER are hardware-owned; a written 1 on INT has no effect, a written 0 clears it */
+    c->reg[0x01] = (b & (IBCR_MSS | IBCR_ACKE | IBCR_WSEL | IBCR_CNDE | IBCR_INTE)) | (old & (IBCR_ACT | IBCR_BER)) |
+                   (old & b & IBCR_INT);
+    if (!was_mss && now_mss) {                                      /* START [CM p.247-248] */
+        if (!(c->reg[0x11] & ISMK_EN)) {
+            c->reg[0x01] &= ~IBCR_MSS;                              /* the interface is disabled [CM p.269] */
+            if (!logged) {
+                logged = true;
+                error_printf("sony-a6700-darwin: i2c MSS set with ISMK EN = 0: no START [CM p.269] [A]\n");
+            }
+        } else if (!c->tx_n) {
+            if (!logged) {
+                logged = true;
+                error_printf("sony-a6700-darwin: i2c START with an empty TX FIFO: nothing sent (fail-closed) [A]\n");
+            }
+        } else {
+            c->reg[0x01] |= IBCR_ACT;
+            c->reg[0x04] = (c->reg[0x04] & ~(IBSR_RACK | IBSR_RSA | IBSR_RSC | IBSR_SPC | IBSR_TRX)) |
+                           IBSR_FBT | IBSR_TRX | IBSR_BB;
+            x->go = true;
+            x->addressed = false;
+            x->nack_rest = false;
+        }
+    } else if (was_mss && !now_mss) {                               /* MSS 0: STOP only with INT = 1 [CM p.248] */
+        if (act && was_int) {
+            i2c_stop(c, x);
+        } else if (act) {
+            c->reg[0x01] |= IBCR_MSS;                               /* kept: the bus is not released with INT = 0 [A] */
+        }
+    } else if (was_mss && now_mss && act && was_int && scc) {       /* SCC: repeated START, clears INT [CM p.249-250] */
+        c->reg[0x01] &= ~IBCR_INT;
+        c->reg[0x04] = (c->reg[0x04] & ~(IBSR_FBT | IBSR_TRX)) | IBSR_FBT | IBSR_TRX;
+        x->go = true;
+        x->addressed = false;
+        x->nack_rest = false;
+    } else if (was_mss && now_mss && act && was_int && !(b & IBCR_INT)) {  /* INT acknowledged [CM p.251, p.253] */
+        x->go = true;
+    }
+}
+
+/* ISMK (+0x11) write: EN = 0 disables the interface (MSS, ACT, BB and INT clear) [CM p.269]; SM bits are stored */
+static void i2c_ismk_write(DwCsio *c, DwMfsX *x, uint8_t b)
+{
+    bool was_en = c->reg[0x11] & ISMK_EN;
+
+    c->reg[0x11] = b;
+    if (was_en && !(b & ISMK_EN)) {
+        if (x->addressed) {
+            i2c_stop(c, x);
+        }
+        c->reg[0x01] &= ~(IBCR_MSS | IBCR_ACT | IBCR_INT);
+        c->reg[0x04] &= ~IBSR_BB;
+    }
+}
+
+/* One I2C byte has been shifted (its 9 bit times are over): the addressed device answers, RACK and INT are set [CM p.256,
+ * p.252-253, p.258]. The first byte is the address; a data byte goes to a write device, a dummy byte of a master receive
+ * is clocked and the device's byte enters the receive FIFO (FBYTE2 = rx length, RDRF at the threshold [CM p.263, p.278]). */
+static void i2c_byte_end(DwCsio *c, DwMfsX *x, uint8_t sent, uint32_t *lost)
+{
+    uint8_t ibsr = c->reg[0x04];
+    const DwI2cOps *ops = NULL;
+    bool ack = false;
+
+    if (ibsr & IBSR_FBT) {
+        uint8_t hi = sent & 0xF0;
+
+        x->a7 = sent >> 1;
+        x->rd = sent & 1;
+        x->addressed = false;
+        x->nack_rest = false;
+        ibsr &= ~(IBSR_FBT | IBSR_RSA | IBSR_TRX);
+        if (hi == 0x00 || hi == 0xF0) {
+            ibsr |= IBSR_RSA;                                       /* reserved address [CM p.257] */
+        }
+        if (!x->rd) {
+            ibsr |= IBSR_TRX;                                       /* master transmit [CM p.258] */
+        }
+        ops = dw_i2c_find(x->a7);
+        if (ops && ops->start(x->a7, x->rd)) {
+            ack = true;
+            x->addressed = true;
+        } else {
+            x->nack_rest = true;
+        }
+    } else if (x->addressed && !x->nack_rest) {
+        ops = i2c_dev_ops(x->a7);
+        if (!x->rd) {
+            ack = ops && ops->write(sent);
+            if (!ack) {
+                x->nack_rest = true;
+            }
+        } else if (ops) {
+            /* a dummy byte: the device's byte is received, the master's ACK is the RX FIFO state [CM p.253 item 4] */
+            csio_rx_char(c, ops->read(), lost);
+            ack = (csio_fe2(c) && !(c->reg[0x01] & IBCR_WSEL)) ? c->tx_n > 0 : (c->reg[0x01] & IBCR_ACKE);
+        }
+    }
+    ibsr = (ibsr & ~IBSR_RACK) | (ack ? 0 : IBSR_RACK);
+    c->reg[0x04] = ibsr;
+    c->reg[0x01] |= IBCR_INT;
+}
+
+/*
+ * IBSR write: SPC and RSC are cleared by a written 0 [CM p.259-260]; the other bits are hardware-owned. SSR (+0x05) is the
+ * CSIO rule (REC clears ORE).
+ */
+static void i2c_ibsr_write(DwCsio *c, uint8_t b)
+{
+    uint8_t clr = IBSR_SPC | IBSR_RSC;
+
+    c->reg[0x04] = (c->reg[0x04] & ~clr) | (c->reg[0x04] & b & clr);
+}
+
+/* Register write of a channel. false = refused (a mode or a bit the model does not implement). TDR is handled by the caller. */
+static bool mfs_write_reg(DwCsio *c, DwMfsX *x, unsigned r, uint8_t b)
+{
+    unsigned mode;
+
+    if (r == 0x00) {
+        if (((b >> 5) & 7) == DW_MFS_MODE_LIN) {                     /* LIN is not modelled: refused on enable [A] */
+            return false;
+        }
+        return csio_write_byte(c, r, b);
+    }
+    mode = mfs_mode(c);
+    if (mode == DW_MFS_MODE_I2C) {
+        switch (r) {
+        case 0x01: i2c_ibcr_write(c, x, b); return true;
+        case 0x04: i2c_ibsr_write(c, b); return true;
+        case 0x10:
+            if (b & ISBA_SAEN) {                                    /* slave address detection: not modelled [A] */
+                return false;
+            }
+            c->reg[0x10] = b;
+            return true;
+        case 0x11: i2c_ismk_write(c, x, b); return true;
+        default: break;
+        }
+    } else if (mode == DW_MFS_MODE_UART || mode == DW_MFS_MODE_UART_MP) {
+        if (r == 0x05) {
+            if (b & 0x80) {                                         /* REC clears PE, FRE and ORE [CM p.61] */
+                c->reg[0x05] &= ~0x38;
+            }
+            return true;
+        }
+    }
+    return csio_write_byte(c, r, b);
+}
+
+/* Register read of a channel. */
+static uint8_t mfs_read_reg(const DwCsio *c, unsigned r)
+{
+    unsigned mode = mfs_mode(c);
+
+    if (r == 0x05 && (mode == DW_MFS_MODE_UART || mode == DW_MFS_MODE_UART_MP)) {
+        return csio_read_byte(c, r) | (c->reg[0x05] & 0x30);       /* PE and FRE are stored [CM p.61-62] */
+    }
+    return csio_read_byte(c, r);
+}
+
+/*
+ * Starts the next character if the mode allows it: UART (TXE, data held), CSIO master (TXE, MS = 0, data held), I2C (a
+ * byte is due: START, repeated START or INT acknowledged). The byte leaves FIFO1 at its start (TDRE, FBYTE1). true = the
+ * caller arms the character timer (mfs_char_ns).
+ */
+static bool mfs_tx_start(DwMfs *m)
+{
+    DwCsio *c = &m->csio;
+    DwMfsX *x = &m->x;
+    unsigned mode = mfs_mode(c);
+    uint32_t under = 0;
+    bool go = false;
+
+    if (c->shifting || !c->tx_n) {
+        return false;
+    }
+    switch (mode) {
+    case DW_MFS_MODE_UART:
+    case DW_MFS_MODE_UART_MP:
+        go = c->reg[0x01] & 0x01;                                   /* TXE */
+        break;
+    case DW_MFS_MODE_CSIO:
+        go = (c->reg[0x01] & 0x01) && !(c->reg[0x01] & 0x40);        /* TXE, master (MS = 0) */
+        break;
+    case DW_MFS_MODE_I2C:
+        go = x->go && (c->reg[0x01] & IBCR_ACT);
+        x->go = false;
+        break;
+    default:
+        break;
+    }
+    if (!go) {
+        return false;
+    }
+    x->sh = csio_char_start(c, &under);
+    return true;
+}
+
+/*
+ * A character's end: UART TX goes to the log; CSIO master receives the SIN byte of the character; I2C completes the byte.
+ * sin is the byte the wire carries for this character (the caller's wire model, 0xFF for an idle line).
+ */
+static void mfs_char_end(DwMfs *m, unsigned ch, uint8_t sin)
+{
+    DwCsio *c = &m->csio;
+    uint32_t lost = 0;
+
+    switch (mfs_mode(c)) {
+    case DW_MFS_MODE_UART:
+    case DW_MFS_MODE_UART_MP:
+        uart_tx_log(&m->x, ch, m->x.sh);
+        c->shifting = false;
+        break;
+    case DW_MFS_MODE_CSIO:
+        csio_char_end(c, sin, &lost);
+        break;
+    case DW_MFS_MODE_I2C:
+        i2c_byte_end(c, &m->x, m->x.sh, &lost);
+        c->shifting = false;
+        break;
+    default:
+        c->shifting = false;
+        break;
+    }
+}
 /* test-block-end: darwin-fm3-core */
 
 /* ------------------------------------------------------------------ file-scope state */
 
 enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
-       BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI };
+       BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI, BK_MFS };     /* BK_MFS: MFS ch.1, 2, 4, 6, 7 (plan Z.1) */
 
 typedef struct DwBlock {
     uint32_t base, size;
@@ -554,8 +1116,13 @@ static DwBlock dw_blocks[] = {
     { 0x40033000, 0x1000, BK_GPIO,   "gpio" },
     { 0x40035000, 0x1000, BK_LVD,    "lvd-dstb" },
     { 0x40038000, 0x0100, BK_MFS0,   "mfs0" },
+    { 0x40038100, 0x0100, BK_MFS,    "mfs1" },
+    { 0x40038200, 0x0100, BK_MFS,    "mfs2" },
     { 0x40038300, 0x0100, BK_MFS3,   "mfs3" },
+    { 0x40038400, 0x0100, BK_MFS,    "mfs4" },
     { 0x40038500, 0x0100, BK_MFS5,   "mfs5" },
+    { 0x40038600, 0x0100, BK_MFS,    "mfs6" },
+    { 0x40038700, 0x0100, BK_MFS,    "mfs7" },
     { 0x40039000, 0x1000, BK_CRC,    "crc" },
     { 0x4003B000, 0x1000, BK_STORE,  "rtc" },
     { 0x40060000, 0x1000, BK_DMAC,   "dmac" },
@@ -575,9 +1142,9 @@ typedef struct DwState {
     /* CRC unit */
     uint16_t crc;
     /* MFS5 CSIO slave (plan X.1: registers and FIFOs in csio) and EXTI (plan X.2) */
-    DwCsio csio;
+    DwCsio csio;                    /* unused since plan Z.1: the channels are dw_mfs[] (kept for the layout) */
     DwExti exti;
-    bool rdr_empty_logged;
+    bool rdr_empty_logged;          /* unused since plan Z.1 (dw_mfs_rdr_logged[]) */
     /* J.1 case counts (XFERs answered with the slave off, with a TX underrun, with an RX overrun) */
     uint64_t off_xfers, under_xfers, ore_xfers;
     /* link */
@@ -1073,11 +1640,21 @@ static bool crc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * darwin-mfs-fm3 (plan X.1): =on the CM rules; =off the pre-X.1 slave (the ORE lock of the uv-gates run).
  */
 static bool dw_mfs_fm3 = true;          /* darwin-mfs-fm3 */
-static QEMUTimer *dw_idle_timer;        /* FRIIE idle detection: 8 baud clocks after the last character */
+static bool dw_mfs3_i2c = true;         /* darwin-mfs3-i2c (MFS3 I2C master, plan K.1) */
+
+/* plan Z.1/Z.3: the channel state (the AP link owns channel 5, the slave) and its timers */
+static DwMfs dw_mfs[DW_MFS_CH];
+static QEMUTimer *dw_mfs_char[DW_MFS_CH];   /* the character timer of a channel (mfs_char_ns) */
+static QEMUTimer *dw_mfs_idle[DW_MFS_CH];   /* FRIIE idle detection: 8 baud clocks after the last character */
+static bool dw_mfs_rdr_logged[DW_MFS_CH];
+static bool dw_mfs2_wire = true;            /* darwin-mfs2-wire [stand-in] */
+static bool dw_mfs2_wire_set;
+static bool dw_mfs2_single = true;          /* darwin-mfs2-wiring=single-wire [A] */
+static bool dw_mfs2_pull_hi = true;         /* darwin-mfs2-pull=high [A] */
 
 static bool mfs5_slave_on(void)
 {
-    return csio_slave_on(&dw.csio);
+    return csio_slave_on(&dw_mfs[5].csio);
 }
 
 static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
@@ -1233,7 +1810,7 @@ static void dw_sio_apply(DwSioRec *r)
                   "and applied with it %s", r->seq, r->stamp, r->on ? "on" : "off", on ? "on" : "off");
         return;
     }
-    csio_shift(&dw.csio, r->in, r->n, got, &lost, &under);   /* plan X.1: the same shift as the answer */
+    csio_shift(&dw_mfs[5].csio, r->in, r->n, got, &lost, &under);   /* plan X.1: the same shift as the answer */
     if (on && memcmp(got, r->ans, r->n)) {
         char *want = dw_sio_hex(r->ans, r->n), *have = dw_sio_hex(got, r->n);
 
@@ -1289,7 +1866,7 @@ static void dw_sio_char_event(DwSioRec *r)
         return;
     }
     if (!(r->ev & 1)) {
-        uint8_t got = csio_char_start(&dw.csio, &r->under);
+        uint8_t got = csio_char_start(&dw_mfs[5].csio, &r->under);
 
         if (got != r->ans[k]) {
             dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered 0x%02x for character %u, "
@@ -1297,7 +1874,7 @@ static void dw_sio_char_event(DwSioRec *r)
             return;
         }
     } else {
-        csio_char_end(&dw.csio, r->in[k], &r->lost);
+        csio_char_end(&dw_mfs[5].csio, r->in[k], &r->lost);
         mfs5_idle_arm();
     }
     mfs5_update();
@@ -1371,7 +1948,7 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, int64_t t_ns, const uint
     r->chars = dw_mfs_fm3 && t_ns > 0 && r->on;   /* plan Y.2: per character; =off or T = 0: one frame at the stamp */
     memcpy(r->in, in, n);
     {
-        DwCsio peek = dw.csio;      /* plan X.1: the answer is the shift of a copy; the apply shifts the real state */
+        DwCsio peek = dw_mfs[5].csio;      /* plan X.1: the answer is the shift of a copy; the apply shifts the real state */
         uint32_t lost = 0, under = 0;
 
         csio_shift(&peek, in, n, r->ans, &lost, &under);
@@ -1407,7 +1984,7 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
     uint32_t under = 0, lost = 0;
 
     stl_le_p(body, seq);
-    csio_shift(&dw.csio, in, n, body + 4, &lost, &under);     /* plan X.1: the same shift as the stamped path */
+    csio_shift(&dw_mfs[5].csio, in, n, body + 4, &lost, &under);     /* plan X.1: the same shift as the stamped path */
     if (lost) {
         if (dw.ore_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: mfs5 receive overrun: %u AP bytes dropped, ORE set "
@@ -1418,7 +1995,7 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
         if (dw.off_xfers++ < DW_LOG_MAX) {
             error_printf("sony-a6700-darwin: SIO slave off (SMR 0x%02x SCR 0x%02x): XFER seq %u "
                          "answered with 0xFF, nothing delivered [A] (icount %" PRId64 ")\n",
-                         dw.csio.reg[0x00], dw.csio.reg[0x01], seq, dw_icount());
+                         dw_mfs[5].csio.reg[0x00], dw_mfs[5].csio.reg[0x01], seq, dw_icount());
         }
     } else if (under) {
         if (dw.under_xfers++ < DW_LOG_MAX) {
@@ -1440,50 +2017,108 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
     a6700_sio_count_frame(true);
 }
 
+/*
+ * NVIC lines of a channel under IRQCMODE 1 [W MP Table 7-1 p.271-274, the layout of the X1 notes]: ch.0..3 share one line
+ * for RX, TX and status; ch.4..7 have an RX line and a TX line (ch.4 19/20, ch.5 21/22, ch.6 42/43, ch.7 44/45).
+ */
+static const uint8_t dw_mfs_rx_irq[DW_MFS_CH] = { 15, 16, 17, 18, 19, DW_IRQ_MFS5_RX, 42, 44 };
+static const uint8_t dw_mfs_tx_irq[DW_MFS_CH] = { 15, 16, 17, 18, 20, DW_IRQ_MFS5_TX, 43, 45 };
+
+static void dw_mfs_irq(unsigned ch)
+{
+    bool rx, tx;
+
+    mfs_irq_lines(&dw_mfs[ch], &rx, &tx);
+    if (dw_mfs_rx_irq[ch] == dw_mfs_tx_irq[ch]) {
+        qemu_set_irq(dw.nvic[dw_mfs_rx_irq[ch]], rx || tx);
+    } else {
+        qemu_set_irq(dw.nvic[dw_mfs_rx_irq[ch]], rx);
+        qemu_set_irq(dw.nvic[dw_mfs_tx_irq[ch]], tx);
+    }
+}
+
 static void mfs5_update(void)
 {
-    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_RX], csio_rx_irq(&dw.csio));
-    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_TX], csio_tx_irq(&dw.csio));
+    dw_mfs_irq(5);
 }
 
 /*
  * Idle detection (plan X.1, CM p.120): a virtual timer of 8 baud clocks from the last received character or RDR read.
  * Armed only while csio_idle_wanted holds; it fires RDRF with characters held below the threshold.
  */
-static void mfs5_idle_fire(void *opaque)
+static void dw_mfs_idle_fire(void *opaque)
 {
-    if (csio_idle_wanted(&dw.csio)) {
-        dw.csio.idle = true;
-        mfs5_update();
+    unsigned ch = (unsigned)(uintptr_t)opaque;
+
+    if (csio_idle_wanted(&dw_mfs[ch].csio)) {
+        dw_mfs[ch].csio.idle = true;
+        dw_mfs_irq(ch);
+    }
+}
+
+static void dw_mfs_idle_arm(unsigned ch)
+{
+    if (!dw_mfs_idle[ch]) {
+        return;
+    }
+    if (csio_idle_wanted(&dw_mfs[ch].csio)) {
+        timer_mod(dw_mfs_idle[ch], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)csio_idle_ticks(&dw_mfs[ch].csio) * DW_BAUD_NS);
+    } else {
+        timer_del(dw_mfs_idle[ch]);
     }
 }
 
 static void mfs5_idle_arm(void)
 {
-    if (!dw_idle_timer) {
-        return;
-    }
-    if (csio_idle_wanted(&dw.csio)) {
-        timer_mod(dw_idle_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  (int64_t)csio_idle_ticks(&dw.csio) * DW_BAUD_NS);
-    } else {
-        timer_del(dw_idle_timer);
+    dw_mfs_idle_arm(5);
+}
+
+/* the SIN byte of MFS2 (Z.3): the wire model of the pins (MP p.503, p.492 Table 2-2, p.506) */
+static uint8_t dw_mfs2_sin(void)
+{
+    return mfs2_sin_byte(st_get(0x33010, 4), st_get(0x33210, 4), st_get(0x33410, 4), &dw_mfs[2].csio,
+                         dw_mfs[2].x.sh, dw_mfs2_single, dw_mfs2_pull_hi);
+}
+
+/* plan Z.1 character engine: the timer of a channel fires at the end of its character */
+static void dw_mfs_kick(unsigned ch)
+{
+    if (mfs_tx_start(&dw_mfs[ch])) {
+        timer_mod(dw_mfs_char[ch], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (int64_t)mfs_char_ns(&dw_mfs[ch].csio));
     }
 }
 
-static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+static void dw_mfs_char_fire(void *opaque)
 {
+    unsigned ch = (unsigned)(uintptr_t)opaque;
+    uint8_t sin = ch == 2 ? dw_mfs2_sin() : 0xFF;     /* the other channels: the idle line [A] */
+
+    mfs_char_end(&dw_mfs[ch], ch, sin);
+    dw_mfs_irq(ch);
+    dw_mfs_kick(ch);
+}
+
+static bool mfs3_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v);
+static bool mfs3_write(uint32_t off, uint32_t o, unsigned size, uint32_t val);
+static bool guard_write(DwBlock *b, uint32_t off, uint32_t o, unsigned size, uint32_t val);
+
+/* Register access of a channel (plan Z.1): the TDR/RDR halfword rules of the CSIO slave, then the mode rules of the block. */
+static bool dw_mfs_read(unsigned ch, uint32_t o, unsigned size, uint32_t *v)
+{
+    DwMfs *m = &dw_mfs[ch];
+
     if (o == 0x08 && size <= 2) {
         bool empty;
 
-        *v = csio_rdr_read(&dw.csio, &empty);
-        if (empty && !dw.rdr_empty_logged) {
-            dw.rdr_empty_logged = true;
-            error_printf("sony-a6700-darwin: mfs5 RDR read with an empty receive FIFO "
-                         "reads 0 [A] (logged once)\n");
+        *v = csio_rdr_read(&m->csio, &empty);
+        if (empty && !dw_mfs_rdr_logged[ch]) {
+            dw_mfs_rdr_logged[ch] = true;
+            error_printf("sony-a6700-darwin: mfs%u RDR read with an empty receive FIFO reads 0 [A] "
+                         "(logged once)\n", ch);
         }
-        mfs5_update();
-        mfs5_idle_arm();
+        dw_mfs_irq(ch);
+        dw_mfs_idle_arm(ch);
         return true;
     }
     if (o < 0x0A && o + size > 0x08) {
@@ -1491,44 +2126,87 @@ static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
     }
     *v = 0;
     for (unsigned i = 0; i < size; i++) {
-        *v |= (uint32_t)csio_read_byte(&dw.csio, o + i) << (8 * i);
+        *v |= (uint32_t)mfs_read_reg(&m->csio, o + i) << (8 * i);
     }
     return true;
 }
 
-static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+static bool dw_mfs_write(unsigned ch, uint32_t o, unsigned size, uint32_t val)
 {
+    DwMfs *m = &dw_mfs[ch];
     static bool enable_logged;
 
     if (o == 0x08 && size <= 2) {
-        if (!csio_tdr_write(&dw.csio, val)) {
-            dw_refuse("mfs5: transmit FIFO overflow");
+        if (!csio_tdr_write(&m->csio, val)) {
+            dw_refuse("mfs%u: transmit FIFO overflow", ch);
             return true;
         }
-        mfs5_update();
+        dw_mfs_irq(ch);
+        dw_mfs_kick(ch);
         return true;
     }
     if (o < 0x0A && o + size > 0x08) {
         return false;                      /* TDR/RDR: byte or halfword only */
     }
     for (unsigned i = 0; i < size; i++) {
-        if (!csio_write_byte(&dw.csio, o + i, val >> (8 * i))) {
-            dw_refuse("mfs5: FCR1 FSEL = 1 (FIFO2 transmit) is not modelled");
+        if (!mfs_write_reg(&m->csio, &m->x, o + i, val >> (8 * i))) {
+            dw_refuse("mfs%u +0x%x: write 0x%x is not modelled (plan Z.1)", ch, o + i,
+                      (unsigned)((val >> (8 * i)) & 0xFF));
             return true;
         }
     }
-    mfs5_update();
-    mfs5_idle_arm();
-    if (!enable_logged && mfs5_slave_on()) {
+    dw_mfs_irq(ch);
+    dw_mfs_kick(ch);
+    dw_mfs_idle_arm(ch);
+    if (ch == 5 && !enable_logged && mfs5_slave_on()) {
         /* K.2 log: the power word at the first slave enable (the power gate of the owner decision) */
         uint32_t ps = dw_power_state();
 
         enable_logged = true;
         error_printf("sony-a6700-darwin: mfs5 CSIO slave armed #1 (SMR 0x%02x SCR 0x%02x), power "
-                     "state 0x%08x = %u (icount %" PRId64 ")\n", dw.csio.reg[0x00], dw.csio.reg[0x01],
+                     "state 0x%08x = %u (icount %" PRId64 ")\n", m->csio.reg[0x00], m->csio.reg[0x01],
                      ps, ps, dw_icount());
     }
     return true;
+}
+
+/* the channel (0..7) of an MFS block, -1 for the other blocks */
+static int dw_mfs_chan(const DwBlock *b)
+{
+    switch (b->kind) {
+    case BK_MFS0: case BK_MFS3: case BK_MFS5: case BK_MFS:
+        return (int)((b->base - 0x40038000u) >> 8);
+    default:
+        return -1;
+    }
+}
+
+static int dw_mfs_access(int ch)
+{
+    return mfs_access((unsigned)ch, dw_mfs_fm3, dw_mfs3_i2c, dw_mfs2_wire);
+}
+
+/* read or write of an MFS block by its access class (R4): the core, the pre-Z.1 MFS3 model, or the stored guards */
+static bool dw_mfs_block_read(const DwBlock *b, uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    int ch = dw_mfs_chan(b);
+
+    switch (dw_mfs_access(ch)) {
+    case MFS_CORE:       return dw_mfs_read((unsigned)ch, o, size, v);
+    case MFS_LEGACY_I2C: return mfs3_read(off, o, size, v);
+    default:             *v = st_get(off, size); return true;
+    }
+}
+
+static bool dw_mfs_block_write(DwBlock *b, uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    int ch = dw_mfs_chan(b);
+
+    switch (dw_mfs_access(ch)) {
+    case MFS_CORE:       return dw_mfs_write((unsigned)ch, o, size, val);
+    case MFS_LEGACY_I2C: return mfs3_write(off, o, size, val);
+    default:             return guard_write(b, off, o, size, val);
+    }
 }
 
 /* ------------------------------------------------------------------ MFS3: I2C master (E6700011 K.1) */
@@ -1540,7 +2218,6 @@ static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
  * it NACK like an absent device.  Without the master the stand-in is inert (one log line; an
  * explicit =on refuses).
  */
-static bool dw_mfs3_i2c = true;
 static bool dw_i2c_0x6b = true;
 static bool dw_i2c_0x6b_set;
 
@@ -1960,12 +2637,30 @@ static void dw_link_event(void *opaque, QEMUChrEvent event)
 
 /* ------------------------------------------------------------------ dispatch */
 
+/*
+ * EPFR07 (GPIO +0x61C) bit 30 [U]: the firmware sets it at every MFS2 open (0x1B58C, bit-band 0x4266C3F8). The public
+ * layout reserves bits 31:28 [MP p.543 (PDF 545)], so the bit is stored and logged once.
+ */
+static void dw_epfr07_check(void)
+{
+    static bool logged;
+
+    if (!logged && (st_get(0x3361C, 4) & (1u << 30))) {
+        logged = true;
+        error_printf("sony-a6700-darwin: EPFR07 bit 30 set (reserved in the public layout [U]): stored "
+                     "(icount %" PRId64 ")\n", dw_icount());
+    }
+}
+
 static DwBlock *dw_find(uint32_t off)
 {
     for (size_t i = 0; i < ARRAY_SIZE(dw_blocks); i++) {
         DwBlock *b = &dw_blocks[i];
 
         if (off + DW_IO_BASE >= b->base && off + DW_IO_BASE < b->base + b->size) {
+            if (dw_mfs_chan(b) >= 0 && dw_mfs_access(dw_mfs_chan(b)) == MFS_REFUSE) {
+                continue;                       /* not modelled (R4): refused as an unmodelled address */
+            }
             if (!b->seen) {
                 b->seen = true;
                 error_printf("sony-a6700-darwin: first access to %s 0x%08x (icount %" PRId64 ")\n",
@@ -2000,14 +2695,10 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_GPIO:   ok = gpio_read(off, o, size, &v); break;
     case BK_ADC:    ok = adc_read(off, o, size, &v); break;
     case BK_CRC:    ok = crc_read(off, o, size, &v); break;
-    case BK_MFS5:   ok = mfs5_read(off, o, size, &v); break;
+    case BK_MFS0:
+    case BK_MFS:
     case BK_MFS3:
-        if (dw_mfs3_i2c) {
-            ok = mfs3_read(off, o, size, &v);
-        } else {
-            v = st_get(off, size);
-        }
-        break;
+    case BK_MFS5:   ok = dw_mfs_block_read(b, off, o, size, &v); break;
     default:        v = st_get(off, size); break;
     }
     if (!ok) {
@@ -2038,6 +2729,9 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_IRQMON: ok = irqmon_write(off, o, size, val); break;
     case BK_EXTI:   ok = exti_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
+                    if (ok && o + size > 0x61C && o < 0x620) {
+                        dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
+                    }
                     if (ok && dw_exti_fm3 && ((o >= 0x618 && o < 0x61C) || (o >= 0x63C && o < 0x640))) {
                         /* EPFR06 / EPFR15: the EINTnS routing of the EXTI channels (plan X.2) */
                         dw.exti.eintns[0] = st_get(0x33618, 4);
@@ -2048,11 +2742,10 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
                     break;
     case BK_ADC:    ok = adc_write(off, o, size, val); break;
     case BK_CRC:    ok = crc_write(off, o, size, val); break;
-    case BK_MFS5:   ok = mfs5_write(off, o, size, val); break;
-    case BK_MFS3:
-        ok = dw_mfs3_i2c ? mfs3_write(off, o, size, val) : guard_write(b, off, o, size, val);
-        break;
     case BK_MFS0:
+    case BK_MFS:
+    case BK_MFS3:
+    case BK_MFS5:   ok = dw_mfs_block_write(b, off, o, size, val); break;
     case BK_DMAC:
     case BK_LVD:    ok = guard_write(b, off, o, size, val); break;
     default:        st_put(off, size, val); break;
@@ -2332,9 +3025,16 @@ static void sony_a6700_darwin_init(MachineState *machine)
                                         sysbus_mmio_get_region(SYS_BUS_DEVICE(dtim), 0), 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dtim), 0, dw.nvic[DW_IRQ_DTIM]);
 
-    dw.csio.fm3 = dw_mfs_fm3;                                  /* plan X.1: darwin-mfs-fm3 */
-    if (dw_mfs_fm3) {
-        dw_idle_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mfs5_idle_fire, NULL);
+    for (unsigned ch = 0; ch < DW_MFS_CH; ch++) {            /* plan Z.1: one generic core per channel */
+        mfs_reset(&dw_mfs[ch]);
+        dw_mfs[ch].csio.fm3 = dw_mfs_fm3;                    /* plan X.1: darwin-mfs-fm3 */
+        dw_mfs_char[ch] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_mfs_char_fire, (void *)(uintptr_t)ch);
+        if (dw_mfs_fm3) {
+            dw_mfs_idle[ch] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_mfs_idle_fire, (void *)(uintptr_t)ch);
+        }
+    }
+    if (dw_mfs_fm3 && dw_mfs3_i2c) {                         /* the 0x6B stand-in on the bus (=off: absent, NACK) */
+        dw_i2c_register(DW_I2C_SLAVE, &dw_0x6b_ops, dw_i2c_0x6b);
     }
     memset(dw.exti.lvl, 0xFF, sizeof(dw.exti.lvl));            /* plan X.2: the first sample seeds, no edge */
     dw_exti_update();                                          /* the level present at power-on (EIRR) */
@@ -2373,6 +3073,13 @@ static void sony_a6700_darwin_init(MachineState *machine)
             exit(1);
         }
         error_printf("sony-a6700-darwin: darwin-i2c-0x6b stand-in inert (darwin-mfs3-i2c=off) [A]\n");
+    }
+    if (!dw_mfs_fm3) {                                       /* R4: the wire needs the generic core */
+        if (dw_mfs2_wire_set && dw_mfs2_wire) {
+            error_report("darwin-mfs2-wire=on requires darwin-mfs-fm3=on (plan Z.3, R4)");
+            exit(1);
+        }
+        error_printf("sony-a6700-darwin: darwin-mfs2-wire inert (darwin-mfs-fm3=off) [A]\n");
     }
     error_setg(&dw.blocker, "sony-a6700-darwin: the peripheral and link state is not migrated");
     migrate_add_blocker(&dw.blocker, &error_fatal);
@@ -2490,6 +3197,49 @@ static void dw_set_exti_fm3(Object *obj, bool value, Error **errp)
     dw_exti_fm3 = value;
 }
 
+static bool dw_get_mfs2_wire(Object *obj, Error **errp)
+{
+    return dw_mfs2_wire;
+}
+
+static void dw_set_mfs2_wire(Object *obj, bool value, Error **errp)
+{
+    dw_mfs2_wire = value;
+    dw_mfs2_wire_set = true;
+}
+
+static char *dw_get_mfs2_wiring(Object *obj, Error **errp)
+{
+    return g_strdup(dw_mfs2_single ? "single-wire" : "two-wire");
+}
+
+static void dw_set_mfs2_wiring(Object *obj, const char *value, Error **errp)
+{
+    if (!g_strcmp0(value, "single-wire")) {
+        dw_mfs2_single = true;
+    } else if (!g_strcmp0(value, "two-wire")) {
+        dw_mfs2_single = false;
+    } else {
+        error_setg(errp, "darwin-mfs2-wiring: '%s' is not single-wire or two-wire", value ? value : "");
+    }
+}
+
+static char *dw_get_mfs2_pull(Object *obj, Error **errp)
+{
+    return g_strdup(dw_mfs2_pull_hi ? "high" : "low");
+}
+
+static void dw_set_mfs2_pull(Object *obj, const char *value, Error **errp)
+{
+    if (!g_strcmp0(value, "high")) {
+        dw_mfs2_pull_hi = true;
+    } else if (!g_strcmp0(value, "low")) {
+        dw_mfs2_pull_hi = false;
+    } else {
+        error_setg(errp, "darwin-mfs2-pull: '%s' is not high or low", value ? value : "");
+    }
+}
+
 static char *dw_get_board_pin(Object *obj, Error **errp)
 {
     return g_strdup("");
@@ -2582,6 +3332,19 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[model] E6700011 X.2: EXTI per FM3 MP ch.8 with the EPFR pin "
                                           "routing and the IRQ batch block (IRQCMODE, RCINTSEL, IRQ04/05/12/13MON; "
                                           "default: on, =off: EXTI stored only)");
+    object_class_property_add_bool(oc, "darwin-mfs2-wire", dw_get_mfs2_wire, dw_set_mfs2_wire);
+    object_class_property_set_description(oc, "darwin-mfs2-wire",
+                                          "[stand-in] E6700011 Z.3: MFS2 (ch.2) on the board pins P48 (SIN2) and P49 "
+                                          "(SOT2), inverting open-drain SOT driver, pull level and released pins [A] "
+                                          "(default: on, =off: MFS2 refused as before; needs darwin-mfs-fm3)");
+    object_class_property_add_str(oc, "darwin-mfs2-wiring", dw_get_mfs2_wiring, dw_set_mfs2_wiring);
+    object_class_property_set_description(oc, "darwin-mfs2-wiring",
+                                          "[param] E6700011 Z.3 [A]: single-wire (SIN reads the SOT wire) or "
+                                          "two-wire (SIN pulled, no peer) (default: single-wire)");
+    object_class_property_add_str(oc, "darwin-mfs2-pull", dw_get_mfs2_pull, dw_set_mfs2_pull);
+    object_class_property_set_description(oc, "darwin-mfs2-pull",
+                                          "[param] E6700011 Z.3 [A]: level of an undriven MFS2 line, high or low "
+                                          "(default: high)");
     object_class_property_add_str(oc, "board-pin", dw_get_board_pin, dw_set_board_pin);
     object_class_property_set_description(oc, "board-pin",
                                           "[harness] E6700011 X.2.3: runtime pad levels P<port><pin>=<0|1> "
