@@ -77,6 +77,8 @@
 #define CP_LOADER_ENTRY     0xFE049000ULL
 #define CP_DRAM_ALIAS       0x800000000ULL
 #define CP_DRAM_ALIAS_SIZE  0x10000000ULL
+/* plan Q.1: CP GPIO P0.21 drive line (index port*32 + pin); [A] the MINI Loader's stub-resolver pin */
+#define CP_PRSNT_GPIO_LINE  21
 /*
  * [A] Declared AP-handshake stand-in for the loader's "CM:wait com fin" step
  * (cp-pcie-ep=respond, default off). The loader writes STBY (0x59425453) to
@@ -5050,6 +5052,35 @@ static bool cp_reset_hold = true;
  */
 static bool cp_spi0_boundary_apply = true;
 static bool cp_spi0_boundary_explicit;
+/*
+ * plan Q (file scope, resolved at init like cp_spi0_boundary_apply; no vmstate).  Q.1 pcie-prsnt-net:
+ * the CP's PRSNT net (P0.21) is a LINE frame to the AP.  Q.2 cp-pcie-b-alias: a CPU-only view with the
+ * RAM at 0xB_0000_0000 + base (only the CPUs link it).  Q.3 pcie-mem-link: the MEM frames of the link.
+ */
+static bool cp_pcie_prsnt_net = true;
+static bool cp_pcie_prsnt_explicit;
+static bool cp_pcie_mem_link = true;
+static bool cp_pcie_mem_explicit;
+static bool cp_pcie_b_alias = true;
+static bool cp_pcie_b_explicit;
+static MemoryRegion *cp_pcie_b_view;    /* the CPU view of Q.2 while cp-pcie-b-alias is on */
+
+/*
+ * plan Q.2: one RAM region below 4 GiB, aliased into the CPU view at 0xB_0000_0000 + base.  prio is the
+ * region's overlap priority in sysmem (0, or -1 for the DRAM window); the alias sits at -2000 + prio,
+ * below the view's sysmem alias (priority 0), and keeps sysmem's order among the RAM regions.
+ */
+static void cp_pcie_b_alias_add(hwaddr base, MemoryRegion *mr, uint64_t size, int prio)
+{
+    MemoryRegion *alias;
+
+    if (!cp_pcie_b_view) {
+        return;
+    }
+    alias = g_new0(MemoryRegion, 1);
+    memory_region_init_alias(alias, NULL, "cp.pcie-b-alias", mr, 0, size);
+    memory_region_add_subregion_overlap(cp_pcie_b_view, 0xB00000000ULL + base, alias, -2000 + prio);
+}
 static uint64_t cp_core_reset_pc;        /* the vCPU reset PC (the reset context's pc, set in init) */
 
 /*
@@ -5161,10 +5192,20 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
         qdev_prop_set_chr(dev, "chardev", chr);
     }
     a6700_spi0_set_boundary_apply(cp_spi0_boundary_apply);   /* resolved at init; the HELLO version depends on it */
+    a6700_spi0_set_prsnt(cp_pcie_prsnt_net);                 /* plan Q.1 */
+    a6700_spi0_set_mem_link(cp_pcie_mem_link);               /* plan Q.3: HELLO version 3 */
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF1017000ULL);
     qdev_connect_gpio_out_named(gpio, "drive", ack, qdev_get_gpio_in_named(dev, "line-in", 0));
     qdev_connect_gpio_out_named(dev, "line-out", 0, qdev_get_gpio_in(gpio, req));
+    if (cp_pcie_prsnt_net) {
+        /*
+         * plan Q.1: the net is the P0.21 drive line (the GPIO's own "drive" output: the WDATA level when
+         * DIR is set, idle 1 otherwise, [A] pull-up); every change is a LINE id 2 frame to the AP.
+         */
+        qdev_connect_gpio_out_named(gpio, "drive", CP_PRSNT_GPIO_LINE,
+                                    qdev_get_gpio_in_named(dev, "prsnt-in", 0));
+    }
     cp_spi0_bootmode_base = cp_scu_bootmode;
     a6700_spi0_set_scu_handler(dev, cp_spi0_scu, s);
     cp_spi0_dev = dev;
@@ -8011,6 +8052,32 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "spi0-boundary-apply=off with cp-reset-hold=off)");
         exit(1);
     }
+    /* plan Q: defaulted options whose prerequisite is absent are inert (one line); explicit ones refuse */
+    if (cp_pcie_prsnt_net && !(s->spi0_slave && s->spi0_link && *s->spi0_link && cp_spi0_boundary_apply)) {
+        if (cp_pcie_prsnt_explicit) {
+            error_report("sony-a6700-cp: pcie-prsnt-net=on needs cp-spi0-slave, cp-spi0-link and "
+                         "spi0-boundary-apply (plan Q.1)");
+            exit(1);
+        }
+        if (s->spi0_slave) {
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): pcie-prsnt-net\n");
+        }
+        cp_pcie_prsnt_net = false;
+    }
+    if (cp_pcie_mem_link && !(s->spi0_slave && s->spi0_link && *s->spi0_link && cp_spi0_boundary_apply &&
+                              cp_pcie_b_alias)) {
+        if (cp_pcie_mem_explicit) {
+            error_report("sony-a6700-cp: pcie-mem-link=on needs cp-spi0-slave, cp-spi0-link, "
+                         "spi0-boundary-apply and cp-pcie-b-alias (plan Q.3)");
+            exit(1);
+        }
+        if (s->spi0_slave) {
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): pcie-mem-link\n");
+        }
+        cp_pcie_mem_link = false;
+    }
     if (s->pcie_ep && !s->loader_exec) {
         error_report("sony-a6700-cp: cp-pcie-ep=respond requires cp-loader-exec=on "
                      "(the handshake belongs to the loader stage)");
@@ -8071,6 +8138,21 @@ static void sony_a6700_cp_init_body(MachineState *machine)
      * cp-loader-exec the cortex-a53 cores start in EL3 at 0xFE049000 and reach
      * cpapp only through the loader's own mailbox release and eret.
      */
+    if (cp_pcie_b_alias) {
+        /*
+         * plan Q.2 (cp-pcie-b-alias, default on): the CPUs' view is sysmem (priority 0) plus, below it, the RAM
+         * aliases at 0xB_0000_0000 + base (cp_pcie_b_alias_add).  Only the CPUs link this view, as plan L does
+         * for the AP; sysmem and the other masters keep their decode.  The view spans 1 TiB, so 0xB_xxxxxxxx is in it.
+         */
+        MemoryRegion *cpu_all = g_new0(MemoryRegion, 1);
+
+        cp_pcie_b_view = g_new0(MemoryRegion, 1);
+        memory_region_init(cp_pcie_b_view, NULL, "cp.cpu-view", 1ULL << 40);
+        memory_region_init_alias(cpu_all, NULL, "cp.cpu-view-all", sysmem, 0, 1ULL << 40);
+        memory_region_add_subregion_overlap(cp_pcie_b_view, 0, cpu_all, 0);
+        error_printf("sony-a6700-cp: cp-pcie-b-alias: CPUs see the RAM below 4 GiB at 0xB_0000_0000 + base "
+                     "(plan Q.2, CPU view only)\n");
+    }
     for (uint32_t i = 0; i < s->cp_cores; i++) {
         Object *cpuobj = object_new(machine->cpu_type);
         DeviceState *cpudev = DEVICE(cpuobj);
@@ -8097,6 +8179,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
              * cp_reset handler below starts the cores at the same address.
              */
             object_property_set_int(cpuobj, "rvbar", CP_BOOTROM_BASE, &error_fatal);
+        }
+        if (cp_pcie_b_view) {
+            object_property_set_link(cpuobj, "memory", OBJECT(cp_pcie_b_view), &error_abort);   /* plan Q.2 */
         }
         qdev_realize(cpudev, NULL, &error_fatal);
         sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
@@ -8131,6 +8216,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         memory_region_init_ram(mr, NULL, cp_ram[i].name, cp_ram[i].size,
                                &error_fatal);
         memory_region_add_subregion(sysmem, cp_ram[i].base, mr);
+        cp_pcie_b_alias_add(cp_ram[i].base, mr, cp_ram[i].size, 0);   /* plan Q.2 */
         if (i == 0) {
             low_dram = mr;
         }
@@ -8149,6 +8235,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
         memory_region_init_ram(ext, NULL, "cp.dram-window", 0x70000000ULL, &error_fatal);
         memory_region_add_subregion_overlap(sysmem, 0x10000000ULL, ext, -1);
+        cp_pcie_b_alias_add(0x10000000ULL, ext, 0x70000000ULL, -1);   /* plan Q.2 */
     }
     if (s->cp_memcfg4_device) {
         /*
@@ -8177,6 +8264,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         memory_region_init_ram(wb, NULL, "cp.win-c000-wb", 0x08000000ULL,
                                &error_fatal);
         memory_region_add_subregion(sysmem, 0xC0000000ULL, wb);
+        cp_pcie_b_alias_add(0xC0000000ULL, wb, 0x08000000ULL, 0);   /* plan Q.2 */
         cp_add_logonly_window("cp.win-c800-dev", 0xC8000000ULL, 0x08000000ULL);
         cp_add_logonly_window("cp.win-d000-ro", 0xD0000000ULL, 0x04000000ULL);
     }
@@ -8202,6 +8290,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             memory_region_init_ram(mr, NULL, cp_loader_ram[i].name,
                                    cp_loader_ram[i].size, &error_fatal);
             memory_region_add_subregion(sysmem, cp_loader_ram[i].base, mr);
+            cp_pcie_b_alias_add(cp_loader_ram[i].base, mr, cp_loader_ram[i].size, 0);   /* plan Q.2 */
         }
     }
     if (cp_bootrom_on(s)) {
@@ -9736,10 +9825,27 @@ static char *cp_get_link_status(Object *obj, Error **errp)
     return cp_link_status_json(SONY_A6700_CP_MACHINE(obj)->cp_link_dev);
 }
 
-/* E9880: the whole boundary sample in one qom-get (a6700-timebase.h). */
+/*
+ * E9880: the whole boundary sample in one qom-get (a6700-timebase.h).  plan Q: "pcie_mem" (the link's
+ * received and applied stores, loads) and "prsnt" (this CP's PRSNT net level) when those options are on.
+ */
 static char *cp_get_timebase_boundary(Object *obj, Error **errp)
 {
-    return a6700_timebase_boundary_json(cp_get_link_status(obj, errp));
+    char *extra = NULL;
+
+    if (cp_spi0_dev && cp_pcie_mem_link) {
+        char *mem = a6700_spi0_mem_json(cp_spi0_dev);
+
+        extra = g_strdup_printf(",%s", mem);
+        g_free(mem);
+    }
+    if (cp_spi0_dev && cp_pcie_prsnt_net) {
+        char *old = extra;
+
+        extra = g_strdup_printf("%s,\"prsnt\":%d", old ? old : "", a6700_spi0_prsnt_level(cp_spi0_dev));
+        g_free(old);
+    }
+    return a6700_timebase_boundary_json_x(cp_get_link_status(obj, errp), extra);
 }
 
 static void cp_get_standin_wake(Object *obj, Visitor *v, const char *name,
@@ -9991,6 +10097,40 @@ static void cp_set_spi0_boundary_apply(Object *obj, bool value, Error **errp)
 {
     cp_spi0_boundary_apply = value;
     cp_spi0_boundary_explicit = true;
+}
+
+/* plan Q options (file-scope, resolved at init): read the value; a set marks it explicit */
+static bool cp_get_pcie_prsnt_net(Object *obj, Error **errp)
+{
+    return cp_pcie_prsnt_net;
+}
+
+static void cp_set_pcie_prsnt_net(Object *obj, bool value, Error **errp)
+{
+    cp_pcie_prsnt_net = value;
+    cp_pcie_prsnt_explicit = true;
+}
+
+static bool cp_get_pcie_mem_link(Object *obj, Error **errp)
+{
+    return cp_pcie_mem_link;
+}
+
+static void cp_set_pcie_mem_link(Object *obj, bool value, Error **errp)
+{
+    cp_pcie_mem_link = value;
+    cp_pcie_mem_explicit = true;
+}
+
+static bool cp_get_cp_pcie_b_alias(Object *obj, Error **errp)
+{
+    return cp_pcie_b_alias;
+}
+
+static void cp_set_cp_pcie_b_alias(Object *obj, bool value, Error **errp)
+{
+    cp_pcie_b_alias = value;
+    cp_pcie_b_explicit = true;
 }
 
 /* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
@@ -10866,6 +11006,21 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "during an epoch, frames carry a sender stamp (HELLO version 2) and are taken by spi0-apply at "
         "the boundary; needs cp-reset-hold=on and timebase-quantum-ns; a defaulted option is dropped "
         "with one line otherwise; default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "pcie-prsnt-net", cp_get_pcie_prsnt_net, cp_set_pcie_prsnt_net);
+    object_class_property_set_description(oc, "pcie-prsnt-net",
+        "[model] plan Q.1 (PRSNT net, CP -> AP on the SPI0 link): the P0.21 drive level (idle 1) is sent as "
+        "LINE id 2 on every change and at each HELLO; needs cp-spi0-slave, cp-spi0-link and spi0-boundary-apply "
+        "(a defaulted option is dropped with one line otherwise); default: on; =off: no LINE id 2");
+    object_class_property_add_bool(oc, "pcie-mem-link", cp_get_pcie_mem_link, cp_set_pcie_mem_link);
+    object_class_property_set_description(oc, "pcie-mem-link",
+        "[model] plan Q.3 (AP -> CP memory over the SPI0 link): posted stores are applied to CP RAM at their AP "
+        "stamps, loads are answered by the paused CP; HELLO version 3; needs cp-spi0-slave, cp-spi0-link, "
+        "spi0-boundary-apply and cp-pcie-b-alias (a defaulted option is dropped with one line otherwise); "
+        "default: on; =off: HELLO version 2");
+    object_class_property_add_bool(oc, "cp-pcie-b-alias", cp_get_cp_pcie_b_alias, cp_set_cp_pcie_b_alias);
+    object_class_property_set_description(oc, "cp-pcie-b-alias",
+        "[model] plan Q.2: the CPUs also see the RAM below 4 GiB at 0xB_0000_0000 + base (CPU view only; "
+        "MMIO and unmapped 0xB_ stay unmapped); default: on; =off: the CPUs' map is sysmem as before");
     object_class_property_add_bool(oc, "spi0-apply", cp_get_spi0_apply, cp_set_spi0_apply);
     object_class_property_set_description(oc, "spi0-apply",
         "[harness] plan P.1 trigger: write true while PAUSED at a boundary (QMP qom-set); refused while "

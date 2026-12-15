@@ -251,7 +251,7 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
  * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
  * Takes ownership of link_json.
  */
-static inline char *a6700_timebase_boundary_json(char *link_json)
+static inline char *a6700_timebase_boundary_json_x(char *link_json, char *extra_json)
 {
     uint64_t spi0_tx, spi0_rx, spi0_queued, spi0_pending, sio_tx, sio_rx;
     char *spi0_extra = NULL, *out;
@@ -264,16 +264,27 @@ static inline char *a6700_timebase_boundary_json(char *link_json)
     a6700_sio_frame_counts(&sio_tx, &sio_rx);
     out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
                           ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64
-                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "}}",
+                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "%s}}",
                           RunState_str(runstate_get()),
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                           (uint64_t)replay_get_current_icount(),
                           link_json ? link_json : "null", spi0_tx, spi0_rx,
-                          spi0_extra ? spi0_extra : "", sio_tx, sio_rx);
+                          spi0_extra ? spi0_extra : "", sio_tx, sio_rx,
+                          extra_json ? extra_json : "");
 
     g_free(spi0_extra);
+    g_free(extra_json);
     g_free(link_json);
     return out;
+}
+
+/*
+ * plan Q: machine-specific members appended to the object (",\"pcie_mem\":{...}" and so on, leading
+ * comma included); takes ownership of extra_json.  The plain form is the same without extra members.
+ */
+static inline char *a6700_timebase_boundary_json(char *link_json)
+{
+    return a6700_timebase_boundary_json_x(link_json, NULL);
 }
 
 /*

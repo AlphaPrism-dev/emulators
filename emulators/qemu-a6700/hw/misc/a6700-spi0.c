@@ -62,6 +62,10 @@
  * spi0-boundary-apply (plan P.1, default on with the timebase): the link is paused-time.  Frames carry
  * a sender stamp (HELLO version 2), nothing is sent during an epoch (the stop and spi0-apply flush),
  * and received frames are taken by spi0-apply at the boundary (see the boundary apply section).
+ * plan Q: pcie-prsnt-net sends the PRSNT net as LINE id 2 (CP -> AP, a level frame).  pcie-mem-link
+ * (HELLO version 3) carries the AP -> CP memory link: MEM_WR posted stores (sent at the AP stop only,
+ * applied by the CP at their AP stamps), MEM_RD loads answered at once by the paused CP, and the
+ * MEM_RD_RESP status (see the memory link section).  MEM frames bypass spi0-apply and the SPI0 counters.
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
@@ -81,6 +85,10 @@
 #include "system/runstate.h"
 #include "qom/object.h"
 #include "exec/memory.h"
+#include "exec/address-spaces.h"
+#include "io/channel.h"
+#include "io/channel-socket.h"
+#include "chardev/char-socket.h"
 #include "a6700-spi0.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(A6700Spi0State, A6700_SPI0)
@@ -120,6 +128,13 @@ static bool spi0_host_only(uint8_t type)
            type == A6700_SPI0_LINK_SYNC_RESP;
 }
 
+/* plan Q.3: the memory-link frames, counted apart from the SPI0 frame counters (drift guard). */
+static bool spi0_mem_type(uint8_t type)
+{
+    return type == A6700_SPI0_LINK_MEM_WR || type == A6700_SPI0_LINK_MEM_RD ||
+           type == A6700_SPI0_LINK_MEM_RD_RESP;
+}
+
 /*
  * spi0-boundary-apply (plan P.1; file scope like the counters, one SPI0 endpoint per process, no
  * struct field, no vmstate).  Nothing is sent during an epoch: frames leave only at the stop (the
@@ -153,8 +168,46 @@ static int64_t spi0_last_due, spi0_lvl_stamp, spi0_lvl_due;
 static bool spi0_lvl_seen;
 static QEMUTimer *spi0_timer;
 
+/*
+ * plan Q (file scope like the P.1 state; no vmstate).  Q.1: the PRSNT net is a level frame (LINE id 2,
+ * CP -> AP); the AP's prsnt-out carries the received level (1 = idle until a frame).  Q.3: MEM frames
+ * bypass spi0_inq.  The AP keeps its posted stores in spi0_mwq (contiguous stores coalesced, the first
+ * store's stamp kept) and sends them only from the stop flush.  A load sends MEM_RD at once and waits
+ * in poll() on the socket (SPI0_MEM_WAIT_US, then stop).  The CP queues received stores in spi0_mrq
+ * (bounded) and applies each at its stamp on QEMU_CLOCK_VIRTUAL; a stamp at or before the clock fires
+ * at resume.  A load served by the CP overlays spi0_mrq in order.  The AP overlays its own spi0_mwq last.
+ */
+#define SPI0_MEM_MAX         256                    /* data bytes per record */
+#define SPI0_MEM_QUEUE_MAX   65536                  /* records per queue (plan Q.3 bound) */
+#define SPI0_MEM_WAIT_US     (10 * G_USEC_PER_SEC)  /* host budget of one load answer [A] */
+
+typedef struct Spi0MemRec {
+    int64_t stamp;
+    uint32_t addr;
+    uint32_t len;
+    uint8_t data[SPI0_MEM_MAX];
+} Spi0MemRec;
+
+enum { SPI0_RX_OK, SPI0_RX_TIMEOUT, SPI0_RX_CLOSED };
+
+static bool spi0_prsnt_on;              /* pcie-prsnt-net (plan Q.1) */
+static bool spi0_mem_on;                /* pcie-mem-link (plan Q.3): HELLO version 3 */
+static bool spi0_mem_dead;              /* a fail-stop was requested: later memory accesses refuse */
+static uint64_t spi0_mem_wr_tx, spi0_mem_wr_rx, spi0_mem_applied, spi0_mem_rd;
+static uint32_t spi0_mem_logged;
+static int64_t spi0_mem_last_stamp;
+static GQueue spi0_mwq = G_QUEUE_INIT;  /* AP: posted stores not yet sent */
+static GQueue spi0_mrq = G_QUEUE_INIT;  /* CP: received posted stores not yet applied */
+static QEMUTimer *spi0_mem_timer;
+static bool spi0_rd_waiting, spi0_rd_got;
+static uint32_t spi0_rd_status, spi0_rd_len;
+static uint8_t spi0_rd_buf[8];
+
 static uint8_t spi0_version(void)
 {
+    if (spi0_mem_on) {
+        return A6700_SPI0_LINK_VERSION_MEM;
+    }
     return spi0_bapply ? A6700_SPI0_LINK_VERSION_STAMPED : A6700_SPI0_LINK_VERSION;
 }
 
@@ -189,6 +242,7 @@ struct A6700Spi0State {
     MemoryRegion iomem;
     qemu_irq irq;
     qemu_irq line_out;
+    qemu_irq prsnt_out;        /* plan Q.1 AP: the CP's PRSNT net (through the machine's inverter) */
     CharBackend chr;
     uint32_t role;
 
@@ -207,6 +261,8 @@ struct A6700Spi0State {
     uint32_t rxbuf_len;
     int remote_level;
     int local_level;
+    int prsnt_remote;          /* plan Q.1 AP: the CP's PRSNT level (1 until a frame) */
+    int local_prsnt;           /* plan Q.1 CP: the PRSNT level this side drives (1 = idle) */
     int sync_max;              /* -1: no SYNC pending */
     uint32_t discard;          /* words of an XFER sent before a reset, dropped on return */
     uint32_t overruns, xfers, words, logged, cfg_logged;
@@ -282,6 +338,9 @@ static uint16_t spi0_tx_pop(A6700Spi0State *s)
 static void spi0_fail(A6700Spi0State *s, const char *why);
 static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len);
 static void spi0_drain(A6700Spi0State *s, int64_t limit);
+static void spi0_parse(A6700Spi0State *s);
+static void spi0_mem_drain(int64_t limit);
+static void spi0_mem_flush(A6700Spi0State *s);
 
 /* Writes one frame; a stamped frame (spi0-boundary-apply) carries the sender stamp first. */
 static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uint8_t *body,
@@ -305,7 +364,9 @@ static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uin
     }
     if (qemu_chr_fe_write_all(&s->chr, frame, SPI0_HDR + n + len) != (int)(SPI0_HDR + n + len)) {
         error_printf("a6700-spi0 (%s): link write failed (type 0x%02x)\n", spi0_side(s), type);
-    } else if (!spi0_host_only(type)) {
+    } else if (type == A6700_SPI0_LINK_MEM_WR) {
+        spi0_mem_wr_tx++;
+    } else if (!spi0_host_only(type) && !spi0_mem_type(type)) {
         spi0_frames_tx++;
     }
 }
@@ -347,6 +408,16 @@ static void spi0_send_line(A6700Spi0State *s)
     uint8_t b[2] = { s->role == A6700_SPI0_ROLE_MASTER ? 0 : 1, (uint8_t)!!s->local_level };
 
     if (spi0_greeted(s)) {
+        spi0_send(s, A6700_SPI0_LINK_LINE, b, sizeof(b));
+    }
+}
+
+/* plan Q.1: the CP's PRSNT net level, a stamped LINE frame on every change and once per HELLO. */
+static void spi0_send_prsnt(A6700Spi0State *s)
+{
+    uint8_t b[2] = { A6700_SPI0_LINE_PRSNT, (uint8_t)s->local_prsnt };
+
+    if (spi0_prsnt_on && s->role == A6700_SPI0_ROLE_SLAVE && spi0_greeted(s)) {
         spi0_send(s, A6700_SPI0_LINK_LINE, b, sizeof(b));
     }
 }
@@ -609,12 +680,20 @@ static void spi0_flush(A6700Spi0State *s)
         spi0_master_flush(s);
     }
     spi0_out_flush(s);
+    if (s->role == A6700_SPI0_ROLE_MASTER) {
+        spi0_mem_flush(s);     /* plan Q.3: posted stores leave at the stop only */
+    }
 }
 
 static void spi0_vm_change(void *opaque, bool running, RunState state)
 {
+    A6700Spi0State *s = opaque;
+
     if (!running && spi0_bapply) {
-        spi0_flush(opaque);
+        spi0_flush(s);
+    }
+    if (running && spi0_mem_on && s->role == A6700_SPI0_ROLE_SLAVE) {
+        spi0_mem_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));   /* plan Q.3: stamps before resume fire now */
     }
 }
 
@@ -622,6 +701,7 @@ static void spi0_vm_change(void *opaque, bool running, RunState state)
 static void spi0_link_reset(void)
 {
     Spi0Frame *f;
+    Spi0MemRec *m;
 
     while ((f = g_queue_pop_head(&spi0_inq))) {
         g_free(f);
@@ -632,11 +712,301 @@ static void spi0_link_reset(void)
     while ((f = g_queue_pop_head(&spi0_outq))) {
         g_free(f);
     }
+    while ((m = g_queue_pop_head(&spi0_mwq))) {
+        g_free(m);
+    }
+    while ((m = g_queue_pop_head(&spi0_mrq))) {
+        g_free(m);
+    }
     spi0_pending = 0;
     spi0_last_due = 0;
     spi0_lvl_seen = false;
+    spi0_mem_last_stamp = 0;
+    spi0_rd_waiting = spi0_rd_got = false;
     if (spi0_timer) {
         timer_del(spi0_timer);
+    }
+    if (spi0_mem_timer) {
+        timer_del(spi0_mem_timer);
+    }
+}
+
+/* ------------------------------------------------------------------ memory link (plan Q.3) */
+
+/*
+ * Fail-stop of the memory link (SIO style): the VM is stopped through a shutdown request, never
+ * with an invented value.  The first report of a process is logged with its reason.
+ */
+static void spi0_mem_stop(A6700Spi0State *s, const char *why, const char *what)
+{
+    if (!spi0_mem_dead) {
+        error_printf("a6700-spi0 (%s): %s: %s; the VM is stopped\n", spi0_side(s), why, what);
+    }
+    spi0_mem_dead = true;
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_ERROR);
+}
+
+static bool spi0_mem_ready(A6700Spi0State *s)
+{
+    return spi0_mem_on && s->role == A6700_SPI0_ROLE_MASTER && spi0_greeted(s);
+}
+
+/* plan Q.2/Q.3: n bytes at a CP local address that are RAM (not ROM, not MMIO, not unmapped). */
+static bool spi0_mem_ram_ok(uint32_t addr, uint32_t n)
+{
+    hwaddr xlat, len = n;
+    MemoryRegion *mr = address_space_translate(&address_space_memory, addr, &xlat, &len, false,
+                                               MEMTXATTRS_UNSPECIFIED);
+
+    return memory_region_is_ram(mr) && !memory_region_is_rom(mr) &&
+           !memory_region_is_romd(mr) && len >= n;
+}
+
+/* Overlays the bytes of the records in queue order on buf (the bytes at addr, n long). */
+static void spi0_mem_overlay(GQueue *q, uint32_t addr, uint8_t *buf, uint32_t n)
+{
+    GList *l;
+
+    for (l = q->head; l; l = l->next) {
+        Spi0MemRec *r = l->data;
+        uint64_t lo = MAX((uint64_t)addr, (uint64_t)r->addr);
+        uint64_t hi = MIN((uint64_t)addr + n, (uint64_t)r->addr + r->len);
+        uint64_t x;
+
+        for (x = lo; x < hi; x++) {
+            buf[x - addr] = r->data[x - r->addr];
+        }
+    }
+}
+
+/* CP: applies one received store at its stamp; a store outside RAM is dropped as UR, logged. */
+static void spi0_mem_apply(Spi0MemRec *r)
+{
+    if (!spi0_mem_ram_ok(r->addr, r->len)) {
+        if (spi0_mem_logged < SPI0_LOG_MAX) {
+            spi0_mem_logged++;
+            error_printf("a6700-spi0 (CP slave): posted store of %u byte(s) at 0x%08x is not RAM: "
+                         "dropped as unsupported request (plan Q.2)\n", r->len, r->addr);
+        }
+    } else {
+        address_space_write(&address_space_memory, r->addr, MEMTXATTRS_UNSPECIFIED, r->data,
+                            r->len);
+    }
+    spi0_mem_applied++;
+}
+
+static void spi0_mem_arm(void);
+
+/* Applies the queued stores due by limit, in queue (stamp) order, then re-arms the timer. */
+static void spi0_mem_drain(int64_t limit)
+{
+    Spi0MemRec *r;
+
+    while ((r = g_queue_peek_head(&spi0_mrq)) && r->stamp <= limit) {
+        g_queue_pop_head(&spi0_mrq);
+        spi0_mem_apply(r);
+        g_free(r);
+    }
+    spi0_mem_arm();
+}
+
+static void spi0_mem_fire(void *opaque)
+{
+    spi0_mem_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+static void spi0_mem_arm(void)
+{
+    Spi0MemRec *head = g_queue_peek_head(&spi0_mrq);
+
+    if (!head) {
+        if (spi0_mem_timer) {
+            timer_del(spi0_mem_timer);
+        }
+        return;
+    }
+    if (!spi0_mem_timer) {
+        spi0_mem_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi0_mem_fire, NULL);
+    }
+    timer_mod(spi0_mem_timer, head->stamp);
+}
+
+/* CP: a posted store arrived (paused, drained by the launcher); queued until the CP resumes. */
+static void spi0_mem_rx_write(A6700Spi0State *s, int64_t stamp, uint32_t addr, const uint8_t *data,
+                              uint32_t n)
+{
+    Spi0MemRec *r;
+
+    if (runstate_is_running()) {
+        spi0_mem_stop(s, "pcie-mem-unstaggered", "posted store arrived while the CP runs (plan Q.4)");
+        return;
+    }
+    if (stamp < spi0_mem_last_stamp) {
+        spi0_fail(s, "MEM_WR sender stamp out of order");
+        return;
+    }
+    if (g_queue_get_length(&spi0_mrq) >= SPI0_MEM_QUEUE_MAX) {
+        spi0_mem_stop(s, "pcie-mem-overflow", "the CP received-store queue is full (plan Q.3)");
+        return;
+    }
+    r = g_malloc(sizeof(*r));
+    r->stamp = stamp;
+    r->addr = addr;
+    r->len = n;
+    memcpy(r->data, data, n);
+    g_queue_push_tail(&spi0_mrq, r);
+    spi0_mem_last_stamp = stamp;
+    spi0_mem_wr_rx++;
+    spi0_mem_arm();
+}
+
+/*
+ * CP: a load, answered at once from the paused CP (no queueing).  RAM only; the stored bytes that are
+ * still queued overlay the memory (plan Q.3).  A running CP refuses, and the AP stops.
+ */
+static void spi0_mem_answer(A6700Spi0State *s, uint32_t addr, uint32_t n)
+{
+    uint8_t out[4 + 8];
+    uint32_t status = A6700_SPI0_MEM_OK;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (runstate_is_running()) {
+        status = A6700_SPI0_MEM_UNSTAGGERED;
+        error_printf("a6700-spi0 (CP slave): load of %u byte(s) at 0x%08x while the CP runs: "
+                     "refused (pcie-mem-unstaggered, plan Q.4)\n", n, addr);
+    } else if (!spi0_mem_ram_ok(addr, n)) {
+        status = A6700_SPI0_MEM_UR;
+        if (spi0_mem_logged < SPI0_LOG_MAX) {
+            spi0_mem_logged++;
+            error_printf("a6700-spi0 (CP slave): load of %u byte(s) at 0x%08x is not RAM: "
+                         "completed with all ones (unsupported request, plan Q.2)\n", n, addr);
+        }
+    } else {
+        address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, out + 4, n);
+        spi0_mem_overlay(&spi0_mrq, addr, out + 4, n);
+    }
+    stl_le_p(out, status);
+    spi0_write(s, A6700_SPI0_LINK_MEM_RD_RESP, now, out,
+               status == A6700_SPI0_MEM_OK ? 4 + n : 4);
+    spi0_mem_rd++;
+}
+
+/* A memory-link frame (MEM_WR, MEM_RD, MEM_RD_RESP): stamped; applied on arrival, never via spi0_inq. */
+static void spi0_mem_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len)
+{
+    bool master = s->role == A6700_SPI0_ROLE_MASTER;
+    const uint8_t *b;
+    uint32_t n;
+
+    if (!s->hello_rx) {
+        spi0_fail(s, "frame before HELLO");
+        return;
+    }
+    if (!spi0_mem_on || (master && type != A6700_SPI0_LINK_MEM_RD_RESP) ||
+        (!master && type == A6700_SPI0_LINK_MEM_RD_RESP)) {
+        spi0_fail(s, "MEM frame without pcie-mem-link or in the wrong direction");
+        return;
+    }
+    if (len < SPI0_STAMP) {
+        spi0_fail(s, "MEM frame without a sender stamp");
+        return;
+    }
+    b = p + SPI0_STAMP;
+    n = len - SPI0_STAMP;
+    switch (type) {
+    case A6700_SPI0_LINK_MEM_WR:
+        if (n < 8 || n - 8 == 0 || n - 8 > SPI0_MEM_MAX || ldl_le_p(b + 4) != n - 8) {
+            spi0_fail(s, "MEM_WR length");
+            return;
+        }
+        spi0_mem_rx_write(s, (int64_t)ldq_le_p(p), ldl_le_p(b), b + 8, n - 8);
+        return;
+    case A6700_SPI0_LINK_MEM_RD:
+        if (n != 8 || ldl_le_p(b + 4) == 0 || ldl_le_p(b + 4) > sizeof(spi0_rd_buf)) {
+            spi0_fail(s, "MEM_RD length or size");
+            return;
+        }
+        spi0_mem_answer(s, ldl_le_p(b), ldl_le_p(b + 4));
+        return;
+    case A6700_SPI0_LINK_MEM_RD_RESP:
+        if (!spi0_rd_waiting || n < 4 || n - 4 > sizeof(spi0_rd_buf)) {
+            spi0_fail(s, "unexpected MEM_RD_RESP");
+            return;
+        }
+        spi0_rd_status = ldl_le_p(b);
+        spi0_rd_len = n - 4;
+        memcpy(spi0_rd_buf, b + 4, spi0_rd_len);
+        spi0_rd_got = true;     /* the waiting load takes it; the parser stops here */
+        return;
+    default:
+        spi0_fail(s, "unknown memory-link frame");
+        return;
+    }
+}
+
+/*
+ * AP: waits for the MEM_RD_RESP in poll() on the socket, parsing what arrives in order (other frames
+ * are queued as usual).  Bounded by deadline; the caller stops the VM on a failure.
+ */
+static int spi0_mem_wait(A6700Spi0State *s, int64_t deadline)
+{
+    SocketChardev *sc = SOCKET_CHARDEV(qemu_chr_fe_get_driver(&s->chr));
+
+    for (;;) {
+        GPollFD pfd;
+        int64_t left;
+        int ready;
+        Error *err = NULL;
+        ssize_t n;
+
+        spi0_parse(s);
+        if (spi0_rd_got) {
+            return SPI0_RX_OK;
+        }
+        if (s->failed || !sc->ioc) {
+            return SPI0_RX_CLOSED;
+        }
+        left = deadline - g_get_monotonic_time();
+        if (left <= 0) {
+            return SPI0_RX_TIMEOUT;
+        }
+        pfd.fd = QIO_CHANNEL_SOCKET(sc->ioc)->fd;
+        pfd.events = G_IO_IN;
+        ready = qemu_poll_ns(&pfd, 1, left * 1000);
+        if (ready == 0) {
+            return SPI0_RX_TIMEOUT;
+        }
+        if (ready < 0) {
+            return SPI0_RX_CLOSED;
+        }
+        n = qio_channel_read(sc->ioc, (char *)s->rxbuf + s->rxbuf_len,
+                             sizeof(s->rxbuf) - s->rxbuf_len, &err);
+        if (n == QIO_CHANNEL_ERR_BLOCK) {
+            error_free(err);
+            continue;
+        }
+        if (n <= 0) {
+            error_free(err);
+            return SPI0_RX_CLOSED;
+        }
+        s->rxbuf_len += n;
+    }
+}
+
+/* AP: the stop flush sends the posted stores, each with its own AP stamp (plan Q.3 outbox rule). */
+static void spi0_mem_flush(A6700Spi0State *s)
+{
+    Spi0MemRec *r;
+    uint8_t body[8 + SPI0_MEM_MAX];
+
+    while ((r = g_queue_pop_head(&spi0_mwq))) {
+        if (s->connected && !s->failed) {
+            stl_le_p(body, r->addr);
+            stl_le_p(body + 4, r->len);
+            memcpy(body + 8, r->data, r->len);
+            spi0_write(s, A6700_SPI0_LINK_MEM_WR, r->stamp, body, 8 + r->len);
+        }
+        g_free(r);
     }
 }
 
@@ -644,6 +1014,10 @@ static void spi0_link_reset(void)
 
 static void spi0_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len)
 {
+    if (spi0_mem_type(type)) {
+        spi0_mem_frame(s, type, p, len);
+        return;
+    }
     if (spi0_bapply) {
         spi0_enqueue(s, type, p, len);
         return;
@@ -678,6 +1052,7 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
         }
         error_printf("a6700-spi0 (%s): link open (peer role %u)\n", spi0_side(s), p[1]);
         spi0_send_line(s);
+        spi0_send_prsnt(s);
         if (master) {
             spi0_kick(s);
         }
@@ -703,6 +1078,16 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
         spi0_master_resp(s, p, len / 2);
         return;
     case A6700_SPI0_LINK_LINE:
+        if (len == 2 && p[0] == A6700_SPI0_LINE_PRSNT && p[1] <= 1 && master && spi0_prsnt_on) {
+            /* plan Q.1: the CP's PRSNT net (CP -> AP), through the machine's inverter to P17.7 */
+            s->prsnt_remote = p[1];
+            qemu_set_irq(s->prsnt_out, s->prsnt_remote);
+            if (s->logged < SPI0_LOG_MAX) {
+                s->logged++;
+                error_printf("a6700-spi0 (%s): peer PRSNT -> %u\n", spi0_side(s), p[1]);
+            }
+            return;
+        }
         if (len != 2 || p[0] != (master ? 1 : 0) || p[1] > 1) {
             spi0_fail(s, "LINE id/direction/level");
             return;
@@ -748,17 +1133,15 @@ static int spi0_can_read(void *opaque)
     return s->failed ? 0 : (int)(sizeof(s->rxbuf) - s->rxbuf_len);
 }
 
-static void spi0_read(void *opaque, const uint8_t *buf, int size)
+/*
+ * Parses the complete frames in rxbuf in arrival order.  A load waiting for its MEM_RD_RESP stops the
+ * parse after that frame (plan Q.3); the rest stays buffered for spi0_parse again.
+ */
+static void spi0_parse(A6700Spi0State *s)
 {
-    A6700Spi0State *s = opaque;
     uint32_t off = 0;
 
-    if (s->failed || size <= 0 || (uint32_t)size > sizeof(s->rxbuf) - s->rxbuf_len) {
-        return;
-    }
-    memcpy(s->rxbuf + s->rxbuf_len, buf, size);
-    s->rxbuf_len += size;
-    while (!s->failed && s->rxbuf_len - off >= SPI0_HDR) {
+    while (!s->failed && !spi0_rd_got && s->rxbuf_len - off >= SPI0_HDR) {
         const uint8_t *h = s->rxbuf + off;
         uint32_t len = lduw_le_p(h + 2);
 
@@ -774,6 +1157,18 @@ static void spi0_read(void *opaque, const uint8_t *buf, int size)
     }
     memmove(s->rxbuf, s->rxbuf + off, s->rxbuf_len - off);
     s->rxbuf_len -= off;
+}
+
+static void spi0_read(void *opaque, const uint8_t *buf, int size)
+{
+    A6700Spi0State *s = opaque;
+
+    if (s->failed || size <= 0 || (uint32_t)size > sizeof(s->rxbuf) - s->rxbuf_len) {
+        return;
+    }
+    memcpy(s->rxbuf + s->rxbuf_len, buf, size);
+    s->rxbuf_len += size;
+    spi0_parse(s);
 }
 
 static void spi0_event(void *opaque, QEMUChrEvent event)
@@ -798,6 +1193,8 @@ static void spi0_event(void *opaque, QEMUChrEvent event)
                      spi0_side(s), s->inflight ? " with an XFER in flight (BSY stays set)" : "");
         s->remote_level = 1;
         qemu_set_irq(s->line_out, 1);
+        s->prsnt_remote = 1;
+        qemu_set_irq(s->prsnt_out, 1);
     }
 }
 
@@ -995,6 +1392,131 @@ const char *a6700_spi0_apply(DeviceState *dev)
     return NULL;
 }
 
+void a6700_spi0_set_prsnt(bool on)
+{
+    spi0_prsnt_on = on;
+}
+
+void a6700_spi0_set_mem_link(bool on)
+{
+    spi0_mem_on = on;
+}
+
+int a6700_spi0_prsnt_level(DeviceState *dev)
+{
+    return A6700_SPI0(dev)->local_prsnt;
+}
+
+/*
+ * plan Q.3 AP store: queued with the AP guest stamp (contiguous stores of one epoch coalesced, the first
+ * store's stamp kept), sent at the stop.  No peer or a stopped link: fail-stop, false.
+ */
+bool a6700_spi0_mem_write(DeviceState *dev, uint32_t addr, uint64_t data, unsigned size)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+    Spi0MemRec *r = g_queue_peek_tail(&spi0_mwq);
+    unsigned i;
+
+    if (spi0_mem_dead) {
+        return false;
+    }
+    if (!spi0_mem_ready(s)) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a store with no SPI0 peer or pcie-mem-link off (plan Q.3)");
+        return false;
+    }
+    if (!r || (uint64_t)r->addr + r->len != addr || r->len + size > SPI0_MEM_MAX) {
+        if (g_queue_get_length(&spi0_mwq) >= SPI0_MEM_QUEUE_MAX) {
+            spi0_mem_stop(s, "pcie-mem-overflow", "the AP posted-store queue is full (plan Q.3)");
+            return false;
+        }
+        r = g_malloc(sizeof(*r));
+        r->stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        r->addr = addr;
+        r->len = 0;
+        g_queue_push_tail(&spi0_mwq, r);
+    }
+    for (i = 0; i < size; i++) {
+        r->data[r->len + i] = (uint8_t)(data >> (8 * i));
+    }
+    r->len += size;
+    return true;
+}
+
+/*
+ * plan Q.3 AP load: MEM_RD sent at once from the vCPU; the paused CP answers from its chardev handler.
+ * The AP's queued stores overlay the answer last (PCIe order).  true: *data holds the value (an
+ * unsupported request reads all ones); false: the VM is stopped, no value is produced.
+ */
+bool a6700_spi0_mem_read(DeviceState *dev, uint32_t addr, unsigned size, uint64_t *data)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+    uint8_t body[8], buf[8];
+    int64_t deadline;
+    int rc;
+
+    if (spi0_mem_dead) {
+        return false;
+    }
+    if (!spi0_mem_ready(s)) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a load with no SPI0 peer or pcie-mem-link off (plan Q.3)");
+        return false;
+    }
+    stl_le_p(body, addr);
+    stl_le_p(body + 4, size);
+    spi0_rd_got = false;
+    spi0_rd_waiting = true;
+    spi0_write(s, A6700_SPI0_LINK_MEM_RD, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), body, sizeof(body));
+    spi0_mem_rd++;
+    deadline = g_get_monotonic_time() + SPI0_MEM_WAIT_US;
+    rc = spi0_mem_wait(s, deadline);
+    spi0_rd_waiting = false;
+    if (rc == SPI0_RX_TIMEOUT) {
+        spi0_mem_stop(s, "pcie-mem-timeout", "the CP did not answer a load within 10 s (host safety)");
+        return false;
+    }
+    if (rc != SPI0_RX_OK) {
+        spi0_mem_stop(s, "pcie-mem-peer-closed", "the SPI0 peer closed or refused during a load");
+        return false;
+    }
+    spi0_rd_got = false;
+    spi0_parse(s);          /* frames that followed the answer */
+    switch (spi0_rd_status) {
+    case A6700_SPI0_MEM_OK:
+        if (spi0_rd_len != size) {
+            spi0_mem_stop(s, "pcie-mem-refuse", "MEM_RD_RESP length differs from the load");
+            return false;
+        }
+        memcpy(buf, spi0_rd_buf, size);
+        spi0_mem_overlay(&spi0_mwq, addr, buf, size);
+        *data = ldn_le_p(buf, size);
+        return true;
+    case A6700_SPI0_MEM_UR:
+        *data = MAKE_64BIT_MASK(0, size * 8);
+        return true;
+    case A6700_SPI0_MEM_UNSTAGGERED:
+        spi0_mem_stop(s, "pcie-mem-unstaggered", "a load while the CP runs: the epochs are not staggered (plan Q.4)");
+        return false;
+    default:
+        spi0_mem_stop(s, "pcie-mem-refuse", "MEM_RD_RESP with an unknown status");
+        return false;
+    }
+}
+
+/* plan Q.3 counters for the boundary JSON: the AP's sent stores and loads, or the CP's received ones. */
+char *a6700_spi0_mem_json(DeviceState *dev)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+
+    if (s->role == A6700_SPI0_ROLE_MASTER) {
+        return g_strdup_printf("\"pcie_mem\":{\"wr_tx\":%" PRIu64 ",\"rd\":%" PRIu64 "}",
+                               spi0_mem_wr_tx, spi0_mem_rd);
+    }
+    return g_strdup_printf("\"pcie_mem\":{\"wr_rx\":%" PRIu64 ",\"wr_applied\":%" PRIu64
+                           ",\"wr_pending\":%u,\"rd\":%" PRIu64 "}",
+                           spi0_mem_wr_rx, spi0_mem_applied,
+                           g_queue_get_length(&spi0_mrq), spi0_mem_rd);
+}
+
 /* ------------------------------------------------------------------ device */
 
 static void spi0_line_in(void *opaque, int n, int level)
@@ -1006,6 +1528,18 @@ static void spi0_line_in(void *opaque, int n, int level)
     }
     s->local_level = !!level;
     spi0_send_line(s);
+}
+
+/* plan Q.1 CP: the PRSNT net level (the pin's drive line; 1 while undriven). */
+static void spi0_prsnt_in(void *opaque, int n, int level)
+{
+    A6700Spi0State *s = opaque;
+
+    if (s->local_prsnt == !!level) {
+        return;
+    }
+    s->local_prsnt = !!level;
+    spi0_send_prsnt(s);
 }
 
 static void spi0_reset(DeviceState *dev)
@@ -1022,6 +1556,7 @@ static void spi0_reset(DeviceState *dev)
     s->sync_max = -1;
     /* the peer keeps driving its line across our reset (created after the GPIO block) */
     qemu_set_irq(s->line_out, s->remote_level);
+    qemu_set_irq(s->prsnt_out, s->prsnt_remote);
     spi0_update_irq(s);
 }
 
@@ -1033,8 +1568,15 @@ static void spi0_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "a6700-spi0: role must be 1 (master) or 2 (slave)");
         return;
     }
+    if (spi0_mem_on && qemu_chr_fe_backend_connected(&s->chr) &&
+        !object_dynamic_cast(OBJECT(qemu_chr_fe_get_driver(&s->chr)), TYPE_CHARDEV_SOCKET)) {
+        error_setg(errp, "a6700-spi0: pcie-mem-link needs a socket chardev (poll on its fd, plan Q.3)");
+        return;
+    }
     s->remote_level = 1;
     s->local_level = 1;
+    s->prsnt_remote = 1;
+    s->local_prsnt = 1;
     s->sync_max = -1;
     s->last_tx = 0xFFFF;
     s->flush_bh = qemu_bh_new(spi0_master_flush, s);
@@ -1058,6 +1600,8 @@ static void spi0_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), spi0_line_in, "line-in", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->line_out, "line-out", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), spi0_prsnt_in, "prsnt-in", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->prsnt_out, "prsnt-out", 1);
 }
 
 /* Reject a snapshot whose FIFO indices would index past tx[]/rx[] (fail-closed load). */

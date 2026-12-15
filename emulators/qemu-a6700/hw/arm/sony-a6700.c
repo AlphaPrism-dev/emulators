@@ -1579,6 +1579,8 @@ static bool a6700_pcie_iatu_unrolled;
 static bool a6700_pcie_rc_caps_live; /* AP-07: live RC cap chain + link preloads (pcie-ep only) */
 static struct A6700Regs *a6700_pcie_iatu;
 static bool a6700_pcie_ob_aperture; /* plan I: outbound aperture, needs pcie-ep and pcie-iatu-unrolled */
+static bool a6700_pcie_mem_link;    /* plan Q.3 (file scope, layout-neutral): MEM regions go to the CP */
+static bool a6700_pcie_mem_window_seen; /* plan Q.3 mem_window: an enabled MEM outbound region was seen */
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
 /* E6700003 spi0-link (opt-in): the AP SPI0 master; SCU +0xF1C/+0xF20 writes are forwarded */
@@ -6446,6 +6448,8 @@ typedef struct SonyA6700MachineState {
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
     bool pcie_ob_aperture;      /* plan I default on: outbound window 0xD8000000 follows the iATU regions */
+    bool pcie_prsnt_net;        /* plan Q.1 default on: CP PRSNT net on AP P17.7 (needs spi0-boundary-apply) */
+    bool pcie_mem_link;         /* plan Q.3 default on: MEM outbound region to the CP (needs the aperture, the link) */
     bool ap_dram_lo_alias;      /* plan L default on: the AP cores see DRAM at its 32-bit bus address (CPU view) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
@@ -14549,7 +14553,32 @@ enum {
     A6700_OB_NO_MATCH,     /* no enabled region claims the address: decode error */
     A6700_OB_UR,           /* unsupported request: reads all ones, writes dropped */
     A6700_OB_EP,           /* 01:00.0 config register, served by the endpoint body */
+    A6700_OB_MEM,          /* plan Q.3: MEM to the CP over the SPI0 link (pcie-mem-link) */
 };
+
+/*
+ * plan Q.3 (pcie-mem-link): a MEM region (iATU type 0) whose bus address is 0xB_0000_0000..0xB_FFFF_FFFF
+ * reaches the CP at its local address (bus & 0xFFFFFFFF) [I, plan Q.2 alias]; any other bus address
+ * stays an unsupported request as before.  Loads and stores go through the SPI0 link (a6700-spi0.c).
+ */
+static bool a6700_pcie_mem_window_scan(void)
+{
+    A6700Regs *itu = a6700_pcie_iatu;
+    unsigned r;
+
+    if (!itu) {
+        return a6700_pcie_mem_window_seen;
+    }
+    for (r = 0; r < A6700_PCIE_I_ATU_SLOTS; r++) {
+        hwaddr slot = r * A6700_PCIE_I_ATU_SLOT;
+
+        if ((a6700_regs_word(itu, slot + 0x04) & BIT(31)) &&
+            (a6700_regs_word(itu, slot) & 0x1F) == 0) {
+            a6700_pcie_mem_window_seen = true;
+        }
+    }
+    return a6700_pcie_mem_window_seen;
+}
 
 /* log-once state of the unsupported-request classes (file-scope, layout-neutral) */
 static bool a6700_pcie_ob_ur_type_logged;
@@ -14579,6 +14608,10 @@ static int a6700_pcie_ob_route(hwaddr a, hwaddr *reg)
         t = (a - base) + (a6700_regs_word(itu, slot + 0x14) |
                           (uint64_t)a6700_regs_word(itu, slot + 0x18) << 32);
         type = a6700_regs_word(itu, slot) & 0x1F;
+        if (type == 0 && a6700_pcie_mem_link && (t >> 32) == 0xB) {
+            *reg = t & 0xFFFFFFFFULL;           /* plan Q.3: bus 0xB_xxxxxxxx = CP local xxxxxxxx */
+            return A6700_OB_MEM;
+        }
         if (type != 4 && type != 5) {
             if (!a6700_pcie_ob_ur_type_logged) {
                 a6700_pcie_ob_ur_type_logged = true;
@@ -14623,6 +14656,13 @@ static MemTxResult a6700_pcie_ob_read(void *opaque, hwaddr off, uint64_t *data,
     case A6700_OB_EP:
         *data = a6700_pcie_ep_read_reg(s, reg, size);
         return MEMTX_OK;
+    case A6700_OB_MEM:
+        /* plan Q.3: synchronous load, the paused CP answers; a failure stops the VM (no value) */
+        if (!a6700_spi0_mem_read(a6700_spi0_dev, reg, size, data)) {
+            *data = 0;
+            return MEMTX_ERROR;
+        }
+        return MEMTX_OK;
     case A6700_OB_UR:
         *data = MAKE_64BIT_MASK(0, size * 8);
         return MEMTX_OK;
@@ -14642,6 +14682,9 @@ static MemTxResult a6700_pcie_ob_write(void *opaque, hwaddr off, uint64_t data,
     case A6700_OB_EP:
         a6700_pcie_ep_write_reg(s, reg, data, size);
         return MEMTX_OK;
+    case A6700_OB_MEM:
+        /* plan Q.3: posted; queued and sent at the AP stop (never during the epoch) */
+        return a6700_spi0_mem_write(a6700_spi0_dev, reg, data, size) ? MEMTX_OK : MEMTX_ERROR;
     case A6700_OB_UR:
         return MEMTX_OK;                        /* dropped */
     default:
@@ -18605,6 +18648,8 @@ enum {
 #define A6700_DEFON2_PCIE_OB_APERTURE (1ull << 44)
 #define A6700_DEFON2_GPIO_ROM_RESET (1ull << 45)
 #define A6700_DEFON2_SPI0_BOUNDARY_APPLY (1ull << 46)
+#define A6700_DEFON2_PCIE_PRSNT_NET (1ull << 47)
+#define A6700_DEFON2_PCIE_MEM_LINK (1ull << 48)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18712,6 +18757,10 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "gpio-rom-reset");
     A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->tb.quantum_ns, spi0_boundary_apply, A6700_DEFON2_SPI0_BOUNDARY_APPLY,
                      "spi0-boundary-apply");
+    A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->spi0_boundary_apply || !ms->gpio_model, pcie_prsnt_net, A6700_DEFON2_PCIE_PRSNT_NET,
+                     "pcie-prsnt-net");
+    A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->spi0_boundary_apply || !ms->pcie_ob_aperture, pcie_mem_link, A6700_DEFON2_PCIE_MEM_LINK,
+                     "pcie-mem-link");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -19138,6 +19187,29 @@ static void sony_a6700_set_spi0_boundary_apply(Object *obj, bool value, Error **
 {
     ((SonyA6700MachineState *)obj)->spi0_boundary_apply = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SPI0_BOUNDARY_APPLY;
+}
+
+/* plan Q.1 pcie-prsnt-net and plan Q.3 pcie-mem-link (default on, dropped with one line when inert) */
+static bool sony_a6700_get_pcie_prsnt_net(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_prsnt_net;
+}
+
+static void sony_a6700_set_pcie_prsnt_net(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_prsnt_net = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_PRSNT_NET;
+}
+
+static bool sony_a6700_get_pcie_mem_link(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_mem_link;
+}
+
+static void sony_a6700_set_pcie_mem_link(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_mem_link = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_LINK;
 }
 
 /* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
@@ -19674,7 +19746,17 @@ static char *sony_a6700_get_cp_link_status(Object *obj, Error **errp)
 /* E9880: the whole boundary sample in one qom-get (a6700-timebase.h). */
 static char *sony_a6700_get_timebase_boundary(Object *obj, Error **errp)
 {
-    return a6700_timebase_boundary_json(sony_a6700_get_cp_link_status(obj, errp));
+    char *extra = NULL;
+
+    if (a6700_pcie_mem_link && a6700_spi0_dev) {
+        /* plan Q.3: "pcie_mem" {wr_tx, rd} and "mem_window" (latched: an enabled MEM region was seen) */
+        char *mem = a6700_spi0_mem_json(a6700_spi0_dev);
+
+        extra = g_strdup_printf(",%s,\"mem_window\":%s", mem,
+                                a6700_pcie_mem_window_scan() ? "true" : "false");
+        g_free(mem);
+    }
+    return a6700_timebase_boundary_json_x(sony_a6700_get_cp_link_status(obj, errp), extra);
 }
 
 static bool sony_a6700_get_cp_link_pull(Object *obj, Error **errp)
@@ -20900,6 +20982,8 @@ static void sony_a6700_instance_init(Object *obj)
     s->ap_dram_lo_alias = true;    /* plan L; =off leaves PA 0.. unassigned for the AP cores */
     s->gpio_rom_reset = true;      /* plan N; drops (one line) when gpio-seed-live=off */
     s->spi0_boundary_apply = true; /* plan P.1; drops (one line) without spi0-link or timebase-quantum-ns */
+    s->pcie_prsnt_net = true;      /* plan Q.1; drops (one line) without the link, boundary-apply or gpio-model */
+    s->pcie_mem_link = true;       /* plan Q.3; drops (one line) without the link, boundary-apply or the aperture */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -21640,6 +21724,8 @@ static int a6700_parse_pin(const char *opt, const char *v)
 
 #define A6700_SPI0_BASE      0xF1017000ULL
 #define A6700_SPI0_GIC_INPUT 0xC1          /* [O] DTB interrupts = <0 0xC1 4>: SPI 193 */
+/* plan Q.1: the AP GPIO input of the PRSNT net, port 17 bit 7 (P17.7, [O] Backup 0xF909AD/AE). */
+#define A6700_PRSNT_GPIO_LINE (A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 7)
 
 static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
 {
@@ -21676,6 +21762,18 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
          * same latch and is independent of both.
          */
         qdev_connect_gpio_out_named(dev, "line-out", 0, qdev_get_gpio_in(ms->gpio_dev, ack));
+    }
+    if (ms->pcie_prsnt_net) {
+        /*
+         * plan Q.1 (pcie-prsnt-net, default on): the CP's PRSNT net enters AP GPIO P17.7 as its
+         * pad input, inverted [A: owner decision, inverted board net]; idle net 1 reads as pin 0,
+         * which is also the reset ext of P17.7 (reset-high is 17.18 only). Port 17 bit 7 is also the
+         * raw level of GIC INTID 95 in this model (a6700_gpio_update_irq): a real consequence of the
+         * pin, not changed.
+         */
+        qdev_connect_gpio_out_named(dev, "prsnt-out", 0,
+                                    qemu_irq_invert(qdev_get_gpio_in(ms->gpio_dev,
+                                                    A6700_PRSNT_GPIO_LINE)));
     }
     a6700_spi0_dev = dev;
     error_printf("a6700-spi0: AP SPI0 master (PL022) at 0x%llx on chardev '%s', IRQ SPI %u; "
@@ -22908,6 +23006,7 @@ static void sony_a6700_init(MachineState *machine)
         a6700_pcie_iatu_unrolled = ms->pcie_iatu_unrolled;
         a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
         a6700_pcie_ob_aperture = ms->pcie_ob_aperture;
+        a6700_pcie_mem_link = ms->pcie_mem_link;          /* plan Q.3 */
         a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
                              ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live,
                              ms->pcie_phy_size_256k);
@@ -23144,8 +23243,20 @@ static void sony_a6700_init(MachineState *machine)
         error_report("spi0-boundary-apply=on needs spi0-link and timebase-quantum-ns (plan P.1)");
         exit(1);
     }
+    if (ms->pcie_prsnt_net && (ms->defon2_explicit & A6700_DEFON2_PCIE_PRSNT_NET) &&
+        !(ms->spi0_link && *ms->spi0_link && ms->spi0_boundary_apply && ms->gpio_model)) {
+        error_report("pcie-prsnt-net=on needs spi0-link, spi0-boundary-apply and gpio-model=on (plan Q.1)");
+        exit(1);
+    }
+    if (ms->pcie_mem_link && (ms->defon2_explicit & A6700_DEFON2_PCIE_MEM_LINK) &&
+        !(ms->spi0_link && *ms->spi0_link && ms->spi0_boundary_apply && ms->pcie_ob_aperture)) {
+        error_report("pcie-mem-link=on needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (plan Q.3)");
+        exit(1);
+    }
     if (ms->spi0_link && *ms->spi0_link) {
         a6700_spi0_set_boundary_apply(ms->spi0_boundary_apply);   /* the HELLO version depends on it */
+        a6700_spi0_set_prsnt(ms->pcie_prsnt_net);                 /* plan Q.1 */
+        a6700_spi0_set_mem_link(ms->pcie_mem_link);               /* plan Q.3: HELLO version 3 */
         a6700_create_spi0(ms, gic);
     } else if ((ms->spi0_req && *ms->spi0_req) || (ms->spi0_ack && *ms->spi0_ack)) {
         error_report("spi0-req/spi0-ack need spi0-link");
@@ -23850,6 +23961,25 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "taken by spi0-apply at the boundary; needs spi0-link and "
                                           "timebase-quantum-ns (a defaulted option is dropped with one line "
                                           "otherwise); default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "pcie-prsnt-net",
+                                   sony_a6700_get_pcie_prsnt_net,
+                                   sony_a6700_set_pcie_prsnt_net);
+    object_class_property_set_description(oc, "pcie-prsnt-net",
+                                          "[model] plan Q.1 (PRSNT net, CP -> AP on the SPI0 link): the CP's "
+                                          "P0.21 level (idle 1) reaches AP GPIO P17.7 inverted (idle reads 0); "
+                                          "needs spi0-link, spi0-boundary-apply and gpio-model=on (a defaulted "
+                                          "option is dropped with one line otherwise); default: on; =off leaves "
+                                          "P17.7 as before");
+    object_class_property_add_bool(oc, "pcie-mem-link",
+                                   sony_a6700_get_pcie_mem_link,
+                                   sony_a6700_set_pcie_mem_link);
+    object_class_property_set_description(oc, "pcie-mem-link",
+                                          "[model] plan Q.3 (AP -> CP memory over the SPI0 link): the outbound "
+                                          "MEM region at bus 0xB_xxxxxxxx reaches CP local xxxxxxxx (posted "
+                                          "stores at the AP stop, loads from the paused CP; HELLO version 3); "
+                                          "needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted "
+                                          "option is dropped with one line otherwise); default: on; =off: MEM stays "
+                                          "an unsupported request");
     object_class_property_add_bool(oc, "spi0-apply",
                                    sony_a6700_get_spi0_apply,
                                    sony_a6700_set_spi0_apply);

@@ -452,6 +452,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "pcie-mem-link": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-ob-aperture": {
     "group": "model",
     "type": "bool"
@@ -462,6 +466,10 @@
    },
    "pcie-phy-sram-ready": {
     "group": "stand-in",
+    "type": "bool"
+   },
+   "pcie-prsnt-net": {
+    "group": "model",
     "type": "bool"
    },
    "pcie-rc-caps-live": {
@@ -830,6 +838,10 @@
     "group": "diagnostic",
     "type": "str"
    },
+   "cp-pcie-b-alias": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-pcie-ep": {
     "group": "param",
     "type": "str"
@@ -965,6 +977,14 @@
    "models": {
     "group": "param",
     "type": "str"
+   },
+   "pcie-mem-link": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-prsnt-net": {
+    "group": "model",
+    "type": "bool"
    },
    "spi0-apply": {
     "group": "harness",
