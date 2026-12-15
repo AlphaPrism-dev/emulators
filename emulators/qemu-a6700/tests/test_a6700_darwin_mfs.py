@@ -321,11 +321,14 @@ class DarwinMfsChannels(unittest.TestCase):
     def test_mfs2_released_pins_drive_the_wire_from_p49_through_the_inverting_driver(self):
         # PFR4.9 = 0, DDR4.9 = 1, PDOR4.9 = 0: P49 drives the wire through the inverting driver, so the wire is ~0 = high
         # and SIN2 (P48, DDR4.8 = 0: the peripheral input stays valid, MP Table 2-2 p.492 footnote *1) reads ~out & pull.
-        # With pull low the line reads 0x00. With DDR4.8 = 1 (a GPIO output) SIN2 is disconnected and reads the idle 0xFF.
-        ev = ["init", "wirecfg single lo", ("sin2 0 200 0", "connected"), ("sin2 0 300 0", "disconnected")]
+        # With pull low the line reads 0x00. With DDR4.8 = 1 (a GPIO output) SIN2 reads the pin's own output level
+        # ("(FB)" in MP Table 2-2): PDOR4.8 = 0 -> 0x00, PDOR4.8 = 1 -> 0xFF, whatever the wire does.
+        ev = ["init", "wirecfg single hi", ("sin2 0 300 0", "fb_low"), ("sin2 0 300 100", "fb_high"),
+              "wirecfg single lo", ("sin2 0 200 0", "connected")]
         tags, _ = self.run_events(ev)
         self.assertEqual(tags["connected"], "00")
-        self.assertEqual(tags["disconnected"], "ff")
+        self.assertEqual(tags["fb_low"], "00")
+        self.assertEqual(tags["fb_high"], "ff")
 
 
 if __name__ == "__main__":
