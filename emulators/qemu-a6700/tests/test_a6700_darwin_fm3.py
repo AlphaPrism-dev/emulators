@@ -23,6 +23,10 @@ HARNESS = r"""
 #include <string.h>
 #include <stdlib.h>
 #define error_printf(...) fprintf(stderr, __VA_ARGS__)
+/* the glue hooks of the I2C devices (plan Z.2): no clock, no battery, no pin in this harness */
+static int64_t dw_clock_ns(void) { return 0; }
+static unsigned dw_board_adc12(unsigned unit, unsigned ch) { (void)unit; (void)ch; return 0xB00; }
+static void dw_pin_set(unsigned port, unsigned pin, unsigned level) { (void)port; (void)pin; (void)level; }
 @BODY@
 static DwCsio c;
 static DwExti e;

@@ -652,52 +652,759 @@ static const DwI2cOps *dw_i2c_find(uint8_t a7)
 }
 
 /*
- * darwin-i2c-0x6b [A] (the pre-Z.1 stand-in, ported unchanged): ACKs a write address, NACKs a read; the first data byte is
- * the register pointer and the rest are stored with auto-increment. Reads are not served.
+ * I2C devices (plan Z.2). A device is a DwI2cOps on the bus table: start(a7, read) answers the address, write(b) takes a
+ * master byte, read() returns the next byte of a master receive and stop() ends the transfer. One transfer is on the bus
+ * at a time, so a device keeps its transfer state in file scope (layout-neutral). Labels: [O] seen in the Darwin code or
+ * the datasheet text, [I] inferred, [A] a stand-in value. A device option =off leaves its address absent (NACK, one line).
  */
+static int64_t dw_clock_ns(void);                                 /* glue: the virtual clock, ns */
+static unsigned dw_board_adc12(unsigned unit, unsigned ch);       /* glue: the effective darwin-adc value, 12 bits */
+static void dw_pin_set(unsigned port, unsigned pin, unsigned level);
+
+/* CRC-8, poly 0x07, init 0: the PMBus PEC [O, the Darwin CRC-8 at 0xC7B0; PMBus Part II Rev 1.3.1] */
+static uint8_t dw_crc8(uint8_t crc, uint8_t b)
+{
+    crc ^= b;
+    for (unsigned i = 0; i < 8; i++) {
+        crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+    }
+    return crc;
+}
+
+/* The board's battery value as volts: 0xB00 (12 bits) -> 8250 mV [A]; it is the only battery input of the model. */
+static unsigned dw_board_batt_mv(void)
+{
+    return dw_board_adc12(0, 0) * 12000u / 4096u;
+}
+
+/*
+ * 0x60 and 0x68: PMBus 4-page rail controllers (darwin-pmbus-rails, plan Z.2 item 1). PAGE selects page 1..4, or 0xFF
+ * for all pages [O, facts 1; PMBus Part II, PAGE]. Each command has one value per page (operating memory). The default
+ * store (NVM) is the power-on value; STORE_DEFAULT_ALL (0x11) copies operating -> NVM and RESTORE_DEFAULT_ALL (0x12)
+ * copies NVM -> operating, for the selected page or for all pages with PAGE 0xFF [A]. The NVM lives in the run only.
+ * A write is [cmd, data, PEC]: a bad PEC NACKs the PEC byte [A]. A read is [cmd], a repeated START, then [data, PEC]; the
+ * PEC covers addr<<1, cmd, addr<<1|1 and the data [A, PMBus PEC].
+ */
+#define DW_PM_PAGES     4           /* [O] pages 1..4 */
+#define DW_PM_ALL       0xFF        /* [O] PAGE 0xFF: all pages */
+#define DW_PM_CMD_PAGE  0x00        /* [O] PAGE */
+#define DW_PM_CMD_STORE 0x11        /* [O] STORE_DEFAULT_ALL, no data */
+#define DW_PM_CMD_REST  0x12        /* [O] RESTORE_DEFAULT_ALL, no data */
+
+/*
+ * The command table. len: data bytes of the command [O, the firmware's tables 0x38658 and 0x3866C and facts Z8]. ro:
+ * read-only. prog: the programmed NVM image per device (0x60, 0x68) and page [I, the board backup of run z0-gates through
+ * the firmware's own synthesis 0xE0CA, facts Z8.3; 0x01, 0x02, 0x37, 0xC4, 0xC5 are the verify constants 0x38678 [O]].
+ * STATUS_WORD 0x79 is 0x0000 on every page: POWER_GOOD# clear, no fault [A healthy board].
+ */
+static const struct DwPmCmd {
+    uint8_t cmd, len;
+    bool ro;
+    uint16_t prog[2][DW_PM_PAGES];
+} dw_pm_cmds[] = {
+    { 0x01, 1, false, { { 0x80, 0x80, 0x80, 0x80 }, { 0x80, 0x80, 0x80, 0x80 } } },   /* OPERATION [I] */
+    { 0x02, 1, false, { { 0x1E, 0x1E, 0x1E, 0x1E }, { 0x1E, 0x1E, 0x1E, 0x1E } } },   /* ON_OFF_CONFIG [I] */
+    { 0x21, 2, false, { { 0x013B, 0x0052, 0x007B, 0x00B7 }, { 0x003D, 0x006F, 0x006F, 0x00B4 } } },  /* VOUT_COMMAND [I] */
+    { 0x34, 1, false, { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } },                           /* [I] */
+    { 0x37, 2, false, { { 0x40, 0x41, 0x42, 0x43 }, { 0x40, 0x41, 0x42, 0x43 } } },   /* INTERLEAVE [I] */
+    { 0x47, 1, false, { { 0xC0, 0xC0, 0xC0, 0xC0 }, { 0xC0, 0xC0, 0xC0, 0xC0 } } },   /* [I] */
+    { 0x60, 2, false, { { 0x04, 0x00, 0x02, 0x01 }, { 0x03, 0x02, 0x02, 0x01 } } },   /* [I] */
+    { 0x61, 2, false, { { 0x03, 0x03, 0x05, 0x05 }, { 0x03, 0x05, 0x05, 0x05 } } },   /* [I] */
+    { 0x65, 2, false, { { 0x08, 0x08, 0x08, 0x08 }, { 0x08, 0x08, 0x08, 0x08 } } },   /* [I] */
+    { 0x79, 2, true,  { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } },                           /* STATUS_WORD [A] */
+    { 0xC4, 1, false, { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } },                           /* [I] */
+    { 0xC5, 1, false, { { 6, 6, 6, 6 }, { 6, 6, 6, 6 } } },                           /* [I] */
+    { 0xCB, 1, false, { { 1, 0, 0, 1 }, { 0, 0, 0, 1 } } },                           /* [I] */
+    { 0xCC, 1, false, { { 1, 1, 1, 1 }, { 1, 1, 1, 1 } } },                           /* [I] */
+    { 0xCD, 1, false, { { 3, 1, 1, 1 }, { 1, 1, 1, 1 } } },                           /* [I] */
+    { 0xD2, 1, false, { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } },                           /* [I] */
+};
+#define DW_PM_NCMD      (sizeof(dw_pm_cmds) / sizeof(dw_pm_cmds[0]))
+#define DW_PM_NVM_BLANK 0           /* darwin-pmbus-nvm=blank: the NVM image is zero [A] */
+
+enum { DW_PMS_IDLE, DW_PMS_CMD, DW_PMS_DATA, DW_PMS_PEC, DW_PMS_DONE };
+
+typedef struct DwPmDev {
+    uint8_t wa, ra;                 /* the address bytes of the transfer: addr << 1 | 0 and | 1 */
+    uint8_t page;                   /* PAGE: 1..4 or 0xFF [O]; 1 at power-on [A] */
+    uint8_t cmd;                    /* the command of the transfer */
+    int ix;                         /* index in dw_pm_cmds; -1 PAGE, -2 STORE/RESTORE */
+    bool have_cmd;                  /* a command was accepted in this transfer (a read needs one) */
+    unsigned st, n, len;            /* write state, data bytes received and expected */
+    uint8_t data[2];
+    uint8_t crc;                    /* PEC of the write so far */
+    uint8_t rd[3];                  /* read: data bytes, then the PEC */
+    unsigned rn, rlen;
+    uint16_t val[DW_PM_NCMD][DW_PM_PAGES];   /* operating memory */
+    uint16_t nvm[DW_PM_NCMD][DW_PM_PAGES];   /* default store (NVM) */
+} DwPmDev;
+
+static DwPmDev dw_pm[2];            /* 0x60, 0x68 */
+static DwPmDev *dw_pm_cur;          /* the device of the transfer on the bus */
+static bool dw_pmbus_rails = true;  /* darwin-pmbus-rails [A] */
+static bool dw_pmbus_rails_set;
+static bool dw_pmbus_blank;         /* darwin-pmbus-nvm=blank (default programmed) [A] */
+static unsigned dw_pm_logs;
+
+static DwPmDev *dw_pm_of(uint8_t a7)
+{
+    return a7 == 0x68 ? &dw_pm[1] : &dw_pm[0];
+}
+
+static int dw_pm_find(uint8_t cmd)
+{
+    for (unsigned i = 0; i < DW_PM_NCMD; i++) {
+        if (dw_pm_cmds[i].cmd == cmd) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bool dw_pm_nack(DwPmDev *d, uint8_t cmd, const char *what)
+{
+    if (dw_pm_logs++ < DW_MFS_LOG) {
+        error_printf("sony-a6700-darwin: PMBus 0x%02x cmd 0x%02x: %s: NACK [A]\n", d->wa >> 1, cmd, what);
+    }
+    d->st = DW_PMS_DONE;
+    return false;
+}
+
+/* the page range a write or a store applies to: PAGE 1..4 or all pages with PAGE 0xFF */
+static void dw_pm_range(const DwPmDev *d, unsigned *lo, unsigned *hi)
+{
+    *lo = d->page == DW_PM_ALL ? 0 : d->page - 1u;
+    *hi = d->page == DW_PM_ALL ? DW_PM_PAGES - 1u : d->page - 1u;
+}
+
+static void dw_pm_copy(DwPmDev *d, bool store)
+{
+    unsigned lo, hi;
+
+    dw_pm_range(d, &lo, &hi);
+    for (unsigned i = 0; i < DW_PM_NCMD; i++) {
+        for (unsigned p = lo; p <= hi; p++) {
+            if (store) {
+                d->nvm[i][p] = d->val[i][p];
+            } else {
+                d->val[i][p] = d->nvm[i][p];
+            }
+        }
+    }
+}
+
+static void dw_pm_put(DwPmDev *d)
+{
+    unsigned lo, hi;
+    uint16_t v = d->len == 2 ? (uint16_t)(d->data[0] | (d->data[1] << 8)) : d->data[0];
+
+    dw_pm_range(d, &lo, &hi);
+    for (unsigned p = lo; p <= hi; p++) {
+        d->val[d->ix][p] = v;
+    }
+}
+
+/*
+ * The command byte: accepted for both directions, because the write part of a read carries it too. A command the
+ * device does not know (ix -3) or a read-only one is refused where its write would apply: at the PEC byte [A].
+ */
+static bool dw_pm_cmd(DwPmDev *d, uint8_t b)
+{
+    d->cmd = b;
+    d->n = 0;
+    d->crc = dw_crc8(dw_crc8(0, d->wa), b);
+    if (b == DW_PM_CMD_PAGE) {
+        d->ix = -1;
+        d->len = 1;
+    } else if (b == DW_PM_CMD_STORE || b == DW_PM_CMD_REST) {
+        d->ix = -2;
+        d->len = 0;
+    } else {
+        d->ix = dw_pm_find(b);
+        d->len = d->ix >= 0 ? dw_pm_cmds[d->ix].len : 0;
+        if (d->ix < 0) {
+            d->ix = -3;
+        }
+    }
+    d->have_cmd = true;
+    d->st = d->len ? DW_PMS_DATA : DW_PMS_PEC;
+    return true;
+}
+
+/* the PEC byte of a write: a bad one, or a write to an unknown or read-only command, NACKs it and nothing is applied [A] */
+static bool dw_pm_pec(DwPmDev *d, uint8_t b)
+{
+    if (b != d->crc) {
+        return dw_pm_nack(d, d->cmd, "bad PEC");
+    }
+    d->st = DW_PMS_DONE;
+    if (d->ix == -3 || (d->ix >= 0 && dw_pm_cmds[d->ix].ro)) {
+        return dw_pm_nack(d, d->cmd, "command not writable");
+    }
+    if (d->ix == -1) {
+        if (!(d->data[0] == DW_PM_ALL || (d->data[0] >= 1 && d->data[0] <= DW_PM_PAGES))) {
+            return dw_pm_nack(d, d->cmd, "PAGE is not 1..4 or 0xFF");
+        }
+        d->page = d->data[0];
+    } else if (d->ix == -2) {
+        dw_pm_copy(d, d->cmd == DW_PM_CMD_STORE);
+    } else {
+        dw_pm_put(d);
+    }
+    return true;
+}
+
+static bool dw_pm_write(uint8_t b)
+{
+    DwPmDev *d = dw_pm_cur;
+
+    switch (d->st) {
+    case DW_PMS_CMD:
+        return dw_pm_cmd(d, b);
+    case DW_PMS_DATA:
+        d->data[d->n++] = b;
+        d->crc = dw_crc8(d->crc, b);
+        if (d->n == d->len) {
+            d->st = DW_PMS_PEC;
+        }
+        return true;
+    case DW_PMS_PEC:
+        return dw_pm_pec(d, b);
+    default:
+        return dw_pm_nack(d, d->cmd, "byte after the transfer");
+    }
+}
+
+/* the read of the command accepted by the write before the repeated START (PAGE 0xFF has no read [A]) */
+static bool dw_pm_read_start(DwPmDev *d)
+{
+    unsigned n = 0;
+    uint8_t crc;
+
+    if (!d->have_cmd) {
+        return dw_pm_nack(d, 0, "read without a command");
+    }
+    if (d->page == DW_PM_ALL) {
+        return dw_pm_nack(d, d->cmd, "read with PAGE 0xFF");
+    }
+    if (d->ix == -1) {
+        d->rd[0] = d->page;
+        n = 1;
+    } else if (d->ix >= 0) {
+        uint16_t v = d->val[d->ix][d->page - 1u];
+
+        d->rd[0] = v & 0xFF;
+        d->rd[1] = v >> 8;
+        n = dw_pm_cmds[d->ix].len;
+    } else {
+        return dw_pm_nack(d, d->cmd, "command not readable");
+    }
+    crc = dw_crc8(dw_crc8(dw_crc8(0, d->wa), d->cmd), d->ra);
+    for (unsigned i = 0; i < n; i++) {
+        crc = dw_crc8(crc, d->rd[i]);
+    }
+    d->rd[n] = crc;
+    d->rn = 0;
+    d->rlen = n + 1;
+    return true;
+}
+
+static bool dw_pm_start(uint8_t a7, bool rd)
+{
+    DwPmDev *d = dw_pm_of(a7);
+
+    dw_pm_cur = d;
+    if (!rd) {
+        d->wa = (uint8_t)(a7 << 1);
+        d->st = DW_PMS_CMD;
+        d->have_cmd = false;
+        return true;
+    }
+    d->ra = (uint8_t)((a7 << 1) | 1);
+    return dw_pm_read_start(d);
+}
+
+static uint8_t dw_pm_read(void)
+{
+    DwPmDev *d = dw_pm_cur;
+
+    return d->rn < d->rlen ? d->rd[d->rn++] : 0xFF;
+}
+
+static void dw_pm_stop(void)
+{
+    DwPmDev *d = dw_pm_cur;
+
+    d->st = DW_PMS_IDLE;
+    d->have_cmd = false;
+    d->rn = d->rlen = 0;
+}
+
+static const DwI2cOps dw_pm_ops = { dw_pm_start, dw_pm_write, dw_pm_read, dw_pm_stop };
+
+static void dw_pm_reset(void)
+{
+    for (unsigned k = 0; k < 2; k++) {
+        DwPmDev *d = &dw_pm[k];
+
+        memset(d, 0, sizeof(*d));
+        d->page = 1;
+        for (unsigned i = 0; i < DW_PM_NCMD; i++) {
+            for (unsigned p = 0; p < DW_PM_PAGES; p++) {
+                d->nvm[i][p] = dw_pmbus_blank ? DW_PM_NVM_BLANK : dw_pm_cmds[i].prog[k][p];
+                d->val[i][p] = d->nvm[i][p];
+            }
+        }
+    }
+}
+
+/*
+ * PMIC (darwin-pmic, darwin-pmic-addr, plan Z.2 item 2). One device at the variant's address [O, the variant table 0x37F04;
+ * 0x77 for variant 3]: a byte register file 0x00..0xFF with a register pointer that auto-increments [I]. Reg 0x01 bit 5 is
+ * the fault bit, read as 0 (no fault [A]).
+ */
+static bool dw_pmic = true;         /* darwin-pmic [A] */
+static bool dw_pmic_set;
+static unsigned dw_pmic_addr = 0x77;    /* darwin-pmic-addr: 0x74 or 0x77 [O] */
 static struct {
     uint8_t reg;
     bool reg_set;
     uint8_t regs[256];
-    unsigned logs;
-} dw_0x6b;
+} dw_pmic_st;
+static unsigned dw_pmic_logs;
 
-static bool dw_0x6b_start(uint8_t a7, bool read)
+static bool dw_pmic_start(uint8_t a7, bool rd)
 {
-    if (read) {
-        dw_i2c_note((a7 << 1) | 1, "read transfer not served: NACK [A]");
-        return false;
+    (void)a7;
+    if (!rd) {
+        dw_pmic_st.reg_set = false;
     }
-    dw_i2c_note(a7 << 1, "0x6B stand-in ACKs the address [A]");
-    dw_0x6b.reg_set = false;
     return true;
 }
 
-static bool dw_0x6b_write(uint8_t b)
+static bool dw_pmic_write(uint8_t b)
+{
+    if (!dw_pmic_st.reg_set) {
+        dw_pmic_st.reg = b;
+        dw_pmic_st.reg_set = true;
+        return true;
+    }
+    dw_pmic_st.regs[dw_pmic_st.reg] = b;
+    if (dw_pmic_logs++ < DW_MFS_LOG) {
+        error_printf("sony-a6700-darwin: PMIC reg 0x%02x <- 0x%02x [A]\n", dw_pmic_st.reg, b);
+    }
+    dw_pmic_st.reg++;
+    return true;
+}
+
+static uint8_t dw_pmic_read(void)
+{
+    uint8_t v = dw_pmic_st.regs[dw_pmic_st.reg];
+
+    if (dw_pmic_st.reg == 0x01) {
+        v &= ~0x20;                 /* fault bit clear [A] */
+    }
+    dw_pmic_st.reg++;
+    return v;
+}
+
+static void dw_pmic_stop(void)
+{
+    dw_pmic_st.reg_set = false;
+}
+
+static const DwI2cOps dw_pmic_ops = { dw_pmic_start, dw_pmic_write, dw_pmic_read, dw_pmic_stop };
+
+/*
+ * 0x6B: BQ25703A charger (darwin-i2c-0x6b, plan Z.2 item 3) [I, TI BQ25703A SLUSCU1A, 8.6 register map]. The registers are
+ * 16 bits at even addresses, low byte first; a transfer is [reg, data...] and the register address auto-increments per
+ * byte [I, multi read and write, 8.5.1]. The masks are the R/W bits of the field tables. A byte is written at once
+ * [A]: the LSB-then-MSB rule of 8.5.1.8 is not modelled, the firmware writes both bytes in one transfer.
+ */
+#define DW_BQ_WORDS     0x20        /* [O] registers 0x00..0x3B (Table 4); 0x2E and 0x2F are the ID bytes */
+#define DW_BQ_ADC_NS    10000000    /* [O] typical ADC conversion time 10 ms (ADC_CONV, Table 17) */
+#define DW_BQ_ADC_START 0x4000      /* [O] ADC_START = 0x3B bit 6 */
+#define DW_BQ_ADC_CONT  0x8000      /* [O] ADC_CONV = 0x3B bit 7: continuous update */
+#define DW_BQ_LPWR      0x8000      /* [O] EN_LWPWR = 0x01 bit 7: low power mode, no ADC */
+
+/* reset values [O, the Figure of each register; the CELL_BATPRESZ-dependent ones for a 2S battery [A]] */
+static const uint16_t dw_bq_reset[DW_BQ_WORDS] = {
+    [0x00 >> 1] = 0xE20E,           /* ChargeOption0 */
+    [0x04 >> 1] = 0x20D0,           /* MaxChargeVoltage 8400 mV (2S) */
+    [0x0C >> 1] = 0x1800,           /* MinSystemVoltage 6144 mV (2S) */
+    [0x0E >> 1] = 0x4100,           /* IIN_HOST, Figure 35 (the header of 8.6.6.1.1 says 4000h) */
+    [0x2E >> 1] = 0x7840,           /* ManufacturerID 0x40 (2Eh), DeviceID 0x78 (2Fh, "I2C: 78h") */
+    [0x30 >> 1] = 0x0211,           /* ChargeOption1 */
+    [0x32 >> 1] = 0x02B7,           /* ChargeOption2 */
+    [0x36 >> 1] = 0x4A54,           /* ProchotOption0 (the header says 04A54h) */
+    [0x38 >> 1] = 0x8120,           /* ProchotOption1 */
+    [0x3A >> 1] = 0x2000,           /* ADCOption */
+};
+
+/* the writable bits of each word [O, the field tables]; a word not listed is read-only (status, ADC, ID) */
+static const uint16_t dw_bq_wmask[DW_BQ_WORDS] = {
+    [0x00 >> 1] = 0xFFFF,           /* ChargeOption0 */
+    [0x02 >> 1] = 0x1FC0,           /* ChargeCurrent: 7 bits at bit 6 (64 mA), reserved bits ignored */
+    [0x04 >> 1] = 0x7FF0,           /* MaxChargeVoltage: 11 bits at bit 4 (16 mV) */
+    [0x06 >> 1] = 0x3FC0,           /* OTGVoltage: 8 bits at bit 6 (64 mV) */
+    [0x08 >> 1] = 0x7F00,           /* OTGCurrent: high byte, 7 bits */
+    [0x0A >> 1] = 0x3FC0,           /* InputVoltage: 8 bits at bit 6 (64 mV) */
+    [0x0C >> 1] = 0x3F00,           /* MinSystemVoltage: high byte, 6 bits (256 mV) */
+    [0x0E >> 1] = 0x7F00,           /* IIN_HOST: high byte, 7 bits (50 mA) */
+    [0x30 >> 1] = 0xFFFF,           /* ChargeOption1 */
+    [0x32 >> 1] = 0xFFFF,           /* ChargeOption2 */
+    [0x34 >> 1] = 0xFFFF,           /* ChargeOption3 (RESET_REG, bit 14, clears itself) */
+    [0x36 >> 1] = 0xFFFF,           /* ProchotOption0 */
+    [0x38 >> 1] = 0xFFFF,           /* ProchotOption1 */
+    [0x3A >> 1] = 0xFFFF,           /* ADCOption (ADC_START, bit 14, clears itself) */
+};
+
+static struct {
+    uint16_t w[DW_BQ_WORDS];
+    uint8_t reg;
+    bool reg_set;
+    int64_t adc_t0;                 /* the ADC_START time, virtual clock ns */
+} dw_0x6b;
+
+static void dw_bq_reset_all(void)
+{
+    memcpy(dw_0x6b.w, dw_bq_reset, sizeof(dw_0x6b.w));
+    dw_0x6b.reg_set = false;
+}
+
+static uint8_t dw_bq_byte(uint8_t a)
+{
+    uint16_t v = (a >> 1) < DW_BQ_WORDS ? dw_0x6b.w[a >> 1] : 0;
+
+    return (a & 1) ? (uint8_t)(v >> 8) : (uint8_t)(v & 0xFF);
+}
+
+/*
+ * The ADC results of one conversion: VBAT and VSYS are 8-bit codes of 64 mV from 2.88 V [O, Table 46 and the VSYS note]; with
+ * no adapter VBUS, PSYS, ICHG, IDCHG, IIN and CMPIN are 0 [A]. Only the enabled channels (EN_ADC_*, 0x3A) are latched [I].
+ */
+static void dw_bq_latch(void)
+{
+    uint16_t en = dw_0x6b.w[0x3A >> 1] & 0xFF;
+    unsigned mv = dw_board_batt_mv(), code = mv >= 2880 ? (mv - 2880) / 64 : 0;
+    uint16_t *adc = &dw_0x6b.w[0x2C >> 1];
+
+    if (code > 0xFF) {
+        code = 0xFF;
+    }
+    if (en & 0x01) {                /* VBAT: low byte of 0x2C */
+        *adc = (uint16_t)((*adc & 0xFF00) | code);
+    }
+    if (en & 0x02) {                /* VSYS: high byte of 0x2C, [A] VSYS = VBAT (battery only) */
+        *adc = (uint16_t)((*adc & 0x00FF) | (code << 8));
+    }
+}
+
+/* a conversion completes after DW_BQ_ADC_NS (one-shot: ADC_START self-clears [O]); continuous keeps updating [I] */
+static void dw_bq_adc_update(void)
+{
+    uint16_t *opt = &dw_0x6b.w[0x3A >> 1];
+
+    if (!(*opt & DW_BQ_ADC_START)) {
+        return;
+    }
+    if (!(*opt & DW_BQ_ADC_CONT) && dw_clock_ns() - dw_0x6b.adc_t0 < DW_BQ_ADC_NS) {
+        return;
+    }
+    if (!(dw_0x6b.w[0x00 >> 1] & DW_BQ_LPWR)) {
+        dw_bq_latch();              /* no ADC in low power mode [O, 8.6.1.7] */
+    }
+    if (!(*opt & DW_BQ_ADC_CONT)) {
+        *opt &= (uint16_t)~DW_BQ_ADC_START;
+    }
+}
+
+static void dw_bq_put(uint8_t a, uint8_t b)
+{
+    unsigned i = a >> 1, sh = (a & 1) ? 8 : 0;
+    uint16_t m;
+
+    if (i >= DW_BQ_WORDS) {
+        return;
+    }
+    if (a == 0x35 && (b & 0x40)) {  /* RESET_REG [O, Table 11]: all registers to their defaults; the bit clears */
+        dw_bq_reset_all();
+        return;
+    }
+    m = (uint16_t)(dw_bq_wmask[i] & (0xFF << sh));
+    dw_0x6b.w[i] = (uint16_t)((dw_0x6b.w[i] & ~m) | ((b << sh) & m));
+    if (a == 0x3B && (b & 0x40)) {  /* ADC_START: the conversion starts now; the device leaves low power mode [I, 8.6.1.7] */
+        dw_0x6b.adc_t0 = dw_clock_ns();
+        dw_0x6b.w[0x00 >> 1] &= (uint16_t)~DW_BQ_LPWR;
+    }
+}
+
+static bool dw_bq_start(uint8_t a7, bool rd)
+{
+    (void)a7;
+    if (!rd) {
+        dw_0x6b.reg_set = false;
+    }
+    return true;
+}
+
+static bool dw_bq_write(uint8_t b)
 {
     if (!dw_0x6b.reg_set) {
         dw_0x6b.reg = b;
         dw_0x6b.reg_set = true;
         return true;
     }
-    dw_0x6b.regs[dw_0x6b.reg++] = b;
-    if (dw_0x6b.logs++ < DW_MFS_LOG) {
-        error_printf("sony-a6700-darwin: 0x6B stand-in: reg 0x%02x <- 0x%02x [A]\n", dw_0x6b.reg - 1, b);
-    }
+    dw_bq_put(dw_0x6b.reg++, b);
     return true;
 }
 
-static uint8_t dw_0x6b_read(void)
+static uint8_t dw_bq_read(void)
 {
-    return 0xFF;                    /* not reached: the address is NACKed for a read */
+    dw_bq_adc_update();
+    return dw_bq_byte(dw_0x6b.reg++);
 }
 
-static void dw_0x6b_stop(void)
+static void dw_bq_stop(void)
 {
     dw_0x6b.reg_set = false;
 }
 
-static const DwI2cOps dw_0x6b_ops = { dw_0x6b_start, dw_0x6b_write, dw_0x6b_read, dw_0x6b_stop };
+static const DwI2cOps dw_0x6b_ops = { dw_bq_start, dw_bq_write, dw_bq_read, dw_bq_stop };
+
+/*
+ * 0x08: Cypress CCG USB-PD controller over HPI (darwin-pd-ccg, plan Z.2 item 4) [I, cy_hpi_defines_default.h]. The HPI
+ * address is 16 bits, low byte first: section << 12 | part << 8 | offset. Sections: 0 device, 1 port 0, 2 port 1 [O, enum
+ * CY_HPI_REG_SECTION_*]; parts: 0 registers, 4 read data, 8 write data [O]. A write is [addr lo, addr hi, data...]; a read
+ * is the address, a repeated START, then the data. Both auto-increment [I]. No USB partner is attached [A]: no event
+ * data, no PDO/RDO, no port status. The HPI INT pin is Darwin P06 (port 0 pin 6), active low, polled [O, Z3]: low while
+ * any INTR bit is set.
+ */
+#define DW_CCG_SECTIONS 3
+#define DW_CCG_INTR     0x06        /* [O] CY_HPI_DEV_REG_INTR_ADDR: write-1-to-clear (device bit 0, port bits 1..) [I] */
+#define DW_CCG_RESP     0x7E        /* [O] CY_HPI_DEV_REG_RESPONSE; the length is 0x7F */
+#define DW_CCG_RESET    0x80        /* [O] CY_HPI_EVENT_RESET_COMPLETE */
+static uint8_t dw_ccg_mem[DW_CCG_SECTIONS][16][256];
+static struct {
+    uint16_t addr;
+    unsigned an;                    /* address bytes received in this transfer */
+} dw_ccg;
+static unsigned dw_ccg_logs;
+static bool dw_pd_ccg = true;       /* darwin-pd-ccg [I] */
+static bool dw_pd_ccg_set;
+
+static void dw_ccg_unknown(uint16_t a)
+{
+    if (dw_ccg_logs++ < DW_MFS_LOG) {
+        error_printf("sony-a6700-darwin: CCG HPI address 0x%04x: not modelled, 0 [A]\n", a);
+    }
+}
+
+/* the registers the device does not change from the bus: the device information, the RESPONSE pair, the port status, the
+ * PDO/RDO and the read data memory [O, the HPI register and part enums; the read-only rule is the HPI spec's [I]] */
+static bool dw_ccg_ro(unsigned sec, unsigned part, unsigned off)
+{
+    if (sec == 0) {
+        return part == 0 && (off == 0x00 || off == 0x02 || off == 0x03 || off == DW_CCG_RESP || off == DW_CCG_RESP + 1);
+    }
+    return part == 4 || part == 5 || (part == 0 && ((off >= 0x08 && off <= 0x0D) || (off >= 0x10 && off <= 0x17)));
+}
+
+static void dw_ccg_int_update(void)
+{
+    dw_pin_set(0, 6, dw_ccg_mem[0][0][DW_CCG_INTR] ? 0 : 1);
+}
+
+static void dw_ccg_put(uint16_t a, uint8_t b)
+{
+    unsigned sec = a >> 12, part = (a >> 8) & 0xF, off = a & 0xFF;
+
+    if (sec >= DW_CCG_SECTIONS) {
+        dw_ccg_unknown(a);
+        return;
+    }
+    if (dw_ccg_ro(sec, part, off)) {
+        return;
+    }
+    if (a == DW_CCG_INTR) {         /* write-1-to-clear [O] */
+        dw_ccg_mem[0][0][off] &= (uint8_t)~b;
+        dw_ccg_int_update();
+        return;
+    }
+    dw_ccg_mem[sec][part][off] = b;
+}
+
+static uint8_t dw_ccg_get(uint16_t a)
+{
+    unsigned sec = a >> 12, part = (a >> 8) & 0xF;
+
+    if (sec >= DW_CCG_SECTIONS) {
+        dw_ccg_unknown(a);
+        return 0;
+    }
+    return dw_ccg_mem[sec][part][a & 0xFF];
+}
+
+/* power-on: RESET_COMPLETE in RESPONSE [O, 0x80] and INTR bit 0 set [I]; the rest is zero: the device information (DEVICE_MODE,
+ * SILICON_ID) is not defined by the header, so it is zero [A] (the boot path does not read it [O, Z3]) */
+static void dw_ccg_reset(void)
+{
+    memset(dw_ccg_mem, 0, sizeof(dw_ccg_mem));
+    dw_ccg.addr = 0;
+    dw_ccg.an = 0;
+    dw_ccg_mem[0][0][DW_CCG_RESP] = DW_CCG_RESET;
+    dw_ccg_mem[0][0][DW_CCG_RESP + 1] = 0x00;                    /* RESPONSE_LEN [A] */
+    dw_ccg_mem[0][0][DW_CCG_INTR] = 0x01;
+    dw_ccg_int_update();
+}
+
+static bool dw_ccg_start(uint8_t a7, bool rd)
+{
+    (void)a7;
+    if (!rd) {
+        dw_ccg.an = 0;
+    }
+    return true;
+}
+
+static bool dw_ccg_write(uint8_t b)
+{
+    if (dw_ccg.an == 0) {
+        dw_ccg.addr = b;
+        dw_ccg.an = 1;
+        return true;
+    }
+    if (dw_ccg.an == 1) {
+        dw_ccg.addr |= (uint16_t)(b << 8);
+        dw_ccg.an = 2;
+        return true;
+    }
+    dw_ccg_put(dw_ccg.addr++, b);
+    return true;
+}
+
+static uint8_t dw_ccg_read(void)
+{
+    return dw_ccg_get(dw_ccg.addr++);
+}
+
+static void dw_ccg_stop(void)
+{
+    dw_ccg.an = 0;
+}
+
+static const DwI2cOps dw_ccg_ops = { dw_ccg_start, dw_ccg_write, dw_ccg_read, dw_ccg_stop };
+
+/*
+ * 0x40: power monitor, INA226 register map (darwin-pwrmon, plan Z.2 item 5) [I, TI INA226 SBOS547C 7.1]. The registers are
+ * 16 bits, high byte first [O, the Darwin driver writes 0x4F0D MSB first, Z4]. The pointer does not auto-increment. The
+ * configuration reset is 0x4127 [O, Table 7-1]. The shunt voltage is the labelled board value darwin-pwrmon-shunt-uv (2.5
+ * uV LSB) [A]; the bus voltage is the battery value (1.25 mV LSB) [A]; current and power follow the datasheet equations
+ * from the calibration register (both 0 until the calibration is written [O, Table 7-1 note]). ManufacturerID 0x5449 and
+ * DieID 0x2260 [O, Table 7-1].
+ */
+static bool dw_pwrmon = true;       /* darwin-pwrmon [A] */
+static bool dw_pwrmon_set;
+static unsigned dw_pwrmon_shunt_uv;     /* darwin-pwrmon-shunt-uv: the shunt voltage in uV [A] */
+static struct {
+    uint16_t cfg, cal, mask, alert;
+    uint8_t ptr;
+    bool ptr_set;
+    unsigned wn, rn;
+    uint8_t hi;
+} dw_pwr;
+
+static uint16_t dw_pwr_reg(uint8_t p)
+{
+    int32_t shunt = (int32_t)(dw_pwrmon_shunt_uv * 2 / 5);      /* 2.5 uV per LSB [O, 7.1.2 example] */
+    int32_t bus = (int32_t)(dw_board_batt_mv() * 4 / 5);       /* 1.25 mV per LSB [O, 7.1.3 bus voltage] */
+    int64_t cur = (int64_t)shunt * dw_pwr.cal / 2048;          /* current = shunt * cal / 2048 [I] */
+    int64_t pwr = (cur < 0 ? -cur : cur) * bus / 20000;        /* power = |current| * bus / 20000 [I] */
+
+    switch (p) {
+    case 0x00: return dw_pwr.cfg;
+    case 0x01: return (uint16_t)shunt;
+    case 0x02: return (uint16_t)bus;
+    case 0x03: return (uint16_t)(pwr > 0xFFFF ? 0xFFFF : pwr);
+    case 0x04: return (uint16_t)cur;
+    case 0x05: return dw_pwr.cal;
+    case 0x06: return dw_pwr.mask;
+    case 0x07: return dw_pwr.alert;
+    case 0xFE: return 0x5449;
+    case 0xFF: return 0x2260;
+    default: return 0;              /* not defined [A] */
+    }
+}
+
+static void dw_pwr_write(uint8_t p, uint16_t v)
+{
+    switch (p) {
+    case 0x00:
+        if (v & 0x8000) {           /* RST: all registers to their reset values, the bit clears [O, Table 7-2] */
+            dw_pwr.cfg = 0x4127;
+            dw_pwr.cal = dw_pwr.mask = dw_pwr.alert = 0;
+        } else {
+            dw_pwr.cfg = v & 0x7FFF;
+        }
+        break;
+    case 0x05: dw_pwr.cal = v & 0x7FFF; break;      /* bit 15 reserved [I] */
+    case 0x06: dw_pwr.mask = v & 0xFC03; break;      /* the flags AFF, CVRF, OVF are read-only [I]: 0 here [A] */
+    case 0x07: dw_pwr.alert = v; break;
+    default: break;                 /* read-only or not defined: ignored [A] */
+    }
+}
+
+static bool dw_pwr_start(uint8_t a7, bool rd)
+{
+    (void)a7;
+    if (!rd) {
+        dw_pwr.ptr_set = false;
+        dw_pwr.wn = 0;
+    } else {
+        dw_pwr.rn = 0;
+    }
+    return true;
+}
+
+static bool dw_pwr_write_byte(uint8_t b)
+{
+    if (!dw_pwr.ptr_set) {
+        dw_pwr.ptr = b;
+        dw_pwr.ptr_set = true;
+        return true;
+    }
+    if (dw_pwr.wn == 0) {
+        dw_pwr.hi = b;
+        dw_pwr.wn = 1;
+        return true;
+    }
+    dw_pwr.wn = 0;
+    dw_pwr_write(dw_pwr.ptr, (uint16_t)((dw_pwr.hi << 8) | b));
+    return true;
+}
+
+static uint8_t dw_pwr_read_byte(void)
+{
+    uint16_t v = dw_pwr_reg(dw_pwr.ptr);
+    uint8_t b = dw_pwr.rn == 0 ? (uint8_t)(v >> 8) : (uint8_t)(v & 0xFF);
+
+    dw_pwr.rn ^= 1;
+    return b;
+}
+
+static void dw_pwr_stop(void)
+{
+    dw_pwr.ptr_set = false;
+    dw_pwr.wn = 0;
+}
+
+static const DwI2cOps dw_pwrmon_ops = { dw_pwr_start, dw_pwr_write_byte, dw_pwr_read_byte, dw_pwr_stop };
+
+static void dw_pwr_reset(void)
+{
+    memset(&dw_pwr, 0, sizeof(dw_pwr));
+    dw_pwr.cfg = 0x4127;
+}
 
 /*
  * MFS2 line (Z.3 R1, R3.3, C2). The SOT driver is an inverting open-drain driver [A]: the wire is the inverse of the SOT
@@ -2953,6 +3660,60 @@ static void dw_parse_pins(const char *s)
     g_strfreev(tok);
 }
 
+/* the board hooks of the I2C devices (plan Z.2): the virtual clock, the effective battery ADC value, the P06 pin */
+static int64_t dw_clock_ns(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static unsigned dw_board_adc12(unsigned unit, unsigned ch)
+{
+    return dw.adc_val[unit][ch] > 0 ? (unsigned)dw.adc_val[unit][ch] : 0;
+}
+
+/* the Z.2 devices on the bus; the bus is the MFS3 master, so the call is made only when it is on (R4) */
+static void dw_i2c_devices_init(void)
+{
+    dw_pm_reset();
+    dw_pwr_reset();
+    dw_bq_reset_all();
+    dw_i2c_register(0x60, &dw_pm_ops, dw_pmbus_rails);
+    dw_i2c_register(0x68, &dw_pm_ops, dw_pmbus_rails);
+    dw_i2c_register((uint8_t)dw_pmic_addr, &dw_pmic_ops, dw_pmic);
+    dw_i2c_register(0x08, &dw_ccg_ops, dw_pd_ccg);
+    dw_i2c_register(0x40, &dw_pwrmon_ops, dw_pwrmon);
+    if (dw_pd_ccg) {
+        dw_ccg_reset();             /* RESET_COMPLETE: P06 low until Darwin clears INTR */
+    }
+}
+
+/* R4: darwin-mfs-fm3=off or darwin-mfs3-i2c=off leaves the bus unreached: one line per device option; an explicit =on refuses */
+static void dw_i2c_inert(void)
+{
+    const char *why = dw_mfs_fm3 ? "darwin-mfs3-i2c=off" : "darwin-mfs-fm3=off";
+
+    if (dw_pmbus_rails_set && dw_pmbus_rails) {
+        error_report("darwin-pmbus-rails=on needs darwin-mfs-fm3=on and darwin-mfs3-i2c=on (plan Z.2, R4)");
+        exit(1);
+    }
+    if (dw_pmic_set && dw_pmic) {
+        error_report("darwin-pmic=on needs darwin-mfs-fm3=on and darwin-mfs3-i2c=on (plan Z.2, R4)");
+        exit(1);
+    }
+    if (dw_pd_ccg_set && dw_pd_ccg) {
+        error_report("darwin-pd-ccg=on needs darwin-mfs-fm3=on and darwin-mfs3-i2c=on (plan Z.2, R4)");
+        exit(1);
+    }
+    if (dw_pwrmon_set && dw_pwrmon) {
+        error_report("darwin-pwrmon=on needs darwin-mfs-fm3=on and darwin-mfs3-i2c=on (plan Z.2, R4)");
+        exit(1);
+    }
+    error_printf("sony-a6700-darwin: darwin-pmbus-rails inert (%s) [A]\n", why);
+    error_printf("sony-a6700-darwin: darwin-pmic inert (%s) [A]\n", why);
+    error_printf("sony-a6700-darwin: darwin-pd-ccg inert (%s) [A]\n", why);
+    error_printf("sony-a6700-darwin: darwin-pwrmon inert (%s) [A]\n", why);
+}
+
 static void sony_a6700_darwin_init(MachineState *machine)
 {
     SonyA6700DarwinState *ms = (SonyA6700DarwinState *)machine;
@@ -3033,8 +3794,11 @@ static void sony_a6700_darwin_init(MachineState *machine)
             dw_mfs_idle[ch] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_mfs_idle_fire, (void *)(uintptr_t)ch);
         }
     }
-    if (dw_mfs_fm3 && dw_mfs3_i2c) {                         /* the 0x6B stand-in on the bus (=off: absent, NACK) */
+    if (dw_mfs_fm3 && dw_mfs3_i2c) {                         /* the 0x6B charger on the bus (=off: absent, NACK) */
         dw_i2c_register(DW_I2C_SLAVE, &dw_0x6b_ops, dw_i2c_0x6b);
+        dw_i2c_devices_init();                               /* plan Z.2: the other I2C devices */
+    } else {
+        dw_i2c_inert();
     }
     memset(dw.exti.lvl, 0xFF, sizeof(dw.exti.lvl));            /* plan X.2: the first sample seeds, no edge */
     dw_exti_update();                                          /* the level present at power-on (EIRR) */
@@ -3068,7 +3832,7 @@ static void sony_a6700_darwin_init(MachineState *machine)
     if (dw_mfs3_i2c) {
         dw_i2c.byte_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mfs3_byte_done, NULL);
     } else if (dw_i2c_0x6b) {
-        if (dw_i2c_0x6b_set) {
+        if (dw_i2c_0x6b_set && dw_i2c_0x6b) {
             error_report("darwin-i2c-0x6b=on requires darwin-mfs3-i2c=on (no I2C master to answer)");
             exit(1);
         }
@@ -3128,6 +3892,102 @@ static void dw_set_i2c_0x6b(Object *obj, bool value, Error **errp)
 {
     dw_i2c_0x6b = value;
     dw_i2c_0x6b_set = true;
+}
+
+static bool dw_get_pmbus_rails(Object *obj, Error **errp)
+{
+    return dw_pmbus_rails;
+}
+
+static void dw_set_pmbus_rails(Object *obj, bool value, Error **errp)
+{
+    dw_pmbus_rails = value;
+    dw_pmbus_rails_set = true;
+}
+
+static char *dw_get_pmbus_nvm(Object *obj, Error **errp)
+{
+    return g_strdup(dw_pmbus_blank ? "blank" : "programmed");
+}
+
+static void dw_set_pmbus_nvm(Object *obj, const char *value, Error **errp)
+{
+    if (!g_strcmp0(value, "programmed")) {
+        dw_pmbus_blank = false;
+    } else if (!g_strcmp0(value, "blank")) {
+        dw_pmbus_blank = true;
+    } else {
+        error_setg(errp, "darwin-pmbus-nvm: '%s' is not programmed or blank", value ? value : "");
+    }
+}
+
+static bool dw_get_pmic(Object *obj, Error **errp)
+{
+    return dw_pmic;
+}
+
+static void dw_set_pmic(Object *obj, bool value, Error **errp)
+{
+    dw_pmic = value;
+    dw_pmic_set = true;
+}
+
+static char *dw_get_pmic_addr(Object *obj, Error **errp)
+{
+    return g_strdup_printf("0x%02x", dw_pmic_addr);
+}
+
+/* a PMIC at any other address refuses at startup (plan Z.2, R4) */
+static void dw_set_pmic_addr(Object *obj, const char *value, Error **errp)
+{
+    char *end = NULL;
+    unsigned long v = strtoul(value ? value : "", &end, 0);
+
+    if (!value || !*value || *end || (v != 0x74 && v != 0x77)) {
+        error_setg(errp, "darwin-pmic-addr: '%s' is not 0x74 or 0x77", value ? value : "");
+        return;
+    }
+    dw_pmic_addr = (unsigned)v;
+}
+
+static bool dw_get_pd_ccg(Object *obj, Error **errp)
+{
+    return dw_pd_ccg;
+}
+
+static void dw_set_pd_ccg(Object *obj, bool value, Error **errp)
+{
+    dw_pd_ccg = value;
+    dw_pd_ccg_set = true;
+}
+
+static bool dw_get_pwrmon(Object *obj, Error **errp)
+{
+    return dw_pwrmon;
+}
+
+static void dw_set_pwrmon(Object *obj, bool value, Error **errp)
+{
+    dw_pwrmon = value;
+    dw_pwrmon_set = true;
+}
+
+static char *dw_get_pwrmon_shunt(Object *obj, Error **errp)
+{
+    return g_strdup_printf("%u", dw_pwrmon_shunt_uv);
+}
+
+/* the INA226 shunt voltage register is signed 16 bits at 2.5 uV per LSB: 0..81917 uV [O] */
+static void dw_set_pwrmon_shunt(Object *obj, const char *value, Error **errp)
+{
+    char *end = NULL;
+    unsigned long v = strtoul(value ? value : "", &end, 0);
+
+    if (!value || !*value || *end || v > 81917) {
+        error_setg(errp, "darwin-pwrmon-shunt-uv: '%s' is not 0..81917 uV", value ? value : "");
+        return;
+    }
+    dw_pwrmon_shunt_uv = (unsigned)v;
 }
 
 static bool dw_get_sio_boundary_apply(Object *obj, Error **errp)
@@ -3368,9 +4228,35 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "=off: writes stored, no bus)");
     object_class_property_add_bool(oc, "darwin-i2c-0x6b", dw_get_i2c_0x6b, dw_set_i2c_0x6b);
     object_class_property_set_description(oc, "darwin-i2c-0x6b",
-                                          "[stand-in] E6700011 K.1: I2C slave 0x6B stand-in, ACKs "
-                                          "writes and stores registers (default: on, needs "
-                                          "darwin-mfs3-i2c; =off: NACK like an absent device) [A]");
+                                          "[model] plan Z.2: I2C charger 0x6B, BQ25703A register map (default: "
+                                          "on, needs darwin-mfs3-i2c; =off: NACK like an absent device) [I]");
+    object_class_property_add_bool(oc, "darwin-pmbus-rails", dw_get_pmbus_rails, dw_set_pmbus_rails);
+    object_class_property_set_description(oc, "darwin-pmbus-rails",
+                                          "[model] plan Z.2: PMBus 4-page rail controllers 0x60 and 0x68 "
+                                          "(default: on, needs darwin-mfs-fm3 and darwin-mfs3-i2c; =off: NACK) [I/A]");
+    object_class_property_add_str(oc, "darwin-pmbus-nvm", dw_get_pmbus_nvm, dw_set_pmbus_nvm);
+    object_class_property_set_description(oc, "darwin-pmbus-nvm",
+                                          "[model] plan Z.2: PMBus NVM at power-on, programmed (the programmed "
+                                          "board image [I]) or blank (zero [A]) (default: programmed)");
+    object_class_property_add_bool(oc, "darwin-pmic", dw_get_pmic, dw_set_pmic);
+    object_class_property_set_description(oc, "darwin-pmic",
+                                          "[model] plan Z.2: PMIC byte register file at darwin-pmic-addr "
+                                          "(default: on; =off: NACK like an absent device) [A]");
+    object_class_property_add_str(oc, "darwin-pmic-addr", dw_get_pmic_addr, dw_set_pmic_addr);
+    object_class_property_set_description(oc, "darwin-pmic-addr",
+                                          "[param] plan Z.2: PMIC address 0x74 or 0x77 (default: 0x77, backup "
+                                          "variant 3 [O]; any other value refuses)");
+    object_class_property_add_bool(oc, "darwin-pd-ccg", dw_get_pd_ccg, dw_set_pd_ccg);
+    object_class_property_set_description(oc, "darwin-pd-ccg",
+                                          "[model] plan Z.2: USB-PD controller 0x08, Cypress CCG HPI, INT on "
+                                          "P06 (default: on; =off: NACK like an absent device) [I]");
+    object_class_property_add_bool(oc, "darwin-pwrmon", dw_get_pwrmon, dw_set_pwrmon);
+    object_class_property_set_description(oc, "darwin-pwrmon",
+                                          "[model] plan Z.2: power monitor 0x40, INA226 register map (default: "
+                                          "on; =off: NACK like an absent device) [I]");
+    object_class_property_add_str(oc, "darwin-pwrmon-shunt-uv", dw_get_pwrmon_shunt, dw_set_pwrmon_shunt);
+    object_class_property_set_description(oc, "darwin-pwrmon-shunt-uv",
+                                          "[param] plan Z.2: INA226 shunt voltage in uV, 0..81917 (default: 0 [A])");
     object_class_property_add_bool(oc, "sio-boundary-apply", dw_get_sio_boundary_apply,
                                    dw_set_sio_boundary_apply);
     object_class_property_set_description(oc, "sio-boundary-apply",
