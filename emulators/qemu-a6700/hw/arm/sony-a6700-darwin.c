@@ -1254,6 +1254,78 @@ static const MemoryRegionOps dw_flash_ops = {
 
 static MemoryRegion dw_bg_mr, dw_sram_mr, dw_io_mr;
 
+/*
+ * Board inputs (plan T.1; board-power-on=on is the default). The physical inputs of the Darwin
+ * power IC at the last real boot: the pin levels are backup-derived [O] (backup 0x510014 of the
+ * real camera gives reply +0x18 = 0x4A09); the meaning of P2A (power switch, ON = 0), P63 (AC
+ * adapter, 0 = present) and P0D (power-source wait enable) is [I], the other pins are [U].
+ * ADC: unit 0 ch 0 = battery, ch 1 = AC adapter voltage [O]; the 12-bit values are [A] until a real
+ * value exists (0xB00 battery = owner assumption 2026-12-15). Unit 1 ch 4 is the power-switch ladder
+ * (E6700011); its USB/charger meaning is [I].
+ */
+static bool dw_board_power_on = true;
+
+static const struct DwBoardPin {
+    uint8_t port, pin, level;
+    const char *label;
+} dw_board_pins[] = {
+    { 0x2, 0xA, 0, "P2A power switch, ON = 0 [I]" },
+    { 0x2, 0xB, 1, "P2B [U]" },
+    { 0x3, 0x0, 1, "P30 [U]" },
+    { 0x3, 0x3, 0, "P33 [U]" },
+    { 0x3, 0x2, 1, "P32 [U]" },
+    { 0x3, 0xF, 1, "P3F [U]" },
+    { 0x3, 0xD, 1, "P3D [U]" },
+    { 0x3, 0xE, 0, "P3E [U]" },
+    { 0x6, 0x2, 1, "P62 [U]" },
+    { 0x0, 0xD, 1, "P0D power-source wait enable [I]" },
+    { 0x6, 0x3, 1, "P63 AC adapter, 1 = none [I]" },
+    { 0x5, 0x9, 1, "P59 [U]" },
+    { 0x5, 0xD, 0, "P5D [U]" },
+    { 0x5, 0xB, 1, "P5B AP XPWR_OFF, high [I]" },
+};
+
+static const struct DwBoardAdc {
+    uint8_t unit, ch;
+    uint16_t val;
+    const char *label;
+} dw_board_adc[] = {
+    { 0, 0, 0xB00, "battery [A]" },
+    { 0, 1, 0x000, "AC adapter voltage, none [A]" },
+    { 0, 2, 0x800, "unit 0 ch 2 [A, E6700011]" },
+    { 0, 3, 0x800, "unit 0 ch 3 [A, E6700011]" },
+    { 1, 4, 0xE00, "power-switch ladder [A, E6700011]" },
+};
+
+static void dw_pin_set(unsigned port, unsigned pin, unsigned level)
+{
+    dw.pin_mask[port] |= 1u << pin;
+    dw.pin_level[port] = (dw.pin_level[port] & ~(1u << pin)) | (level << pin);
+}
+
+/*
+ * Board defaults first; darwin-adc and darwin-pins then override per channel and per pin, so an
+ * override of one input keeps the others. board-power-on=off gives the values before T.1 instead:
+ * P5B high and the battery/ladder values 0x800/0xE00 (regression control).
+ */
+static void dw_board_inputs(void)
+{
+    if (dw_board_power_on) {
+        for (unsigned i = 0; i < ARRAY_SIZE(dw_board_pins); i++) {
+            dw_pin_set(dw_board_pins[i].port, dw_board_pins[i].pin, dw_board_pins[i].level);
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(dw_board_adc); i++) {
+            dw.adc_val[dw_board_adc[i].unit][dw_board_adc[i].ch] = dw_board_adc[i].val;
+        }
+    } else {
+        dw_pin_set(0x5, 0xB, 1);
+        for (unsigned c = 0; c < 4; c++) {
+            dw.adc_val[0][c] = 0x800;
+        }
+        dw.adc_val[1][4] = 0xE00;
+    }
+}
+
 /* darwin-adc=U.C:V/U.C:V/...  (unit 0|1, channel 0..31, 12-bit value) */
 static void dw_parse_adc(const char *s)
 {
@@ -1307,8 +1379,7 @@ static void dw_parse_pins(const char *s)
                          "tokens separated by '/'", t);
             exit(1);
         }
-        dw.pin_mask[port] |= 1u << pin;
-        dw.pin_level[port] = (dw.pin_level[port] & ~(1u << pin)) | ((t[4] - '0') << pin);
+        dw_pin_set(port, pin, t[4] - '0');
     }
     g_strfreev(tok);
 }
@@ -1340,6 +1411,7 @@ static void sony_a6700_darwin_init(MachineState *machine)
         exit(1);
     }
     memset(dw.adc_val, 0xFF, sizeof(dw.adc_val));             /* -1: no value given */
+    dw_board_inputs();                                         /* T.1: board defaults first */
     dw_parse_adc(ms->adc);
     dw_parse_pins(ms->pins);
     st_put(0x39004, 4, 0xFFFFFFFF);                            /* CRCINIT reset [I] */
@@ -1408,9 +1480,10 @@ static void sony_a6700_darwin_init(MachineState *machine)
     error_setg(&dw.blocker, "sony-a6700-darwin: the peripheral and link state is not migrated");
     migrate_add_blocker(&dw.blocker, &error_fatal);
     error_printf("sony-a6700-darwin: darwin_core.bin (%zu bytes) at 0x%x, VTOR 0x%x, SYSCLK %u Hz, "
-                 "dual timer %u Hz; link '%s', adc '%s', pins '%s' (E6700011)\n", (size_t)len,
-                 DW_IMAGE_BASE, DW_IMAGE_BASE, DW_SYSCLK_HZ, DW_TIMER_HZ,
-                 ms->link ? ms->link : "", ms->adc ? ms->adc : "", ms->pins ? ms->pins : "");
+                 "dual timer %u Hz; board-power-on %s; link '%s', adc '%s', pins '%s' (E6700011)\n",
+                 (size_t)len, DW_IMAGE_BASE, DW_IMAGE_BASE, DW_SYSCLK_HZ, DW_TIMER_HZ,
+                 dw_board_power_on ? "on" : "off", ms->link ? ms->link : "",
+                 ms->adc ? ms->adc : "", ms->pins ? ms->pins : "");
     a6700_timebase_start(&ms->tb, "sony-a6700-darwin");
 }
 
@@ -1451,6 +1524,16 @@ static void dw_set_i2c_0x6b(Object *obj, bool value, Error **errp)
 {
     dw_i2c_0x6b = value;
     dw_i2c_0x6b_set = true;
+}
+
+static bool dw_get_board_power_on(Object *obj, Error **errp)
+{
+    return dw_board_power_on;
+}
+
+static void dw_set_board_power_on(Object *obj, bool value, Error **errp)
+{
+    dw_board_power_on = value;
 }
 
 /*
@@ -1499,16 +1582,22 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[harness] E6700011: chardev id of the AP<->Darwin SIO "
                                           "link (default: empty/off); the AP's sony-a6700 "
                                           "darwin-link is the master. Blocks snapshots");
+    object_class_property_add_bool(oc, "board-power-on", dw_get_board_power_on, dw_set_board_power_on);
+    object_class_property_set_description(oc, "board-power-on",
+                                          "[model] E6700011 T.1: physical board inputs of the last "
+                                          "real boot (power switch ON, battery and adapter ADC, pin "
+                                          "levels; default on, =off: the values before T.1)");
     object_class_property_add_str(oc, "darwin-adc", dw_get_adc, dw_set_adc);
     object_class_property_set_description(oc, "darwin-adc",
                                           "[param] E6700011: ADC inputs unit.channel:value "
-                                          "(12-bit) separated by '/' (default: empty; a "
-                                          "conversion without a value refuses) [A]");
+                                          "(12-bit) separated by '/', overriding the board "
+                                          "inputs per channel (a conversion without a value "
+                                          "refuses) [A]");
     object_class_property_add_str(oc, "darwin-pins", dw_get_pins, dw_set_pins);
     object_class_property_set_description(oc, "darwin-pins",
                                           "[param] E6700011: input pin levels P<port><pin>:<0|1> "
-                                          "separated by '/' (default: empty = pull-up enable "
-                                          "only); P5B:1 = AP XPWR_OFF high [I]");
+                                          "separated by '/', overriding the board inputs per pin "
+                                          "(P5B:1 = AP XPWR_OFF high [I])");
     object_class_property_add_bool(oc, "darwin-mfs3-i2c", dw_get_mfs3_i2c, dw_set_mfs3_i2c);
     object_class_property_set_description(oc, "darwin-mfs3-i2c",
                                           "[model] E6700011 K.1: Darwin MFS3 I2C master, register "
