@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+# Local firmware, camera data and generated outputs (never committed; used by emulators/qemu-fx2)
+/firmware/
+/artifacts/
+/fwtool.py/
+.venv/

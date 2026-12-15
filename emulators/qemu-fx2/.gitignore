@@ -1,0 +1,15 @@
+# Local build output, debug logs and any firmware-derived or camera files (never committed)
+plugins/build/
+qemu-dbg.log
+*.dat
+*.DAT
+*.fdat
+*.tar
+*.bin
+*.img
+*.raw
+*.qcow2
+*.ko
+*.so
+*.elf
+*.dylib

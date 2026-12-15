@@ -1,0 +1,30 @@
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -1054,13 +1054,24 @@
+ static void pl330_dmawmb(PL330Chan *ch, uint8_t opcode,
+                          uint8_t *args, int len)
+ {
+-    if (pl330_queue_find_insn(&ch->parent->write_queue, ch->tag, false)) {
++    PL330State *s = ch->parent;
++
++    /*
++     * Sony's dma330.ko stream-copy programs load whole bursts but store the
++     * exact byte count, so each segment (ended by DMAWMB) leaves surplus bytes
++     * in the MFIFO. Assumption (from the driver's design, no hardware doc):
++     * real hardware drops them here, otherwise every later segment of the
++     * same program is shifted. With no store queued, the remaining reads can
++     * only be surplus: let them land, then drop this channel's MFIFO data.
++     */
++    if (pl330_queue_find_insn(&s->write_queue, ch->tag, false) ||
++        pl330_queue_find_insn(&s->read_queue, ch->tag, false)) {
+         ch->state = pl330_chan_at_barrier;
+         ch->stall = 1;
+         return;
+-    } else {
+-        ch->state = pl330_chan_executing;
+     }
++    pl330_fifo_tagged_remove(&s->fifo, ch->tag);
++    ch->state = pl330_chan_executing;
+ }
+ 
+ /* NULL terminated array of the instruction descriptions. */

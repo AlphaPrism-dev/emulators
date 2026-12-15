@@ -1,0 +1,9 @@
+# sony-fx2 boot evidence (DEBUG=int,cpu ./run.sh), captured 2026-11-29
+## EL2->EL1 drop + SMP mailbox writes:
+Exception return from AArch64 EL2 to AArch64 EL1 PC 0x40063000c
+## register dump at the cpu_relax() spin (ASCII in x07..x14 = the panic text):
+X08=6e207473756d2064 X09=0000000000000004 X10=6920424d20322064
+ PC=ffffff800863373c X00=00000000000000cb X01=ffffff800868c500
+X02=00000000ffffffff X03=000000000000002e X04=0000000000000000
+X05=ffffff80086e47a0 X06=ffffff80086e4dc3 X07=6e612064656e6769
+X08=6e207473756d2064 X09=0000000000000004 X10=6920424d20322064

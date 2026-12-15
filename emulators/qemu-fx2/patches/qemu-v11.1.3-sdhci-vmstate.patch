@@ -1,0 +1,47 @@
+sdhci: migrate HOSTCTL2 (subsection sdhci/hostctl2)
+
+Upstream sdhci_vmstate omits HOSTCTL2. After -loadvm VERSION4, V18_ENA and the UHS mode read 0,
+which switches off the v4 paths of the sdhci-v4-adma2-blkcnt and sdhci-adma2-desc128 patches.
+
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -1507,7 +1507,31 @@
+         VMSTATE_END_OF_LIST()
+     },
+ };
++
++/*
++ * HOSTCTL2 is missing from the main section: after a loadvm VERSION4, 1.8 V signalling and
++ * the UHS mode read back 0, and the v4 paths (32-bit block count at offset 0, 128-bit ADMA2
++ * descriptors) switch off under a running driver. Sent only when non-zero, so streams from
++ * hosts that never set it stay compatible.
++ */
++static bool sdhci_hostctl2_vmstate_needed(void *opaque)
++{
++    SDHCIState *s = opaque;
+ 
++    return s->hostctl2 != 0;
++}
++
++static const VMStateDescription sdhci_hostctl2_vmstate = {
++    .name = "sdhci/hostctl2",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = sdhci_hostctl2_vmstate_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT16(hostctl2, SDHCIState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ const VMStateDescription sdhci_vmstate = {
+     .name = "sdhci",
+     .version_id = 1,
+@@ -1545,6 +1569,7 @@
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &sdhci_pending_insert_vmstate,
++        &sdhci_hostctl2_vmstate,
+         NULL
+     },
+ };
