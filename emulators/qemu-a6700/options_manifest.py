@@ -28,7 +28,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "a6700_options.json"
-MACHINES = {"sony-a6700": "hw/arm/sony-a6700.c", "sony-a6700-cp": "hw/arm/sony-a6700-cp.c"}
+MACHINES = {"sony-a6700": "hw/arm/sony-a6700.c", "sony-a6700-cp": "hw/arm/sony-a6700-cp.c",
+            "sony-a6700-darwin": "hw/arm/sony-a6700-darwin.c"}
+#: Machines without the shared layout header (no snapshot descriptor, no ``models=``).
+NO_LAYOUT = frozenset({"sony-a6700-darwin"})
 GROUPS = ("model", "stand-in", "diagnostic", "param", "harness")
 #: Properties registered by shared headers (runner-managed).
 HARNESS_PREFIXES = ("runctl", "timebase-", "vclock-ns")
@@ -43,8 +46,9 @@ def manifest() -> dict:
                  "machines": {}}
     for machine, rel in MACHINES.items():
         src = (HERE / rel).read_text(encoding="utf-8")
-        # properties both machines get from the shared layout header (``models=``, E1)
-        src += "\n" + (HERE / "hw/arm/a6700-layout.h").read_text(encoding="utf-8")
+        # properties the AP/CP machines get from the shared layout header (``models=``, E1)
+        if machine not in NO_LAYOUT:
+            src += "\n" + (HERE / "hw/arm/a6700-layout.h").read_text(encoding="utf-8")
         types = {n: "bool" for n in _BOOL.findall(src)}
         types.update({n: "str" for n in _STR.findall(src)})
         types.update({n: t for n, t in _TYPED.findall(src)})

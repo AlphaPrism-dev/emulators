@@ -16,9 +16,25 @@
     "group": "param",
     "type": "uint16"
    },
+   "ap-bootmode": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "ap-bootrom": {
+    "group": "param",
+    "type": "str"
+   },
    "ap-keys": {
     "group": "param",
     "type": "str"
+   },
+   "ap-keys-live": {
+    "group": "param",
+    "type": "str"
+   },
+   "ap-rom-boot": {
+    "group": "stand-in",
+    "type": "bool"
    },
    "ap-send-trace": {
     "group": "diagnostic",
@@ -31,6 +47,10 @@
    "ap-send-trace-dst-w0": {
     "group": "diagnostic",
     "type": "uint32"
+   },
+   "ap-uart-boot": {
+    "group": "harness",
+    "type": "str"
    },
    "cp-adf-016a-reply": {
     "group": "stand-in",
@@ -212,6 +232,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-link-bell-line": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-link-bell-pulse": {
     "group": "model",
     "type": "bool"
@@ -229,6 +253,10 @@
     "type": "bool"
    },
    "cp-link-pull-defer": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-link-pull-slots": {
     "group": "model",
     "type": "bool"
    },
@@ -292,9 +320,17 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "crypt-emmc-xts": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "crypt-window-wait": {
     "group": "model",
     "type": "bool"
+   },
+   "darwin-link": {
+    "group": "harness",
+    "type": "str"
    },
    "display-scanout": {
     "group": "diagnostic",
@@ -308,12 +344,28 @@
     "group": "param",
     "type": "str"
    },
+   "emmc-boot-op": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "emmc-boot-size": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "emmc-rom-sleep": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "emmc-rom-warm": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "gpe-draw": {
     "group": "model",
     "type": "bool"
    },
    "gpe-draw-spc": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "gpe-execute": {
@@ -408,6 +460,10 @@
     "group": "diagnostic",
     "type": "uint32"
    },
+   "scu-decode": {
+    "group": "model",
+    "type": "bool"
+   },
    "sd-card-detect": {
     "group": "stand-in",
     "type": "bool"
@@ -420,6 +476,26 @@
     "group": "model",
     "type": "bool"
    },
+   "spacc-engine": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "spacc-id": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "spi0-ack": {
+    "group": "param",
+    "type": "str"
+   },
+   "spi0-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "spi0-req": {
+    "group": "param",
+    "type": "str"
+   },
    "sysv-camv-irq": {
     "group": "model",
     "type": "bool"
@@ -431,6 +507,30 @@
    "sysv-tick-ns": {
     "group": "param",
     "type": "uint64"
+   },
+   "tca": {
+    "group": "model",
+    "type": "bool"
+   },
+   "timebase-boundary": {
+    "group": "harness",
+    "type": "str"
+   },
+   "timer-count-reset": {
+    "group": "model",
+    "type": "bool"
+   },
+   "usb-phy-cr": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "usbphy-sram-bypass": {
+    "group": "model",
+    "type": "bool"
+   },
+   "xreset-req": {
+    "group": "model",
+    "type": "bool"
    }
   },
   "sony-a6700-cp": {
@@ -450,6 +550,10 @@
     "group": "param",
     "type": "str"
    },
+   "cp-adc": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-adc-irq": {
     "group": "model",
     "type": "bool"
@@ -466,6 +570,14 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-bootmode": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-bootrom": {
+    "group": "param",
+    "type": "str"
+   },
    "cp-camtdl-ports": {
     "group": "param",
     "type": "uint32"
@@ -481,6 +593,10 @@
    "cp-cores": {
     "group": "param",
     "type": "uint32"
+   },
+   "cp-disp-latch": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-dma-window": {
     "group": "model",
@@ -506,6 +622,10 @@
     "group": "diagnostic",
     "type": "int32"
    },
+   "cp-evsel-u1": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-f348-window": {
     "group": "model",
     "type": "bool"
@@ -520,6 +640,10 @@
    },
    "cp-hs-latch": {
     "group": "model",
+    "type": "bool"
+   },
+   "cp-idt-sa": {
+    "group": "stand-in",
     "type": "bool"
    },
    "cp-image": {
@@ -598,6 +722,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-ospi-nor": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "cp-pc-sample": {
     "group": "diagnostic",
     "type": "bool"
@@ -626,6 +754,10 @@
     "group": "param",
     "type": "uint32"
    },
+   "cp-reg-store": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-rr-slice-ns": {
     "group": "param",
     "type": "uint32"
@@ -634,11 +766,63 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-scu-straps": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-sio-idle": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "cp-sio-peer-bonobo": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-sio-window": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-sio-xfer": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-spi0-ack": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-spi0-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-spi0-req": {
+    "group": "param",
+    "type": "str"
+   },
+   "cp-spi0-slave": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "cp-tdlaif-ports": {
     "group": "param",
     "type": "uint32"
    },
    "cp-timer-irq": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-tpu": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-uart": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vout-ready": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vph-ext-window": {
     "group": "model",
     "type": "bool"
    },
@@ -651,6 +835,14 @@
     "type": "bool"
    },
    "cp-vph-sync": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vph-sync-frame": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vph-u2-compare": {
     "group": "model",
     "type": "bool"
    },
@@ -678,7 +870,53 @@
     "group": "param",
     "type": "str"
    },
+   "standin-wake-cmd": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd-bell-ch": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd-body-off": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd-slot-pa": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd2": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-rewind": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "timebase-boundary": {
+    "group": "harness",
+    "type": "str"
+   },
    "tomco": {
+    "group": "param",
+    "type": "str"
+   }
+  },
+  "sony-a6700-darwin": {
+   "darwin-adc": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-image": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "darwin-pins": {
     "group": "param",
     "type": "str"
    }

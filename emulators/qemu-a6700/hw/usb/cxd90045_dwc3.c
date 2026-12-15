@@ -62,6 +62,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(CxdDwc3State, CXD90045_DWC3)
 #define REG_GUID            0x0128
 #define REG_GSNPSID         0x0120
 #define REG_GHWPARAMS0      0x0140
+#define REG_VER_NUMBER      0x01A0
 #define REG_GHWPARAMS7      0x015C
 #define REG_GUSB2PHYCFG0    0x0200
 #define REG_GUSB3PIPECTL0   0x02C0
@@ -471,6 +472,19 @@ static uint64_t cxd_dwc3_read(void *opaque, hwaddr offset, unsigned size)
         return s->ggpio;
     case REG_GUID:
         return s->guid;
+    case REG_VER_NUMBER:
+        /*
+         * DWC_usb31 VER_NUMBER (window +0x1A0 = global +0xC1A0 [W upstream dwc3_regs.h:65]).
+         * Upstream branches on GSNPSID (0x5533xxxx DWC_usb3 vs 0x3331xxxx DWC_usb31) and asserts
+         * the CXD90057 is DWC_usb31 [W upstream dwc3.c:122-137, dwc3.h:33-35], but no measured
+         * GSNPSID/VER_NUMBER of an a6700 exists [O-neg]. The value is [U]: return 0 ([A]) so a
+         * usb31 probe does not log an unimplemented read; GSNPSID above stays the earlier [A]
+         * hypothesis and is deliberately not changed on upstream's word alone. Guest-visible
+         * value unchanged from before E6700002 (the default case also returned 0, with an unimp
+         * log line), and the device exists only with dwc3-gadget=on, so no =off control.
+         * Note: with GSNPSID 0x5533290A the GPL dwc3_core_is_valid never reads VER_NUMBER.
+         */
+        return 0;
     case REG_GHWPARAMS0:
         return 0x20204008U;
     case REG_GHWPARAMS0 + 4:

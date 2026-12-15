@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * ILCE-6700 AP SIO channel (0xF1005000 + ch * 0x1000) with the AP <-> Darwin link (darwin-link,
+ * E6700011) and the wire format shared with the sony-a6700-darwin machine.  See a6700-sio.c.
+ */
+#ifndef A6700_SIO_H
+#define A6700_SIO_H
+
+#define TYPE_A6700_SIO "a6700-sio"
+
+/*
+ * Darwin link wire (little-endian), one socket chardev, AP = client/master, Darwin = server/slave.
+ * 4-byte header {u8 magic 'D', u8 type, u16 payload length}, then the payload.
+ */
+#define DW_LINK_MAGIC      0x44   /* 'D' (the SPI0 link uses 'S': a cross-wired socket fails at once) */
+#define DW_LINK_VERSION    1
+#define DW_LINK_HDR        4
+#define DW_LINK_HELLO      0x01   /* {u8 version 1, u8 role (1 AP master, 2 Darwin slave), u8 0, u8 0} */
+#define DW_LINK_XFER       0x10   /* AP -> Darwin: {u32 seq, n bytes clocked with XCS low}, 1 <= n <= 256 */
+#define DW_LINK_XFER_RESP  0x11   /* Darwin -> AP: {u32 seq, the n bytes Darwin shifted out} */
+#define DW_LINK_ERROR      0x7F   /* text; the receiver applies no further frame */
+#define DW_LINK_MAX_DATA   256
+#define DW_LINK_MAX_PAYLOAD (4 + DW_LINK_MAX_DATA)
+#define DW_ROLE_AP         1
+#define DW_ROLE_DARWIN     2
+
+#endif

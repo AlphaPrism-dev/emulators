@@ -70,7 +70,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   free, no gdb single-stepping over hot breakpoints: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
 - Build in your own tree, never the shared one (parallel ninja runs corrupt it). QEMU 11.1.4 is the
   default (`bins/current`, E9460); 10.0.0 trees are frozen. Rerun `sh emulators/qemu-a6700/build_qemu.sh
-  ~/qemu-a6700-build/qemu-11.1.4 <private dir>` (the pristine tree may sit under `q11.1.4/`); a copied tree needs a fresh `build/` (its build.ninja
+  ~/qemu-a6700-build/qemu-11.1.4 <private dir>` (the script lists the trees it finds and locates the base tree itself); a copied tree needs a fresh `build/` (its build.ninja
   points at the donor's sources, E9605). Run with `QBIN=<path>`. Confirm a new property
   (`strings $QBIN | rg '<name>'`); a run against an old binary is no receipt for new code.
 - Record the exact command, QEMU SHA-256, machine options and `summary.json` per run. Preserve
@@ -94,6 +94,10 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   first-lap head (E9320 head-index offset).
 - Write the expected next row (pid, length, w1, sender) into the record before the run, then
   compare it with the receipt.
+- Time-base models (timer, sync, V-period): before the first run, read how the firmware computes the value
+  it writes (for a timer: `latch + k * interval`, a compare value, not a delay) and which period it expects
+  (the timing records in rung RAM, `a6700_ram --words`), and take both from there. A contract error in either
+  only shows in the firmware's reaction and costs whole runs (F-196, E9767: `cp-camv-sync` needed three runs).
 
 ## 4. Reverse-engineering workflow and 5. Evidence and map discipline
 

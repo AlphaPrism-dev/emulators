@@ -51,6 +51,7 @@
 #include "system/cpus.h"
 #include "hw/core/cpu.h"
 #include "migration/vmstate.h"
+#include "system/replay.h"
 
 typedef struct A6700Timebase {
     uint64_t quantum_ns;   /* 0 = off */
@@ -180,6 +181,30 @@ static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
     error_printf("%s: timebase lockstep on: pause every %" PRIu64 " virtual ns "
                  "(first boundary at %" PRId64 " ns); the harness must `cont`\n",
                  who, tb->quantum_ns, tb->next_ns);
+}
+
+/*
+ * E9880 (run speed): the harness boundary sample in ONE QMP command.  The lockstep harness read
+ * query-status, qom-get vclock-ns, query-replay and qom-get cp-link-status at every boundary
+ * poll; each QMP command is one monitor-iothread / main-loop round trip of 0.26..0.5 ms on the
+ * WSL host, so the four cost about 1.8 ms per poll and machine (notes/e9880/run-speed.md).  The
+ * read-only /machine property `timebase-boundary` returns the same four values as one JSON
+ * object: "status" is the query-status run state name, "vclock_ns" is vclock-ns, "icount" is the
+ * query-replay icount (replay_get_current_icount), "link" is the cp-link-status object verbatim.
+ * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
+ * Takes ownership of link_json.
+ */
+static inline char *a6700_timebase_boundary_json(char *link_json)
+{
+    char *out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
+                                ",\"icount\":%" PRIu64 ",\"link\":%s}",
+                                RunState_str(runstate_get()),
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                (uint64_t)replay_get_current_icount(),
+                                link_json ? link_json : "null");
+
+    g_free(link_json);
+    return out;
 }
 
 /*
