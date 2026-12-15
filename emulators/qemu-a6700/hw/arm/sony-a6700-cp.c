@@ -77,8 +77,6 @@
 #define CP_LOADER_ENTRY     0xFE049000ULL
 #define CP_DRAM_ALIAS       0x800000000ULL
 #define CP_DRAM_ALIAS_SIZE  0x10000000ULL
-/* plan Q.1: CP GPIO P0.21 drive line (index port*32 + pin); [A] the MINI Loader's stub-resolver pin */
-#define CP_PRSNT_GPIO_LINE  21
 /*
  * [A] Declared AP-handshake stand-in for the loader's "CM:wait com fin" step
  * (cp-pcie-ep=respond, default off). The loader writes STBY (0x59425453) to
@@ -5200,10 +5198,10 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
     qdev_connect_gpio_out_named(dev, "line-out", 0, qdev_get_gpio_in(gpio, req));
     if (cp_pcie_prsnt_net) {
         /*
-         * plan Q.1: the net is the P0.21 drive line (the GPIO's own "drive" output: the WDATA level when
-         * DIR is set, idle 1 otherwise, [A] pull-up); every change is a LINE id 2 frame to the AP.
+         * plan R.1: the net is P0.21 (the GPIO's "prsnt" output: WDATA when DIR is set, else 0 [A pull-down],
+         * not the "drive" level); every change is a LINE id 2 frame to the AP.
          */
-        qdev_connect_gpio_out_named(gpio, "drive", CP_PRSNT_GPIO_LINE,
+        qdev_connect_gpio_out_named(gpio, "prsnt", 0,
                                     qdev_get_gpio_in_named(dev, "prsnt-in", 0));
     }
     cp_spi0_bootmode_base = cp_scu_bootmode;
@@ -11008,8 +11006,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "with one line otherwise; default: on; =off is the on-arrival link");
     object_class_property_add_bool(oc, "pcie-prsnt-net", cp_get_pcie_prsnt_net, cp_set_pcie_prsnt_net);
     object_class_property_set_description(oc, "pcie-prsnt-net",
-        "[model] plan Q.1 (PRSNT net, CP -> AP on the SPI0 link): the P0.21 drive level (idle 1) is sent as "
-        "LINE id 2 on every change and at each HELLO; needs cp-spi0-slave, cp-spi0-link and spi0-boundary-apply "
+        "[model] plan R.1 (PRSNT net, CP -> AP on the SPI0 link): the P0.21 net (WDATA when DIR is set, else 0 "
+        "[A pull-down]) is sent as LINE id 2 on every change and at each HELLO; needs cp-spi0-slave, cp-spi0-link and spi0-boundary-apply "
         "(a defaulted option is dropped with one line otherwise); default: on; =off: no LINE id 2");
     object_class_property_add_bool(oc, "pcie-mem-link", cp_get_pcie_mem_link, cp_set_pcie_mem_link);
     object_class_property_set_description(oc, "pcie-mem-link",

@@ -170,7 +170,7 @@ static QEMUTimer *spi0_timer;
 
 /*
  * plan Q (file scope like the P.1 state; no vmstate).  Q.1: the PRSNT net is a level frame (LINE id 2,
- * CP -> AP); the AP's prsnt-out carries the received level (1 = idle until a frame).  Q.3: MEM frames
+ * CP -> AP); the AP's prsnt-out carries the received level (plan R.1: 0 = pulled down until a frame).  Q.3: MEM frames
  * bypass spi0_inq.  The AP keeps its posted stores in spi0_mwq (contiguous stores coalesced, the first
  * store's stamp kept) and sends them only from the stop flush.  A load sends MEM_RD at once and waits
  * in poll() on the socket (SPI0_MEM_WAIT_US, then stop).  The CP queues received stores in spi0_mrq
@@ -242,7 +242,7 @@ struct A6700Spi0State {
     MemoryRegion iomem;
     qemu_irq irq;
     qemu_irq line_out;
-    qemu_irq prsnt_out;        /* plan Q.1 AP: the CP's PRSNT net (through the machine's inverter) */
+    qemu_irq prsnt_out;        /* plan Q.1 AP: the CP's PRSNT net (plan R.1: direct, no inverter) */
     CharBackend chr;
     uint32_t role;
 
@@ -261,8 +261,8 @@ struct A6700Spi0State {
     uint32_t rxbuf_len;
     int remote_level;
     int local_level;
-    int prsnt_remote;          /* plan Q.1 AP: the CP's PRSNT level (1 until a frame) */
-    int local_prsnt;           /* plan Q.1 CP: the PRSNT level this side drives (1 = idle) */
+    int prsnt_remote;          /* plan Q.1 AP: the CP's PRSNT level (0 until a frame, plan R.1) */
+    int local_prsnt;           /* plan Q.1 CP: the PRSNT level this side drives (0 until driven, plan R.1) */
     int sync_max;              /* -1: no SYNC pending */
     uint32_t discard;          /* words of an XFER sent before a reset, dropped on return */
     uint32_t overruns, xfers, words, logged, cfg_logged;
@@ -1079,7 +1079,7 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
         return;
     case A6700_SPI0_LINK_LINE:
         if (len == 2 && p[0] == A6700_SPI0_LINE_PRSNT && p[1] <= 1 && master && spi0_prsnt_on) {
-            /* plan Q.1: the CP's PRSNT net (CP -> AP), through the machine's inverter to P17.7 */
+            /* plan Q.1 (R.1): the CP's PRSNT net (CP -> AP), direct to P17.7 */
             s->prsnt_remote = p[1];
             qemu_set_irq(s->prsnt_out, s->prsnt_remote);
             if (s->logged < SPI0_LOG_MAX) {
@@ -1193,8 +1193,8 @@ static void spi0_event(void *opaque, QEMUChrEvent event)
                      spi0_side(s), s->inflight ? " with an XFER in flight (BSY stays set)" : "");
         s->remote_level = 1;
         qemu_set_irq(s->line_out, 1);
-        s->prsnt_remote = 1;
-        qemu_set_irq(s->prsnt_out, 1);
+        s->prsnt_remote = 0;                 /* plan R.1: no peer drives the net, so it is pulled down */
+        qemu_set_irq(s->prsnt_out, 0);
     }
 }
 
@@ -1530,7 +1530,7 @@ static void spi0_line_in(void *opaque, int n, int level)
     spi0_send_line(s);
 }
 
-/* plan Q.1 CP: the PRSNT net level (the pin's drive line; 1 while undriven). */
+/* plan Q.1 CP (plan R.1 net): the PRSNT level of P0.21 (0 while the CP does not drive it high). */
 static void spi0_prsnt_in(void *opaque, int n, int level)
 {
     A6700Spi0State *s = opaque;
@@ -1575,8 +1575,8 @@ static void spi0_realize(DeviceState *dev, Error **errp)
     }
     s->remote_level = 1;
     s->local_level = 1;
-    s->prsnt_remote = 1;
-    s->local_prsnt = 1;
+    s->prsnt_remote = 0;                     /* plan R.1: pulled down until a frame / the CP's drive */
+    s->local_prsnt = 0;
     s->sync_max = -1;
     s->last_tx = 0xFFFF;
     s->flush_bh = qemu_bh_new(spi0_master_flush, s);

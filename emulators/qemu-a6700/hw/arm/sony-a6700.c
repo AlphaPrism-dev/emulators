@@ -257,7 +257,8 @@ static DeviceState *a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwad
  *    rule). The +0xF10/+0xF1C/+0xF20 semantics rest on upstream scu.h alone [W]: neither GPL
  *    regs-scu.h nor platform.h names those offsets.
  *  - DDRC(0..3) at 0xF105A000 + 0x1000*n: INTSTAT is DDR_CTL(275) = +0x44C; the mode-register
- *    write (bit 26) and low-power-command (bit 5) completions are reported as done.
+ *    write (bit 26) and low-power-command (bit 5) completions are reported as done (forced, with
+ *    ddrc-cmd=off; plan R.2 ddrc-cmd replaces the forced bits with the command model, see below).
  *  - USB PHY CFGR0 at 0xF1080020: base [O] (GPL cxd-phy.c:295/351-354; [W] upstream usb_phy.h,
  *    same CXD90057); bit 18 SRAM_INIT_DONE, bit 16 SRAM_BYPASS (resets to 1 [W upstream]; the
  *    reset value is switchable, `usbphy-sram-bypass=off` restores the pre-E6700002 zero).
@@ -1598,6 +1599,172 @@ static char *a6700_darwin_link;
  */
 static bool a6700_ddr_latches;
 
+/*
+ * plan R.2 ddrc-cmd (AP DDRC only; default on, =off keeps the forced bits below and plain storage).
+ * Registers from the GPL regs-ddrc.h (drivers/udif/mach-cxd900xx/include/mach/regs-ddrc.h) [O names,
+ * bit positions]: WRMODE +0x2C4 (EXEC bit 25, CS_ALL bit 24, SINGLE bit 23, CS bit 8, MR bits 7:0),
+ * MRSINGLE0 +0x314 bits 7:0 (CS0), MRSINGLE1 +0x334 bits 23:16 (CS1), INTSTAT +0x44C (WRMODE bit 26,
+ * LPCMD_DONE bit 5), INTACK +0x454 (write 1 to clear), LPCMD +0x248 (command bits 14:8), LPSTATE_CS0
+ * +0x270 bits 30:24 and LPSTATE_CS1 +0x274 bits 6:0 (LPSTATE_IDLE 0x40 [O name]); START is DDRC+0x000
+ * bit 0 of each channel. Channel n is at +0x1000*n of the block.
+ *
+ * INTSTAT today (before ddrc-cmd): a6700_regs_word ORs bits 26 and 5 over the storage on every read
+ * (the canned reply that runs whether or not ddr-phy is on), and a6700-ddr.c latches bit 4 per channel
+ * and bit 23 on channel 0 into the storage (ddr-phy). With ddrc-cmd on the latches and the storage stay
+ * as they are; bit 26 is set only after a WRMODE EXEC has completed and has not been acked, bit 5 is
+ * never set (no low-power state machine is modelled). INTACK clears only the latched bit 26 when the
+ * written value has it set, so the group-D write 0x800000 cannot clear a pending completion.
+ *
+ * T_MRW = 10 ns [O LPDDR4 tMRW = max(10 nCK, 10 ns); 10 nCK is below 10 ns at this clock] on
+ * QEMU_CLOCK_VIRTUAL; completion is compared on each INTSTAT read (no timer). LPSTATE: before START the
+ * storage value; after START IDLE (0x40) [I: the GPL issue_lp_cmd waits for it before a command]; after
+ * an LPCMD write with a non-zero command field, 0 for good, and one line says the command is not modelled.
+ * The state is file scope (no machine field) and is saved by a top-level vmstate section that is
+ * needed only when the option is on and the state is not the reset state.
+ */
+#define A6700_DDRC_CMD_NCH   4
+#define A6700_DDRC_CMD_TMRW  10
+#define A6700_DDRC_CMD_IDLE  0x40
+
+typedef struct A6700DdrcCmdCh {
+    bool mrw_pending;           /* WRMODE EXEC issued, completes at mrw_deadline */
+    int64_t mrw_deadline;       /* QEMU_CLOCK_VIRTUAL ns */
+    bool mrw_done;              /* INTSTAT bit 26 latch: completed and not acked by INTACK */
+    uint8_t mr_num[2];          /* last WRMODE MR number per CS (bits 7:0) */
+    uint8_t mr_val[2];          /* last MR value per CS (CS0 MRSINGLE0 bits 7:0, CS1 MRSINGLE1 bits 23:16) */
+    bool lp_cmd;                /* an LPCMD with a non-zero command field was written (not modelled) */
+    bool intstat_logged;        /* diagnostic, once per channel (not saved) */
+} A6700DdrcCmdCh;
+
+typedef struct A6700DdrcCmdState {
+    A6700DdrcCmdCh ch[A6700_DDRC_CMD_NCH];
+} A6700DdrcCmdState;
+
+static bool a6700_ddrc_cmd_on;      /* ddrc-cmd, set at init from the machine option */
+static A6700DdrcCmdState a6700_ddrc_cmd_st;
+
+static bool a6700_ddrc_cmd_dirty(void *opaque)
+{
+    A6700DdrcCmdState *st = opaque;
+
+    for (unsigned n = 0; n < A6700_DDRC_CMD_NCH; n++) {
+        A6700DdrcCmdCh *c = &st->ch[n];
+
+        if (c->mrw_pending || c->mrw_done || c->lp_cmd || c->mrw_deadline ||
+            c->mr_num[0] || c->mr_num[1] || c->mr_val[0] || c->mr_val[1]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_a6700_ddrc_cmd_ch = {
+    .name = "a6700-ddrc-cmd-ch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(mrw_pending, A6700DdrcCmdCh),
+        VMSTATE_INT64(mrw_deadline, A6700DdrcCmdCh),
+        VMSTATE_BOOL(mrw_done, A6700DdrcCmdCh),
+        VMSTATE_UINT8_ARRAY(mr_num, A6700DdrcCmdCh, 2),
+        VMSTATE_UINT8_ARRAY(mr_val, A6700DdrcCmdCh, 2),
+        VMSTATE_BOOL(lp_cmd, A6700DdrcCmdCh),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_a6700_ddrc_cmd = {
+    .name = "a6700-ddrc-cmd",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = a6700_ddrc_cmd_dirty,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(ch, A6700DdrcCmdState, A6700_DDRC_CMD_NCH, 1,
+                             vmstate_a6700_ddrc_cmd_ch, A6700DdrcCmdCh),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* WRMODE write of the lanes `wr` (already in position) on the DDRC block storage `r`, at block offset `word`. */
+static void a6700_ddrc_cmd_write(uint32_t *r, hwaddr word, uint32_t wr)
+{
+    unsigned n = word >> 12;
+    unsigned base = n << 12;
+    A6700DdrcCmdCh *c = &a6700_ddrc_cmd_st.ch[n];
+
+    switch (word & 0xFFF) {
+    case 0x2C4:                             /* WRMODE: EXEC starts the write */
+        if (wr & BIT(25)) {
+            uint32_t w = r[word >> 2];
+            unsigned cs = (w >> 8) & 1;
+
+            for (unsigned k = 0; k < 2; k++) {
+                if ((w & BIT(24)) || k == cs) {
+                    c->mr_num[k] = w & 0xFF;
+                    c->mr_val[k] = k ? (r[(base + 0x334) >> 2] >> 16) & 0xFF
+                                     : r[(base + 0x314) >> 2] & 0xFF;
+                }
+            }
+            c->mrw_pending = true;
+            c->mrw_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_DDRC_CMD_TMRW;
+        }
+        break;
+    case 0x454:                             /* INTACK: write 1 to clear, bit 26 only */
+        if (wr & BIT(26)) {
+            c->mrw_done = false;
+        }
+        break;
+    case 0x248:                             /* LPCMD: command field bits 14:8 */
+        if (wr & (0x7Fu << 8)) {
+            if (!c->lp_cmd) {
+                error_printf("ddrc-cmd: LP command 0x%x on channel %u not modelled (LPSTATE reads 0, "
+                             "INTSTAT bit 5 never set)\n", (wr >> 8) & 0x7F, n);
+            }
+            c->lp_cmd = true;
+        }
+        break;
+    }
+}
+
+/* INTSTAT +0x44C read of channel n: storage value `v` plus bit 26 once the WRMODE has completed. */
+static uint32_t a6700_ddrc_cmd_intstat(uint32_t v, unsigned n)
+{
+    A6700DdrcCmdCh *c = &a6700_ddrc_cmd_st.ch[n];
+
+    if (c->mrw_pending && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= c->mrw_deadline) {
+        c->mrw_pending = false;
+        c->mrw_done = true;
+    }
+    if (c->mrw_done) {
+        v |= BIT(26);
+    }
+    if ((v & (BIT(26) | BIT(5))) != (BIT(26) | BIT(5)) && !c->intstat_logged) {
+        c->intstat_logged = true;
+        error_printf("ddrc-cmd: channel %u INTSTAT +0x44C read 0x%08x: the old canned bits 26 and 5 "
+                     "are not both set (diagnostic, once per channel)\n", n, v);
+    }
+    return v;
+}
+
+/* LPSTATE_CS0 (+0x270 bits 30:24) or LPSTATE_CS1 (+0x274 bits 6:0) of channel n, storage value `v`. */
+static uint32_t a6700_ddrc_cmd_lpstate(uint32_t *r, unsigned n, hwaddr reg, uint32_t v)
+{
+    A6700DdrcCmdCh *c = &a6700_ddrc_cmd_st.ch[n];
+    uint32_t state;
+
+    if (c->lp_cmd) {
+        state = 0;
+    } else if (r[(n << 12) >> 2] & BIT(0)) {         /* START */
+        state = A6700_DDRC_CMD_IDLE;
+    } else {
+        return v;
+    }
+    if (reg == 0x270) {
+        return (v & ~(0x7Fu << 24)) | (state << 24);
+    }
+    return (v & ~0x7Fu) | state;
+}
+
 static bool a6700_scu_aliased(hwaddr word)
 {
     if (!a6700_scu_decode) {
@@ -1618,7 +1785,15 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
     hwaddr abs = s->base + off;
 
     if (abs >= 0xF105A000 && abs < 0xF105E000 && (abs & 0xFFF) == 0x44C) {
-        v |= BIT(26) | BIT(5);
+        if (a6700_ddrc_cmd_on) {
+            v = a6700_ddrc_cmd_intstat(v, (abs - 0xF105A000) >> 12);   /* plan R.2 */
+        } else {
+            v |= BIT(26) | BIT(5);
+        }
+    }
+    if (a6700_ddrc_cmd_on && abs >= 0xF105A000 && abs < 0xF105E000 &&
+        ((abs & 0xFFF) == 0x270 || (abs & 0xFFF) == 0x274)) {
+        v = a6700_ddrc_cmd_lpstate(s->r, (abs - 0xF105A000) >> 12, off & 0xFFF, v);   /* plan R.2 */
     }
     if (abs == 0xF1080020) {
         v |= BIT(18);
@@ -2280,6 +2455,12 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
     }
     if (a6700_ddr_latches && s->base == A6700_DDRC_BASE) {
         a6700_ddrc_latch_write(s->r, word);     /* ddr-phy: DDRC +0x44C latches (a6700-ddr.c) */
+    }
+    if (a6700_ddrc_cmd_on && s->base == A6700_DDRC_BASE) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t lane = (uint32_t)(MAKE_64BIT_MASK(0, size * 8) << shift);
+
+        a6700_ddrc_cmd_write(s->r, word, ((uint32_t)val << shift) & lane);   /* plan R.2 */
     }
     if (s->base == A6700_SCU_BASE && a6700_spi0_dev && (word == 0xF1C || word == 0xF20)) {
         /*
@@ -5692,6 +5873,14 @@ static void a6700_gpio_update_irq(A6700GpioState *s)
  */
 static qemu_irq a6700_gpio_drive_line[A6700_GPIO_NPORT * A6700_GPIO_NPIN];
 static uint32_t a6700_gpio_drive_last[A6700_GPIO_NPORT];
+/*
+ * plan R.1 PRSNT net (CP P0.21, one named "prsnt" output): not the drive level above (that idles 1).
+ * The net is WDATA when DIR is set and 0 otherwise [A: board pull-down]; it starts at 0 like an
+ * undriven pin, so the first change is the CP's drive of its endpoint-ready level.
+ */
+#define A6700_PRSNT_CP_PIN 21
+static qemu_irq a6700_gpio_prsnt_line;
+static uint32_t a6700_gpio_prsnt_last;
 
 static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
 {
@@ -5703,6 +5892,14 @@ static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
     for (b = 0; changed; b++, changed >>= 1) {
         if (changed & 1) {
             qemu_set_irq(a6700_gpio_drive_line[p * A6700_GPIO_NPIN + b], (now >> b) & 1);
+        }
+    }
+    if (p == 0) {
+        uint32_t prsnt = ((s->out[0] & s->dir[0]) >> A6700_PRSNT_CP_PIN) & 1;
+
+        if (prsnt != a6700_gpio_prsnt_last) {
+            a6700_gpio_prsnt_last = prsnt;
+            qemu_set_irq(a6700_gpio_prsnt_line, prsnt);
         }
     }
 }
@@ -6116,6 +6313,7 @@ static void a6700_gpio_init(Object *obj)
     memset(a6700_gpio_drive_last, 0xFF, sizeof(a6700_gpio_drive_last));
     qdev_init_gpio_out_named(DEVICE(obj), a6700_gpio_drive_line, "drive",
                              A6700_GPIO_NPORT * A6700_GPIO_NPIN);
+    qdev_init_gpio_out_named(DEVICE(obj), &a6700_gpio_prsnt_line, "prsnt", 1);
 }
 
 static const VMStateDescription vmstate_a6700_gpio = {
@@ -6450,6 +6648,7 @@ typedef struct SonyA6700MachineState {
     bool pcie_ob_aperture;      /* plan I default on: outbound window 0xD8000000 follows the iATU regions */
     bool pcie_prsnt_net;        /* plan Q.1 default on: CP PRSNT net on AP P17.7 (needs spi0-boundary-apply) */
     bool pcie_mem_link;         /* plan Q.3 default on: MEM outbound region to the CP (needs the aperture, the link) */
+    bool ddrc_cmd;              /* plan R.2 default on: command-driven AP DDRC (WRMODE, INTSTAT, LPSTATE) */
     bool ap_dram_lo_alias;      /* plan L default on: the AP cores see DRAM at its 32-bit bus address (CPU view) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
@@ -19212,6 +19411,17 @@ static void sony_a6700_set_pcie_mem_link(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_LINK;
 }
 
+/* plan R.2 ddrc-cmd (default on, no prerequisite): read the value; the set is an explicit choice */
+static bool sony_a6700_get_ddrc_cmd(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ddrc_cmd;
+}
+
+static void sony_a6700_set_ddrc_cmd(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ddrc_cmd = value;
+}
+
 /* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
 static bool sony_a6700_get_spi0_apply(Object *obj, Error **errp)
 {
@@ -20984,6 +21194,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->spi0_boundary_apply = true; /* plan P.1; drops (one line) without spi0-link or timebase-quantum-ns */
     s->pcie_prsnt_net = true;      /* plan Q.1; drops (one line) without the link, boundary-apply or gpio-model */
     s->pcie_mem_link = true;       /* plan Q.3; drops (one line) without the link, boundary-apply or the aperture */
+    s->ddrc_cmd = true;            /* plan R.2; no prerequisite (the DDRC block is always mapped); =off keeps the forced bits */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -21724,7 +21935,7 @@ static int a6700_parse_pin(const char *opt, const char *v)
 
 #define A6700_SPI0_BASE      0xF1017000ULL
 #define A6700_SPI0_GIC_INPUT 0xC1          /* [O] DTB interrupts = <0 0xC1 4>: SPI 193 */
-/* plan Q.1: the AP GPIO input of the PRSNT net, port 17 bit 7 (P17.7, [O] Backup 0xF909AD/AE). */
+/* plan R.1: the AP GPIO input of the PRSNT net, port 17 bit 7 (P17.7, [O] Backup 0xF909AD/AE). */
 #define A6700_PRSNT_GPIO_LINE (A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 7)
 
 static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
@@ -21765,15 +21976,13 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
     }
     if (ms->pcie_prsnt_net) {
         /*
-         * plan Q.1 (pcie-prsnt-net, default on): the CP's PRSNT net enters AP GPIO P17.7 as its
-         * pad input, inverted [A: owner decision, inverted board net]; idle net 1 reads as pin 0,
-         * which is also the reset ext of P17.7 (reset-high is 17.18 only). Port 17 bit 7 is also the
-         * raw level of GIC INTID 95 in this model (a6700_gpio_update_irq): a real consequence of the
-         * pin, not changed.
+         * plan R.1 (pcie-prsnt-net, default on): the CP's PRSNT net enters AP GPIO P17.7 as its pad
+         * input, without an inverter [A: board pull-down]; the pin reads 0 until the CP drives P0.21
+         * high after its Init-Dev success. Port 17 bit 7 is also the raw level of GIC INTID 95 in
+         * this model (a6700_gpio_update_irq): a real consequence of the pin, not changed.
          */
         qdev_connect_gpio_out_named(dev, "prsnt-out", 0,
-                                    qemu_irq_invert(qdev_get_gpio_in(ms->gpio_dev,
-                                                    A6700_PRSNT_GPIO_LINE)));
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_PRSNT_GPIO_LINE));
     }
     a6700_spi0_dev = dev;
     error_printf("a6700-spi0: AP SPI0 master (PL022) at 0x%llx on chardev '%s', IRQ SPI %u; "
@@ -23245,7 +23454,7 @@ static void sony_a6700_init(MachineState *machine)
     }
     if (ms->pcie_prsnt_net && (ms->defon2_explicit & A6700_DEFON2_PCIE_PRSNT_NET) &&
         !(ms->spi0_link && *ms->spi0_link && ms->spi0_boundary_apply && ms->gpio_model)) {
-        error_report("pcie-prsnt-net=on needs spi0-link, spi0-boundary-apply and gpio-model=on (plan Q.1)");
+        error_report("pcie-prsnt-net=on needs spi0-link, spi0-boundary-apply and gpio-model=on (plan R.1)");
         exit(1);
     }
     if (ms->pcie_mem_link && (ms->defon2_explicit & A6700_DEFON2_PCIE_MEM_LINK) &&
@@ -23268,6 +23477,10 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->i2c_designware) {   /* AP-09; =off leaves both windows in the a6700-soc catch-all */
         a6700_create_i2c(gic, 0xF1012000, 216);   /* i2c0, DT SPI 0xd8 -> INTID 248 */
         a6700_create_i2c(gic, 0xF1013000, 217);   /* i2c1, DT SPI 0xd9 -> INTID 249 */
+    }
+    a6700_ddrc_cmd_on = ms->ddrc_cmd;               /* plan R.2 */
+    if (a6700_ddrc_cmd_on) {
+        vmstate_register(NULL, (int)(A6700_DDRC_BASE >> 12), &vmstate_a6700_ddrc_cmd, &a6700_ddrc_cmd_st);
     }
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
     /*
@@ -23965,8 +24178,9 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pcie_prsnt_net,
                                    sony_a6700_set_pcie_prsnt_net);
     object_class_property_set_description(oc, "pcie-prsnt-net",
-                                          "[model] plan Q.1 (PRSNT net, CP -> AP on the SPI0 link): the CP's "
-                                          "P0.21 level (idle 1) reaches AP GPIO P17.7 inverted (idle reads 0); "
+                                          "[model] plan R.1 (PRSNT net, CP -> AP on the SPI0 link): the CP's "
+                                          "P0.21 net (WDATA when DIR is set, else 0 [A pull-down]) reaches AP "
+                                          "GPIO P17.7 without an inverter (reads 0 until the CP drives it); "
                                           "needs spi0-link, spi0-boundary-apply and gpio-model=on (a defaulted "
                                           "option is dropped with one line otherwise); default: on; =off leaves "
                                           "P17.7 as before");
@@ -23980,6 +24194,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted "
                                           "option is dropped with one line otherwise); default: on; =off: MEM stays "
                                           "an unsupported request");
+    object_class_property_add_bool(oc, "ddrc-cmd",
+                                   sony_a6700_get_ddrc_cmd,
+                                   sony_a6700_set_ddrc_cmd);
+    object_class_property_set_description(oc, "ddrc-cmd",
+                                          "[model] plan R.2 (command-driven AP DDRC): a WRMODE EXEC completes "
+                                          "after T_MRW = 10 ns of virtual time and then sets INTSTAT bit 26 until "
+                                          "INTACK; LPSTATE reads IDLE 0x40 after START [I]; an LP command is not "
+                                          "modelled (LPSTATE 0, logged); replaces the forced INTSTAT bits 26 and 5; "
+                                          "default: on; =off: the forced bits and plain storage as before");
     object_class_property_add_bool(oc, "spi0-apply",
                                    sony_a6700_get_spi0_apply,
                                    sony_a6700_set_spi0_apply);

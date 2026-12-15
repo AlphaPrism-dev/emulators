@@ -25,7 +25,7 @@
 #define A6700_SPI0_LINK_MEM_RD_RESP 0x52  /* plan Q.3: CP -> AP {u32 status, n bytes when status 0} */
 #define A6700_SPI0_LINK_ERROR     0x7F  /* text */
 
-/* plan Q.1: LINE id of the PRSNT net (CP -> AP, level 0 = asserted); ids 0 and 1 are REQ and ACK. */
+/* plan Q.1: LINE id of the PRSNT net (CP -> AP, level 1 = CP drives P0.21 high; plan R.1); ids 0 and 1 are REQ and ACK. */
 #define A6700_SPI0_LINE_PRSNT     2
 
 /* plan Q.3 MEM_RD_RESP status */
@@ -73,7 +73,7 @@ const char *a6700_spi0_apply(DeviceState *dev);
  */
 void a6700_spi0_set_prsnt(bool on);
 void a6700_spi0_set_mem_link(bool on);
-/* plan Q.1: the PRSNT net level this device drives (CP side, 1 = idle or deasserted). */
+/* plan Q.1: the PRSNT net level this device drives (CP side, 0 = not driven high, plan R.1). */
 int a6700_spi0_prsnt_level(DeviceState *dev);
 /* plan Q.3 AP side: a posted store (queued, sent at the stop) and a load (sync, paused CP). */
 bool a6700_spi0_mem_write(DeviceState *dev, uint32_t addr, uint64_t data, unsigned size);
