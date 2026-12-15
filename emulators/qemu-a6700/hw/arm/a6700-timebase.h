@@ -264,7 +264,7 @@ static inline char *a6700_timebase_boundary_json_x(char *link_json, char *extra_
     a6700_sio_frame_counts(&sio_tx, &sio_rx);
     out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
                           ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64
-                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "%s}}",
+                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "}%s}",
                           RunState_str(runstate_get()),
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                           (uint64_t)replay_get_current_icount(),
