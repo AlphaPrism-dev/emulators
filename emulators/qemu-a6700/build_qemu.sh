@@ -3,8 +3,8 @@
 # ninja-build pkg-config libglib2.0-dev libpixman-1-dev python3-venv flex bison zlib1g-dev libslirp-dev).
 # usage: build_qemu.sh /path/to/qemu-<version> [PRIVATE_DIR]   (env PLUGIN_OUT overrides the plugin output dir)
 # Supported trees (install_machine.sh selects the anchors by the tree's VERSION file):
-#   10.0.0  current build; tarball SHA-256 22c075601fdcf8c7b2671a839ebdcef1d4f2973eb6735254fd2e1bd0f30b3896
-#   11.1.4  port (E9430);  tarball SHA-256 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+#   10.0.0  frozen (pre-E9460); tarball SHA-256 22c075601fdcf8c7b2671a839ebdcef1d4f2973eb6735254fd2e1bd0f30b3896
+#   11.1.4  default (port E9430, bins/current E9460); tarball SHA-256 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
 #
 # Without PRIVATE_DIR the machine sources are copied into the given tree and it is built in
 # <tree>/build (the shared build every default QBIN points at).
@@ -17,22 +17,50 @@
 # Run the result with QBIN=<printed path>.
 #
 # Environment:
+#   A6700_QEMU_BUILD     build root. Default: macOS <prism-research>/artifacts/toolchains/qemu-a6700-build
+#                        (the script stops when no research checkout is found; set PRISM_RESEARCH_ROOT
+#                        or this variable), elsewhere $HOME/qemu-a6700-build.
 #   A6700_LTO=1          opt-in link-time optimisation and -O3, built in <tree>/build-lto (its own
 #                        configure; the normal build/ stays untouched). QBIN then points there.
-#   A6700_BASE_TREE      canonical base tree for the F-060 core-file check (default
-#                        ~/qemu-a6700-build/q11.1.4/qemu-11.1.4); a difference is a warning.
+#   A6700_BASE_TREE      canonical base tree for the F-060 core-file check (default: the first of
+#                        <build root> / {q11.1.4/,}qemu-<VERSION of the built tree>
+#                        that exists; the candidates are printed when none does); a difference is a warning.
 #   A6700_LAYOUT_STRICT=1  fail the script when the built binary's snapshot layout drifted from a
 #                        pinned rung (default: warning only; see tools.research.a6700_layout).
 #                        A frozen bin (A6700_BIN_ID) also gets bins/<id>/machine-identity.json (P-004 E3:
 #                        `a6700_layout record-bin`, the machine identity per pinned rung).
 #   A6700_BIN_ID=<id>    freeze the built binary as <build root>/bins/<id>-<sha8>/qemu-system-aarch64
-#                        (build root: A6700_QEMU_BUILD, default ~/qemu-a6700-build) with a tree.json
+#                        (build root: A6700_QEMU_BUILD, see below) with a tree.json
 #                        manifest (F-113: source tree relative to the build root, emulators commit,
 #                        plugin API version, qemu-plugin.h SHA-256); the plugins then go to
 #                        <repo>/artifacts/a6700-boot/plugins/<id>-<sha8>/ unless PLUGIN_OUT is set.
 set -e
 SRC="$1"; PRIVATE="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
-[ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || { echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2; exit 2; }
+# <repo> is the prism-research checkout (it owns artifacts/): PRISM_RESEARCH_ROOT, else the checkout
+# containing this directory (pre-split layout), else a sibling clone beside the emulators repository.
+RESEARCH=""
+for cand in "$PRISM_RESEARCH_ROOT" "$HERE/../.." "$HERE/../../../prism-research" "$HERE/../../../bionz-x-research"; do
+  [ -n "$cand" ] && [ -f "$cand/tools/research/a6700_run.py" ] && { RESEARCH="$(cd "$cand" && pwd)"; break; }
+  [ -n "$PRISM_RESEARCH_ROOT" ] && break
+done
+# Build root default: macOS keeps it inside the research checkout (git-ignored artifacts/, the same
+# path project_paths.py defaults to); other hosts keep $HOME/qemu-a6700-build.
+if [ -z "$A6700_QEMU_BUILD" ]; then
+  if [ "$(uname -s)" = Darwin ]; then
+    [ -n "$RESEARCH" ] && A6700_QEMU_BUILD="$RESEARCH/artifacts/toolchains/qemu-a6700-build"
+  else
+    A6700_QEMU_BUILD="$HOME/qemu-a6700-build"
+  fi
+fi
+[ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || {
+  echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2
+  # F-193: list the trees this host has (a pristine tree may sit under <build root>/q<ver>/).
+  for t in "$A6700_QEMU_BUILD"/qemu-* "$A6700_QEMU_BUILD"/q*/qemu-*; do
+    [ -f "$t/hw/arm/virt.c" ] && echo "  tree: $t" >&2
+  done
+  exit 2
+}
+[ -n "$A6700_QEMU_BUILD" ] || { echo "build_qemu.sh: no prism-research checkout found and A6700_QEMU_BUILD is unset; set PRISM_RESEARCH_ROOT or A6700_QEMU_BUILD" >&2; exit 2; }
 if [ -n "$PRIVATE" ]; then
   DEST="$PRIVATE/$(basename "$(cd "$SRC" && pwd)")"
   if [ ! -f "$DEST/hw/arm/virt.c" ]; then
@@ -60,9 +88,16 @@ fi
 # Build identity (struct-definition hashes, core tree hash) embedded in the layout descriptor.
 python3 "$HERE/build_info.py" gen "$SRC"
 # F-060: the core files must match the canonical base tree the pinned rungs were built from.
-CANON="${A6700_BASE_TREE:-$HOME/qemu-a6700-build/q11.1.4/qemu-11.1.4}"
-if [ -f "$CANON/VERSION" ] && [ "$(cat "$CANON/VERSION")" = "$(cat "$SRC/VERSION")" ] \
-   && [ "$(cd "$CANON" && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then
+# F-193: the base tree is found here, not named in the rules file. Candidates (first with a VERSION
+# file equal to the built tree's wins): A6700_BASE_TREE, then <build root>/{q<ver>/,}qemu-<ver>.
+CANON=""; TREE_VER="$(cat "$SRC/VERSION")"; BROOT_C="$A6700_QEMU_BUILD"
+CANDS="${A6700_BASE_TREE:+$A6700_BASE_TREE }$BROOT_C/q$TREE_VER/qemu-$TREE_VER $BROOT_C/qemu-$TREE_VER"
+for cand in $CANDS; do
+  if [ -f "$cand/VERSION" ] && [ "$(cat "$cand/VERSION")" = "$TREE_VER" ]; then CANON="$cand"; break; fi
+done
+if [ -z "$CANON" ]; then
+  echo "WARNING: no base tree found for the F-060 core-file check (VERSION $TREE_VER); looked at: $CANDS (set A6700_BASE_TREE)" >&2
+elif [ "$(cd "$CANON" && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then
   python3 "$HERE/build_info.py" core-diff "$SRC" "$CANON" || true
 fi
 BDIR=build; EXTRA_CONF=""
@@ -84,7 +119,7 @@ QBIN_OUT="$SRC/$BDIR/qemu-system-aarch64"
 # F-113: freeze the binary under bins/ with a manifest naming the tree it came from.
 BIN_TAG=""
 if [ -n "$A6700_BIN_ID" ]; then
-  BROOT="${A6700_QEMU_BUILD:-$HOME/qemu-a6700-build}"
+  BROOT="$A6700_QEMU_BUILD"
   BIN_TAG="$A6700_BIN_ID-$(sha256_of "$QBIN_OUT" | cut -c1-8)"
   BIN_DIR="$BROOT/bins/$BIN_TAG"
   [ -e "$BIN_DIR" ] && { echo "build_qemu.sh: $BIN_DIR exists; frozen bins are never overwritten" >&2; exit 2; }
@@ -104,13 +139,6 @@ fi
 # Per build: plugins/<build-id>/ where build-id is the frozen bin tag (A6700_BIN_ID), else the
 # PRIVATE_DIR name ("shared" without one), so a build never overwrites another build's plugin.
 BUILD_ID="shared"; [ -n "$PRIVATE" ] && BUILD_ID="$(basename "$PRIVATE")"; [ -n "$BIN_TAG" ] && BUILD_ID="$BIN_TAG"
-# <repo> is the prism-research checkout (it owns artifacts/): PRISM_RESEARCH_ROOT, else the checkout
-# containing this directory (pre-split layout), else a sibling clone beside the emulators repository.
-RESEARCH=""
-for cand in "$PRISM_RESEARCH_ROOT" "$HERE/../.." "$HERE/../../../prism-research" "$HERE/../../../bionz-x-research"; do
-  [ -n "$cand" ] && [ -f "$cand/tools/research/a6700_run.py" ] && { RESEARCH="$(cd "$cand" && pwd)"; break; }
-  [ -n "$PRISM_RESEARCH_ROOT" ] && break
-done
 if [ -z "$PLUGIN_OUT" ]; then
   [ -n "$RESEARCH" ] || { echo "build_qemu.sh: no prism-research checkout found; set PRISM_RESEARCH_ROOT or PLUGIN_OUT" >&2; exit 2; }
   PLUGIN_OUT="$RESEARCH/artifacts/a6700-boot/plugins/$BUILD_ID"

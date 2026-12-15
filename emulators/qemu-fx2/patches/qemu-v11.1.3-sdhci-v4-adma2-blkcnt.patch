@@ -1,0 +1,39 @@
+sdhci: SDHCI v4 mode on hosts with adma2-desc-128bit (Sony CXD90057 SD slot, mmc_drv):
+the 32-bit block count is written at offset 0x00 (0x06 never), and ADMA2 select 0b10 uses
+64-bit descriptors on a 16-byte stride. Applies after qemu-v11.1.3-sdhci-adma2-desc128.patch.
+
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -729,7 +729,17 @@
+     uint32_t adma1 = 0;
+     uint64_t adma2 = 0;
+     hwaddr entry_addr = (hwaddr)s->admasysaddr;
+-    switch (SDHC_DMA_TYPE(s->hostctl1)) {
++    unsigned type = SDHC_DMA_TYPE(s->hostctl1);
++
++    /*
++     * Hosts with 128-bit descriptors (Sony CXD90057) in SDHCI v4 mode: the driver selects
++     * ADMA2 (0b10) and lays 64-bit descriptors out on a 16-byte stride (v4 64-bit addressing).
++     */
++    if (s->adma2_desc_128bit && type == SDHC_CTRL_ADMA2_32 &&
++        FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, VERSION4)) {
++        type = SDHC_CTRL_ADMA2_64;
++    }
++    switch (type) {
+     case SDHC_CTRL_ADMA2_32:
+         dma_memory_read(s->dma_as, entry_addr, &adma2, sizeof(adma2),
+                         MEMTXATTRS_UNSPECIFIED);
+@@ -1185,6 +1195,13 @@
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
++        if (s->adma2_desc_128bit && FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, VERSION4)) {
++            /* SDHCI v4: offset 0 is the 32-bit block count (Sony mmc_drv never writes 0x06) */
++            if (!TRANSFERRING_DATA(s->prnsts) && !(mask & 0xffff)) {
++                s->blkcnt = value;
++            }
++            break;
++        }
+         if (!TRANSFERRING_DATA(s->prnsts)) {
+             s->sdmasysad = (s->sdmasysad & mask) | value;
+             MASKED_WRITE(s->sdmasysad, mask, value);

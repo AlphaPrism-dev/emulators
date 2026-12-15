@@ -70,7 +70,7 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   free, no gdb single-stepping over hot breakpoints: [setup 5.1](https://github.com/AlphaPrism-dev/prism-research/blob/main/docs/A6700_SESSION_SETUP.md).
 - Build in your own tree, never the shared one (parallel ninja runs corrupt it). QEMU 11.1.4 is the
   default (`bins/current`, E9460); 10.0.0 trees are frozen. Rerun `sh emulators/qemu-a6700/build_qemu.sh
-  ~/qemu-a6700-build/qemu-11.1.4 <private dir>` (the pristine tree may sit under `q11.1.4/`); a copied tree needs a fresh `build/` (its build.ninja
+  ~/qemu-a6700-build/qemu-11.1.4 <private dir>` (the script lists the trees it finds and locates the base tree itself); a copied tree needs a fresh `build/` (its build.ninja
   points at the donor's sources, E9605). Run with `QBIN=<path>`. Confirm a new property
   (`strings $QBIN | rg '<name>'`); a run against an old binary is no receipt for new code.
 - Record the exact command, QEMU SHA-256, machine options and `summary.json` per run. Preserve
@@ -91,9 +91,32 @@ sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-build /path/to/kernel-di
 
 ## 3. Emulator contract rules (`sony-a6700.c`)
 
+<<<<<<< HEAD
 Moved to [hw/AGENTS.md](hw/AGENTS.md) under the same section number. It binds like this file for every
 contract or model change in `hw/`: opt-in properties, ACK-only rows, no fabricated replies, sequence
 rows, the CP ring.
+=======
+- A new contract is an opt-in property, default off, until it is a pure hardware model (section 10). With
+  the flag off, the boot must still stop at the same head as before (the regression control, e.g. `r32-ctl`, E9338).
+- ACK-only and fail-closed. Match exact words: pid, length, dst, src, type, `w1`, `w2`. A
+  neighbouring or mixed word refuses. Refusal is a stop, not a guess.
+- Only a sender that is decoded as send-only (NULL reply, no wait) may be acked. Decode the
+  sender first and cite its address.
+- Never fabricate a reply for a reply-required row or a hardware-dependent status (E9339, E9341):
+  no zero reply until the handler's status is decided. Record the reply contract and stop.
+- Sequence rows: accept exactly the expected sequence word. Do not accept a range or
+  an increasing family (E9326).
+- Row handler order: match, then act. The action stays out of `need_msg`. Keep an ack bound and
+  a default-off property check.
+- The CP ring has 62 slots and wraps. Count heads across the wrap; a second-lap head is not the
+  first-lap head (E9320 head-index offset).
+- Write the expected next row (pid, length, w1, sender) into the record before the run, then
+  compare it with the receipt.
+- Time-base models (timer, sync, V-period): before the first run, read how the firmware computes the value
+  it writes (for a timer: `latch + k * interval`, a compare value, not a delay) and which period it expects
+  (the timing records in rung RAM, `a6700_ram --words`), and take both from there. A contract error in either
+  only shows in the firmware's reaction and costs whole runs (F-196, E9767: `cp-camv-sync` needed three runs).
+>>>>>>> origin/main
 
 ## 4. Reverse-engineering workflow and 5. Evidence and map discipline
 

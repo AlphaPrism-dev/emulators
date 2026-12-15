@@ -1,0 +1,1154 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * sony-a6700-darwin: the ILCE-6700 Darwin sub-MCU (power/system controller, Cortex-M3) running
+ * the real darwin_core.bin, linked to the AP's SIO channel 0 (E6700011, opt-in research machine).
+ *
+ * Run it as its own process (qemu-system-aarch64 -M sony-a6700-darwin,...); the AP machine
+ * (sony-a6700 darwin-link=<chardev id>) is the SIO master on the other end of a socket chardev.
+ * Labels: [O] observed in a6700 bytes (darwin_core.bin, sha256 e4b4b5f1...ad27, or the AP loader),
+ * [O harness] observed in the unicorn trace of darwin_core.bin (prism-research tmp/darwin-plan,
+ * record_darwin.md), [I] inference (FM3-family register semantics), [A] assumption, [W] upstream
+ * lead.  Every block the firmware touches before its first SIO exchange is listed in dw_blocks;
+ * any other access, and any access a block does not model, is a REFUSE: one line on stderr,
+ * then the run is stopped (fail-closed, nothing invented).
+ *
+ * Firmware facts [O]: 0x38320 bytes, linked at 0x4200 (vector table: SP 0x200026D0, reset
+ * 0x45ED); it never writes VTOR (the absent boot block at 0x0..0x41FF sets it on the camera
+ * [I]), so the model starts with VTOR = 0x4200.  SRAM 0x20000000..0x20003FFF (range check
+ * 0x4E58..0x4E64).  System clock 40 MHz [I: MFS baud formula literal 0x02625A00 at 0xB824];
+ * the dual timer at 0x40015000 (SP804 layout [I]) runs at 5 MHz [I: ticks / 5 = us, 0xAB90],
+ * interrupt NVIC 14 (enable 0x4000 at 0x1ACE2, handler 0x1AE97 reads IRQ14MON 0x4003104C).
+ * The AP link: MFS5 (0x40038500) in CSIO slave mode with 128-byte FIFOs; NVIC 21 = RX
+ * (handler 0xBB47), 22 = TX (handler 0xBBF3) [O channel table 0x39628 entry 1].
+ */
+#include "qemu/osdep.h"
+#include "a6700-qemu-compat.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qemu/units.h"
+#include "hw/boards.h"
+#include "hw/sysbus.h"
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
+#if A6700_QEMU_11
+#include "hw/core/qdev-clock.h"
+#else
+#include "hw/qdev-clock.h"
+#endif
+#include "hw/arm/armv7m.h"
+#include "target/arm/cpu-qom.h"
+#include "chardev/char-fe.h"
+#include "migration/blocker.h"
+#include "system/runstate.h"
+#include "exec/address-spaces.h"
+#include "../misc/a6700-sio.h"
+
+#define TYPE_SONY_A6700_DARWIN_MACHINE MACHINE_TYPE_NAME("sony-a6700-darwin")
+
+typedef struct SonyA6700DarwinState {
+    MachineState parent_obj;
+    char *image;   /* darwin-image [param] */
+    char *link;    /* darwin-link [harness] */
+    char *adc;     /* darwin-adc [param] */
+    char *pins;    /* darwin-pins [param] */
+} SonyA6700DarwinState;
+
+#define DW_IMAGE_SIZE   0x38320u     /* [O] darwin_core.bin */
+#define DW_IMAGE_BASE   0x4200u      /* [O] link base, vector table */
+#define DW_FLASH_BASE   0x4000u      /* ROM region start (1 KiB page aligned) [A] */
+#define DW_FLASH_END    0x40000u     /* [A] 256 KiB flash */
+#define DW_SRAM_BASE    0x20000000u
+#define DW_SRAM_SIZE    0x4000u      /* [O] 0x4E58..0x4E64 */
+#define DW_IO_BASE      0x40000000u
+#define DW_IO_SIZE      0x100000u
+#define DW_SYSCLK_HZ    40000000u    /* [I] */
+#define DW_TIMER_HZ     5000000u     /* [I] */
+#define DW_NUM_IRQ      48           /* [I] FM3 IRQ0..IRQ47 */
+#define DW_IRQ_DTIM     14           /* [O] */
+#define DW_IRQ_MFS5_RX  21           /* [O] */
+#define DW_IRQ_MFS5_TX  22           /* [O] */
+#define DW_IRQ_ADC0     25           /* [O] handler 0x5E61, unit 0 */
+#define DW_FIFO         128          /* [O] 128-byte frames, FBYTE2 = 0x80 */
+#define DW_ADC_FIFO     16           /* [I] FM3 scan FIFO depth */
+#define DW_LOG_MAX      16
+
+/* ------------------------------------------------------------------ file-scope state */
+
+enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
+       BK_MFS3, BK_DMAC, BK_LVD };
+
+typedef struct DwBlock {
+    uint32_t base, size;
+    int kind;
+    const char *name;
+    bool seen;
+} DwBlock;
+
+/* [O harness] every block darwin_core.bin touches from reset to its first SIO exchange */
+static DwBlock dw_blocks[] = {
+    { 0x40000000, 0x1000, BK_STORE,  "flash-if" },
+    { 0x40010000, 0x1000, BK_CRG,    "crg" },
+    { 0x40011000, 0x1000, BK_STORE,  "hw-wdt" },
+    { 0x40023000, 0x1000, BK_STORE,  "blk-23000" },
+    { 0x40025000, 0x1000, BK_STORE,  "base-timer" },
+    { 0x40027000, 0x0200, BK_ADC,    "adc" },
+    { 0x4002E000, 0x1000, BK_STORE,  "cr-trim" },
+    { 0x4002F000, 0x1000, BK_RAZ,    "blk-2f000" },
+    { 0x40030000, 0x1000, BK_STORE,  "ext-int" },
+    { 0x40031000, 0x1000, BK_IRQMON, "irq-batch" },
+    { 0x40033000, 0x1000, BK_GPIO,   "gpio" },
+    { 0x40035000, 0x1000, BK_LVD,    "lvd-dstb" },
+    { 0x40038000, 0x0100, BK_MFS0,   "mfs0" },
+    { 0x40038300, 0x0100, BK_MFS3,   "mfs3" },
+    { 0x40038500, 0x0100, BK_MFS5,   "mfs5" },
+    { 0x40039000, 0x1000, BK_CRC,    "crc" },
+    { 0x4003B000, 0x1000, BK_STORE,  "rtc" },
+    { 0x40060000, 0x1000, BK_DMAC,   "dmac" },
+};
+
+typedef struct DwState {
+    uint8_t io[DW_IO_SIZE];         /* stored register bytes, indexed by offset from 0x40000000 */
+    qemu_irq nvic[DW_NUM_IRQ];
+    bool refused;
+    uint64_t refusals;
+    /* darwin-adc / darwin-pins */
+    int32_t adc_val[2][32];         /* -1 = not given */
+    uint16_t pin_mask[16], pin_level[16];
+    /* ADC scan FIFOs */
+    uint32_t adc_fifo[2][DW_ADC_FIFO];
+    unsigned adc_n[2], adc_convs, adc_empty_logs;
+    /* CRC unit */
+    uint16_t crc;
+    /* MFS5 FIFOs */
+    uint8_t txf[DW_FIFO], rxf[DW_FIFO];
+    unsigned tx_n, rx_n;
+    bool rdr_empty_logged;
+    uint64_t arms;
+    bool armed, was_on;
+    /* link */
+    CharBackend chr;
+    bool linked;
+    uint8_t rbuf[DW_LINK_HDR + DW_LINK_MAX_PAYLOAD];
+    unsigned rlen;
+    bool hello_ok, link_dead;
+    bool pending;
+    uint32_t pend_seq, pend_n;
+    uint8_t pend[DW_LINK_MAX_DATA];
+    uint64_t xfers;
+    Error *blocker;
+} DwState;
+
+static DwState dw;
+
+static int64_t dw_icount(void)
+{
+    return icount_enabled() ? icount_get_raw() : -1;
+}
+
+static void dw_refuse(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
+
+static void dw_refuse(const char *fmt, ...)
+{
+    va_list ap;
+    char *msg;
+
+    dw.refusals++;
+    if (dw.refused) {
+        return;
+    }
+    dw.refused = true;
+    va_start(ap, fmt);
+    msg = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    error_printf("sony-a6700-darwin: REFUSE %s (icount %" PRId64 "); stopping the run\n", msg,
+                 dw_icount());
+    g_free(msg);
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_ERROR);
+}
+
+static uint32_t st_get(uint32_t off, unsigned size)
+{
+    uint32_t v = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        v |= (uint32_t)dw.io[off + i] << (8 * i);
+    }
+    return v;
+}
+
+static void st_put(uint32_t off, unsigned size, uint32_t v)
+{
+    for (unsigned i = 0; i < size; i++) {
+        dw.io[off + i] = v >> (8 * i);
+    }
+}
+
+/* Bytes [o, o + size) of a register word w located at word offset wo. */
+static uint32_t word_part(uint32_t w, uint32_t wo, uint32_t o, unsigned size)
+{
+    uint64_t v = w >> (8 * (o - wo));
+
+    return size == 4 ? (uint32_t)v : (uint32_t)(v & ((1u << (8 * size)) - 1));
+}
+
+/* ------------------------------------------------------------------ CRG, IRQ batch read, GPIO */
+
+/*
+ * CRG 0x40010000: SCM_CTL +0x00, SCM_STR +0x04.  [O] 0x4834..0x4846 and 0x52A8..0x52CE set
+ * SCM_CTL bit 3, then bit 1, write 0x2A, and poll SCM_STR until the ready bits (and the clock
+ * source field) match.  [I FM3] SCM_STR = SCM_CTL & 0xFA (RCS 7:5, PLRDY 4, SORDY 3, MORDY 1),
+ * ready at once [A].  Everything else in the block is stored.
+ */
+static uint32_t crg_read(uint32_t off, uint32_t o, unsigned size)
+{
+    uint32_t v = st_get(off, size);
+
+    if (o <= 4 && o + size > 4) {
+        unsigned sh = 8 * (4 - o);
+
+        v = (v & ~(0xFFu << sh)) | ((uint32_t)(dw.io[off - o] & 0xFA) << sh);
+    }
+    return v;
+}
+
+/* sp804 masked interrupt status of timer 1 / 2 (MIS +0x14 / +0x34) */
+static uint32_t dtim_mis(unsigned t)
+{
+    return address_space_ldl_le(&address_space_memory, 0x40015014 + 0x20 * t,
+                                MEMTXATTRS_UNSPECIFIED, NULL) & 1;
+}
+
+/*
+ * IRQ batch-read block 0x40031000: [O] DRQSEL +0x00 (read, written 0 by SioStart) is stored;
+ * IRQ14MON +0x4C bit 0 = dual timer 1, bit 1 = dual timer 2 interrupt [O handler 0x1AE97 reads it,
+ * I FM3 layout].  Any other offset is a REFUSE.
+ */
+static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    if (o >= 0x4C && o + size <= 0x50) {
+        *v = word_part(dtim_mis(0) | (dtim_mis(1) << 1), 0x4C, o, size);
+        return true;
+    }
+    if (o + size <= 4) {
+        *v = st_get(off, size);
+        return true;
+    }
+    return false;
+}
+
+/*
+ * GPIO 0x40033000 [I FM3]: PFR +0x000, PCR (pull-up) +0x100, DDR +0x200, PDIR +0x300 (read
+ * only), PDOR +0x400, ADE +0x500, EPFR +0x600..; one 32-bit word per port 0..F, 16 pins each.
+ * PDIR = (DDR & PDOR) | (~DDR & input), input = the darwin-pins level of a listed pin, else the
+ * pull-up enable (an undriven pin with its pull-up reads 1 [I], without it 0 [A]).  [O harness]
+ * PCR3 = 7 and PCR6 = 0x8A make the mode-switch pins P31/P61 read 1; P5B (no pull-up) must read 1
+ * or 0x7B6E requests power-off (cause 2): P5B is the AP's XPWR_OFF line [I], darwin-pins=P5B:1.
+ */
+static uint32_t gpio_pdir(unsigned port)
+{
+    uint32_t ddr = st_get(0x33200 + 4 * port, 4), pdor = st_get(0x33400 + 4 * port, 4);
+    uint32_t in = st_get(0x33100 + 4 * port, 4);
+
+    in = (in & ~dw.pin_mask[port]) | (dw.pin_level[port] & dw.pin_mask[port]);
+    return ((ddr & pdor) | (~ddr & in)) & 0xFFFF;
+}
+
+static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    if (o >= 0x300 && o < 0x340) {
+        uint32_t wo = o & ~3u;
+
+        if (o + size > wo + 4) {
+            return false;
+        }
+        *v = word_part(gpio_pdir((o - 0x300) / 4), wo, o, size);
+        return true;
+    }
+    *v = st_get(off, size);
+    return true;
+}
+
+/* ------------------------------------------------------------------ ADC (two units) */
+
+/*
+ * ADC 0x40027000 (unit 0) and 0x40027100 (unit 1) [I FM3 12-bit ADC]: ADSR +0x00 (0x40 = FDAS,
+ * result in SCFD bits 27:16), ADCR +0x01 (7 SCIF, 6 PCIF, 5 CMPIF: write 0 clears, 1 keeps;
+ * 3 SCIE, 2 PCIE, 1 CMPIE, 0 OVRIE), SFNS +0x08, SCCR +0x09 (0 SSTR, 2 RPT, 4 SFCLR), SCFD +0x0C
+ * (lo half: channel 4:0, INVL bit 12; reading the hi half or the word pops), SCIS +0x14 (one bit
+ * per channel), CMPCR +0x24 (7 CMPEN, 6 CMD1, 4:0 channel), CMPD +0x26 (10-bit value in 15:6),
+ * ADCEN +0x3C (0 ENBL, 1 READY = ENBL [I], [O] 0x5D32 reads it back after writing 0xA01).
+ * [O] 0x5DB2..0x5E22: start only when ADSR bit 0 is clear, set SSTR, poll ADCR SCIF, clear it,
+ * read SCFD lo (INVL) and hi, value = hi >> 2 (10 bits).  A conversion completes at once [A] with
+ * the darwin-adc value of that unit/channel (12 bits); a channel without a value is a REFUSE.
+ * [O harness] channels converted before the first exchange: unit 0 ch 0..3, unit 1 ch 4 (the
+ * power-switch ladder, comparator CMPCR 0x84, CMPD 0xCF40).  Comparator [I]: CMD1 = 0 fires when
+ * value10 < CMPD10, CMD1 = 1 when value10 >= CMPD10; it sets CMPIF, and CMPIF && CMPIE drives
+ * NVIC 25 + unit [O handlers 0x5E61 / 0x5ECD].  The scan/priority/overrun interrupts are not
+ * modelled: enabling them is a REFUSE.
+ */
+static void adc_update_irq(unsigned u)
+{
+    uint8_t adcr = dw.io[0x27001 + 0x100 * u];
+
+    qemu_set_irq(dw.nvic[DW_IRQ_ADC0 + u], (adcr & 0x20) && (adcr & 0x02));
+}
+
+static void adc_convert(unsigned u)
+{
+    uint32_t base = 0x27000 + 0x100 * u;
+    uint32_t scis = st_get(base + 0x14, 4);
+    uint8_t cmpcr = dw.io[base + 0x24];
+    unsigned ch;
+    int32_t val;
+
+    if (scis == 0 || (scis & (scis - 1))) {
+        dw_refuse("adc unit %u: scan start with SCIS 0x%08x (one channel modelled)", u, scis);
+        return;
+    }
+    ch = ctz32(scis);
+    val = dw.adc_val[u][ch];
+    if (val < 0) {
+        dw_refuse("adc unit %u ch %u: conversion without a darwin-adc value (add %u.%u:<12-bit>)",
+                  u, ch, u, ch);
+        return;
+    }
+    if (dw.adc_n[u] >= DW_ADC_FIFO) {
+        dw_refuse("adc unit %u: scan FIFO overflow", u);
+        return;
+    }
+    dw.adc_fifo[u][dw.adc_n[u]++] =
+        ((dw.io[base] & 0x40) ? ((uint32_t)val << 16) : ((uint32_t)val << 20)) | ch;
+    dw.io[base + 1] |= 0x80;                                   /* SCIF */
+    if (++dw.adc_convs <= 2 * DW_LOG_MAX) {
+        error_printf("sony-a6700-darwin: adc unit %u ch %u converts 0x%03x (FIFO %u, icount %"
+                     PRId64 ")\n", u, ch, val, dw.adc_n[u], dw_icount());
+    }
+    if ((cmpcr & 0x80) && (cmpcr & 0x1F) == ch) {
+        uint32_t c10 = (st_get(base + 0x26, 2) >> 6) & 0x3FF, v10 = (uint32_t)val >> 2;
+        bool fire = (cmpcr & 0x40) ? v10 >= c10 : v10 < c10;
+
+        if (fire) {
+            dw.io[base + 1] |= 0x20;                           /* CMPIF */
+        }
+        error_printf("sony-a6700-darwin: adc unit %u ch %u comparator: value10 0x%x, CMPD10 0x%x, "
+                     "CMD1 %u -> %s\n", u, ch, v10, c10, (cmpcr >> 6) & 1,
+                     fire ? "fires" : "quiet");
+    }
+    adc_update_irq(u);
+}
+
+static bool adc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    unsigned u = o >> 8, r = o & 0xFF;
+
+    if (u > 1) {
+        return false;
+    }
+    if (r >= 0x0C && r < 0x10) {
+        uint32_t head = dw.adc_n[u] ? dw.adc_fifo[u][0] : 0x1000;   /* INVL when empty [I] */
+        bool pop = false;
+
+        if (!dw.adc_n[u] && dw.adc_empty_logs < DW_LOG_MAX) {
+            dw.adc_empty_logs++;
+            error_printf("sony-a6700-darwin: adc unit %u SCFD +0x%x read with an empty FIFO "
+                         "(INVL) (icount %" PRId64 ")\n", u, r, dw_icount());
+        }
+        if (r == 0x0C && size == 2) {
+            *v = head & 0xFFFF;
+        } else if (r == 0x0E && size == 2) {
+            *v = head >> 16;
+            pop = true;
+        } else if (r == 0x0C && size == 4) {
+            *v = head;
+            pop = true;
+        } else {
+            return false;
+        }
+        if (pop && dw.adc_n[u]) {
+            memmove(dw.adc_fifo[u], dw.adc_fifo[u] + 1, --dw.adc_n[u] * sizeof(uint32_t));
+        }
+        return true;
+    }
+    *v = st_get(off, size);
+    if (r <= 0x3C && r + size > 0x3C) {                         /* ADCEN READY = ENBL */
+        unsigned sh = 8 * (0x3C - r);
+
+        *v = (*v & ~(2u << sh)) | ((uint32_t)(dw.io[off - r + 0x3C] & 1) << (sh + 1));
+    }
+    return true;
+}
+
+static bool adc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    unsigned u = o >> 8, r0 = o & 0xFF;
+
+    if (u > 1 || (r0 < 0x10 && r0 + size > 0x0C)) {
+        return false;                                         /* SCFD is read only */
+    }
+    for (unsigned i = 0; i < size; i++) {
+        unsigned r = r0 + i;
+        uint8_t b = val >> (8 * i), *p = &dw.io[off + i];
+
+        if (r == 0x01) {
+            *p = (*p & b & 0xE0) | (b & 0x1F);
+            if (*p & 0x0D) {
+                dw_refuse("adc unit %u: ADCR 0x%02x enables a scan/priority/overrun interrupt "
+                          "(not modelled)", u, *p);
+                return true;
+            }
+        } else if (r == 0x09) {
+            if (b & 0x10) {
+                dw.adc_n[u] = 0;
+            }
+            *p = b & ~0x11;                /* SSTR and SFCLR read 0 [I]: 0x5DF2 writes SCCR back */
+            if (b & 1) {
+                adc_convert(u);
+            }
+        } else {
+            *p = b;
+        }
+    }
+    adc_update_irq(u);
+    return true;
+}
+
+/* ------------------------------------------------------------------ CRC unit */
+
+/*
+ * CRC 0x40039000 [I FM3]: CRCCR +0x00 (bit 0 INIT; bits 1..6 select CRC32 / bit and byte order /
+ * final XOR: not modelled, a REFUSE), CRCINIT +0x04 (reset 0xFFFFFFFF), CRCIN +0x08 (byte
+ * writes), CRCR +0x0C.  CRC-16/CCITT, polynomial 0x1021, MSB first.  [O] 0xC788 frames the
+ * Darwin status reply: CRCCR = 0, INIT, 0x7E bytes, CRCR -> frame +0x7E; the AP loader checks
+ * the same CRC in software (0xFE04D43C, init 0xFFFF, poly 0x1021).
+ */
+static bool crc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    if (o == 0x00 && size == 1) {
+        if (val & 0x7E) {
+            dw_refuse("crc: CRCCR 0x%02x selects a mode that is not modelled", val);
+            return true;
+        }
+        if (val & 1) {
+            dw.crc = st_get(0x39004, 4) & 0xFFFF;
+        }
+        dw.io[off] = val & ~1u;
+        return true;
+    }
+    if (o >= 0x04 && o + size <= 0x08) {
+        st_put(off, size, val);
+        return true;
+    }
+    if (o == 0x08 && size == 1) {
+        uint16_t c = dw.crc ^ (uint16_t)(val << 8);
+
+        for (int k = 0; k < 8; k++) {
+            c = (c & 0x8000) ? (uint16_t)((c << 1) ^ 0x1021) : (uint16_t)(c << 1);
+        }
+        dw.crc = c;
+        return true;
+    }
+    return false;
+}
+
+static bool crc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    if (o >= 0x0C && o + size <= 0x10) {
+        *v = word_part(dw.crc, 0x0C, o, size);
+        return true;
+    }
+    if (o + size <= 0x08) {
+        *v = st_get(off, size);
+        return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ MFS5: CSIO slave to the AP */
+
+/*
+ * MFS5 0x40038500 [I FM3 MFS CSIO]: SMR +0x00 (7:5 mode, 2 = CSIO), SCR +0x01 (7 UPCL, 6 MS =
+ * slave, 4 RIE, 3 TIE, 1 RXE, 0 TXE), ESCR +0x04, SSR +0x05 (3 ORE, 2 RDRF, 1 TDRE, 0 TBI),
+ * TDR/RDR +0x08, BGR +0x0C, FCR0 +0x14 (3 FCL2, 2 FCL1, 1 FE2, 0 FE1), FCR1 +0x15 (0 FSEL: 0 =
+ * FIFO1 transmit), FBYTE1 +0x18 / FBYTE2 +0x19 (write: trigger level, read: bytes held),
+ * +0x20 / +0x24 stored.  [O harness] SioOpen 0xB404 / SioStart 0xBA04 arm the slave: FIFOs
+ * cleared, SMR 0x41, FBYTE2 0x80, 128 TDR writes (the status frame), SCR 0x5B last; the RX ISR
+ * 0xBB47 needs RDRF with 128 bytes (FBYTE2 trigger) and reads them from RDR; the TX ISR 0xBBF3
+ * needs TDRE.  Transmit and receive FIFOs hold 128 bytes; overflow is a REFUSE.
+ * One AP XFER is one frame clocked by the master: it is served when the slave is armed (SMR
+ * mode 2, SCR MS and RXE|TXE) and at most once per arming (the firmware re-arms per frame [O
+ * harness]); until then it is held, the AP blocked in its START write.  Underrun bytes (TX FIFO
+ * empty while clocked) shift out 0xFF [A, logged].
+ */
+static unsigned mfs5_trigger(void)
+{
+    uint8_t t = dw.io[0x38519];
+
+    return (dw.io[0x38514] & 2) && t ? t : 1;
+}
+
+static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
+
+static void mfs5_serve(void)
+{
+    uint8_t body[DW_LINK_MAX_PAYLOAD];
+    uint32_t n = dw.pend_n, under = 0;
+
+    if (dw.rx_n + n > DW_FIFO) {
+        dw_refuse("mfs5: receive FIFO overflow (%u held + %u from the AP)", dw.rx_n, n);
+        return;
+    }
+    stl_le_p(body, dw.pend_seq);
+    for (uint32_t i = 0; i < n; i++) {
+        if (dw.tx_n) {
+            body[4 + i] = dw.txf[0];
+            memmove(dw.txf, dw.txf + 1, --dw.tx_n);
+        } else {
+            body[4 + i] = 0xFF;
+            under++;
+        }
+    }
+    memcpy(dw.rxf + dw.rx_n, dw.pend, n);
+    dw.rx_n += n;
+    dw.pending = false;
+    dw.armed = false;                      /* one frame per arming */
+    dw.xfers++;
+    if (dw.xfers <= DW_LOG_MAX || dw.xfers % 100 == 0) {
+        error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes: AP byte0 0x%02x, "
+                     "Darwin byte0 0x%02x crc field 0x%04x%s (icount %" PRId64 ")\n", dw.xfers,
+                     dw.pend_seq, n, dw.pend[0], body[4],
+                     n == DW_FIFO ? lduw_le_p(body + 4 + 0x7E) : 0,
+                     under ? " UNDERRUN (0xFF shifted out)" : "", dw_icount());
+    }
+    dw_link_send(DW_LINK_XFER_RESP, body, 4 + n);
+}
+
+static void mfs5_update(void)
+{
+    uint8_t smr = dw.io[0x38500], scr = dw.io[0x38501];
+    bool rdrf = dw.rx_n >= mfs5_trigger();
+    bool on = (smr & 0xE0) == 0x40 && (scr & 0x40) && (scr & 3) == 3;
+
+    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_RX], (scr & 0x10) && rdrf);
+    qemu_set_irq(dw.nvic[DW_IRQ_MFS5_TX], (scr & 0x08) && dw.tx_n == 0);
+    if (!on) {
+        dw.armed = false;
+        dw.was_on = false;
+        return;
+    }
+    if (dw.was_on) {
+        return;                            /* still the same arming */
+    }
+    dw.was_on = true;
+    dw.armed = true;
+    dw.arms++;
+    if (dw.arms <= DW_LOG_MAX || dw.arms % 100 == 0) {
+        error_printf("sony-a6700-darwin: SIO slave armed #%" PRIu64 ": %u bytes queued (byte0 "
+                     "0x%02x byte1 0x%02x), RX trigger %u; %s (icount %" PRId64 ")\n", dw.arms,
+                     dw.tx_n, dw.tx_n ? dw.txf[0] : 0, dw.tx_n > 1 ? dw.txf[1] : 0,
+                     mfs5_trigger(), dw.pending ? "serving the held AP XFER" :
+                     dw.linked ? "waiting for the AP" : "no AP link", dw_icount());
+    }
+    if (dw.pending) {
+        mfs5_serve();
+        mfs5_update();
+    }
+}
+
+static bool mfs5_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    if (o == 0x08 && size <= 2) {
+        if (dw.rx_n) {
+            *v = dw.rxf[0];
+            memmove(dw.rxf, dw.rxf + 1, --dw.rx_n);
+        } else {
+            *v = 0;
+            if (!dw.rdr_empty_logged) {
+                dw.rdr_empty_logged = true;
+                error_printf("sony-a6700-darwin: mfs5 RDR read with an empty receive FIFO "
+                             "reads 0 [A] (logged once)\n");
+            }
+        }
+        mfs5_update();
+        return true;
+    }
+    if (o < 0x0A && o + size > 0x08) {
+        return false;                      /* TDR/RDR: byte or halfword only */
+    }
+    *v = 0;
+    for (unsigned i = 0; i < size; i++) {
+        unsigned r = o + i;
+        uint8_t b = dw.io[off + i];
+
+        if (r == 0x05) {
+            b = (dw.rx_n >= mfs5_trigger() ? 0x04 : 0) | (dw.tx_n == 0 ? 0x03 : 0);
+        } else if (r == 0x18) {
+            b = dw.tx_n;
+        } else if (r == 0x19) {
+            b = dw.rx_n;
+        }
+        *v |= (uint32_t)b << (8 * i);
+    }
+    return true;
+}
+
+static bool mfs5_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    if (o == 0x08 && size <= 2) {
+        if (dw.tx_n >= DW_FIFO) {
+            dw_refuse("mfs5: transmit FIFO overflow");
+            return true;
+        }
+        dw.txf[dw.tx_n++] = val;
+        mfs5_update();
+        return true;
+    }
+    if (o < 0x0A && o + size > 0x08) {
+        return false;                      /* TDR/RDR: byte or halfword only */
+    }
+    for (unsigned i = 0; i < size; i++) {
+        unsigned r = o + i;
+        uint8_t b = val >> (8 * i);
+
+        if (r == 0x01) {
+            b &= 0x7F;                     /* UPCL reads 0 [I] */
+        } else if (r == 0x05) {
+            continue;                      /* SSR: REC clears errors; ORE is never set */
+        } else if (r == 0x14) {
+            if (b & 0x04) {
+                dw.tx_n = 0;
+            }
+            if (b & 0x08) {
+                dw.rx_n = 0;
+            }
+            b &= ~0x0C;
+        } else if (r == 0x15 && (b & 1)) {
+            dw_refuse("mfs5: FCR1 FSEL = 1 (FIFO2 transmit) is not modelled");
+            return true;
+        }
+        dw.io[off + i] = b;
+    }
+    mfs5_update();
+    return true;
+}
+
+/* ------------------------------------------------------------------ stored blocks with guards */
+
+/*
+ * MFS0 0x40038000 (UART, [O harness] SMR 1, SCR 3/0x13, BGR 0x56): stored; transmit data and an
+ * interrupt-driven transmitter are not modelled (REFUSE).  MFS3 0x40038300 (I2C master to slave
+ * 0x6B [O harness], the charger [I]): stored, no bus: the transfer never completes and the
+ * firmware's own timeout path runs [A, O harness]; logged once.  DMAC 0x40060000: stored, a
+ * channel enable (DMACA bit 31) is a REFUSE.  LVD / deep standby 0x40035000: stored, the deep
+ * standby controls (+0x800..+0x813) are logged (the power-off path [O harness]).
+ */
+static bool guard_write(DwBlock *b, uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    static bool i2c_logged;
+
+    switch (b->kind) {
+    case BK_MFS0:
+        if (o <= 0x01 && o + size > 0x01 && ((val >> (8 * (1 - o))) & 0x08)) {
+            dw_refuse("mfs0: SCR TIE (interrupt-driven UART transmit) is not modelled");
+            return true;
+        }
+        if (o < 0x0A && o + size > 0x08) {
+            dw_refuse("mfs0: UART transmit data 0x%x is not modelled", val);
+            return true;
+        }
+        break;
+    case BK_MFS3:
+        if (!i2c_logged && o <= 0x01 && o + size > 0x01) {
+            i2c_logged = true;
+            error_printf("sony-a6700-darwin: mfs3 I2C control write 0x%x: no I2C bus is modelled; "
+                         "the transfer never completes [A] (logged once)\n", val);
+        }
+        break;
+    case BK_DMAC:
+        if (o >= 0x10 && ((o & 0x0F) + size > 3) && (o & 0x0F) <= 3 &&
+            ((val >> (8 * (3 - (o & 0x0F)))) & 0x80)) {
+            dw_refuse("dmac: channel %u enable (DMACA 0x%x) is not modelled", (o - 0x10) >> 4, val);
+            return true;
+        }
+        break;
+    case BK_LVD:
+        if (o >= 0x800 && o < 0x814) {
+            error_printf("sony-a6700-darwin: deep-standby control +0x%x <- 0x%x (icount %" PRId64
+                         ")\n", o, val, dw_icount());
+        }
+        break;
+    }
+    st_put(off, size, val);
+    return true;
+}
+
+/* ------------------------------------------------------------------ AP link (slave side) */
+
+static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len)
+{
+    uint8_t frame[DW_LINK_HDR + DW_LINK_MAX_PAYLOAD];
+
+    if (!dw.linked) {
+        dw_refuse("link: reply type 0x%02x without a connected AP", type);
+        return;
+    }
+    frame[0] = DW_LINK_MAGIC;
+    frame[1] = type;
+    stw_le_p(frame + 2, len);
+    memcpy(frame + DW_LINK_HDR, body, len);
+    if (qemu_chr_fe_write_all(&dw.chr, frame, DW_LINK_HDR + len) != (int)(DW_LINK_HDR + len)) {
+        dw_refuse("link: write of a type 0x%02x frame failed", type);
+    }
+}
+
+static void dw_link_frame(uint8_t type, const uint8_t *p, uint32_t len)
+{
+    if (type == DW_LINK_HELLO) {
+        uint8_t b[4] = { DW_LINK_VERSION, DW_ROLE_DARWIN, 0, 0 };
+
+        if (len != 4 || p[0] != DW_LINK_VERSION || p[1] != DW_ROLE_AP) {
+            dw_refuse("link: HELLO version/role from the AP side");
+            return;
+        }
+        dw_link_send(DW_LINK_HELLO, b, sizeof(b));
+        dw.hello_ok = true;
+        error_printf("sony-a6700-darwin: AP link open (peer role %u)\n", p[1]);
+        return;
+    }
+    if (type == DW_LINK_XFER) {
+        if (!dw.hello_ok || len < 5 || len - 4 > DW_LINK_MAX_DATA || dw.pending) {
+            dw_refuse("link: XFER out of protocol (hello %d, length %u, one already held %d)",
+                      dw.hello_ok, len, dw.pending);
+            return;
+        }
+        dw.pend_seq = ldl_le_p(p);
+        dw.pend_n = len - 4;
+        memcpy(dw.pend, p + 4, dw.pend_n);
+        dw.pending = true;
+        if (dw.armed) {
+            mfs5_serve();
+            mfs5_update();
+        } else if (dw.xfers < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: AP XFER seq %u (%u bytes) held until the SIO slave "
+                         "is armed (icount %" PRId64 ")\n", dw.pend_seq, dw.pend_n, dw_icount());
+        }
+        return;
+    }
+    if (type == DW_LINK_ERROR) {
+        dw_refuse("link: AP side reported: %.*s", (int)len, (const char *)p);
+        return;
+    }
+    dw_refuse("link: unknown frame type 0x%02x", type);
+}
+
+static int dw_link_can_read(void *opaque)
+{
+    return dw.refused ? 0 : (int)(sizeof(dw.rbuf) - dw.rlen);
+}
+
+static void dw_link_read(void *opaque, const uint8_t *buf, int size)
+{
+    memcpy(dw.rbuf + dw.rlen, buf, size);
+    dw.rlen += size;
+    while (dw.rlen >= DW_LINK_HDR && !dw.refused) {
+        uint32_t len = lduw_le_p(dw.rbuf + 2), total = DW_LINK_HDR + len;
+
+        if (dw.rbuf[0] != DW_LINK_MAGIC || len > DW_LINK_MAX_PAYLOAD) {
+            dw_refuse("link: bad frame magic 0x%02x or length %u", dw.rbuf[0], len);
+            return;
+        }
+        if (dw.rlen < total) {
+            return;
+        }
+        dw_link_frame(dw.rbuf[1], dw.rbuf + DW_LINK_HDR, len);
+        memmove(dw.rbuf, dw.rbuf + total, dw.rlen - total);
+        dw.rlen -= total;
+    }
+}
+
+static void dw_link_event(void *opaque, QEMUChrEvent event)
+{
+    if (event == CHR_EVENT_OPENED) {
+        dw.linked = true;
+        error_printf("sony-a6700-darwin: AP connected\n");
+    } else if (event == CHR_EVENT_CLOSED) {
+        dw.linked = false;
+        dw.hello_ok = false;
+        dw.pending = false;
+        dw.rlen = 0;
+        error_printf("sony-a6700-darwin: AP disconnected after %" PRIu64 " XFERs\n", dw.xfers);
+    }
+}
+
+/* ------------------------------------------------------------------ dispatch */
+
+static DwBlock *dw_find(uint32_t off)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(dw_blocks); i++) {
+        DwBlock *b = &dw_blocks[i];
+
+        if (off + DW_IO_BASE >= b->base && off + DW_IO_BASE < b->base + b->size) {
+            if (!b->seen) {
+                b->seen = true;
+                error_printf("sony-a6700-darwin: first access to %s 0x%08x (icount %" PRId64 ")\n",
+                             b->name, off + DW_IO_BASE, dw_icount());
+            }
+            return b;
+        }
+    }
+    return NULL;
+}
+
+static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint32_t off = addr, v = 0;
+    DwBlock *b = dw.refused ? NULL : dw_find(off);
+    uint32_t o;
+    bool ok = true;
+
+    if (dw.refused) {
+        return 0;
+    }
+    if (!b) {
+        dw_refuse("read of unmodelled 0x%08x size %u", off + DW_IO_BASE, size);
+        return 0;
+    }
+    o = off + DW_IO_BASE - b->base;
+    switch (b->kind) {
+    case BK_RAZ:    v = 0; break;
+    case BK_CRG:    v = crg_read(off, o, size); break;
+    case BK_IRQMON: ok = irqmon_read(off, o, size, &v); break;
+    case BK_GPIO:   ok = gpio_read(off, o, size, &v); break;
+    case BK_ADC:    ok = adc_read(off, o, size, &v); break;
+    case BK_CRC:    ok = crc_read(off, o, size, &v); break;
+    case BK_MFS5:   ok = mfs5_read(off, o, size, &v); break;
+    default:        v = st_get(off, size); break;
+    }
+    if (!ok) {
+        dw_refuse("%s: read of +0x%x size %u is not modelled", b->name, o, size);
+        return 0;
+    }
+    return v;
+}
+
+static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size)
+{
+    uint32_t off = addr, val = val64;
+    DwBlock *b = dw.refused ? NULL : dw_find(off);
+    uint32_t o;
+    bool ok = true;
+
+    if (dw.refused) {
+        return;
+    }
+    if (!b) {
+        dw_refuse("write 0x%x to unmodelled 0x%08x size %u", val, off + DW_IO_BASE, size);
+        return;
+    }
+    o = off + DW_IO_BASE - b->base;
+    switch (b->kind) {
+    case BK_RAZ:    ok = false; break;
+    case BK_CRG:    ok = !(o < 8 && o + size > 4); if (ok) { st_put(off, size, val); } break;
+    case BK_IRQMON: ok = o + size <= 4; if (ok) { st_put(off, size, val); } break;
+    case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
+                    break;
+    case BK_ADC:    ok = adc_write(off, o, size, val); break;
+    case BK_CRC:    ok = crc_write(off, o, size, val); break;
+    case BK_MFS5:   ok = mfs5_write(off, o, size, val); break;
+    case BK_MFS0:
+    case BK_MFS3:
+    case BK_DMAC:
+    case BK_LVD:    ok = guard_write(b, off, o, size, val); break;
+    default:        st_put(off, size, val); break;
+    }
+    if (!ok) {
+        dw_refuse("%s: write 0x%x to +0x%x size %u is not modelled", b->name, val, o, size);
+    }
+}
+
+static const MemoryRegionOps dw_io_ops = {
+    .read = dw_io_read,
+    .write = dw_io_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* Everything outside flash, SRAM, the I/O window and the PPB (the boot block 0x0..0x3FFF too). */
+static uint64_t dw_bg_read(void *opaque, hwaddr addr, unsigned size)
+{
+    dw_refuse("read of unmapped 0x%08" HWADDR_PRIx " size %u", addr, size);
+    return 0;
+}
+
+static void dw_bg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    dw_refuse("write 0x%" PRIx64 " to unmapped 0x%08" HWADDR_PRIx " size %u", val, addr, size);
+}
+
+static const MemoryRegionOps dw_bg_ops = {
+    .read = dw_bg_read,
+    .write = dw_bg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+/*
+ * A store to flash while the flash interface is in read mode does not change it [I FM3]; the
+ * firmware does this itself: 0x6A78 / 0x6A80 call the NVIC enable helper 0x7470 with -2 (PendSV)
+ * and -5 (SVCall), whose address arithmetic wraps to 0x0000E0FC (values 0x40000000, 0x08000000)
+ * [O].  Such stores are logged and dropped.  With the flash interface in programming mode
+ * (FASZR 0x40000000 = 1, 16-bit [I FM3]) a store is a REFUSE: flash programming is not modelled.
+ */
+static void dw_flash_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    static unsigned logged;
+
+    if ((dw.io[0x00000] & 3) == 1) {
+        dw_refuse("flash write 0x%" PRIx64 " to 0x%08" HWADDR_PRIx " in programming mode "
+                  "(not modelled)", val, addr + DW_FLASH_BASE);
+        return;
+    }
+    if (logged++ < DW_LOG_MAX) {
+        error_printf("sony-a6700-darwin: store 0x%" PRIx64 " to flash 0x%08" HWADDR_PRIx
+                     " in read mode dropped [I] (icount %" PRId64 ")\n", val,
+                     addr + DW_FLASH_BASE, dw_icount());
+    }
+}
+
+static MemoryRegion dw_flash_mr;
+
+static uint64_t dw_flash_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return ldn_le_p((uint8_t *)memory_region_get_ram_ptr(&dw_flash_mr) + addr, size);
+}
+
+static const MemoryRegionOps dw_flash_ops = {
+    .read = dw_flash_read,
+    .write = dw_flash_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* ------------------------------------------------------------------ machine */
+
+static MemoryRegion dw_bg_mr, dw_sram_mr, dw_io_mr;
+
+/* darwin-adc=U.C:V/U.C:V/...  (unit 0|1, channel 0..31, 12-bit value) */
+static void dw_parse_adc(const char *s)
+{
+    char **tok = g_strsplit(s ? s : "", "/", -1);
+
+    for (int i = 0; tok[i]; i++) {
+        char *end;
+        unsigned long u, c, v;
+
+        if (!*tok[i]) {
+            continue;
+        }
+        u = strtoul(tok[i], &end, 10);
+        if (*end != '.') {
+            goto bad;
+        }
+        c = strtoul(end + 1, &end, 10);
+        if (*end != ':') {
+            goto bad;
+        }
+        v = strtoul(end + 1, &end, 0);
+        if (*end || u > 1 || c > 31 || v > 0xFFF) {
+            goto bad;
+        }
+        dw.adc_val[u][c] = v;
+        continue;
+bad:
+        error_report("darwin-adc: '%s' is not unit.channel:value (unit 0|1, channel 0..31, value "
+                     "0..0xFFF), tokens separated by '/'", tok[i]);
+        exit(1);
+    }
+    g_strfreev(tok);
+}
+
+/* darwin-pins=P5B:1/P31:0  (FM3 pin name: port hex digit, pin hex digit; level 0|1) */
+static void dw_parse_pins(const char *s)
+{
+    char **tok = g_strsplit(s ? s : "", "/", -1);
+
+    for (int i = 0; tok[i]; i++) {
+        const char *t = tok[i];
+        int port, pin;
+
+        if (!*t) {
+            continue;
+        }
+        port = g_ascii_xdigit_value(t[1]);
+        pin = (t[0] == 'P' && port >= 0) ? g_ascii_xdigit_value(t[2]) : -1;
+        if (pin < 0 || t[3] != ':' || (t[4] != '0' && t[4] != '1') || t[5]) {
+            error_report("darwin-pins: '%s' is not P<port><pin>:<0|1> (hex digits, e.g. P5B:1), "
+                         "tokens separated by '/'", t);
+            exit(1);
+        }
+        dw.pin_mask[port] |= 1u << pin;
+        dw.pin_level[port] = (dw.pin_level[port] & ~(1u << pin)) | ((t[4] - '0') << pin);
+    }
+    g_strfreev(tok);
+}
+
+static void sony_a6700_darwin_init(MachineState *machine)
+{
+    SonyA6700DarwinState *ms = (SonyA6700DarwinState *)machine;
+    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *armv7m, *dtim;
+    Clock *sysclk;
+    g_autofree char *img = NULL;
+    gsize len = 0;
+    GError *gerr = NULL;
+    uint8_t *flash;
+
+    if (!ms->image || !*ms->image) {
+        error_report("sony-a6700-darwin: darwin-image=<darwin_core.bin> is required");
+        exit(1);
+    }
+    if (!g_file_get_contents(ms->image, &img, &len, &gerr)) {
+        error_report("darwin-image=%s: %s", ms->image, gerr->message);
+        exit(1);
+    }
+    if (len != DW_IMAGE_SIZE || ldl_le_p(img) != 0x200026D0 || ldl_le_p(img + 4) != 0x45ED) {
+        error_report("darwin-image=%s: not darwin_core.bin (%zu bytes, SP 0x%08x, reset 0x%08x; "
+                     "expected 0x%x bytes, 0x200026D0, 0x000045ED)", ms->image, (size_t)len,
+                     len >= 8 ? ldl_le_p(img) : 0, len >= 8 ? ldl_le_p(img + 4) : 0,
+                     DW_IMAGE_SIZE);
+        exit(1);
+    }
+    memset(dw.adc_val, 0xFF, sizeof(dw.adc_val));             /* -1: no value given */
+    dw_parse_adc(ms->adc);
+    dw_parse_pins(ms->pins);
+    st_put(0x39004, 4, 0xFFFFFFFF);                            /* CRCINIT reset [I] */
+    dw.crc = 0xFFFF;
+
+    memory_region_init_io(&dw_bg_mr, NULL, &dw_bg_ops, NULL, "darwin.unmapped", 0x100000000ULL);
+    memory_region_add_subregion_overlap(sysmem, 0, &dw_bg_mr, -1000);
+    memory_region_init_rom_device(&dw_flash_mr, NULL, &dw_flash_ops, NULL, "darwin.flash",
+                                  DW_FLASH_END - DW_FLASH_BASE, &error_fatal);
+    flash = memory_region_get_ram_ptr(&dw_flash_mr);
+    memset(flash, 0xFF, DW_FLASH_END - DW_FLASH_BASE);         /* erased flash [A] */
+    memcpy(flash + (DW_IMAGE_BASE - DW_FLASH_BASE), img, len);
+    memory_region_add_subregion(sysmem, DW_FLASH_BASE, &dw_flash_mr);
+    memory_region_init_ram(&dw_sram_mr, NULL, "darwin.sram", DW_SRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, DW_SRAM_BASE, &dw_sram_mr);
+    memory_region_init_io(&dw_io_mr, NULL, &dw_io_ops, NULL, "darwin.io", DW_IO_SIZE);
+    memory_region_add_subregion(sysmem, DW_IO_BASE, &dw_io_mr);
+
+    sysclk = clock_new(OBJECT(machine), "SYSCLK");
+    clock_set_hz(sysclk, DW_SYSCLK_HZ);
+    armv7m = qdev_new(TYPE_ARMV7M);
+    object_property_add_child(OBJECT(machine), "armv7m", OBJECT(armv7m));
+    qdev_prop_set_uint32(armv7m, "num-irq", DW_NUM_IRQ);
+    qdev_prop_set_uint8(armv7m, "num-prio-bits", 4);          /* [I] FM3 */
+    qdev_prop_set_string(armv7m, "cpu-type", ARM_CPU_TYPE_NAME("cortex-m3"));
+    qdev_prop_set_bit(armv7m, "enable-bitband", true);        /* [O harness] GPIO/ADC/DMAC */
+    qdev_prop_set_uint32(armv7m, "init-nsvtor", DW_IMAGE_BASE);
+    qdev_prop_set_uint32(armv7m, "init-svtor", DW_IMAGE_BASE);
+    qdev_connect_clock_in(armv7m, "cpuclk", sysclk);
+    object_property_set_link(OBJECT(armv7m), "memory", OBJECT(sysmem), &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(armv7m), &error_fatal);
+    for (int i = 0; i < DW_NUM_IRQ; i++) {
+        dw.nvic[i] = qdev_get_gpio_in(armv7m, i);
+    }
+
+    /* dual timer 0x40015000: SP804 layout [I], 5 MHz [I], one interrupt NVIC 14 [O] */
+    dtim = qdev_new("sp804");
+    qdev_prop_set_uint32(dtim, "freq0", DW_TIMER_HZ);
+    qdev_prop_set_uint32(dtim, "freq1", DW_TIMER_HZ);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dtim), &error_fatal);
+    memory_region_add_subregion_overlap(sysmem, 0x40015000,
+                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(dtim), 0), 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dtim), 0, dw.nvic[DW_IRQ_DTIM]);
+
+    if (ms->link && *ms->link) {
+        Chardev *chr = qemu_chr_find(ms->link);
+
+        if (!chr) {
+            error_report("darwin-link=%s: no chardev with that id (add -chardev ...,id=%s)",
+                         ms->link, ms->link);
+            exit(1);
+        }
+        qemu_chr_fe_init(&dw.chr, chr, &error_fatal);
+        qemu_chr_fe_set_handlers(&dw.chr, dw_link_can_read, dw_link_read, dw_link_event, NULL,
+                                 NULL, NULL, true);
+    }
+    error_setg(&dw.blocker, "sony-a6700-darwin: the peripheral and link state is not migrated");
+    migrate_add_blocker(&dw.blocker, &error_fatal);
+    error_printf("sony-a6700-darwin: darwin_core.bin (%zu bytes) at 0x%x, VTOR 0x%x, SYSCLK %u Hz, "
+                 "dual timer %u Hz; link '%s', adc '%s', pins '%s' (E6700011)\n", (size_t)len,
+                 DW_IMAGE_BASE, DW_IMAGE_BASE, DW_SYSCLK_HZ, DW_TIMER_HZ,
+                 ms->link ? ms->link : "", ms->adc ? ms->adc : "", ms->pins ? ms->pins : "");
+}
+
+#define DW_STR_PROP(field)                                                              \
+static char *dw_get_##field(Object *obj, Error **errp)                                  \
+{                                                                                       \
+    SonyA6700DarwinState *s = (SonyA6700DarwinState *)obj;                              \
+    return g_strdup(s->field ? s->field : "");                                          \
+}                                                                                       \
+static void dw_set_##field(Object *obj, const char *value, Error **errp)                \
+{                                                                                       \
+    SonyA6700DarwinState *s = (SonyA6700DarwinState *)obj;                              \
+    g_free(s->field);                                                                   \
+    s->field = g_strdup(value ? value : "");                                            \
+}
+DW_STR_PROP(image)
+DW_STR_PROP(link)
+DW_STR_PROP(adc)
+DW_STR_PROP(pins)
+#undef DW_STR_PROP
+
+static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = { ARM_CPU_TYPE_NAME("cortex-m3"), NULL };
+
+    mc->desc = "Sony ILCE-6700 Darwin sub-MCU (Cortex-M3, darwin_core.bin) research machine";
+    mc->init = sony_a6700_darwin_init;
+    mc->max_cpus = 1;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m3");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 0;
+    mc->no_cdrom = true;
+    mc->no_floppy = true;
+    mc->no_parallel = true;
+
+    object_class_property_add_str(oc, "darwin-image", dw_get_image, dw_set_image);
+    object_class_property_set_description(oc, "darwin-image",
+                                          "[param] E6700011: darwin_core.bin (0x38320 bytes), "
+                                          "mapped at its link base 0x4200 (required)");
+    object_class_property_add_str(oc, "darwin-link", dw_get_link, dw_set_link);
+    object_class_property_set_description(oc, "darwin-link",
+                                          "[harness] E6700011: chardev id of the AP<->Darwin SIO "
+                                          "link (default: empty/off); the AP's sony-a6700 "
+                                          "darwin-link is the master. Blocks snapshots");
+    object_class_property_add_str(oc, "darwin-adc", dw_get_adc, dw_set_adc);
+    object_class_property_set_description(oc, "darwin-adc",
+                                          "[param] E6700011: ADC inputs unit.channel:value "
+                                          "(12-bit) separated by '/' (default: empty; a "
+                                          "conversion without a value refuses) [A]");
+    object_class_property_add_str(oc, "darwin-pins", dw_get_pins, dw_set_pins);
+    object_class_property_set_description(oc, "darwin-pins",
+                                          "[param] E6700011: input pin levels P<port><pin>:<0|1> "
+                                          "separated by '/' (default: empty = pull-up enable "
+                                          "only); P5B:1 = AP XPWR_OFF high [I]");
+}
+
+static const TypeInfo sony_a6700_darwin_machine_type = {
+    .name          = TYPE_SONY_A6700_DARWIN_MACHINE,
+    .parent        = TYPE_MACHINE,
+    .instance_size = sizeof(SonyA6700DarwinState),
+    .class_init    = sony_a6700_darwin_class_init,
+    .interfaces    = A6700_MACHINE_INTERFACES,
+};
+
+static void sony_a6700_darwin_register(void)
+{
+    type_register_static(&sony_a6700_darwin_machine_type);
+}
+
+type_init(sony_a6700_darwin_register)

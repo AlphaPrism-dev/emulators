@@ -1,0 +1,116 @@
+--- a/hw/dma/pl330.c	2026-11-30 15:36:38
++++ b/hw/dma/pl330.c	2026-11-30 15:36:48
+@@ -384,24 +384,34 @@
+  * and PL330_FIFO_STALL if there is no enough data in MFIFO. If get was
+  * unsuccessful no data is removed from MFIFO.
+  */
++
++static int pl330_fifo_tag_count(PL330Fifo *s, uint8_t tag);
+ 
++/*
++ * The MFIFO is shared, but each channel only sees its own data in order:
++ * take the first LEN bytes tagged TAG wherever they are and close the gap.
++ * (Requiring TAG at the head let one channel's load-ahead bytes block every
++ * other channel's stores, and QEMU then faulted that channel with LOCKUP_ERR.)
++ */
+ static int pl330_fifo_get(PL330Fifo *s, uint8_t *buf, int len, uint8_t tag)
+ {
+-    int i;
++    int i, t, n, got = 0, num = s->num;
+ 
+-    if (s->num < len) {
++    if (pl330_fifo_tag_count(s, tag) < len) {
+         return PL330_FIFO_STALL;
+     }
+-    for (i = 0; i < len; i++) {
+-        if (s->tag[s->head] == tag) {
+-            int get_idx = (s->head + i) % s->buf_size;
+-            buf[i] = s->buf[get_idx];
+-        } else { /* Tag mismatch - Rollback transaction */
+-            return PL330_FIFO_ERR;
++    t = i = s->head;
++    for (n = 0; n < num; n++) {
++        if (got < len && s->tag[i] == tag) {
++            buf[got++] = s->buf[i];
++            s->num--;
++        } else {
++            s->buf[t] = s->buf[i];
++            s->tag[t] = s->tag[i];
++            t = pl330_fifo_inc(s, t);
+         }
++        i = pl330_fifo_inc(s, i);
+     }
+-    s->head = (s->head + len) % s->buf_size;
+-    s->num -= len;
+     return PL330_FIFO_OK;
+ }
+ 
+@@ -413,39 +423,28 @@
+     s->num = 0;
+ }
+ 
+-/* Return tag of the first byte stored in MFIFO. If MFIFO is empty
+- * PL330_UNTAGGED is returned.
+- */
++/* Number of bytes tagged TAG in MFIFO */
+ 
+-static inline uint8_t pl330_fifo_tag(PL330Fifo *s)
++static int pl330_fifo_tag_count(PL330Fifo *s, uint8_t tag)
+ {
+-    return (!s->num) ? PL330_UNTAGGED : s->tag[s->head];
+-}
++    int i, n, c = 0;
+ 
+-/* Returns non-zero if tag TAG is present in fifo or zero otherwise */
+-
+-static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+-{
+-    int i, n;
+-
+     i = s->head;
+     for (n = 0; n < s->num; n++) {
+-        if (s->tag[i] == tag) {
+-            return 1;
+-        }
++        c += s->tag[i] == tag;
+         i = pl330_fifo_inc(s, i);
+     }
+-    return 0;
++    return c;
+ }
+ 
+ /* Remove all entry tagged with TAG from MFIFO */
+ 
+ static void pl330_fifo_tagged_remove(PL330Fifo *s, uint8_t tag)
+ {
+-    int i, t, n;
++    int i, t, n, num = s->num;
+ 
+     t = i = s->head;
+-    for (n = 0; n < s->num; n++) {
++    for (n = 0; n < num; n++) {
+         if (s->tag[i] != tag) {
+             s->buf[t] = s->buf[i];
+             s->tag[t] = s->tag[i];
+@@ -1204,8 +1203,19 @@
+         }
+     }
+ 
+-    /* Execute one instruction from write queue. */
+-    q = pl330_queue_find_insn(&s->write_queue, pl330_fifo_tag(&s->fifo), true);
++    /* Execute one instruction from write queue: the first one in order whose
++     * channel has enough data in the MFIFO (or a zero store). */
++    q = NULL;
++    for (i = 0; i < s->write_queue.queue_size; i++) {
++        PL330QueueEntry *e = &s->write_queue.queue[i];
++
++        if (e->tag != PL330_UNTAGGED && e->seqn == s->lo_seqn[e->tag] &&
++            (e->z || pl330_fifo_tag_count(&s->fifo, e->tag) >=
++                     (int)(e->len - (e->addr & (e->len - 1))))) {
++            q = e;
++            break;
++        }
++    }
+     if (q != NULL) {
+         int len = q->len - (q->addr & (q->len - 1));
+ 

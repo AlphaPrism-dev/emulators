@@ -1,0 +1,19 @@
+--- a/hw/dma/pl330.c	2026-11-30 15:21:37
++++ b/hw/dma/pl330.c	2026-11-30 15:21:37
+@@ -646,9 +646,13 @@
+     PL330State *s = ch->parent;
+ 
+     if (ch->state == pl330_chan_executing && !ch->is_manager) {
+-        /* Wait for all transfers to complete */
+-        if (pl330_fifo_has_tag(&s->fifo, ch->tag) ||
+-            pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
++        /*
++         * Wait for all transfers to complete. Data left in the MFIFO with no
++         * store queued is not a pending transfer: DMAEND flushes it (PL330
++         * TRM, DMAEND). Waiting on it made a load-ahead program (more DMALD
++         * than DMAST bytes) stall here and trip the lockup fault.
++         */
++        if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) != NULL ||
+             pl330_queue_find_insn(&s->write_queue, ch->tag, false) != NULL) {
+ 
+             ch->stall = 1;

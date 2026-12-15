@@ -56,6 +56,15 @@ cp "$HERE/hw/misc/a6700-cpjpeg.c" "$SRC/hw/misc/a6700-cpjpeg.c"
 cp "$HERE/hw/misc/a6700-cpjpeg-dec.h" "$SRC/hw/misc/a6700-cpjpeg-dec.h"
 # CP GPE FIFO accounting (E9502); created only with cp-gpe=fifo on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-cpgpe.c" "$SRC/hw/misc/a6700-cpgpe.c"
+# SPI0 PL022 with master and slave mode + the AP<->CP SPI0 link (E6700003); created only with
+# spi0-link on sony-a6700 or cp-spi0-slave on sony-a6700-cp.
+cp "$HERE/hw/misc/a6700-spi0.c" "$SRC/hw/misc/a6700-spi0.c"
+cp "$HERE/hw/misc/a6700-spi0.h" "$SRC/hw/misc/a6700-spi0.h"
+# AP SIO channel 0 + the AP<->Darwin link (a6700-sio) and the Darwin sub-MCU machine (E6700011); the
+# device exists only with darwin-link on sony-a6700, the machine only with -M sony-a6700-darwin.
+cp "$HERE/hw/misc/a6700-sio.c" "$SRC/hw/misc/a6700-sio.c"
+cp "$HERE/hw/misc/a6700-sio.h" "$SRC/hw/misc/a6700-sio.h"
+cp "$HERE/hw/arm/sony-a6700-darwin.c" "$SRC/hw/arm/sony-a6700-darwin.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys
 path = sys.argv[1]
@@ -72,6 +81,8 @@ config SONY_A6700
     select PL330
     select SDHCI
     select SD
+    select ARM_V7M
+    select ARM_TIMER
 """
 open(path, "w").write(text)
 PY
@@ -88,7 +99,10 @@ new = [ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files(
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../usb/cxd90045_dwc3.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ldec.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpjpeg.c'))",
-       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))"]
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-spi0.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))"]
 for line in new:
   if line not in text:
     lines = text.splitlines()
@@ -127,6 +141,9 @@ if [ "$QVER" != "10.0" ]; then
   # Host-side speed: SD/eMMC media check once per block instead of per byte; no guest-visible change
   # while the card stays inserted (see patch_sd_inserted_fast.py, E9490). Anchors are 11.1-only.
   python3 "$HERE/patch_sd_inserted_fast.py" "$SRC"
+  # Opt-in eMMC boot operation (CMD0 0xFFFFFFFA) and Sleep/CMD5 fix, properties a6700-boot-op /
+  # a6700-sleep-fix, default off (see patch_sd_boot_op.py, E6700010). Anchors are 11.1-only.
+  python3 "$HERE/patch_sd_boot_op.py" "$SRC"
   # Plugin API icount fast-forward and slice query, inert unless a plugin calls them (spin_ff E9491,
   # loop_watch action=ff E9505; see patch_plugin_icount_ff.py).
   python3 "$HERE/patch_plugin_icount_ff.py" "$SRC"

@@ -1,0 +1,165 @@
+# sony-fx2: kernel boot to interactive BusyBox shell (FX2_SHELL=1), captured 2026-11-29
+[    0.072812] Booting Linux on physical CPU 0x0
+[    0.099875] Linux version 4.9.337-scel (<build-user>@<build-host>) (gcc version 6.4.0 (20201211 (Sony CE Linux 14.0.1.0)) ) #1 SMP PREEMPT Sat Oct 11 02:39:37 JST 2025
+[    0.104875] Boot CPU: AArch64 Processor [411fd040]
+[    0.189468] invalid cmdline override @ 0x400001000. Using default cmdline.
+[    0.224562] earlycon: pl11 at MMIO 0x00000000f1000000 (options '')
+[    0.281218] bootconsole [pl11] enabled
+[    0.458906] cannot reserve memory at 0x00000000 size 0x0 it is already reserved
+[    0.908906] On node 0 totalpages: 131072
+[    0.912250]   DMA zone: 1792 pages used for memmap
+[    0.912875]   DMA zone: 0 pages reserved
+[    0.915156]   DMA zone: 131072 pages, LIFO batch:31
+[    1.210562] iomem: f0000000,fffffffff0000000,e000000,1
+[    1.212000] esram: fe000000,fffffffffe000000,1000000,3
+[    1.212468] iomem2: ff000000,ffffffffff000000,1000000,1
+[    1.270437] percpu: Embedded 17 pages/cpu s29464 r8192 d31976 u69632
+[    1.286062] pcpu-alloc: s29464 r8192 d31976 u69632 alloc=17*4096
+[    1.289562] pcpu-alloc: [0] 0 [0] 1 [0] 2 [0] 3 
+[    1.327937] Detected VIPT I-cache on CPU0
+[    1.351718] Built 1 zonelists in Zone order, mobility grouping on.  Total pages: 129280
+[    1.353875] Kernel command line: console=ttyAMA0 earlycon=pl011,0xf1000000 root=/dev/ram0 rw init=/bin/sh loglevel=8
+[    1.372093] PID hash table entries: 2048 (order: 2, 16384 bytes)
+[    1.384375] Dentry cache hash table entries: 65536 (order: 7, 524288 bytes)
+[    1.397281] Inode-cache hash table entries: 32768 (order: 6, 262144 bytes)
+[    1.560656] Memory: 496716K/524288K available (4286K kernel code, 312K rwdata, 1524K rodata, 320K init, 362K bss, 27572K reserved, 0K cma-reserved)
+[    1.561031] Virtual kernel memory layout:
+[    1.561906]     modules : 0xffffff8000000000 - 0xffffff8008000000   (   128 MB)
+[    1.562187]     vmalloc : 0xffffff8008000000 - 0xffffffbebfff0000   (   250 GB)
+[    1.563406]       .text : 0xffffff8008080000 - 0xffffff80084b0000   (  4288 KB)
+[    1.563656]     .rodata : 0xffffff80084b0000 - 0xffffff8008630000   (  1536 KB)
+[    1.563906]       .init : 0xffffff8008630000 - 0xffffff8008680000   (   320 KB)
+[    1.564156]       .data : 0xffffff8008680000 - 0xffffff80086ce008   (   313 KB)
+[    1.564531]        .bss : 0xffffff80086ce008 - 0xffffff8008728874   (   363 KB)
+[    1.564750]     fixed   : 0xffffffbefe7f9000 - 0xffffffbefec00000   (  4124 KB)
+[    1.565062]     PCI I/O : 0xffffffbefee00000 - 0xffffffbeffe00000   (    16 MB)
+[    1.565375]     vmemmap : 0xffffffbf00000000 - 0xffffffc000000000   (     4 GB maximum)
+[    1.566031]               0xffffffbf00000000 - 0xffffffbf00700000   (     7 MB actual)
+[    1.567281]     memory  : 0xffffffc000000000 - 0xffffffc020000000   (   512 MB)
+[    1.780843] Preemptible hierarchical RCU implementation.
+[    1.781312] 	Build-time adjustment of leaf fanout to 64.
+[    1.804156] NR_IRQS:512 nr_irqs:512 0
+[    1.884031] GIC: Using split EOI/Deactivate mode
+[    1.900406] GIC CPU mask not found - kernel will fail to boot.
+[    2.133562] CXD clock driver init done
+[    2.209218] arm_arch_timer: Architected cp15 timer(s) running at 2.00MHz (phys).
+[    2.217062] clocksource: arch_sys_counter: mask: 0xffffffffffffff max_cycles: 0x1d854df40, max_idle_ns: 1763180808480 ns
+[    2.229031] sched_clock: 56 bits at 2000kHz, resolution 500ns, wraps every 2199023255500ns
+[    2.416812] Calibrating delay loop (skipped), value calculated using timer frequency.. 4.00 BogoMIPS (lpj=20000)
+[    2.418718] pid_max: default: 32768 minimum: 301
+[    2.449937] Mount-cache hash table entries: 1024 (order: 1, 8192 bytes)
+[    2.450843] Mountpoint-cache hash table entries: 1024 (order: 1, 8192 bytes)
+[    3.187375] ASID allocator initialised with 32768 entries
+[    7.926312] CPU1: failed to come online
+[    7.932031] CPU1: failed in unknown state : 0x0
+[   12.459250] CPU2: failed to come online
+[   12.463906] CPU2: failed in unknown state : 0x0
+[   16.932187] CPU3: failed to come online
+[   16.942093] CPU3: failed in unknown state : 0x0
+[   16.973937] Brought up 1 CPUs
+[   16.979562] SMP: Total of 1 processors activated.
+[   16.994406] CPU features: detected feature: 32-bit EL0 Support
+[   17.234562] CPU: All CPU(s) started at EL2
+[   17.255968] alternatives: patching kernel code
+[   17.570187] devtmpfs: initialized
+[   17.966531] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[   17.980156] futex hash table entries: 1024 (order: 4, 65536 bytes)
+[   18.095437] NET: Registered protocol family 16
+[   18.389062] vdso: 2 pages (1 code @ ffffff80084b6000, 1 data @ ffffff8008684000)
+[   18.414406] DMA: preallocated 256 KiB pool for atomic allocations
+[   18.422656] Serial: AMBA PL011 UART driver
+[   18.799468] OF: amba_device_add() failed (-19) for /soc/spi0@F1017000
+[   18.828000] OF: amba_device_add() failed (-19) for /soc/spi1@F1018000
+[   18.839281] OF: amba_device_add() failed (-19) for /soc/spi2@F1019000
+[   18.849687] OF: amba_device_add() failed (-19) for /soc/spi3@F101A000
+[   18.861562] OF: amba_device_add() failed (-19) for /soc/spi4@F101B000
+[   18.965000] f1000000.serial: ttyAMA0 at MMIO 0xf1000000 (irq = 250, base_baud = 0) is a PL011 rev1
+[   19.001937] console [ttyAMA0] enabled
+[   19.001937] console [ttyAMA0] enabled
+[   19.015343] bootconsole [pl11] disabled
+[   19.015343] bootconsole [pl11] disabled
+[   19.071625] OF: amba_device_add() failed (-19) for /soc/serial@f1001000
+[   19.085750] OF: amba_device_add() failed (-19) for /soc/serial@f1002000
+[   19.101281] OF: amba_device_add() failed (-19) for /soc/serial@f1003000
+[   19.116281] OF: amba_device_add() failed (-19) for /soc/serial@f1004000
+[   19.229750] OF: amba_device_add() failed (-19) for /soc/mdma@F1057000
+[   20.104718] HugeTLB registered 2 MB page size, pre-allocated 0 pages
+[   20.272812] usbcore: registered new interface driver usbfs
+[   20.288906] usbcore: registered new interface driver hub
+[   20.298843] usbcore: registered new device driver usb
+[   20.442968] i2c_designware f1012000.i2c0: Unknown Synopsys component type: 0x00000000
+[   20.473531] i2c_designware f1013000.i2c1: Unknown Synopsys component type: 0x00000000
+[   20.795218] clocksource: Switched to clocksource arch_sys_counter
+[   20.938875] NET: Registered protocol family 2
+[   20.979468] IP idents hash table entries: 8192 (order: 4, 65536 bytes)
+[   21.124656] TCP established hash table entries: 4096 (order: 3, 32768 bytes)
+[   21.140031] TCP bind hash table entries: 4096 (order: 4, 65536 bytes)
+[   21.151718] TCP: Hash tables configured (established 4096 bind 4096)
+[   21.184093] UDP hash table entries: 256 (order: 1, 8192 bytes)
+[   21.193750] UDP-Lite hash table entries: 256 (order: 1, 8192 bytes)
+[   21.230343] NET: Registered protocol family 1
+[   21.246312] PCI: CLS 0 bytes, default 64
+[   21.313625] Trying to unpack rootfs image as initramfs...
+[   21.447312] rootfs image is not initramfs (junk in compressed archive); looks like an initrd
+[   21.887468] Freeing initrd memory: 5096K
+[   21.938187] hw perfevents: enabled with armv8_pmuv3 PMU driver, 7 counters available
+[   22.203187] klog: klog.addr is not valid.
+[   22.246500] workingset: timestamp_bits=62 max_order=17 bucket_order=0
+[   22.281906] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[   22.295562] fuse init (API version 7.26)
+[   22.478187] Key type asymmetric registered
+[   22.485875] Asymmetric key parser 'x509' registered
+[   22.496343] io scheduler noop registered (default)
+[   22.608375] ttynull: NULL console driver $Revision: 1.1.2.1 $
+[   23.435468] brd: module loaded
+[   24.025343] loop: module loaded
+[   24.033156] CompSwap: num_devices not specified. Using default: 1
+[   24.040468] CompSwap: Creating 1 devices ...
+[   24.117906] Register CompSwap LZO compressor/decompressor
+[   24.137281] hwtimer cpu0 OK
+[   24.171656] hwtimer cpu1 OK
+[   24.176531] hwtimer cpu2 OK
+[   24.182406] hwtimer cpu3 OK
+[   24.190000] hwtimer jitter 0
+[   24.257156] tun: Universal TUN/TAP device driver, 1.6
+[   24.263437] tun: (C) 1999-2004 Max Krasnyansky <maxk@qualcomm.com>
+[   24.301156] fusb_set_gpio_base gpioint=fffffffff1030000
+[   24.361906] enable_cr_para_sel write U31PHY_CFGR0 - PARA SEL
+[   25.435187] check_cr_sram_init_done timed out to wait for SRAM_INIT_DONE
+[   25.452093] dwc3-of-cxd: probe of f1080000.usbs failed with error -110
+[   25.464593] i2c /dev entries driver
+[   25.533343] ERROR:DDR0:0:ddrc_wrmodereg:timeout
+[   25.542687] ERROR:DDR0:1:ddrc_wrmodereg:timeout
+[   25.551968] ERROR:DDR1:0:ddrc_wrmodereg:timeout
+[   25.560687] ERROR:DDR1:1:ddrc_wrmodereg:timeout
+[   25.570906] ERROR:DDR2:0:ddrc_wrmodereg:timeout
+[   25.579343] ERROR:DDR2:1:ddrc_wrmodereg:timeout
+[   25.587937] ERROR:DDR3:0:ddrc_wrmodereg:timeout
+[   25.596312] ERROR:DDR3:1:ddrc_wrmodereg:timeout
+[   25.630750] ipip: IPv4 and MPLS over IPv4 tunneling driver
+[   25.706562] gre: GRE over IPv4 demultiplexor driver
+[   25.713718] ip_gre: GRE over IPv4 tunneling driver
+[   25.798093] ip_tables: (C) 2000-2006 Netfilter Core Team
+[   25.870468] Initializing XFRM netlink socket
+[   25.879937] NET: Registered protocol family 17
+[   25.890406] NET: Registered protocol family 15
+[   26.132718] pcidma_warn_thr=4000, pciedma_warn_accm_thr=1000000
+[   26.145437] pciedma: ffffff80086aed00(0x4006aed00)
+[   26.194562] sony_usb_init: CXD4132
+[   26.232312] resume vector: not defined
+[   26.238156] sus_error address: not defined
+[   26.415906] IP-Config: Failed to open gretap0
+[   26.422437] IP-Config: No network devices available
+[   26.599937] RAMDISK: ext2 filesystem found at block 0
+[   26.619187] RAMDISK: Loading 5096KiB [1 disk] into ram disk... |/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-[   27.960031] done.
+[   28.933562] VFS: Mounted root (ext2 filesystem) on device 1:0.
+[   29.005562] devtmpfs: mounted
+[   29.511906] Freeing unused kernel memory: 320K
+
+
+BusyBox v1.34.1 (2024-07-17 18:09:30 JST) built-in shell (ash)
+Enter 'help' for a list of built-in commands.
+
+/bin/sh: can't access tty; job control turned off
+/ # uname -a
+Linux (none) 4.9.337-scel #1 SMP PREEMPT Sat Oct 11 02:39:37 JST 2025 aarch64 GNU/Linux
