@@ -159,6 +159,8 @@ if [ "$QVER" != "10.0" ]; then
   # Read-only AArch32 register view (r0..r15, aa32_cpsr) for AArch64-capable CPUs in AArch32 state
   # (the CP): plugins and gdb read live r-registers instead of stale xregs (see patch_gdb_aa32_view.py, E9517).
   python3 "$HERE/patch_gdb_aa32_view.py" "$SRC"
+  # CP cores keep their stage-1 translations until a TLBI covers them (plan V, see patch_cp_tlb_retention.py).
+  python3 "$HERE/patch_cp_tlb_retention.py" "$SRC"
 fi
 # GIC debug stderr prints opt-in via A6700_GICDBG=1, default off (see patch_gic_dbg.py, E9427).
 python3 "$HERE/patch_gic_dbg.py" "$SRC"

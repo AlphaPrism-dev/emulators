@@ -926,6 +926,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-tlb-retention": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-tpu": {
     "group": "model",
     "type": "bool"

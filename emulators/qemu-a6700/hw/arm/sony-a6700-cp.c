@@ -53,6 +53,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
+#include "target/arm/internals.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/multiprocessing.h"
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
@@ -5044,6 +5045,11 @@ static bool cp_spi0_held;                /* AP CP_RESET bit 0 = 0: the CP is hel
 /* cp-reset-hold (default on; file-scope, layout-neutral): CP_RESET low halts only the CP cores */
 static bool cp_reset_hold = true;
 /*
+ * cp-tlb-retention (plan V, default on; file-scope, layout-neutral): the CP cores keep their stage-1
+ * translations until a TLBI covers them (patch_cp_tlb_retention.py). =off: the TLB behaves as in QEMU.
+ */
+static bool cp_tlb_retention = true;
+/*
  * spi0-boundary-apply (plan P.1, default on; file-scope, layout-neutral): the paused-time SPI0 link.
  * Inert (cleared at init) without cp-spi0-slave, cp-spi0-link and timebase-quantum-ns; an explicit
  * setting that cannot take effect is refused. Needs cp-reset-hold=on (checked at init).
@@ -8182,6 +8188,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             object_property_set_link(cpuobj, "memory", OBJECT(cp_pcie_b_view), &error_abort);   /* plan Q.2 */
         }
         qdev_realize(cpudev, NULL, &error_fatal);
+        if (cp_tlb_retention) {
+            a6700_tlbret_enable(ARM_CPU(cpuobj));   /* plan V: AArch64 walks only (cp-loader-exec) */
+        }
         sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
         sysbus_connect_irq(gicbus, i + s->cp_cores,
                            qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
@@ -9843,6 +9852,13 @@ static char *cp_get_timebase_boundary(Object *obj, Error **errp)
         extra = g_strdup_printf("%s,\"prsnt\":%d", old ? old : "", a6700_spi0_prsnt_level(cp_spi0_dev));
         g_free(old);
     }
+    if (cp_tlb_retention) {
+        /* plan V: peak count of retained translations (CPU-wide maximum) */
+        char *old = extra;
+
+        extra = g_strdup_printf("%s,\"tlb_retention_peak\":%u", old ? old : "", a6700_tlbret_peak());
+        g_free(old);
+    }
     return a6700_timebase_boundary_json_x(cp_get_link_status(obj, errp), extra);
 }
 
@@ -10083,6 +10099,17 @@ static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
 static void cp_set_cp_reset_hold(Object *obj, bool value, Error **errp)
 {
     cp_reset_hold = value;
+}
+
+/* cp-tlb-retention (plan V; file-scope cp_tlb_retention, read at CPU creation) */
+static bool cp_get_cp_tlb_retention(Object *obj, Error **errp)
+{
+    return cp_tlb_retention;
+}
+
+static void cp_set_cp_tlb_retention(Object *obj, bool value, Error **errp)
+{
+    cp_tlb_retention = value;
 }
 
 /* plan P.1 spi0-boundary-apply (file-scope cp_spi0_boundary_apply, resolved at init) */
@@ -10997,6 +11024,15 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "reset again at release to the reset PC); the CP devices, timers and virtual clock keep "
         "running, so the machine stays in lockstep. =off: the whole VM pauses (vm_stop) and a machine "
         "reset releases it (the pre-2026-12-14 behaviour). Default on");
+    object_class_property_add_bool(oc, "cp-tlb-retention", cp_get_cp_tlb_retention,
+                                   cp_set_cp_tlb_retention);
+    object_class_property_set_description(oc, "cp-tlb-retention",
+        "[model] plan V (CP TLB retention, patch_cp_tlb_retention.py): the CP cores keep each "
+        "stage-1 translation made with the MMU on until a TLBI covers it (per regime, VA, ASID; IS "
+        "variants reach every CP core), across SCTLR/TTBR/TCR writes, not evicted [A]; a vCPU reset clears "
+        "them; the divergence of a retained entry from the current tables is logged once per entry. Walks "
+        "of AArch32 cores are not retained (the default cp-loader-exec=off path is unaffected). Default "
+        "on; =off: QEMU's TLB behaviour (no retained entries)");
     object_class_property_add_bool(oc, "spi0-boundary-apply", cp_get_spi0_boundary_apply,
                                    cp_set_spi0_boundary_apply);
     object_class_property_set_description(oc, "spi0-boundary-apply",
