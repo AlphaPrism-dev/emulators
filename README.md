@@ -11,3 +11,4 @@ QEMU and software emulators for Sony BIONZ X and BIONZ XR camera firmware.
 - `emulators/qemu-a6700/`
 - `emulators/qemu-a7c/`
 - `emulators/qemu-a7rm3a/`
+- `emulators/qemu-fx2/`

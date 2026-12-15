@@ -1,0 +1,24 @@
+# ILCE-6700 machine and device sources (`hw/`): agent rules
+
+Applies under `emulators/qemu-a6700/hw/`. It adds to [../AGENTS.md](../AGENTS.md) and to the root
+`AGENTS.md` of this repository, which win on conflict. Section numbers are those of the parent file, so
+"section 10" below is its section 10.
+
+## 3. Emulator contract rules (`sony-a6700.c`)
+
+- A new contract is an opt-in property, default off, until it is a pure hardware model (section 10). With
+  the flag off, the boot must still stop at the same head as before (the regression control, e.g. `r32-ctl`, E9338).
+- ACK-only and fail-closed. Match exact words: pid, length, dst, src, type, `w1`, `w2`. A
+  neighbouring or mixed word refuses. Refusal is a stop, not a guess.
+- Only a sender that is decoded as send-only (NULL reply, no wait) may be acked. Decode the
+  sender first and cite its address.
+- Never fabricate a reply for a reply-required row or a hardware-dependent status (E9339, E9341):
+  no zero reply until the handler's status is decided. Record the reply contract and stop.
+- Sequence rows: accept exactly the expected sequence word. Do not accept a range or
+  an increasing family (E9326).
+- Row handler order: match, then act. The action stays out of `need_msg`. Keep an ack bound and
+  a default-off property check.
+- The CP ring has 62 slots and wraps. Count heads across the wrap; a second-lap head is not the
+  first-lap head (E9320 head-index offset).
+- Write the expected next row (pid, length, w1, sender) into the record before the run, then
+  compare it with the receipt.

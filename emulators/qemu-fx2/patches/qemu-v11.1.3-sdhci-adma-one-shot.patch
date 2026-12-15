@@ -1,0 +1,22 @@
+Complete an ADMA transfer in one call instead of 5 descriptors per 100 ns
+timer tick. The Sony CXD90057 emmc.ko reads encrypted partitions through the
+crypt-eMMC window: CMD18 with ADMA into the window, then a PL330 copy from the
+window to the page cache. QEMU returned to the guest after 5 descriptors and
+finished the rest from the transfer_timer; with several vCPUs the driver's
+copy ran in between and moved the previous transfer's bytes for the unfilled
+part of the window (traced: a 132-sector read, PL330 copy after descriptor 5,
+page of /lib/ld-2.25.so filled with a page of /bin/busybox). On hardware the
+data phase has finished before the transfer-complete interrupt, so finishing
+it synchronously is the faithful order. 16384 descriptors cover the largest
+transfer (65535 blocks of 512 B = 8192 descriptors of 4 KiB).
+--- a/hw/sd/sdhci-internal.h
++++ b/hw/sd/sdhci-internal.h
+@@ -276,7 +276,7 @@
+ #define SDHC_REGISTERS_MAP_SIZE         0x100
+ #define SDHC_INSERTION_DELAY            (NANOSECONDS_PER_SECOND)
+ #define SDHC_TRANSFER_DELAY             100
+-#define SDHC_ADMA_DESCS_PER_DELAY       5
++#define SDHC_ADMA_DESCS_PER_DELAY       16384
+ #define SDHC_CMD_RESPONSE               (3 << 0)
+ 
+ enum {

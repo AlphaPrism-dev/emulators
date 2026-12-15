@@ -10,7 +10,7 @@ class AgentsSizeCap(unittest.TestCase):
         agents = HERE / "AGENTS.md"
         self.assertLess(agents.stat().st_size, 12_288)
         text = agents.read_text(encoding="utf-8")
-        for doc in ("docs/AGENT_RULES_RE_EVIDENCE.md",):
+        for doc in ("docs/AGENT_RULES_RE_EVIDENCE.md", "hw/AGENTS.md"):
             self.assertIn(doc, text)
             self.assertTrue((HERE / doc).is_file())
 

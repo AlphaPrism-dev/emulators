@@ -8,6 +8,7 @@
   :root {
     --bg: #f6f6f4; --fg: #1c1c1a; --muted: #6b6b66; --panel: #ffffff; --line: #d9d9d3;
     --accent: #2f6fb3; --warn: #a6571a; --ok: #2e7d4f; --bad: #b3261e; --screen: #000;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
@@ -24,12 +25,16 @@
   header { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex;
            flex-wrap: wrap; gap: 12px; align-items: baseline; }
   header h1 { font-size: 16px; margin: 0; }
+  header .spacer { flex: 1; }
   .banner { background: var(--warn); color: #fff; padding: 6px 16px; font-weight: 600; }
   main { display: grid; grid-template-columns: minmax(0, 660px) minmax(260px, 1fr); gap: 16px;
          padding: 16px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  main.run { grid-template-columns: minmax(0, 680px) minmax(300px, 1fr) minmax(300px, 1fr); }
+  @media (max-width: 1400px) { main.run { grid-template-columns: minmax(0, 1fr) minmax(300px, 1fr); } }
+  @media (max-width: 900px) { main, main.run { grid-template-columns: 1fr; } }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
             padding: 12px; min-width: 0; }
+  .wide { grid-column: 1 / -1; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
        margin: 0 0 8px; }
   #screen { display: block; width: 100%; max-width: 640px; height: auto; aspect-ratio: 4 / 3;
@@ -37,34 +42,151 @@
   #screen-empty { color: var(--muted); padding: 40px 0; text-align: center; }
   .meta { color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 6px; }
   label { display: block; margin: 8px 0 2px; color: var(--muted); font-size: 12px; }
-  input[type=text], input[type=number], select {
+  label.inline { display: inline; margin: 0; }
+  input[type=text], input[type=number], input[type=search], select {
     width: 100%; box-sizing: border-box; padding: 6px; font: inherit; color: var(--fg);
     background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+  input.small { width: 80px; }
   .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+  .row > input[type=search], .row > input[type=text] { flex: 1; width: auto; min-width: 120px; }
   button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line);
            background: var(--bg); color: var(--fg); cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { border-color: var(--bad); color: var(--bad); }
+  button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
   button:disabled { opacity: .45; cursor: not-allowed; }
-  .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-  .keys button { padding: 8px 4px; font-size: 12px; }
+  .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 6px; }
+  .keys button { padding: 8px 4px; font-size: 12px; user-select: none; touch-action: none; }
+  .keys button.held { background: var(--ok); border-color: var(--ok); color: #fff; }
   .note { color: var(--muted); font-size: 12px; margin-top: 6px; }
-  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 13px; }
-  .kv b { font-weight: 600; color: var(--muted); font-weight: 500; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 13px;
+        font-variant-numeric: tabular-nums; }
+  .kv b { color: var(--muted); font-weight: 500; }
+  .kv span { word-break: break-all; }
   pre { white-space: pre-wrap; word-break: break-all; margin: 4px 0 10px; font-size: 12px;
-        background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px;
-        max-height: 180px; overflow: auto; }
+        font-family: var(--mono); background: var(--bg); border: 1px solid var(--line);
+        border-radius: 6px; padding: 6px; max-height: 180px; overflow: auto; }
+  pre.console { height: 360px; max-height: none; }
+  pre.tall { max-height: 320px; }
   .err { color: var(--bad); margin-top: 6px; min-height: 1em; }
   .ok { color: var(--ok); }
+  .bad { color: var(--bad); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line);
+          font-size: 12px; }
+  .pill.ok { border-color: var(--ok); }
+  .pill.bad { border-color: var(--bad); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  .tabs button { padding: 3px 9px; font-size: 12px; }
+  .list { font-size: 12px; font-family: var(--mono); max-height: 320px; overflow: auto;
+          border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  .list div { padding: 2px 6px; border-bottom: 1px solid var(--line); }
+  .list div:last-child { border-bottom: 0; }
+  .list .k { color: var(--accent); }
+  .readonly { border: 1px dashed var(--warn); border-radius: 6px; padding: 8px; color: var(--warn);
+              font-size: 12px; margin-bottom: 8px; }
+  .observer { border: 1px solid var(--warn); border-radius: 6px; padding: 8px; margin-top: 10px; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-top: 8px; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <div class="banner">INTERACTIVE PANEL. Not evidence: no stop claim, rung or record comes from this page. Evidence runs stay with observer-free a6700_run / a6700_cosim.sh (E9211).</div>
 <header>
-  <h1>ILCE-6700 panel</h1>
+  <h1 id="title">ILCE-6700 panel</h1>
   <span id="run-state" class="meta">loading...</span>
+  <span class="spacer"></span>
+  <span id="conn" class="pill">connecting</span>
+  <button id="theme" title="theme: auto, dark, light">theme: auto</button>
 </header>
 
-<main>
+<!-- ===================== per-run mode (E6700008) ===================== -->
+<main id="run-mode" class="run" hidden>
+  <section>
+    <h2>Screen (display-scanout tap)</h2>
+    <div class="tabs" id="surface-tabs"></div>
+    <img id="r-screen" alt="emulated screen" hidden>
+    <div id="r-screen-empty" class="meta" style="padding:40px 0;text-align:center">No tap frame yet. A run shows frames only with --scanout (display-scanout tap); they appear with the first complete guest GPE draw.</div>
+    <div class="meta" id="r-frame-meta"></div>
+    <details><summary>Draw list (scanout/draws.jsonl, newest first)</summary>
+      <div class="list" id="draw-list"></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Camera control</h2>
+    <div id="ctl-readonly" class="readonly"></div>
+    <div class="note" id="ctl-state"></div>
+    <div class="keys" id="r-keypad"></div>
+    <div class="row">
+      <label class="inline" for="hold">tap hold (guest ms)</label>
+      <input type="number" id="hold" class="small" value="100" min="10" max="10000">
+      <span class="note">Press and hold a button for press/release; click "tap" for a guest-timed tap.</span>
+    </div>
+    <div class="row">
+      <input type="text" id="raw-key" placeholder="raw input: adc0.0=0x02d or gpio17.18=0">
+      <button id="raw-down">press</button><button id="raw-up">release</button>
+    </div>
+    <h2 style="margin-top:12px">Controls without a hardware model</h2>
+    <div class="keys" id="nomodel"></div>
+    <div class="err" id="key-err"></div>
+    <details open><summary>Key events (answers from QEMU; applied events go to keys.live.jsonl)</summary>
+      <div class="list" id="key-log"></div>
+      <div class="note"><a id="keys-export" href="/keys.live.txt" target="_blank">keys.live.txt</a>: the applied events as an ap-keys schedule (deterministic replay).</div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Run state</h2>
+    <div class="kv" id="r-state"></div>
+    <div class="row">
+      <button id="r-stop" class="danger">Stop run (SIGTERM runner)</button>
+    </div>
+    <div class="observer">
+      <label class="inline"><input type="checkbox" id="observer"> Observer mode: read QMP timebase-boundary each second</label>
+      <div class="note bad">PERTURBS the run (QMP round trips, E9211): no stop claim from a run watched this way. Off by default.</div>
+      <div class="note" id="observer-note"></div>
+    </div>
+    <div class="err" id="r-err"></div>
+  </section>
+
+  <section>
+    <h2>Gates and frontier</h2>
+    <div id="gates"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Consoles</h2>
+    <div class="tabs" id="console-tabs"></div>
+    <div class="row">
+      <input type="search" id="console-filter" placeholder="filter: text, or /regex/">
+      <label class="inline"><input type="checkbox" id="console-follow" checked> follow</label>
+      <span class="note" id="console-count"></span>
+    </div>
+    <pre class="console" id="console"></pre>
+  </section>
+
+  <section>
+    <h2>Timeline</h2>
+    <div class="row">
+      <select id="tl-kind"><option value="">all events</option></select>
+    </div>
+    <div class="list" id="timeline" style="margin-top:6px"></div>
+  </section>
+
+  <section>
+    <h2>Summary</h2>
+    <div class="tabs" id="json-tabs"></div>
+    <pre class="tall" id="json-view">The run has not written summary.json yet.</pre>
+  </section>
+
+  <section>
+    <h2>Run options and command</h2>
+    <pre class="tall" id="cmdline">-</pre>
+  </section>
+</main>
+
+<!-- ===================== multi-run mode (E9608) ===================== -->
+<main id="runs-mode" hidden>
   <section>
     <h2>Screen (display-scanout tap)</h2>
     <img id="screen" alt="emulated screen" hidden>
@@ -107,7 +229,7 @@
   <section>
     <h2>Keys (no live input)</h2>
     <div class="keys" id="keypad"></div>
-    <div class="note">The ILCE-6700 has no QMP key device. Hardware keys are the ap-keys launch schedule (E9448), read once at machine init. Use the ap-keys field above.</div>
+    <div class="note">This multi-run panel has no live key path. Hardware keys are the ap-keys launch schedule (E9448), read once at machine init; live keys are in the per-run web UI of a run started with --webui-control (E6700008).</div>
   </section>
 
   <section>
@@ -128,13 +250,9 @@
 <script>
 (() => {
   const HDR = { "X-A6700-Panel": "1", "Content-Type": "application/json" };
-  const KEYS = ["MENU", "Fn", "C1", "C2", "C3", "C4", "UP", "DOWN", "LEFT", "RIGHT", "CENTER",
-                "PLAY", "SHUTTER-HALF", "SHUTTER-FULL", "POWER", "MOVIE"];
-  const NO_KEYS = "No live key input (E9448): hardware keys are the ap-keys launch schedule.";
   const $ = (id) => document.getElementById(id);
-  let fps = 3, frameUrl = null, lastDraw = null;
-
-  function fmtErr(e) { return typeof e === "string" ? e : (e && e.error) || String(e); }
+  const esc = (s) => String(s).replace(/[<&>]/g, c => ({ "<": "&lt;", "&": "&amp;", ">": "&gt;" }[c]));
+  function fmtErr(e) { return typeof e === "string" ? e : (e && (e.error || e.message)) || String(e); }
 
   async function api(method, path, body) {
     const opts = { method, headers: method === "POST" ? HDR : {} };
@@ -145,116 +263,486 @@
     return j;
   }
 
-  // keys: shown disabled with the reason (no live key path exists in the model)
-  for (const k of KEYS) {
-    const b = document.createElement("button");
-    b.textContent = k; b.disabled = true; b.title = NO_KEYS;
-    $("keypad").appendChild(b);
+  // theme: auto (system), dark, light
+  const THEMES = ["auto", "dark", "light"];
+  function applyTheme(t) {
+    if (t === "auto") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", t);
+    $("theme").textContent = "theme: " + t;
+    try { localStorage.setItem("a6700-theme", t); } catch (e) { /* private mode */ }
   }
+  let theme = "auto";
+  try { theme = localStorage.getItem("a6700-theme") || "auto"; } catch (e) { /* ignore */ }
+  applyTheme(theme);
+  $("theme").addEventListener("click", () => {
+    theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]; applyTheme(theme);
+  });
 
-  async function pollFrame() {
-    try {
-      const r = await fetch("/frame.png", { cache: "no-store" });
-      if (r.ok) {
-        const draw = r.headers.get("X-A6700-Draw");
+  function kv(el, rows) {
+    el.innerHTML = Object.entries(rows).map(([k, v]) =>
+      "<b>" + esc(k) + "</b><span>" + esc(v == null ? "-" : v) + "</span>").join("");
+  }
+  function guestS(ns) { return ns == null ? "-" : (Number(ns) / 1e9).toFixed(6) + " s"; }
+
+  // ================= per-run mode =================
+  function runMode(status) {
+    $("run-mode").hidden = false;
+    $("title").textContent = "ILCE-6700 run";
+    const CH_LABEL = {
+      "ap.uart": "AP UART", "cp.uart": "CP UART", "ap.out": "AP run.out (QEMU)", "cp.out": "CP stderr.log",
+      "cp.stdout": "CP stdout.log", "ap.unimp": "AP unimp.log", "cp.unimp": "CP unimp.log",
+      "ap.runctl": "AP runctl.jsonl", "cp.runctl": "CP runctl.jsonl", "ap.pcgates": "AP pc_gates.log",
+      "cp.pcgates": "CP pc_gates.log", "ap.loopwatch": "AP loop_watch.log", "cp.loopwatch": "CP loop_watch.log",
+      "ap.keys": "AP keys.live.jsonl", "harness": "harness.log", "runner": "AP runner.out",
+      "cprunner": "CP runner.out",
+    };
+    const MAX_LINES = 4000;
+    const lines = {};               // channel -> array of lines
+    let current = null, rendering = false;
+    let state = null, info = status.info || {}, control = status.control, layout = status.layout;
+    let frames = {};                // "side/surface" -> frame info
+    let shownSurface = null, frameUrl = null, lastFrameKey = null;
+    const timeline = [];
+    const jsonDocs = {};
+    let jsonShown = null;
+    const draws = [];
+
+    function chOrder(ch) {
+      const order = ["ap.uart", "cp.uart", "harness", "ap.out", "cp.out", "cp.stdout", "ap.runctl",
+                     "cp.runctl", "ap.pcgates", "cp.pcgates", "ap.unimp", "cp.unimp", "ap.loopwatch",
+                     "cp.loopwatch", "ap.keys", "runner", "cprunner"];
+      const i = order.indexOf(ch); return i < 0 ? 99 : i;
+    }
+    function tabs() {
+      const chs = Object.keys(lines).filter(c => c !== "ap.draws").sort((a, b) => chOrder(a) - chOrder(b));
+      if (!current || !chs.includes(current)) current = chs[0] || null;
+      $("console-tabs").innerHTML = "";
+      for (const ch of chs) {
+        const b = document.createElement("button");
+        b.textContent = (CH_LABEL[ch] || ch) + " (" + lines[ch].length + ")";
+        if (ch === current) b.className = "active";
+        b.addEventListener("click", () => { current = ch; tabs(); renderConsole(); });
+        $("console-tabs").appendChild(b);
+      }
+    }
+    function filterFn() {
+      const f = $("console-filter").value;
+      if (!f) return () => true;
+      const m = f.match(/^\/(.*)\/([a-z]*)$/);
+      if (m) {
+        try { const re = new RegExp(m[1], m[2]); return (l) => re.test(l); }
+        catch (e) { return () => true; }
+      }
+      const low = f.toLowerCase();
+      return (l) => l.toLowerCase().includes(low);
+    }
+    function renderConsole() {
+      rendering = false;
+      const arr = current ? lines[current] : [];
+      const fn = filterFn();
+      const shown = arr.filter(fn);
+      const pre = $("console");
+      pre.textContent = shown.join("\n");
+      $("console-count").textContent = shown.length + " of " + arr.length + " lines kept";
+      if ($("console-follow").checked) pre.scrollTop = pre.scrollHeight;
+    }
+    function scheduleRender() { if (!rendering) { rendering = true; requestAnimationFrame(renderConsole); } }
+    $("console-filter").addEventListener("input", scheduleRender);
+
+    function addLines(ch, arr) {
+      if (ch === "ap.draws") {
+        for (const l of arr) { try { draws.push(JSON.parse(l)); } catch (e) { /* partial */ } }
+        if (draws.length > 300) draws.splice(0, draws.length - 300);
+        renderDraws(); return;
+      }
+      const isNew = !lines[ch];
+      const a = lines[ch] || (lines[ch] = []);
+      a.push(...arr);
+      if (a.length > MAX_LINES) a.splice(0, a.length - MAX_LINES);
+      if (isNew) tabs();
+      if (ch === current) scheduleRender();
+      else if (!isNew) tabsCount();
+    }
+    let countTimer = null;
+    function tabsCount() { if (!countTimer) countTimer = setTimeout(() => { countTimer = null; tabs(); }, 1000); }
+
+    function renderDraws() {
+      $("draw-list").innerHTML = draws.slice(-60).reverse().map(d =>
+        "<div>#" + esc(d.draw_count) + " surf " + esc(d.surface) + " " + esc(d.kind || d.op) +
+        (d.clear ? " clear" : "") + (d.uniform ? " uniform" : "") + " nz " + esc(d.nonzero_pixels) +
+        " <span class='k'>" + guestS(d.guest_time_ns) + "</span></div>").join("");
+    }
+
+    // screen
+    function surfaceTabs() {
+      const keys = Object.keys(frames).sort();
+      if (!shownSurface && keys.length) shownSurface = keys[0];
+      $("surface-tabs").innerHTML = "";
+      for (const k of keys) {
+        const b = document.createElement("button");
+        const f = frames[k];
+        b.textContent = f.side.toUpperCase() + " surface " + f.surface;
+        if (k === shownSurface) b.className = "active";
+        b.addEventListener("click", () => { shownSurface = k; surfaceTabs(); loadFrame(); });
+        $("surface-tabs").appendChild(b);
+      }
+    }
+    async function loadFrame() {
+      const f = frames[shownSurface];
+      if (!f) return;
+      const key = shownSurface + "@" + f.draw;
+      if (key === lastFrameKey) return;
+      lastFrameKey = key;
+      try {
+        const r = await fetch("/frame.png?side=" + f.side + "&surface=" + f.surface + "&draw=" + f.draw,
+                              { cache: "no-store" });
+        if (!r.ok) return;
         const blob = await r.blob();
         if (frameUrl) URL.revokeObjectURL(frameUrl);
         frameUrl = URL.createObjectURL(blob);
-        $("screen").src = frameUrl; $("screen").hidden = false; $("screen-empty").hidden = true;
-        if (draw !== lastDraw) { lastDraw = draw; }
-        $("frame-meta").textContent = "draw #" + draw + " (guest " +
-          (Number(r.headers.get("X-A6700-Guest-Ns") || 0) / 1e9).toFixed(3) + " s)";
+        $("r-screen").src = frameUrl; $("r-screen").hidden = false; $("r-screen-empty").hidden = true;
+        $("r-frame-meta").textContent = f.side.toUpperCase() + " surface " + f.surface + ", draw #" +
+          r.headers.get("X-A6700-Draw") + " (guest " + guestS(r.headers.get("X-A6700-Guest-Ns")) + ")" +
+          (f.all_zero ? ", all zero" : "");
+      } catch (e) { lastFrameKey = null; }
+    }
+    function onFrame(f) {
+      frames[f.side + "/" + f.surface] = f;
+      surfaceTabs();
+      loadFrame();
+    }
+
+    // state
+    function renderState() {
+      if (!state) return;
+      const rows = { "mode": layout.mode, "run dir": status.run_dir,
+                     "runner": (state.owner_pid || "-") + (state.owner_alive ? " (running)" : " (gone)"),
+                     "ended": state.ended ? "yes" : "no" };
+      if (state.epoch != null) { rows["epoch"] = state.epoch; rows["AP/CP skew"] = state.skew_ns + " ns"; }
+      for (const [s, v] of Object.entries(state.sides || {})) {
+        const S = s.toUpperCase();
+        rows[S + " guest time"] = guestS(v.guest_ns) + (v.guest_ns == null ? "" : " (runctl/timebase)");
+        rows[S + " icount"] = v.icount == null ? "-" : Number(v.icount).toLocaleString("en-US");
+        rows[S + " UART time"] = v.uart_guest_s == null ? "-" : v.uart_guest_s.toFixed(6) + " s (printk)";
+        rows[S + " verdict"] = v.verdict || "-";
       }
-    } catch (e) { /* next tick */ }
-    setTimeout(pollFrame, Math.max(200, 1000 / fps));
-  }
+      kv($("r-state"), rows);
+      const live = state.owner_alive && !state.ended;
+      $("run-state").textContent = live ? "running" : (state.ended ? "ended" : "runner gone");
+      $("run-state").className = "meta " + (live ? "ok" : "");
+      $("r-stop").disabled = !state.owner_alive;
+    }
 
-  async function pollStatus() {
-    try {
-      const s = await api("GET", "/status");
-      fps = s.fps || fps;
-      const run = s.run;
-      $("run-state").textContent = run ? ("run " + run.name + (run.alive ? " running" : " ended")) : "no active run";
-      $("run-state").className = "meta " + (run && run.alive ? "ok" : "");
-      const rows = {
-        "epoch": s.epoch == null ? "-" : s.epoch,
-        "run dir": run ? run.run_dir : "-",
-        "budget (guest s)": run ? run.budget : "-",
-        "uptime (s)": run ? run.uptime_s : "-",
-        "rung": run && run.rung ? run.rung : "cold",
-        "AP options": run && run.ap_standins && run.ap_standins.length ? run.ap_standins.join(" ") : "-",
-        "last launcher rc": s.last_rc == null ? "-" : s.last_rc,
-        "frame": s.frame ? ("draw " + s.frame.draw + (s.frame.all_zero ? " (all zero)" : "")) : "-",
-      };
-      $("status-kv").innerHTML = Object.entries(rows).map(
-        ([k, v]) => "<b>" + k + "</b><span>" + String(v).replace(/[<&]/g, c => c === "<" ? "&lt;" : "&amp;") + "</span>").join("");
-    } catch (e) { $("run-state").textContent = "panel error: " + fmtErr(e); }
-    setTimeout(pollStatus, 1500);
-  }
-
-  async function refreshLog() {
-    try {
-      const l = await api("GET", "/log?lines=40");
-      $("harness-log").textContent = l.harness ? l.harness.join("\n") : "no active run";
-      const uart = [];
-      for (const [side, files] of Object.entries(l.uart || {})) {
-        files.forEach((lines, i) => uart.push("== " + side + " uart " + i + "\n" + lines.join("\n")));
+    // gates
+    function renderGates() {
+      const parts = [];
+      for (const [name, doc] of Object.entries(jsonDocs)) {
+        if (!name.endsWith("gates.json") || !doc || !doc.reached) continue;
+        const rows = doc.reached.slice().sort((a, b) => (a.guest_time || 0) - (b.guest_time || 0));
+        parts.push("<div class='note'>" + esc(name) + " (guest time " + esc(doc.guest_time) + ")</div>" +
+          "<div class='list'>" + rows.map(r => "<div><span class='k'>" + esc(r.gate) + "</span> " +
+          esc(r.source) + " @ " + esc(r.guest_time) + " s</div>").join("") + "</div>");
       }
-      $("uart-log").textContent = uart.length ? uart.join("\n\n") : "-";
-      $("log-note").textContent = "updated " + new Date().toLocaleTimeString();
-    } catch (e) { $("log-note").textContent = fmtErr(e); }
-  }
+      const hits = timeline.filter(t => t.kind === "gate-hit").slice(-40).reverse();
+      if (hits.length) parts.push("<div class='note'>PC gate hits (pc_gates.log)</div><div class='list'>" +
+        hits.map(t => "<div>" + esc((t.side || "").toUpperCase()) + " " + esc(t.text) + "</div>").join("") + "</div>");
+      $("gates").innerHTML = parts.join("") || "<div class='note'>No gate data yet (gates.json, pc_gates.log).</div>";
+    }
 
-  async function loadRungs() {
-    try {
-      const r = await api("GET", "/rungs");
-      const sel = $("rung");
-      for (const g of r.rungs) {
-        const o = document.createElement("option");
-        o.value = g.tag;
-        o.textContent = g.tag + " (epoch " + g.epoch + ", qemu " + g.qemu_sha12 + ")" + (g.pinned ? " [pinned]" : "");
-        sel.appendChild(o);
+    // timeline
+    const kinds = new Set();
+    function renderTimeline() {
+      const k = $("tl-kind").value;
+      const rows = timeline.filter(t => !k || t.kind === k).slice(-300).reverse();
+      $("timeline").innerHTML = rows.map(t =>
+        "<div><span class='k'>" + esc(t.kind) + "</span> " + esc((t.side || "").toUpperCase()) + " " +
+        esc(t.text) + (t.guest_ns != null ? " <span class='note'>@" + guestS(t.guest_ns) + "</span>" : "") +
+        " <span class='note'>" + new Date(t.wall * 1000).toLocaleTimeString() + "</span></div>").join("");
+    }
+    function addTimeline(t) {
+      timeline.push(t);
+      if (timeline.length > 1500) timeline.splice(0, timeline.length - 1500);
+      if (!kinds.has(t.kind)) {
+        kinds.add(t.kind);
+        const o = document.createElement("option"); o.value = t.kind; o.textContent = t.kind;
+        $("tl-kind").appendChild(o);
       }
-    } catch (e) { $("run-err").textContent = "rungs: " + fmtErr(e); }
+    }
+    $("tl-kind").addEventListener("change", renderTimeline);
+
+    // json docs (summary etc.)
+    function renderJsonTabs() {
+      const names = Object.keys(jsonDocs).filter(n => !n.endsWith("gates.json")).sort();
+      if (!jsonShown || !names.includes(jsonShown)) jsonShown = names[0] || null;
+      $("json-tabs").innerHTML = "";
+      for (const n of names) {
+        const b = document.createElement("button");
+        b.textContent = n; if (n === jsonShown) b.className = "active";
+        b.addEventListener("click", () => { jsonShown = n; renderJsonTabs(); });
+        $("json-tabs").appendChild(b);
+      }
+      if (jsonShown) $("json-view").textContent = JSON.stringify(jsonDocs[jsonShown], null, 1);
+    }
+
+    function renderCmd() {
+      const out = [];
+      if (info.side) out.push("side: " + info.side);
+      if (info.runner_argv) out.push("runner: " + info.runner_argv.join(" "));
+      if (info.command) out.push("QEMU:\n  " + info.command.join(" \\\n  "));
+      if (info.machine) out.push("machine options:\n  " + info.machine.split(",").join("\n  "));
+      $("cmdline").textContent = out.join("\n\n") || "-";
+    }
+
+    // camera control
+    const held = new Set();
+    function keyLog(text, cls) {
+      const d = document.createElement("div");
+      d.innerHTML = "<span class='" + (cls || "k") + "'>" + esc(new Date().toLocaleTimeString()) + "</span> " + esc(text);
+      $("key-log").prepend(d);
+      while ($("key-log").children.length > 200) $("key-log").lastChild.remove();
+    }
+    async function sendKey(action, name) {
+      $("key-err").textContent = "";
+      try {
+        const body = action === "tap" ? { hold_ms: Number($("hold").value) } : {};
+        const r = await api("POST", "/key/" + action + "/" + encodeURIComponent(name), body);
+        for (const s of r.scheduled) keyLog("scheduled #" + s.seq + " " + s.schedule);
+      } catch (e) { $("key-err").textContent = fmtErr(e); keyLog("refused: " + fmtErr(e), "bad"); }
+    }
+    function keyButtons() {
+      const pad = $("r-keypad"); pad.innerHTML = "";
+      const live = control && control.live && control.connected;
+      const hello = control && control.hello;
+      const list = hello ? hello.keys : (status.keys_catalogue || []);
+      for (const k of list) {
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex"; wrap.style.gap = "2px";
+        const b = document.createElement("button");
+        b.textContent = k.name; b.style.flex = "1";
+        const avail = live && (k.available !== false);
+        b.disabled = !avail;
+        b.title = !live ? (control && control.live ? "waiting for the QEMU key socket" : "read-only: " + (control ? control.reason : ""))
+                : (k.available === false ? "needs " + k.needs : k.name + " (" + k.input + "): hold = press, release = release");
+        b.addEventListener("pointerdown", (ev) => { if (b.disabled) return; ev.preventDefault();
+          held.add(k.name); b.classList.add("held"); sendKey("down", k.name); });
+        const up = () => { if (!held.has(k.name)) return; held.delete(k.name); b.classList.remove("held"); sendKey("up", k.name); };
+        b.addEventListener("pointerup", up); b.addEventListener("pointerleave", up);
+        const t = document.createElement("button");
+        t.textContent = "tap"; t.disabled = !avail; t.title = "press, release after the tap hold (guest ms)";
+        t.addEventListener("click", () => sendKey("tap", k.name));
+        wrap.appendChild(b); wrap.appendChild(t);
+        pad.appendChild(wrap);
+      }
+      $("raw-down").disabled = $("raw-up").disabled = $("raw-key").disabled = !live;
+      $("keys-export").hidden = !(control && control.live);
+      const ro = $("ctl-readonly");
+      if (!control || !control.live) {
+        ro.hidden = false;
+        ro.textContent = "Read-only. " + (control ? control.reason : "") +
+          ". Example: python -m tools.research.a6700_run RUNDIR --webui-control ...; co-sim: --ap-extra \"--webui-control\".";
+        $("ctl-state").textContent = "";
+      } else {
+        ro.hidden = true;
+        $("ctl-state").textContent = control.connected
+          ? "Live: ap-keys-live on " + control.socket + ". Events apply at the first whole guest ms >= " +
+            (hello ? hello.lead_ms : "?") + " ms ahead and are logged to keys.live.jsonl."
+          : "Waiting for the QEMU key socket: " + (control.error || control.socket);
+      }
+    }
+    $("raw-down").addEventListener("click", () => sendKey("down", $("raw-key").value.trim()));
+    $("raw-up").addEventListener("click", () => sendKey("up", $("raw-key").value.trim()));
+    for (const name of status.no_model.controls) {
+      const b = document.createElement("button");
+      b.textContent = name; b.disabled = true; b.title = status.no_model.reason;
+      $("nomodel").appendChild(b);
+    }
+    const nm = document.createElement("div");
+    nm.className = "note"; nm.style.gridColumn = "1 / -1";
+    nm.textContent = "Disabled: " + status.no_model.reason + " in the sony-a6700 machine for these inputs.";
+    $("nomodel").appendChild(nm);
+
+    // observer
+    function renderObserver(o) {
+      $("observer").disabled = !o.allowed;
+      $("observer").checked = !!o.on;
+      $("observer-note").textContent = (o.allowed ? "" : "Unavailable: ") + o.reason +
+        (o.last ? " | last: " + JSON.stringify(o.last) : "");
+    }
+    renderObserver(status.observer);
+    $("observer").addEventListener("change", async () => {
+      try { const r = await api("POST", "/observer", { on: $("observer").checked });
+            status.observer.on = r.on; renderObserver(status.observer); }
+      catch (e) { $("r-err").textContent = fmtErr(e); $("observer").checked = false; }
+    });
+    $("r-stop").addEventListener("click", async () => {
+      if (!confirm("Send SIGTERM to the runner? It stops its QEMU and writes summary.json.")) return;
+      try { const r = await api("POST", "/run/stop", {}); $("r-err").className = "err ok";
+            $("r-err").textContent = "SIGTERM sent to " + r.sigterm; }
+      catch (e) { $("r-err").className = "err"; $("r-err").textContent = fmtErr(e); }
+    });
+
+    function applyHello(h) {
+      for (const k of Object.keys(lines)) delete lines[k];
+      for (const [ch, arr] of Object.entries(h.channels || {})) {
+        if (ch === "ap.draws") { draws.length = 0; addLines(ch, arr); }
+        else lines[ch] = arr.slice();
+      }
+      timeline.length = 0; for (const t of h.timeline || []) addTimeline(t);
+      for (const [n, d] of Object.entries(h.json || {})) jsonDocs[n] = d;
+      frames = {}; for (const f of h.frames || []) frames[f.side + "/" + f.surface] = f;
+      state = h.state; status = h.status; info = status.info || {}; control = status.control; layout = status.layout;
+      tabs(); renderConsole(); renderState(); renderGates(); renderTimeline(); renderJsonTabs();
+      renderCmd(); keyButtons(); surfaceTabs(); loadFrame(); renderObserver(status.observer);
+    }
+
+    let tlTimer = null;
+    function later(fn) { if (!tlTimer) tlTimer = setTimeout(() => { tlTimer = null; fn(); }, 300); }
+    const es = new EventSource("/events");
+    es.addEventListener("open", () => { $("conn").textContent = "live"; $("conn").className = "pill ok"; });
+    es.addEventListener("error", () => { $("conn").textContent = "disconnected (retrying)"; $("conn").className = "pill bad"; });
+    es.addEventListener("hello", (ev) => applyHello(JSON.parse(ev.data)));
+    es.addEventListener("lines", (ev) => { const d = JSON.parse(ev.data); addLines(d.ch, d.lines); });
+    es.addEventListener("frame", (ev) => onFrame(JSON.parse(ev.data)));
+    es.addEventListener("state", (ev) => { state = JSON.parse(ev.data); renderState(); });
+    es.addEventListener("timeline", (ev) => { addTimeline(JSON.parse(ev.data)); later(() => { renderTimeline(); renderGates(); }); });
+    es.addEventListener("json", (ev) => { const d = JSON.parse(ev.data); jsonDocs[d.name] = d.data;
+      renderJsonTabs(); renderGates(); });
+    es.addEventListener("observer", (ev) => { const d = JSON.parse(ev.data);
+      if (d.sample) status.observer.last = d.sample; if (d.on !== undefined) status.observer.on = d.on;
+      renderObserver(status.observer); });
+    es.addEventListener("keys", (ev) => {
+      const d = JSON.parse(ev.data);
+      if (d.hello) { control = Object.assign({}, control, { connected: true, hello: d.hello }); keyButtons(); keyLog("QEMU key socket connected"); }
+      if (d.connected === false) { control = Object.assign({}, control, { connected: false, error: d.error }); keyButtons(); keyLog(d.error, "bad"); }
+      if (d.fired) keyLog("applied " + d.fired.schedule + " at guest " + guestS(d.fired.guest_ns) +
+                          ", icount " + d.fired.icount + " -> " + d.fired.effect + (d.fired.replay_exact ? "" : " (late)"), "ok");
+      if (d.refused) keyLog("refused by QEMU: " + d.refused.error, "bad");
+    });
+    es.addEventListener("ended", () => {
+      es.close(); $("conn").textContent = "server stopped (run over)"; $("conn").className = "pill";
+      control = Object.assign({}, control, { connected: false }); keyButtons();
+    });
   }
 
-  function syncScanout() {
-    const rung = $("rung").value;
-    $("scanout").disabled = !!rung;
-    if (rung) $("scanout").checked = false;
+  // ================= multi-run mode (E9608) =================
+  function runsMode() {
+    $("runs-mode").hidden = false;
+    $("conn").textContent = "polling";
+    const KEYS = ["MENU", "Fn", "C1", "C2", "C3", "C4", "UP", "DOWN", "LEFT", "RIGHT", "CENTER",
+                  "PLAY", "SHUTTER-HALF", "SHUTTER-FULL", "POWER", "MOVIE"];
+    const NO_KEYS = "No live key input here (E9448): hardware keys are the ap-keys launch schedule.";
+    let fps = 3, frameUrl = null;
+
+    for (const k of KEYS) {
+      const b = document.createElement("button");
+      b.textContent = k; b.disabled = true; b.title = NO_KEYS;
+      $("keypad").appendChild(b);
+    }
+
+    async function pollFrame() {
+      try {
+        const r = await fetch("/frame.png", { cache: "no-store" });
+        if (r.ok) {
+          const draw = r.headers.get("X-A6700-Draw");
+          const blob = await r.blob();
+          if (frameUrl) URL.revokeObjectURL(frameUrl);
+          frameUrl = URL.createObjectURL(blob);
+          $("screen").src = frameUrl; $("screen").hidden = false; $("screen-empty").hidden = true;
+          $("frame-meta").textContent = "draw #" + draw + " (guest " +
+            (Number(r.headers.get("X-A6700-Guest-Ns") || 0) / 1e9).toFixed(3) + " s)";
+        }
+      } catch (e) { /* next tick */ }
+      setTimeout(pollFrame, Math.max(200, 1000 / fps));
+    }
+
+    async function pollStatus() {
+      try {
+        const s = await api("GET", "/status");
+        fps = s.fps || fps;
+        const run = s.run;
+        $("run-state").textContent = run ? ("run " + run.name + (run.alive ? " running" : " ended")) : "no active run";
+        $("run-state").className = "meta " + (run && run.alive ? "ok" : "");
+        kv($("status-kv"), {
+          "epoch": s.epoch == null ? "-" : s.epoch,
+          "run dir": run ? run.run_dir : "-",
+          "budget (guest s)": run ? run.budget : "-",
+          "uptime (s)": run ? run.uptime_s : "-",
+          "rung": run && run.rung ? run.rung : "cold",
+          "AP options": run && run.ap_standins && run.ap_standins.length ? run.ap_standins.join(" ") : "-",
+          "last launcher rc": s.last_rc == null ? "-" : s.last_rc,
+          "frame": s.frame ? ("draw " + s.frame.draw + (s.frame.all_zero ? " (all zero)" : "")) : "-",
+        });
+      } catch (e) { $("run-state").textContent = "panel error: " + fmtErr(e); }
+      setTimeout(pollStatus, 1500);
+    }
+
+    async function refreshLog() {
+      try {
+        const l = await api("GET", "/log?lines=40");
+        $("harness-log").textContent = l.harness ? l.harness.join("\n") : "no active run";
+        const uart = [];
+        for (const [side, files] of Object.entries(l.uart || {})) {
+          files.forEach((lines, i) => uart.push("== " + side + " uart " + i + "\n" + lines.join("\n")));
+        }
+        $("uart-log").textContent = uart.length ? uart.join("\n\n") : "-";
+        $("log-note").textContent = "updated " + new Date().toLocaleTimeString();
+      } catch (e) { $("log-note").textContent = fmtErr(e); }
+    }
+
+    async function loadRungs() {
+      try {
+        const r = await api("GET", "/rungs");
+        const sel = $("rung");
+        for (const g of r.rungs) {
+          const o = document.createElement("option");
+          o.value = g.tag;
+          o.textContent = g.tag + " (epoch " + g.epoch + ", qemu " + g.qemu_sha12 + ")" + (g.pinned ? " [pinned]" : "");
+          sel.appendChild(o);
+        }
+      } catch (e) { $("run-err").textContent = "rungs: " + fmtErr(e); }
+    }
+
+    function syncScanout() {
+      const rung = $("rung").value;
+      $("scanout").disabled = !!rung;
+      if (rung) $("scanout").checked = false;
+    }
+
+    function body() {
+      const b = { name: $("name").value.trim(), budget: Number($("budget").value),
+                  scanout: $("scanout").checked, rung: $("rung").value || "" };
+      if ($("stop").value) b.stop_at_epoch = Number($("stop").value);
+      if ($("keys").value.trim()) b.ap_keys = $("keys").value.trim();
+      return b;
+    }
+
+    $("rung").addEventListener("change", syncScanout);
+    $("start").addEventListener("click", async () => {
+      $("run-err").textContent = "";
+      try { const r = await api("POST", "/run/start", body()); $("run-err").className = "err ok"; $("run-err").textContent = "started " + r.started; }
+      catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
+    });
+    $("stop-run").addEventListener("click", async () => {
+      try { const r = await api("POST", "/run/stop", {}); $("run-err").className = "err ok";
+            $("run-err").textContent = "SIGTERM to " + (r.stopped || []).length + " runner(s)"; }
+      catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
+    });
+    $("attach").addEventListener("click", async () => {
+      try { await api("POST", "/run/attach", { name: $("attach-name").value.trim() }); $("run-err").className = "err ok";
+            $("run-err").textContent = "attached"; }
+      catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
+    });
+    $("shot").addEventListener("click", async () => {
+      try { const r = await api("POST", "/emu/screenshot", {}); $("log-note").textContent = "saved " + r.saved; }
+      catch (e) { $("log-note").textContent = fmtErr(e); }
+    });
+    $("refresh-log").addEventListener("click", refreshLog);
+
+    loadRungs(); pollStatus(); pollFrame(); refreshLog(); setInterval(refreshLog, 4000);
   }
 
-  function body() {
-    const b = { name: $("name").value.trim(), budget: Number($("budget").value),
-                scanout: $("scanout").checked, rung: $("rung").value || "" };
-    if ($("stop").value) b.stop_at_epoch = Number($("stop").value);
-    if ($("keys").value.trim()) b.ap_keys = $("keys").value.trim();
-    return b;
-  }
-
-  $("rung").addEventListener("change", syncScanout);
-  $("start").addEventListener("click", async () => {
-    $("run-err").textContent = "";
-    try { const r = await api("POST", "/run/start", body()); $("run-err").className = "err ok"; $("run-err").textContent = "started " + r.started; }
-    catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
-  });
-  $("stop-run").addEventListener("click", async () => {
-    try { const r = await api("POST", "/run/stop", {}); $("run-err").className = "err ok";
-          $("run-err").textContent = "SIGTERM to " + (r.stopped || []).length + " runner(s)"; }
-    catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
-  });
-  $("attach").addEventListener("click", async () => {
-    try { await api("POST", "/run/attach", { name: $("attach-name").value.trim() }); $("run-err").className = "err ok";
-          $("run-err").textContent = "attached"; }
-    catch (e) { $("run-err").className = "err"; $("run-err").textContent = fmtErr(e); }
-  });
-  $("shot").addEventListener("click", async () => {
-    try { const r = await api("POST", "/emu/screenshot", {}); $("log-note").textContent = "saved " + r.saved; }
-    catch (e) { $("log-note").textContent = fmtErr(e); }
-  });
-  $("refresh-log").addEventListener("click", refreshLog);
-
-  loadRungs(); pollStatus(); pollFrame(); refreshLog(); setInterval(refreshLog, 4000);
+  api("GET", "/status").then(s => (s.mode === "run" ? runMode(s) : runsMode()))
+    .catch(e => { $("run-state").textContent = "panel error: " + fmtErr(e); });
 })();
 </script>
 </body>

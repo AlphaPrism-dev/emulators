@@ -1,0 +1,41 @@
+diff --git a/hw/sd/sdhci-internal.h b/hw/sd/sdhci-internal.h
+index 4aeed12..577a700 100644
+--- a/hw/sd/sdhci-internal.h
++++ b/hw/sd/sdhci-internal.h
+@@ -313,7 +313,10 @@ extern const VMStateDescription sdhci_vmstate;
+     /* Capabilities registers provide information on supported
+      * features of this specific host controller implementation */ \
+     DEFINE_PROP_UINT64("capareg", _state, capareg, SDHC_CAPAB_REG_DEFAULT), \
+-    DEFINE_PROP_UINT64("maxcurr", _state, maxcurr, 0)
++    DEFINE_PROP_UINT64("maxcurr", _state, maxcurr, 0), \
++    /* Some hosts (e.g. the Sony CXD90057 eMMC host) lay 64-bit ADMA2 \
++     * descriptors out on a 16-byte stride (128-bit, SDHCI 4.x layout) */ \
++    DEFINE_PROP_BOOL("adma2-desc-128bit", _state, adma2_desc_128bit, false)
+ 
+ void sdhci_initfn(SDHCIState *s);
+ void sdhci_uninitfn(SDHCIState *s);
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index a612e5c..fa4a619 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -766,7 +766,7 @@ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
+                         MEMTXATTRS_UNSPECIFIED);
+         dscr->addr = le64_to_cpu(dscr->addr);
+         dscr->attr &= (uint8_t) ~0xC0;
+-        dscr->incr = 12;
++        dscr->incr = s->adma2_desc_128bit ? 16 : 12;
+         break;
+     }
+ }
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index a9da620..435a469 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -97,6 +97,7 @@ struct SDHCIState {
+     bool pending_insert_quirk; /* Quirk for Raspberry Pi card insert int */
+     uint32_t quirks;
+     uint8_t sd_spec_version;
++    bool adma2_desc_128bit; /* 64-bit ADMA2 uses 16-byte (128-bit) descriptors */
+     uint8_t uhs_mode;
+     /*
+      * Write Protect pin default active low for detecting SD card
