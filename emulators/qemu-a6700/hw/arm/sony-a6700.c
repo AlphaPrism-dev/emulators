@@ -6441,6 +6441,7 @@ typedef struct SonyA6700MachineState {
     bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
     bool gpio_seed_live;        /* AP-13 default on: seed the 15 live GPIO ports + mark the port-17 SPIs edge */
     bool gpio_rom_reset;        /* plan N default on: ROM-path GPIO reset + pad levels (needs gpio-seed-live) */
+    bool spi0_boundary_apply;   /* plan P.1 default on: paused-time SPI0 link (needs spi0-link and timebase-quantum-ns) */
     bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
     bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
     bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
@@ -18603,6 +18604,7 @@ enum {
 #define A6700_DEFON2_PCIE_PHY_SRAM_READY (1ull << 43)
 #define A6700_DEFON2_PCIE_OB_APERTURE (1ull << 44)
 #define A6700_DEFON2_GPIO_ROM_RESET (1ull << 45)
+#define A6700_DEFON2_SPI0_BOUNDARY_APPLY (1ull << 46)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18708,6 +18710,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-ob-aperture");
     A6700_DEFON2_DROP(!ms->gpio_seed_live, gpio_rom_reset, A6700_DEFON2_GPIO_ROM_RESET,
                      "gpio-rom-reset");
+    A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->tb.quantum_ns, spi0_boundary_apply, A6700_DEFON2_SPI0_BOUNDARY_APPLY,
+                     "spi0-boundary-apply");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -19123,6 +19127,40 @@ static void sony_a6700_set_gpio_rom_reset(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->gpio_rom_reset = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ROM_RESET;
+}
+
+static bool sony_a6700_get_spi0_boundary_apply(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->spi0_boundary_apply;
+}
+
+static void sony_a6700_set_spi0_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->spi0_boundary_apply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SPI0_BOUNDARY_APPLY;
+}
+
+/* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
+static bool sony_a6700_get_spi0_apply(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void sony_a6700_set_spi0_apply(Object *obj, bool value, Error **errp)
+{
+    const char *why;
+
+    if (!value) {
+        return;
+    }
+    if (!a6700_spi0_dev) {
+        error_setg(errp, "spi0-apply: no SPI0 link on this machine (spi0-link)");
+        return;
+    }
+    why = a6700_spi0_apply(a6700_spi0_dev);
+    if (why) {
+        error_setg(errp, "spi0-apply: %s", why);
+    }
 }
 
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
@@ -20861,6 +20899,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->pcie_ob_aperture = true;    /* plan I; drops (one line) when pcie-ep or pcie-iatu-unrolled is off */
     s->ap_dram_lo_alias = true;    /* plan L; =off leaves PA 0.. unassigned for the AP cores */
     s->gpio_rom_reset = true;      /* plan N; drops (one line) when gpio-seed-live=off */
+    s->spi0_boundary_apply = true; /* plan P.1; drops (one line) without spi0-link or timebase-quantum-ns */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
@@ -23100,7 +23139,13 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->ap_uart_boot && *ms->ap_uart_boot) {
         a6700_uart_boot_create(ms->ap_uart_boot);   /* E6700010, after the SCU */
     }
+    if (ms->spi0_boundary_apply && (ms->defon2_explicit & A6700_DEFON2_SPI0_BOUNDARY_APPLY) &&
+        !(ms->spi0_link && *ms->spi0_link && ms->tb.quantum_ns)) {
+        error_report("spi0-boundary-apply=on needs spi0-link and timebase-quantum-ns (plan P.1)");
+        exit(1);
+    }
     if (ms->spi0_link && *ms->spi0_link) {
+        a6700_spi0_set_boundary_apply(ms->spi0_boundary_apply);   /* the HELLO version depends on it */
         a6700_create_spi0(ms, gic);
     } else if ((ms->spi0_req && *ms->spi0_req) || (ms->spi0_ack && *ms->spi0_ack)) {
         error_report("spi0-req/spi0-ack need spi0-link");
@@ -23796,6 +23841,22 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "(needs gpio-seed-live: a defaulted gpio-rom-reset is dropped "
                                           "with one line when gpio-seed-live=off; default: on; =off "
                                           "restores the runtime seed on every path)");
+    object_class_property_add_bool(oc, "spi0-boundary-apply",
+                                   sony_a6700_get_spi0_boundary_apply,
+                                   sony_a6700_set_spi0_boundary_apply);
+    object_class_property_set_description(oc, "spi0-boundary-apply",
+                                          "[model] plan P.1 (paused-time SPI0 link): nothing is sent during "
+                                          "an epoch, frames carry a sender stamp (HELLO version 2) and are "
+                                          "taken by spi0-apply at the boundary; needs spi0-link and "
+                                          "timebase-quantum-ns (a defaulted option is dropped with one line "
+                                          "otherwise); default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "spi0-apply",
+                                   sony_a6700_get_spi0_apply,
+                                   sony_a6700_set_spi0_apply);
+    object_class_property_set_description(oc, "spi0-apply",
+                                          "[harness] plan P.1 trigger: write true while PAUSED at a "
+                                          "boundary (QMP qom-set); refused while running; sends the held "
+                                          "SPI0 frames and takes the queued ones; read is always false");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);

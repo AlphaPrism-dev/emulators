@@ -5043,6 +5043,13 @@ static uint32_t cp_spi0_bootmode_base;   /* the cp-bootmode value given at start
 static bool cp_spi0_held;                /* AP CP_RESET bit 0 = 0: the CP is held in reset */
 /* cp-reset-hold (default on; file-scope, layout-neutral): CP_RESET low halts only the CP cores */
 static bool cp_reset_hold = true;
+/*
+ * spi0-boundary-apply (plan P.1, default on; file-scope, layout-neutral): the paused-time SPI0 link.
+ * Inert (cleared at init) without cp-spi0-slave, cp-spi0-link and timebase-quantum-ns; an explicit
+ * setting that cannot take effect is refused. Needs cp-reset-hold=on (checked at init).
+ */
+static bool cp_spi0_boundary_apply = true;
+static bool cp_spi0_boundary_explicit;
 static uint64_t cp_core_reset_pc;        /* the vCPU reset PC (the reset context's pc, set in init) */
 
 /*
@@ -5153,6 +5160,7 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
         }
         qdev_prop_set_chr(dev, "chardev", chr);
     }
+    a6700_spi0_set_boundary_apply(cp_spi0_boundary_apply);   /* resolved at init; the HELLO version depends on it */
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF1017000ULL);
     qdev_connect_gpio_out_named(gpio, "drive", ack, qdev_get_gpio_in_named(dev, "line-in", 0));
@@ -7984,6 +7992,25 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "write sets the read-only BOOTMODE strap bit 2)");
         exit(1);
     }
+    if (cp_spi0_boundary_apply && !(s->spi0_slave && s->spi0_link && *s->spi0_link && s->tb.quantum_ns)) {
+        /* plan P.1: a defaulted option without its prerequisite is inert (one line); explicit is refused */
+        if (cp_spi0_boundary_explicit) {
+            error_report("sony-a6700-cp: spi0-boundary-apply=on needs cp-spi0-slave, cp-spi0-link and "
+                         "timebase-quantum-ns (plan P.1)");
+            exit(1);
+        }
+        if (s->spi0_slave) {
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): spi0-boundary-apply\n");
+        }
+        cp_spi0_boundary_apply = false;
+    }
+    if (cp_spi0_boundary_apply && !cp_reset_hold) {
+        /* plan P.1: cp-reset-hold=off resumes the CP from the SCU path (vm_start) without the launcher's cont */
+        error_report("sony-a6700-cp: spi0-boundary-apply=on needs cp-reset-hold=on (set "
+                     "spi0-boundary-apply=off with cp-reset-hold=off)");
+        exit(1);
+    }
     if (s->pcie_ep && !s->loader_exec) {
         error_report("sony-a6700-cp: cp-pcie-ep=respond requires cp-loader-exec=on "
                      "(the handshake belongs to the loader stage)");
@@ -9954,6 +9981,41 @@ static void cp_set_cp_reset_hold(Object *obj, bool value, Error **errp)
     cp_reset_hold = value;
 }
 
+/* plan P.1 spi0-boundary-apply (file-scope cp_spi0_boundary_apply, resolved at init) */
+static bool cp_get_spi0_boundary_apply(Object *obj, Error **errp)
+{
+    return cp_spi0_boundary_apply;
+}
+
+static void cp_set_spi0_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    cp_spi0_boundary_apply = value;
+    cp_spi0_boundary_explicit = true;
+}
+
+/* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
+static bool cp_get_spi0_apply(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void cp_set_spi0_apply(Object *obj, bool value, Error **errp)
+{
+    const char *why;
+
+    if (!value) {
+        return;
+    }
+    if (!cp_spi0_dev) {
+        error_setg(errp, "spi0-apply: no SPI0 slave on this machine (cp-spi0-slave, cp-spi0-link)");
+        return;
+    }
+    why = a6700_spi0_apply(cp_spi0_dev);
+    if (why) {
+        error_setg(errp, "spi0-apply: %s", why);
+    }
+}
+
 /* E6700002 cp-bootmode (file-scope cp_scu_bootmode): read-only SCU strap word +0xF10 */
 static void cp_get_cp_bootmode(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
 {
@@ -10797,6 +10859,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "reset again at release to the reset PC); the CP devices, timers and virtual clock keep "
         "running, so the machine stays in lockstep. =off: the whole VM pauses (vm_stop) and a machine "
         "reset releases it (the pre-2026-12-14 behaviour). Default on");
+    object_class_property_add_bool(oc, "spi0-boundary-apply", cp_get_spi0_boundary_apply,
+                                   cp_set_spi0_boundary_apply);
+    object_class_property_set_description(oc, "spi0-boundary-apply",
+        "[model] plan P.1 (paused-time SPI0 link, cp-spi0-slave with cp-spi0-link): nothing is sent "
+        "during an epoch, frames carry a sender stamp (HELLO version 2) and are taken by spi0-apply at "
+        "the boundary; needs cp-reset-hold=on and timebase-quantum-ns; a defaulted option is dropped "
+        "with one line otherwise; default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "spi0-apply", cp_get_spi0_apply, cp_set_spi0_apply);
+    object_class_property_set_description(oc, "spi0-apply",
+        "[harness] plan P.1 trigger: write true while PAUSED at a boundary (QMP qom-set); refused while "
+        "running; sends the held SPI0 frames and takes the queued ones; read is always false");
     object_class_property_add_bool(oc, "cp-ddr-phy", cp_get_cp_ddr_phy, cp_set_cp_ddr_phy);
     object_class_property_set_description(oc, "cp-ddr-phy",
         "[model] DDR controller/PHY contract (2026-12-14, CP DGU script SPI push path): DDRC "

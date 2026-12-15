@@ -59,6 +59,9 @@
  * direction, a bad length or an unknown type fails the link (ERROR frame, log line, no further
  * frame is applied).  Outbound frames use qemu_chr_fe_write_all (blocking; the frames are at most
  * 1 KiB and the peers drain them at once).  Snapshots are blocked while a link is attached.
+ * spi0-boundary-apply (plan P.1, default on with the timebase): the link is paused-time.  Frames carry
+ * a sender stamp (HELLO version 2), nothing is sent during an epoch (the stop and spi0-apply flush),
+ * and received frames are taken by spi0-apply at the boundary (see the boundary apply section).
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
@@ -74,6 +77,8 @@
 #include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
+#include "system/runstate.h"
 #include "qom/object.h"
 #include "exec/memory.h"
 #include "a6700-spi0.h"
@@ -113,6 +118,70 @@ static bool spi0_host_only(uint8_t type)
 {
     return type == A6700_SPI0_LINK_HELLO || type == A6700_SPI0_LINK_SYNC ||
            type == A6700_SPI0_LINK_SYNC_RESP;
+}
+
+/*
+ * spi0-boundary-apply (plan P.1; file scope like the counters, one SPI0 endpoint per process, no
+ * struct field, no vmstate).  Nothing is sent during an epoch: frames leave only at the stop (the
+ * change-state handler) and at the end of spi0-apply.  Arrived frames wait in spi0_inq and are taken
+ * in arrival order by spi0-apply at the boundary B (spi0_boundary, noted by the timebase).  Data
+ * frames: due = max(B, last_due).  Level frames (LINE, SCU): due = max(B, last_due, last_lvl_due + g)
+ * with g = stamp - last_lvl_stamp when g <= G_LINK, so consecutive level frames keep their spacing.
+ * A frame with due <= B is applied at once; a later one waits on spi0_schq (QEMU_CLOCK_VIRTUAL).
+ */
+#define SPI0_STAMP        8
+#define SPI0_QUEUE_MAX    256
+#define SPI0_LINK_GAP_NS  10000000      /* G_LINK = 10 ms [A] */
+
+typedef struct Spi0Frame {
+    uint8_t type;
+    bool level;
+    uint32_t off;                       /* payload start (past the sender stamp) */
+    uint32_t len;                       /* payload length (stamp included until taken) */
+    int64_t stamp;                      /* sender stamp: level frames carry the guest ns at the write */
+    int64_t due;
+    uint8_t body[];
+} Spi0Frame;
+
+static bool spi0_bapply;
+static int64_t spi0_boundary;
+static uint32_t spi0_pending;
+static GQueue spi0_inq = G_QUEUE_INIT;
+static GQueue spi0_schq = G_QUEUE_INIT;
+static GQueue spi0_outq = G_QUEUE_INIT;
+static int64_t spi0_last_due, spi0_lvl_stamp, spi0_lvl_due;
+static bool spi0_lvl_seen;
+static QEMUTimer *spi0_timer;
+
+static uint8_t spi0_version(void)
+{
+    return spi0_bapply ? A6700_SPI0_LINK_VERSION_STAMPED : A6700_SPI0_LINK_VERSION;
+}
+
+static bool spi0_level_frame(uint8_t type)
+{
+    return type == A6700_SPI0_LINK_LINE || type == A6700_SPI0_LINK_SCU;
+}
+
+static bool spi0_stamped(uint8_t type)
+{
+    return type != A6700_SPI0_LINK_HELLO && type != A6700_SPI0_LINK_ERROR;
+}
+
+static Spi0Frame *spi0_frame_new(uint8_t type, const uint8_t *p, uint32_t len)
+{
+    Spi0Frame *f = g_malloc(sizeof(*f) + len);
+
+    f->type = type;
+    f->level = spi0_level_frame(type);
+    f->off = 0;
+    f->len = len;
+    f->stamp = 0;
+    f->due = 0;
+    if (len) {
+        memcpy(f->body, p, len);
+    }
+    return f;
 }
 
 struct A6700Spi0State {
@@ -211,30 +280,63 @@ static uint16_t spi0_tx_pop(A6700Spi0State *s)
 /* ------------------------------------------------------------------ link output */
 
 static void spi0_fail(A6700Spi0State *s, const char *why);
+static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len);
+static void spi0_drain(A6700Spi0State *s, int64_t limit);
 
-static void spi0_send(A6700Spi0State *s, uint8_t type, const uint8_t *body, uint32_t len)
+/* Writes one frame; a stamped frame (spi0-boundary-apply) carries the sender stamp first. */
+static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uint8_t *body,
+                       uint32_t len)
 {
     uint8_t frame[SPI0_HDR + SPI0_MAX_PAYLOAD];
+    uint32_t n = 0;
 
-    if (!s->connected || s->failed || len > SPI0_MAX_PAYLOAD) {
+    if (spi0_bapply && spi0_stamped(type)) {
+        stq_le_p(frame + SPI0_HDR, stamp);
+        n = SPI0_STAMP;
+    }
+    if (n + len > SPI0_MAX_PAYLOAD) {
         return;
     }
     frame[0] = A6700_SPI0_LINK_MAGIC;
     frame[1] = type;
-    stw_le_p(frame + 2, len);
+    stw_le_p(frame + 2, n + len);
     if (len) {
-        memcpy(frame + SPI0_HDR, body, len);
+        memcpy(frame + SPI0_HDR + n, body, len);
     }
-    if (qemu_chr_fe_write_all(&s->chr, frame, SPI0_HDR + len) != (int)(SPI0_HDR + len)) {
+    if (qemu_chr_fe_write_all(&s->chr, frame, SPI0_HDR + n + len) != (int)(SPI0_HDR + n + len)) {
         error_printf("a6700-spi0 (%s): link write failed (type 0x%02x)\n", spi0_side(s), type);
     } else if (!spi0_host_only(type)) {
         spi0_frames_tx++;
     }
 }
 
+static void spi0_send(A6700Spi0State *s, uint8_t type, const uint8_t *body, uint32_t len)
+{
+    if (!s->connected || s->failed || len > SPI0_MAX_PAYLOAD) {
+        return;
+    }
+    if (spi0_bapply && type != A6700_SPI0_LINK_ERROR) {
+        /* plan P.1: no send during an epoch; the stop or spi0-apply flush writes it */
+        Spi0Frame *f = spi0_frame_new(type, body, len);
+
+        f->stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        g_queue_push_tail(&spi0_outq, f);
+        return;
+    }
+    spi0_write(s, type, 0, body, len);
+}
+
+/* The master's bottom half is the send path only with spi0-boundary-apply off. */
+static void spi0_kick(A6700Spi0State *s)
+{
+    if (!spi0_bapply) {
+        qemu_bh_schedule(s->flush_bh);
+    }
+}
+
 static void spi0_send_hello(A6700Spi0State *s)
 {
-    uint8_t b[4] = { A6700_SPI0_LINK_VERSION, (uint8_t)s->role, 0, 0 };
+    uint8_t b[4] = { spi0_version(), (uint8_t)s->role, 0, 0 };
 
     spi0_send(s, A6700_SPI0_LINK_HELLO, b, sizeof(b));
     s->hello_sent = true;
@@ -333,7 +435,7 @@ static void spi0_master_resp(A6700Spi0State *s, const uint8_t *p, uint32_t n)
     }
     spi0_update_irq(s);
     if (s->tx_len) {
-        qemu_bh_schedule(s->flush_bh);
+        spi0_kick(s);
     }
 }
 
@@ -378,15 +480,185 @@ static void spi0_slave_xfer(A6700Spi0State *s, const uint8_t *p, uint32_t n)
     spi0_sync_check(s);
 }
 
+/* ------------------------------------------------------------------ boundary apply (plan P.1) */
+
+static void spi0_enqueue(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len)
+{
+    if (g_queue_get_length(&spi0_inq) >= SPI0_QUEUE_MAX) {
+        error_printf("a6700-spi0 (%s): receive queue full (%u frames) with spi0-boundary-apply\n",
+                     spi0_side(s), SPI0_QUEUE_MAX);
+        spi0_fail(s, "receive queue overflow");
+        return;
+    }
+    g_queue_push_tail(&spi0_inq, spi0_frame_new(type, p, len));
+}
+
+static void spi0_sched_fire(void *opaque)
+{
+    A6700Spi0State *s = opaque;
+
+    spi0_drain(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+static void spi0_arm(A6700Spi0State *s)
+{
+    Spi0Frame *head = g_queue_peek_head(&spi0_schq);
+
+    if (!head) {
+        if (spi0_timer) {
+            timer_del(spi0_timer);
+        }
+        return;
+    }
+    if (!spi0_timer) {
+        spi0_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi0_sched_fire, s);
+    }
+    timer_mod(spi0_timer, head->due);
+}
+
+/*
+ * Applies the scheduled frames due by limit, in order.  A slave XFER applied here queues its reply
+ * (no send from the timer); it leaves at the next stop flush.
+ */
+static void spi0_drain(A6700Spi0State *s, int64_t limit)
+{
+    Spi0Frame *f;
+
+    while ((f = g_queue_peek_head(&spi0_schq)) && f->due <= limit) {
+        g_queue_pop_head(&spi0_schq);
+        if (f->level) {
+            spi0_pending--;
+        }
+        if (!s->failed) {
+            spi0_handle(s, f->type, f->body + f->off, f->len);
+        }
+        g_free(f);
+    }
+    spi0_arm(s);
+}
+
+/* Takes one arrived frame at boundary b: applies it when due, otherwise schedules it. */
+static void spi0_take(A6700Spi0State *s, Spi0Frame *f, int64_t b)
+{
+    int64_t due;
+
+    if (!spi0_host_only(f->type)) {
+        spi0_frames_rx++;
+    }
+    if (s->failed) {
+        g_free(f);
+        return;
+    }
+    if (spi0_stamped(f->type)) {
+        if (f->len < SPI0_STAMP) {
+            spi0_fail(s, "frame without a sender stamp (peer without spi0-boundary-apply)");
+            g_free(f);
+            return;
+        }
+        f->stamp = (int64_t)ldq_le_p(f->body);
+        f->off = SPI0_STAMP;
+        f->len -= SPI0_STAMP;
+        if (f->stamp < 0 || (!f->level && f->stamp > b) ||
+            (f->level && spi0_lvl_seen && f->stamp < spi0_lvl_stamp)) {
+            spi0_fail(s, "sender stamp out of order or after the boundary");
+            g_free(f);
+            return;
+        }
+    }
+    due = b > spi0_last_due ? b : spi0_last_due;
+    if (f->level && spi0_lvl_seen && f->stamp - spi0_lvl_stamp <= SPI0_LINK_GAP_NS &&
+        spi0_lvl_due + (f->stamp - spi0_lvl_stamp) > due) {
+        due = spi0_lvl_due + (f->stamp - spi0_lvl_stamp);
+    }
+    f->due = due;
+    spi0_last_due = due;
+    if (f->level) {
+        spi0_lvl_seen = true;
+        spi0_lvl_stamp = f->stamp;
+        spi0_lvl_due = due;
+    }
+    if (due <= b && g_queue_is_empty(&spi0_schq)) {
+        spi0_handle(s, f->type, f->body + f->off, f->len);
+        g_free(f);
+        return;
+    }
+    if (f->level) {
+        spi0_pending++;
+    }
+    g_queue_push_tail(&spi0_schq, f);
+    spi0_arm(s);
+}
+
+/* Sends what the queue holds: stamped at the write for level frames, at the boundary otherwise. */
+static void spi0_out_flush(A6700Spi0State *s)
+{
+    Spi0Frame *f;
+
+    while ((f = g_queue_pop_head(&spi0_outq))) {
+        if (s->connected) {
+            spi0_write(s, f->type, f->level ? f->stamp : spi0_boundary, f->body, f->len);
+        }
+        g_free(f);
+    }
+}
+
+/* The stop flush and the end of spi0-apply: the master's TX FIFO as one XFER, then the queue. */
+static void spi0_flush(A6700Spi0State *s)
+{
+    if (s->role == A6700_SPI0_ROLE_MASTER) {
+        spi0_master_flush(s);
+    }
+    spi0_out_flush(s);
+}
+
+static void spi0_vm_change(void *opaque, bool running, RunState state)
+{
+    if (!running && spi0_bapply) {
+        spi0_flush(opaque);
+    }
+}
+
+/* A new or closed link starts with empty queues and no level history. */
+static void spi0_link_reset(void)
+{
+    Spi0Frame *f;
+
+    while ((f = g_queue_pop_head(&spi0_inq))) {
+        g_free(f);
+    }
+    while ((f = g_queue_pop_head(&spi0_schq))) {
+        g_free(f);
+    }
+    while ((f = g_queue_pop_head(&spi0_outq))) {
+        g_free(f);
+    }
+    spi0_pending = 0;
+    spi0_last_due = 0;
+    spi0_lvl_seen = false;
+    if (spi0_timer) {
+        timer_del(spi0_timer);
+    }
+}
+
 /* ------------------------------------------------------------------ link input */
 
 static void spi0_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len)
 {
-    bool master = s->role == A6700_SPI0_ROLE_MASTER;
-
+    if (spi0_bapply) {
+        spi0_enqueue(s, type, p, len);
+        return;
+    }
     if (!spi0_host_only(type)) {
         spi0_frames_rx++;
     }
+    spi0_handle(s, type, p, len);
+}
+
+/* Applies one received frame (on arrival, or taken by spi0-apply with spi0-boundary-apply). */
+static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len)
+{
+    bool master = s->role == A6700_SPI0_ROLE_MASTER;
+
     if (type == A6700_SPI0_LINK_ERROR) {
         error_printf("a6700-spi0 (%s): peer ERROR: %.*s; link closed\n", spi0_side(s),
                      (int)len, (const char *)p);
@@ -396,7 +668,7 @@ static void spi0_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32
     if (type == A6700_SPI0_LINK_HELLO) {
         uint8_t want = master ? A6700_SPI0_ROLE_SLAVE : A6700_SPI0_ROLE_MASTER;
 
-        if (len != 4 || p[0] != A6700_SPI0_LINK_VERSION || p[1] != want || s->hello_rx) {
+        if (len != 4 || p[0] != spi0_version() || p[1] != want || s->hello_rx) {
             spi0_fail(s, "HELLO version/role/length or a second HELLO");
             return;
         }
@@ -407,7 +679,7 @@ static void spi0_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32
         error_printf("a6700-spi0 (%s): link open (peer role %u)\n", spi0_side(s), p[1]);
         spi0_send_line(s);
         if (master) {
-            qemu_bh_schedule(s->flush_bh);
+            spi0_kick(s);
         }
         return;
     }
@@ -513,6 +785,7 @@ static void spi0_event(void *opaque, QEMUChrEvent event)
         s->hello_sent = s->hello_rx = s->failed = false;
         s->rxbuf_len = 0;
         s->sync_max = -1;
+        spi0_link_reset();
         error_printf("a6700-spi0 (%s): chardev connected\n", spi0_side(s));
         if (s->role == A6700_SPI0_ROLE_MASTER) {
             spi0_send_hello(s);
@@ -520,6 +793,7 @@ static void spi0_event(void *opaque, QEMUChrEvent event)
     } else if (event == CHR_EVENT_CLOSED) {
         s->connected = false;
         s->hello_rx = false;
+        spi0_link_reset();
         error_printf("a6700-spi0 (%s): chardev closed%s; peer line reads 1 again [A]\n",
                      spi0_side(s), s->inflight ? " with an XFER in flight (BSY stays set)" : "");
         s->remote_level = 1;
@@ -596,7 +870,7 @@ static void spi0_reg_write(void *opaque, hwaddr off, uint64_t val, unsigned size
             error_printf("a6700-spi0 (CP slave): CR1 0x%x selects master mode on the slave side "
                          "of the link; TX words stay queued\n", s->cr1);
         }
-        qemu_bh_schedule(s->flush_bh);
+        spi0_kick(s);
         break;
     case 0x08:
         if (s->tx_len == SPI0_FIFO) {
@@ -607,7 +881,7 @@ static void spi0_reg_write(void *opaque, hwaddr off, uint64_t val, unsigned size
         s->tx[(s->tx_head + s->tx_len) % SPI0_FIFO] = v;
         s->tx_len++;
         if (s->role == A6700_SPI0_ROLE_MASTER) {
-            qemu_bh_schedule(s->flush_bh);
+            spi0_kick(s);
         }
         break;
     case 0x10:
@@ -682,6 +956,45 @@ void a6700_spi0_frame_counts(uint64_t *tx, uint64_t *rx)
     *rx = spi0_frames_rx;
 }
 
+void a6700_spi0_set_boundary_apply(bool on)
+{
+    spi0_bapply = on;
+}
+
+void a6700_spi0_note_boundary(int64_t ns)
+{
+    spi0_boundary = ns;
+}
+
+bool a6700_spi0_queue_counts(uint64_t *queued, uint64_t *pending)
+{
+    if (!spi0_bapply) {
+        return false;
+    }
+    *queued = g_queue_get_length(&spi0_inq);
+    *pending = spi0_pending;
+    return true;
+}
+
+const char *a6700_spi0_apply(DeviceState *dev)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+    Spi0Frame *f;
+
+    if (!spi0_bapply) {
+        return "spi0-boundary-apply is off on this SPI0 link";
+    }
+    if (runstate_is_running()) {
+        return "refused while the VM runs (apply at a paused boundary)";
+    }
+    spi0_drain(s, spi0_boundary);
+    while ((f = g_queue_pop_head(&spi0_inq))) {
+        spi0_take(s, f, spi0_boundary);
+    }
+    spi0_flush(s);
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ device */
 
 static void spi0_line_in(void *opaque, int n, int level)
@@ -725,6 +1038,7 @@ static void spi0_realize(DeviceState *dev, Error **errp)
     s->sync_max = -1;
     s->last_tx = 0xFFFF;
     s->flush_bh = qemu_bh_new(spi0_master_flush, s);
+    qemu_add_vm_change_state_handler(spi0_vm_change, s);
     if (qemu_chr_fe_backend_connected(&s->chr)) {
         qemu_chr_fe_set_handlers(&s->chr, spi0_can_read, spi0_read, spi0_event, NULL, s,
                                  NULL, true);

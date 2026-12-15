@@ -560,6 +560,14 @@
     "group": "param",
     "type": "str"
    },
+   "spi0-apply": {
+    "group": "harness",
+    "type": "bool"
+   },
+   "spi0-boundary-apply": {
+    "group": "model",
+    "type": "bool"
+   },
    "spi0-link": {
     "group": "harness",
     "type": "str"
@@ -957,6 +965,14 @@
    "models": {
     "group": "param",
     "type": "str"
+   },
+   "spi0-apply": {
+    "group": "harness",
+    "type": "bool"
+   },
+   "spi0-boundary-apply": {
+    "group": "model",
+    "type": "bool"
    },
    "standin-wake-cmd": {
     "group": "stand-in",

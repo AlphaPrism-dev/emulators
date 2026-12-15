@@ -146,6 +146,7 @@ static void a6700_timebase_fire(void *opaque)
     A6700Timebase *tb = opaque;
     CPUState *cpu;
 
+    a6700_spi0_note_boundary(tb->next_ns);   /* plan P.1: the nominal boundary ns, not the stop overshoot */
     tb->epoch++;
     tb->next_ns += (int64_t)tb->quantum_ns;
     timer_mod(tb->timer, tb->next_ns);
@@ -243,7 +244,8 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
  * object: "status" is the query-status run state name, "vclock_ns" is vclock-ns, "icount" is the
  * query-replay icount (replay_get_current_icount), "link" is the cp-link-status object verbatim.
  * G.1: "spi0" is {"tx", "rx"}, the SPI0 frames sent and received by this process (a6700-spi0.c),
- * which the launcher's drift guard reads at each boundary.
+ * which the launcher's drift guard reads at each boundary.  P.1: with spi0-boundary-apply on, "queued"
+ * (received, not yet taken by spi0-apply) and "pending" (scheduled level frames not yet fired) are added.
  * J.2: "sio" is {"tx", "rx"} the same way for the SIO link (a6700-sio.c): XFER/XFER_RESP frames
  * sent and received by this process (the AP is master, Darwin the slave; zero on the CP).
  * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
@@ -251,19 +253,25 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
  */
 static inline char *a6700_timebase_boundary_json(char *link_json)
 {
-    uint64_t spi0_tx, spi0_rx, sio_tx, sio_rx;
-    char *out;
+    uint64_t spi0_tx, spi0_rx, spi0_queued, spi0_pending, sio_tx, sio_rx;
+    char *spi0_extra = NULL, *out;
 
     a6700_spi0_frame_counts(&spi0_tx, &spi0_rx);
+    if (a6700_spi0_queue_counts(&spi0_queued, &spi0_pending)) {
+        spi0_extra = g_strdup_printf(",\"queued\":%" PRIu64 ",\"pending\":%" PRIu64,
+                                     spi0_queued, spi0_pending);
+    }
     a6700_sio_frame_counts(&sio_tx, &sio_rx);
     out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
                           ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64
-                          ",\"rx\":%" PRIu64 "},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "}}",
+                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "}}",
                           RunState_str(runstate_get()),
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                           (uint64_t)replay_get_current_icount(),
-                          link_json ? link_json : "null", spi0_tx, spi0_rx, sio_tx, sio_rx);
+                          link_json ? link_json : "null", spi0_tx, spi0_rx,
+                          spi0_extra ? spi0_extra : "", sio_tx, sio_rx);
 
+    g_free(spi0_extra);
     g_free(link_json);
     return out;
 }
