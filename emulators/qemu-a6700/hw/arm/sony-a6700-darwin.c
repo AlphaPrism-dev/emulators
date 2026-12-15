@@ -369,18 +369,23 @@ typedef struct DwExti {
 } DwExti;
 
 /*
- * (INTnn, EINTnS) -> pin. The firmware's pin table 0x39240 (8-byte entries; pin code at +4, EXTI channel at +6) gives
- * the pin of each channel that its EPFR writes leave at EINTnS 00 (the reset stores at 0x5C06 / 0x5C12, the only EPFR
- * writes in the image [O]); the pin code is 0x80 * port + 4 * pin, the PDIR bit-band offset [O, 0x536E]. Each of
- * these pins is INTnn_0 [O]. EINTnS 01 reads as 00 [W MP p.542]. INTnn_1 and INTnn_2 (EINTnS 10 and 11) and channels
- * without a table entry are unknown [U] (the package is not the data sheet's MB9A100A).
+ * (INTnn, EINTnS) -> pin. Two firmware tables give the pin of each channel that is left at EINTnS 00 or 01: the EPFR
+ * setup list at 0x369DC (12-byte entries: pin code at +0, channel at +4, bit-band address of EINTnS at +8; channels
+ * 1..19, 24, 28, 31), whose writer stores (halfword at +6) + 1 = 1 for every entry [O]; and the reply pin table 0x39240
+ * (8-byte entries: pin code at +4, channel at +6; channels 6..8, 10, 11, 13..15, 18, 19, 23..26, 28, 31) [O]. The pin
+ * code is 0x80 * port + 4 * pin (the PDIR bit-band offset, [O, 0x536E]). EINTnS 01 reads as 00 [W MP p.542], so these
+ * pins are INTnn_0. The EPFR06 bit 0/1 writer at 0x5668 sets EINT00S to 0 (0x15932) or 3 (0x594A) [O]; channel 0 has no
+ * pin in either table. INTnn_1 and INTnn_2 (EINTnS 10 and 11) and the channels without an entry are unknown [U]
+ * (the package is not the data sheet's MB9A100A).
  */
 static const struct DwExtiPin {
     uint8_t ch, port, pin;
 } dw_exti_alt0[] = {
-    { 6, 0x2, 0xA }, { 7, 0x2, 0xB }, { 8, 0x3, 0x0 }, { 10, 0x3, 0x2 }, { 11, 0x3, 0x3 }, { 13, 0x3, 0xD },
-    { 14, 0x3, 0xE }, { 15, 0x3, 0xF }, { 18, 0x6, 0x2 }, { 19, 0x6, 0x3 }, { 23, 0x6, 0x7 }, { 24, 0x5, 0x9 },
-    { 25, 0x5, 0xA }, { 26, 0x5, 0xB }, { 28, 0x5, 0xD }, { 31, 0x0, 0xD },
+    { 1, 0x2, 0x5 }, { 2, 0x2, 0x6 }, { 3, 0x2, 0x7 }, { 4, 0x2, 0x8 }, { 5, 0x2, 0x9 }, { 6, 0x2, 0xA },
+    { 7, 0x2, 0xB }, { 8, 0x3, 0x0 }, { 9, 0x3, 0x1 }, { 10, 0x3, 0x2 }, { 11, 0x3, 0x3 }, { 12, 0x3, 0xC },
+    { 13, 0x3, 0xD }, { 14, 0x3, 0xE }, { 15, 0x3, 0xF }, { 16, 0x6, 0x0 }, { 17, 0x6, 0x1 }, { 18, 0x6, 0x2 },
+    { 19, 0x6, 0x3 }, { 23, 0x6, 0x7 }, { 24, 0x5, 0x9 }, { 25, 0x5, 0xA }, { 26, 0x5, 0xB }, { 28, 0x5, 0xD },
+    { 31, 0x0, 0xD },
 };
 
 static unsigned exti_field(const uint32_t *w, unsigned ch)

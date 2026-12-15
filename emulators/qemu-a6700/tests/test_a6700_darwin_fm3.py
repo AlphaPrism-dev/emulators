@@ -320,6 +320,18 @@ class DarwinFm3Core(unittest.TestCase):
         self.assertEqual(out[4:12], ["1", "1", "0", "0", "0", "0", "1", "1"])
         self.assertEqual(out[12:16], ["00000040", "00000080", "00000040", "00000080"])
 
+    def test_setup_table_pins_reach_their_channels(self):
+        # INT16 is P60 and INT01 is P25 in the firmware's EPFR setup list (0x369DC); both rising, both enabled
+        out, _ = self.run_cmds([
+            "init 1", "ew 10 2", "ew 0 ffffffff",     # ELVR1: INT16 rising
+            "pin 6 0 0", "er 4",                      # seed INT16 at 0
+            "pin 6 0 1", "er 4",                      # P60 rises: INT16 latches
+            "ew c 8", "pin 2 5 0", "pin 2 5 1", "er 4",  # ELVR: INT01 rising; P25 rises: INT01 latches
+        ])
+        self.assertEqual(int(out[4], 16) & 0x10000, 0)
+        self.assertEqual(int(out[6], 16) & 0x10000, 0x10000)
+        self.assertEqual(int(out[10], 16) & 0x2, 0x2)
+
     def test_channel_without_a_firmware_pin_has_no_input(self):
         out, err = self.run_cmds(["init 1", "ew 0 ffffffff", "er 4"])
         self.assertEqual(int(out[-1], 16) & 0x01, 0)           # INT00 has no firmware pin: no factor
