@@ -141,6 +141,23 @@ static void a6700_ddr_phy_trigger(uint32_t *status, uint32_t old, uint32_t new)
     }
 }
 
+/*
+ * plan R2.2 (ddrc-cmd on, AP only): a B+0x050 write whose only change is bit 4 going 1 -> 0 (the SREF
+ * tail clear of R_SRE_IO_N) is stored as data and does not re-run the trigger rule. A bit-4-only set
+ * and every write that changes another bit run the rule as before. The flag is set at AP init only.
+ */
+static bool a6700_ddr_sre_io_data;
+
+void a6700_ddr_set_sre_io_data(bool on)
+{
+    a6700_ddr_sre_io_data = on;
+}
+
+static bool a6700_ddr_sre_tail(A6700DdrPhyState *s, uint32_t old, uint32_t new)
+{
+    return a6700_ddr_sre_io_data && !s->cp && (old ^ new) == BIT(4) && !(new & BIT(4));
+}
+
 static uint64_t a6700_ddr_phy_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700DdrPhyState *s = opaque;
@@ -176,7 +193,7 @@ static void a6700_ddr_phy_write(void *opaque, hwaddr off, uint64_t val, unsigned
         return;
     }
     s->reg[idx] = new;
-    if (word == A6700_DDR_PHY_TRIG) {
+    if (word == A6700_DDR_PHY_TRIG && !a6700_ddr_sre_tail(s, old, new)) {
         a6700_ddr_phy_trigger(&s->reg[ch * A6700_DDR_PHY_WORDS + (A6700_DDR_PHY_STATUS >> 2)],
                               old, new);
     }

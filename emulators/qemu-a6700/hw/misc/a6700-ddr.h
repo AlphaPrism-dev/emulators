@@ -24,4 +24,10 @@ void a6700_efuse_map(bool cp);
 /* DDRC latches after a write to the word at DDRC block offset `off`; `r` is the block storage. */
 void a6700_ddrc_latch_write(uint32_t *r, hwaddr off);
 
+/*
+ * plan R2.2: on = the AP machine's ddrc-cmd is on. Then a PHY +0x050 write that only clears bit 4
+ * (R_SRE_IO_N, the SREF tail) skips the trigger rule. Called once at AP init; the CP never calls it.
+ */
+void a6700_ddr_set_sre_io_data(bool on);
+
 #endif
