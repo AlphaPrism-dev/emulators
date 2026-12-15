@@ -167,6 +167,7 @@ static GQueue spi0_outq = G_QUEUE_INIT;
 static int64_t spi0_last_due, spi0_lvl_stamp, spi0_lvl_due;
 static bool spi0_lvl_seen;
 static QEMUTimer *spi0_timer;
+static bool spi0_cut_stop;      /* plan U.1: the current stop is an SIO cut (a6700-timebase.h): no outbox flush */
 
 /*
  * plan Q (file scope like the P.1 state; no vmstate).  Q.1: the PRSNT net is a level frame (LINE id 2,
@@ -689,8 +690,8 @@ static void spi0_vm_change(void *opaque, bool running, RunState state)
 {
     A6700Spi0State *s = opaque;
 
-    if (!running && spi0_bapply) {
-        spi0_flush(s);
+    if (!running && spi0_bapply && !spi0_cut_stop) {
+        spi0_flush(s);     /* plan U.1: an SIO cut stop keeps the outbox queued (flushed at the next boundary) */
     }
     if (running && spi0_mem_on && s->role == A6700_SPI0_ROLE_SLAVE) {
         spi0_mem_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));   /* plan Q.3: stamps before resume fire now */
@@ -1361,6 +1362,13 @@ void a6700_spi0_set_boundary_apply(bool on)
 void a6700_spi0_note_boundary(int64_t ns)
 {
     spi0_boundary = ns;
+    spi0_cut_stop = false;     /* a full boundary: the stop that follows flushes the outbox */
+}
+
+/* plan U.1.2: the timebase is about to stop at an SIO cut inside the epoch (no boundary, no outbox flush). */
+void a6700_spi0_note_cut(void)
+{
+    spi0_cut_stop = true;
 }
 
 bool a6700_spi0_queue_counts(uint64_t *queued, uint64_t *pending)

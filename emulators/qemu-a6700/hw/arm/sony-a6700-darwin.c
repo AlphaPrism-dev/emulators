@@ -513,6 +513,223 @@ static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
 static void mfs5_update(void);
 
 /*
+ * plan U.1 sio-boundary-apply (file scope, resolved at init like the other options).  The AP's XFER carries its
+ * guest ns (the stamp).  Darwin's clock is the AP's plus sio-vclock-offset-ns (U.2: the launcher's phase-1 offset,
+ * set while paused, never inferred).  A stamped XFER is answered at once from the paused state: the first n bytes
+ * of the TX FIFO, not popped (0xFF past the FIFO, or with the slave off), and the answer is kept with the seq.  The
+ * frame is applied at its stamp (QEMU_CLOCK_VIRTUAL timer; a stamp already past at a resume fires at the resume):
+ * the AP bytes enter RX, n bytes are popped from TX and must equal the answer, else the run stops fail-closed
+ * (sio-stale-answer).  Darwin also cuts its stop to stamp + A6700_SIO_CUT_NS (U.1.2), the AP's cut.  Other stops:
+ * sio-unstaggered (an XFER while Darwin runs, or Darwin past the stamp), sio-offset-unset, sio-pending-at-answer
+ * (a frame not applied when the next asks for its answer).
+ */
+#define DW_SIO_GRAIN_NS 31      /* [I] icount shift 5: a stop overshoots its boundary by 0..31 ns */
+
+typedef struct DwSioRec {
+    int64_t stamp;              /* Darwin ns at which the frame is applied */
+    uint32_t seq, n;
+    bool on;                    /* slave enable at the answer */
+    uint8_t in[DW_FIFO], ans[DW_FIFO];
+} DwSioRec;
+
+static bool dw_sio_bapply = true;       /* [model] sio-boundary-apply */
+static bool dw_sio_bapply_set;
+static int64_t dw_sio_offset;           /* [harness] sio-vclock-offset-ns: Darwin vclock minus AP vclock */
+static bool dw_sio_offset_set;
+static int64_t dw_sio_last_at;
+static GQueue dw_sioq = G_QUEUE_INIT;   /* received XFERs not yet applied, in stamp order */
+static QEMUTimer *dw_sio_timer;
+
+static uint8_t dw_link_version(void)
+{
+    return dw_sio_bapply ? DW_LINK_VERSION_STAMPED : DW_LINK_VERSION;
+}
+
+static char *dw_sio_hex(const uint8_t *b, uint32_t n)
+{
+    GString *g = g_string_sized_new(2 * n + 1);
+
+    for (uint32_t i = 0; i < n; i++) {
+        g_string_append_printf(g, "%02x", b[i]);
+    }
+    return g_string_free(g, false);
+}
+
+static void dw_sio_arm(void);
+static void dw_sio_apply(DwSioRec *r);
+
+/* Applies the queued frames whose stamp is due by limit, in stamp order. */
+static void dw_sio_drain(int64_t limit)
+{
+    DwSioRec *r;
+
+    while ((r = g_queue_peek_head(&dw_sioq)) && r->stamp <= limit) {
+        g_queue_pop_head(&dw_sioq);
+        if (!dw.refused) {
+            dw_sio_apply(r);
+        }
+        g_free(r);
+    }
+    dw_sio_arm();
+}
+
+static void dw_sio_fire(void *opaque)
+{
+    dw_sio_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+static void dw_sio_arm(void)
+{
+    DwSioRec *head = g_queue_peek_head(&dw_sioq);
+
+    if (!head) {
+        if (dw_sio_timer) {
+            timer_del(dw_sio_timer);
+        }
+        return;
+    }
+    if (!dw_sio_timer) {
+        dw_sio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_sio_fire, NULL);
+    }
+    timer_mod(dw_sio_timer, head->stamp);
+}
+
+/* A resume fires the frames whose stamp is already past (the stop overshoot, plan U notes 2). */
+static void dw_sio_vm_change(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        dw_sio_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+/* plan U.1: the frame's effect at its stamp (see the block above); the answer was sent at the XFER. */
+static void dw_sio_apply(DwSioRec *r)
+{
+    uint8_t got[DW_FIFO];
+    uint32_t lost = 0, under = 0;
+    bool on = mfs5_slave_on();
+
+    if (on != r->on) {
+        dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) was answered with the slave %s "
+                  "and applied with it %s", r->seq, r->stamp, r->on ? "on" : "off", on ? "on" : "off");
+        return;
+    }
+    if (on) {
+        for (uint32_t i = 0; i < r->n; i++) {
+            if (dw.rx_n < DW_FIFO) {
+                dw.rxf[dw.rx_n++] = r->in[i];
+            } else {
+                lost++;
+            }
+            if (dw.tx_n) {
+                got[i] = dw.txf[0];
+                memmove(dw.txf, dw.txf + 1, --dw.tx_n);
+            } else {
+                got[i] = 0xFF;
+                under++;
+            }
+        }
+        if (memcmp(got, r->ans, r->n)) {
+            char *want = dw_sio_hex(r->ans, r->n), *have = dw_sio_hex(got, r->n);
+
+            dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered %s, the TX FIFO "
+                      "shifted %s at its stamp (the answer and the applied bytes differ)",
+                      r->seq, r->stamp, want, have);
+            g_free(want);
+            g_free(have);
+            return;
+        }
+    }
+    if (lost) {
+        dw.io[0x38505] |= 0x08;                  /* SSR ORE [I]: RX genuinely full at the stamp */
+        if (dw.ore_xfers++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: mfs5 receive overrun: %u AP bytes dropped, ORE set "
+                         "[I] (XFER seq %u, stamp %" PRId64 " ns, icount %" PRId64 ")\n", lost,
+                         r->seq, r->stamp, dw_icount());
+        }
+    }
+    if (!on) {
+        if (dw.off_xfers++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: SIO slave off: XFER seq %u not delivered, answered with "
+                         "0xFF [A] (icount %" PRId64 ")\n", r->seq, dw_icount());
+        }
+    } else if (under) {
+        if (dw.under_xfers++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: mfs5 TX underrun: %u of %u bytes shifted out as 0xFF "
+                         "[A] (XFER seq %u, icount %" PRId64 ")\n", under, r->n, r->seq, dw_icount());
+        }
+    }
+    mfs5_update();
+    a6700_sio_count_queue(false);
+}
+
+/*
+ * plan U.1: a stamped XFER from the AP (dw_link_frame).  Darwin must be paused (a running Darwin is a stop), its
+ * clock must not be past the stamp by more than the grain, and no earlier frame may still be held.
+ */
+static void dw_sio_receive(uint32_t seq, int64_t stamp, const uint8_t *in, uint32_t n)
+{
+    uint8_t body[4 + DW_FIFO];
+    DwSioRec *r;
+    int64_t at, now;
+
+    if (runstate_is_running()) {
+        dw_refuse("sio-unstaggered: XFER seq %u arrived while Darwin runs (the epoch is not staggered, "
+                  "plan U.2)", seq);
+        return;
+    }
+    if (!dw_sio_offset_set) {
+        dw_refuse("sio-offset-unset: XFER seq %u arrived before sio-vclock-offset-ns was set", seq);
+        return;
+    }
+    if (n > DW_FIFO) {
+        dw_refuse("link: stamped XFER of %u bytes exceeds the %u-byte MFS5 FIFO", n, DW_FIFO);
+        return;
+    }
+    at = stamp + dw_sio_offset;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now > at + DW_SIO_GRAIN_NS) {
+        dw_refuse("sio-unstaggered: XFER seq %u stamp %" PRId64 " ns (Darwin %" PRId64 " ns) is behind "
+                  "the paused Darwin clock %" PRId64 " ns", seq, stamp, at, now);
+        return;
+    }
+    if (!g_queue_is_empty(&dw_sioq)) {
+        dw_refuse("sio-pending-at-answer: XFER seq %u asks for an answer while an earlier frame is not "
+                  "applied (plan U notes 2)", seq);
+        return;
+    }
+    if (at < dw_sio_last_at) {
+        dw_refuse("link: XFER seq %u stamp %" PRId64 " ns is before the previous stamp", seq, stamp);
+        return;
+    }
+    r = g_new0(DwSioRec, 1);
+    r->stamp = at;
+    r->seq = seq;
+    r->n = n;
+    r->on = mfs5_slave_on();
+    memcpy(r->in, in, n);
+    for (uint32_t i = 0; i < n; i++) {
+        r->ans[i] = (r->on && i < dw.tx_n) ? dw.txf[i] : 0xFF;   /* underrun 0xFF only past the FIFO */
+    }
+    g_queue_push_tail(&dw_sioq, r);
+    dw_sio_last_at = at;
+    a6700_sio_count_queue(true);
+    stl_le_p(body, seq);
+    memcpy(body + 4, r->ans, n);
+    dw_link_send(DW_LINK_XFER_RESP, body, 4 + n);
+    a6700_sio_count_frame(true);
+    dw.xfers++;
+    if (dw.xfers <= DW_LOG_MAX || dw.xfers % 100 == 0) {
+        error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes, stamp %" PRId64 " ns "
+                     "(Darwin %" PRId64 " ns), %s: AP byte0 0x%02x, answer byte0 0x%02x (icount %"
+                     PRId64 ")\n", dw.xfers, seq, n, stamp, at, r->on ? "answered" : "slave off",
+                     in[0], r->ans[0], dw_icount());
+    }
+    a6700_timebase_cut(at + A6700_SIO_CUT_NS);   /* plan U.1.2: the AP's cut, in Darwin's clock */
+    dw_sio_arm();
+}
+
+/*
  * J.1: answer one AP XFER from the slave's current state (see the MFS5 comment above).  Called
  * from the chardev read handler, so it also runs while Darwin is paused at a lockstep boundary.
  * Overrun and underrun are counted; their logs are bounded like the XFER log.
@@ -1026,15 +1243,27 @@ static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len)
 static void dw_link_frame(uint8_t type, const uint8_t *p, uint32_t len)
 {
     if (type == DW_LINK_HELLO) {
-        uint8_t b[4] = { DW_LINK_VERSION, DW_ROLE_DARWIN, 0, 0 };
+        uint8_t b[4] = { dw_link_version(), DW_ROLE_DARWIN, 0, 0 };
 
-        if (len != 4 || p[0] != DW_LINK_VERSION || p[1] != DW_ROLE_AP) {
-            dw_refuse("link: HELLO version/role from the AP side");
+        if (len != 4 || p[0] != dw_link_version() || p[1] != DW_ROLE_AP) {
+            dw_refuse("link: HELLO version/role from the AP side (this side speaks version %u)",
+                      dw_link_version());
             return;
         }
         dw_link_send(DW_LINK_HELLO, b, sizeof(b));
         dw.hello_ok = true;
-        error_printf("sony-a6700-darwin: AP link open (peer role %u)\n", p[1]);
+        error_printf("sony-a6700-darwin: AP link open (peer role %u, version %u)\n", p[1], p[0]);
+        return;
+    }
+    if (type == DW_LINK_XFER && dw_sio_bapply) {
+        uint32_t hdr = 4 + DW_LINK_STAMP;
+
+        if (!dw.hello_ok || len < hdr + 1 || len - hdr > DW_LINK_MAX_DATA) {
+            dw_refuse("link: stamped XFER out of protocol (hello %d, length %u)", dw.hello_ok, len);
+            return;
+        }
+        a6700_sio_count_frame(false);
+        dw_sio_receive(ldl_le_p(p), (int64_t)ldq_le_p(p + 4), p + hdr, len - hdr);
         return;
     }
     if (type == DW_LINK_XFER) {
@@ -1456,6 +1685,19 @@ static void sony_a6700_darwin_init(MachineState *machine)
                                         sysbus_mmio_get_region(SYS_BUS_DEVICE(dtim), 0), 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dtim), 0, dw.nvic[DW_IRQ_DTIM]);
 
+    if (dw_sio_bapply && !(ms->link && *ms->link && ms->tb.quantum_ns)) {
+        if (dw_sio_bapply_set) {
+            error_report("sio-boundary-apply=on needs darwin-link and timebase-quantum-ns (plan U.1)");
+            exit(1);
+        }
+        dw_sio_bapply = false;
+        error_printf("sony-a6700-darwin: default-on options inert (prerequisite absent, not set "
+                     "explicitly): sio-boundary-apply\n");
+    }
+    a6700_sio_set_boundary_apply(dw_sio_bapply);   /* plan U.1: HELLO version 2 and the stamped XFER */
+    if (dw_sio_bapply) {
+        qemu_add_vm_change_state_handler(dw_sio_vm_change, NULL);
+    }
     if (ms->link && *ms->link) {
         Chardev *chr = qemu_chr_find(ms->link);
 
@@ -1524,6 +1766,43 @@ static void dw_set_i2c_0x6b(Object *obj, bool value, Error **errp)
 {
     dw_i2c_0x6b = value;
     dw_i2c_0x6b_set = true;
+}
+
+static bool dw_get_sio_boundary_apply(Object *obj, Error **errp)
+{
+    return dw_sio_bapply;
+}
+
+static void dw_set_sio_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    dw_sio_bapply = value;
+    dw_sio_bapply_set = true;
+}
+
+/*
+ * plan U.2: Darwin's clock minus the AP's at the same instant (the launcher's phase-1 offset, 112000000 ns).
+ * Set only while paused, before the first stamped XFER; a running Darwin refuses.
+ */
+static void dw_get_sio_offset(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    int64_t val = dw_sio_offset;
+
+    visit_type_int(v, name, &val, errp);
+}
+
+static void dw_set_sio_offset(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    int64_t val;
+
+    if (!visit_type_int(v, name, &val, errp)) {
+        return;
+    }
+    if (runstate_is_running()) {
+        error_setg(errp, "sio-vclock-offset-ns: refused while the VM runs (set it while paused)");
+        return;
+    }
+    dw_sio_offset = val;
+    dw_sio_offset_set = true;
 }
 
 static bool dw_get_board_power_on(Object *obj, Error **errp)
@@ -1608,6 +1887,20 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[stand-in] E6700011 K.1: I2C slave 0x6B stand-in, ACKs "
                                           "writes and stores registers (default: on, needs "
                                           "darwin-mfs3-i2c; =off: NACK like an absent device) [A]");
+    object_class_property_add_bool(oc, "sio-boundary-apply", dw_get_sio_boundary_apply,
+                                   dw_set_sio_boundary_apply);
+    object_class_property_set_description(oc, "sio-boundary-apply",
+                                          "[model] plan U.1 (paused-time SIO link): the AP's XFER is "
+                                          "stamped (HELLO version 2), answered from the paused TX FIFO and "
+                                          "applied at its stamp; needs darwin-link and timebase-quantum-ns "
+                                          "(a defaulted option is dropped with one line otherwise); default: "
+                                          "on; =off is the on-arrival link");
+    object_class_property_add(oc, "sio-vclock-offset-ns", "int", dw_get_sio_offset, dw_set_sio_offset,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "sio-vclock-offset-ns",
+                                          "[harness] plan U.2: Darwin vclock minus the AP vclock at the same "
+                                          "instant (the launcher sets it while paused, from the phase-1 "
+                                          "gate); needed before the first stamped XFER");
     object_class_property_add_str(oc, "timebase-boundary", dw_get_timebase_boundary, NULL);
     object_class_property_set_description(oc, "timebase-boundary",
                                           "[harness] Read-only JSON (E9880, J.3): run state, "

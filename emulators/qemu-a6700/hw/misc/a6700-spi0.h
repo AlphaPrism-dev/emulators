@@ -62,6 +62,8 @@ void a6700_spi0_frame_counts(uint64_t *tx, uint64_t *rx);
  */
 void a6700_spi0_set_boundary_apply(bool on);
 void a6700_spi0_note_boundary(int64_t ns);
+/* plan U.1.2: the next stop is an SIO cut, not a boundary: the outbox stays queued until the boundary. */
+void a6700_spi0_note_cut(void);
 /* Frames received and not yet taken by spi0-apply, and scheduled level frames not yet fired. */
 bool a6700_spi0_queue_counts(uint64_t *queued, uint64_t *pending);
 /* spi0-apply at the paused boundary: returns NULL, or the reason it was refused. */

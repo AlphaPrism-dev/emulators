@@ -141,11 +141,47 @@ static void a6700_timebase_poll_done(Notifier *n, void *data)
 
 static Notifier a6700_timebase_poll_notifier = { .notify = a6700_timebase_poll_done };
 
+/*
+ * plan U.1.2 (sio-boundary-apply): a device shortens the stop of the current epoch to ns (a min against the
+ * next boundary; a file-scope cut, not a field, so the snapshot layout is unchanged).  A cut is a stop inside the
+ * epoch, not a boundary: the epoch count, the SPI0 boundary note and the outbox flush are left alone (plan U
+ * notes 2).  Ignored without a quantum, at or after the next boundary, or at or before the clock.
+ */
+static int64_t a6700_timebase_cut_ns;   /* 0 = no cut pending */
+
+static inline void a6700_timebase_cut(int64_t ns)
+{
+    A6700Timebase *tb = a6700_bar.tb;
+
+    if (!tb || !tb->quantum_ns || ns >= tb->next_ns || ns <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+        return;
+    }
+    if (a6700_timebase_cut_ns && a6700_timebase_cut_ns <= ns) {
+        return;
+    }
+    a6700_timebase_cut_ns = ns;
+    timer_mod(tb->timer, ns);
+}
+
 static void a6700_timebase_fire(void *opaque)
 {
     A6700Timebase *tb = opaque;
     CPUState *cpu;
 
+    if (a6700_timebase_cut_ns) {
+        /* plan U.1.2: the SIO cut (not a boundary): the timer is re-armed at the boundary, the stop is plain */
+        a6700_timebase_cut_ns = 0;
+        timer_mod(tb->timer, tb->next_ns);
+        a6700_spi0_note_cut();
+        a6700_timebase_boundary_pending = false;
+        qemu_system_vmstop_request_prepare();
+        qemu_system_vmstop_request(RUN_STATE_PAUSED);
+        CPU_FOREACH(cpu) {
+            cpu->stop = true;
+            qemu_cpu_kick(cpu);
+        }
+        return;
+    }
     a6700_spi0_note_boundary(tb->next_ns);   /* plan P.1: the nominal boundary ns, not the stop overshoot */
     tb->epoch++;
     tb->next_ns += (int64_t)tb->quantum_ns;
@@ -210,6 +246,10 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
         error_setg(errp, "timebase-quantum-ns: refused while the VM runs (set it while paused)");
         return false;
     }
+    if (a6700_timebase_cut_ns) {
+        error_setg(errp, "timebase-quantum-ns: refused while an SIO cut stop is pending (plan U.1.2)");
+        return false;
+    }
     if (!val) {
         error_setg(errp, "timebase-quantum-ns: 0 (off) is not a settable value");
         return false;
@@ -248,13 +288,14 @@ static inline bool a6700_timebase_set_quantum(A6700Timebase *tb, uint64_t val, E
  * (received, not yet taken by spi0-apply) and "pending" (scheduled level frames not yet fired) are added.
  * J.2: "sio" is {"tx", "rx"} the same way for the SIO link (a6700-sio.c): XFER/XFER_RESP frames
  * sent and received by this process (the AP is master, Darwin the slave; zero on the CP).
+ * U.1: with sio-boundary-apply, "sio" adds "queued" (XFERs held for their stamp) and "applied".
  * Reading it changes no machine state; it is not part of the snapshot layout (no setter).
  * Takes ownership of link_json.
  */
 static inline char *a6700_timebase_boundary_json_x(char *link_json, char *extra_json)
 {
-    uint64_t spi0_tx, spi0_rx, spi0_queued, spi0_pending, sio_tx, sio_rx;
-    char *spi0_extra = NULL, *out;
+    uint64_t spi0_tx, spi0_rx, spi0_queued, spi0_pending, sio_tx, sio_rx, sio_queued, sio_applied;
+    char *spi0_extra = NULL, *sio_extra = NULL, *out;
 
     a6700_spi0_frame_counts(&spi0_tx, &spi0_rx);
     if (a6700_spi0_queue_counts(&spi0_queued, &spi0_pending)) {
@@ -262,16 +303,21 @@ static inline char *a6700_timebase_boundary_json_x(char *link_json, char *extra_
                                      spi0_queued, spi0_pending);
     }
     a6700_sio_frame_counts(&sio_tx, &sio_rx);
+    if (a6700_sio_queue_counts(&sio_queued, &sio_applied)) {   /* plan U.1: the stamped link's queue */
+        sio_extra = g_strdup_printf(",\"queued\":%" PRIu64 ",\"applied\":%" PRIu64, sio_queued, sio_applied);
+    }
     out = g_strdup_printf("{\"status\":\"%s\",\"vclock_ns\":%" PRId64
                           ",\"icount\":%" PRIu64 ",\"link\":%s,\"spi0\":{\"tx\":%" PRIu64
-                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "}%s}",
+                          ",\"rx\":%" PRIu64 "%s},\"sio\":{\"tx\":%" PRIu64 ",\"rx\":%" PRIu64 "%s}%s}",
                           RunState_str(runstate_get()),
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                           (uint64_t)replay_get_current_icount(),
                           link_json ? link_json : "null", spi0_tx, spi0_rx,
                           spi0_extra ? spi0_extra : "", sio_tx, sio_rx,
+                          sio_extra ? sio_extra : "",
                           extra_json ? extra_json : "");
 
+    g_free(sio_extra);
     g_free(spi0_extra);
     g_free(extra_json);
     g_free(link_json);

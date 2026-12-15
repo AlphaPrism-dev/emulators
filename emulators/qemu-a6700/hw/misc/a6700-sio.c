@@ -39,6 +39,11 @@
  * cause (never a synchronous vm_stop: START runs inside a vCPU MMIO write).  The launcher reports
  * that stop as stop.reason "sio-timeout".  Without a connected, greeted peer START leaves BUSY
  * set (fail-closed: no byte is invented; the loader then times out its poll, error 3).
+ * plan U.1 (sio-boundary-apply, default on through the machine): the START sends a stamped XFER
+ * {seq, u64 stamp, n bytes}, the stamp being the guest ns of the START; the machine is asked for a stop
+ * A6700_SIO_CUT_NS later (U.1.2, the epoch then holds one frame).  Darwin answers from its paused TX FIFO
+ * and applies the frame at its stamp (sony-a6700-darwin.c dw_sio_receive / dw_sio_apply).  HELLO version 2
+ * when on.  =off: the on-arrival exchange above, HELLO version 1.
  * Snapshots are blocked while the device exists.
  */
 #include "qemu/osdep.h"
@@ -81,6 +86,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700SioState, A6700_SIO)
  * no property): the snapshot layout is unchanged.
  */
 static uint64_t sio_frames_tx, sio_frames_rx;
+
+/*
+ * plan U.1 (sio-boundary-apply, file scope like the counters, one SIO endpoint per process): the stamped
+ * XFER and HELLO version 2.  The AP stamps each XFER with its guest ns and asks for a stop SIO_CUT ns later
+ * (U.1.2).  sio_queue_in / sio_queue_out: XFERs sent and answers received (queued = in - out).
+ */
+static bool sio_bapply;
+static A6700SioCutFn sio_cut_fn;
+static uint64_t sio_queue_in, sio_queue_out;
 
 struct A6700SioState {
     SysBusDevice parent_obj;
@@ -244,15 +258,20 @@ static bool sio_recv(A6700SioState *s, uint8_t want, uint8_t *body, uint32_t len
     return true;
 }
 
+static uint8_t sio_version(void)
+{
+    return sio_bapply ? DW_LINK_VERSION_STAMPED : DW_LINK_VERSION;
+}
+
 static bool sio_hello(A6700SioState *s, int64_t deadline)
 {
-    uint8_t b[4] = { DW_LINK_VERSION, DW_ROLE_AP, 0, 0 };
+    uint8_t b[4] = { sio_version(), DW_ROLE_AP, 0, 0 };
 
     if (!sio_send(s, DW_LINK_HELLO, b, sizeof(b)) ||
         !sio_recv(s, DW_LINK_HELLO, b, sizeof(b), deadline)) {
         return false;
     }
-    if (b[0] != DW_LINK_VERSION || b[1] != DW_ROLE_DARWIN) {
+    if (b[0] != sio_version() || b[1] != DW_ROLE_DARWIN) {
         sio_fail(s, "HELLO version/role from the Darwin side");
         return false;
     }
@@ -265,11 +284,23 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t deadline)
 {
     uint8_t body[DW_LINK_MAX_PAYLOAD];
     uint8_t tx0 = s->data[0];
+    uint32_t hdr = 4;
 
     s->seq++;
     stl_le_p(body, s->seq);
-    memcpy(body + 4, s->data, n);
-    if (!sio_send(s, DW_LINK_XFER, body, 4 + n)) {
+    if (sio_bapply) {
+        /* plan U.1: the frame carries the START's guest ns; the stop is cut to a short epoch (U.1.2) */
+        int64_t stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        stq_le_p(body + 4, stamp);
+        hdr += DW_LINK_STAMP;
+        if (sio_cut_fn) {
+            sio_cut_fn(stamp + A6700_SIO_CUT_NS);
+        }
+        a6700_sio_count_queue(true);
+    }
+    memcpy(body + hdr, s->data, n);
+    if (!sio_send(s, DW_LINK_XFER, body, hdr + n)) {
         return false;
     }
     sio_frames_tx++;
@@ -282,6 +313,7 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t deadline)
         return false;
     }
     memcpy(s->data, body + 4, n);
+    a6700_sio_count_queue(false);
     s->xfers++;
     if (s->logged < SIO_LOG_MAX || s->xfers % 100 == 0) {
         s->logged++;
@@ -344,6 +376,39 @@ void a6700_sio_count_frame(bool sent)
     } else {
         sio_frames_rx++;
     }
+}
+
+/* plan U.1: the machine sets the option before the device is realized (the HELLO version depends on it). */
+void a6700_sio_set_boundary_apply(bool on)
+{
+    sio_bapply = on;
+}
+
+/* plan U.1.2: the AP's stop-cut hook (the machine's a6700_timebase_cut); unset means no cut. */
+void a6700_sio_set_cut(A6700SioCutFn fn)
+{
+    sio_cut_fn = fn;
+}
+
+/* plan U.1: XFER held for its stamp (in) or answered / applied (out); counted only with sio-boundary-apply. */
+void a6700_sio_count_queue(bool in)
+{
+    if (!sio_bapply) {
+        return;
+    }
+    if (in) {
+        sio_queue_in++;
+    } else {
+        sio_queue_out++;
+    }
+}
+
+/* plan U.1: the boundary JSON counters (queued = in - out, applied = out); false when the option is off. */
+bool a6700_sio_queue_counts(uint64_t *queued, uint64_t *applied)
+{
+    *queued = sio_queue_in - sio_queue_out;
+    *applied = sio_queue_out;
+    return sio_bapply;
 }
 
 /* ------------------------------------------------------------------ registers */

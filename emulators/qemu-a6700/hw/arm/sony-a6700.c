@@ -6681,6 +6681,7 @@ typedef struct SonyA6700MachineState {
     bool pcie_ob_aperture;      /* plan I default on: outbound window 0xD8000000 follows the iATU regions */
     bool pcie_prsnt_net;        /* plan Q.1 default on: CP PRSNT net on AP P17.7 (needs spi0-boundary-apply) */
     bool pcie_mem_link;         /* plan Q.3 default on: MEM outbound region to the CP (needs the aperture, the link) */
+    bool sio_boundary_apply;    /* plan U.1 default on: stamped SIO link, paused-time (needs darwin-link and timebase-quantum-ns) */
     bool ddrc_cmd;              /* plan R.2 default on: command-driven AP DDRC (WRMODE, INTSTAT, LPSTATE) */
     bool ap_dram_lo_alias;      /* plan L default on: the AP cores see DRAM at its 32-bit bus address (CPU view) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
@@ -18882,6 +18883,7 @@ enum {
 #define A6700_DEFON2_SPI0_BOUNDARY_APPLY (1ull << 46)
 #define A6700_DEFON2_PCIE_PRSNT_NET (1ull << 47)
 #define A6700_DEFON2_PCIE_MEM_LINK (1ull << 48)
+#define A6700_DEFON2_SIO_BOUNDARY_APPLY (1ull << 49)
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18993,6 +18995,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-prsnt-net");
     A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->spi0_boundary_apply || !ms->pcie_ob_aperture, pcie_mem_link, A6700_DEFON2_PCIE_MEM_LINK,
                      "pcie-mem-link");
+    A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->tb.quantum_ns, sio_boundary_apply, A6700_DEFON2_SIO_BOUNDARY_APPLY,
+                     "sio-boundary-apply");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -19442,6 +19446,18 @@ static void sony_a6700_set_pcie_mem_link(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->pcie_mem_link = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_LINK;
+}
+
+/* plan U.1 sio-boundary-apply (default on, needs darwin-link and timebase-quantum-ns) */
+static bool sony_a6700_get_sio_boundary_apply(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->sio_boundary_apply;
+}
+
+static void sony_a6700_set_sio_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->sio_boundary_apply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SIO_BOUNDARY_APPLY;
 }
 
 /* plan R.2 ddrc-cmd (default on, no prerequisite): read the value; the set is an explicit choice */
@@ -21227,6 +21243,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->spi0_boundary_apply = true; /* plan P.1; drops (one line) without spi0-link or timebase-quantum-ns */
     s->pcie_prsnt_net = true;      /* plan Q.1; drops (one line) without the link, boundary-apply or gpio-model */
     s->pcie_mem_link = true;       /* plan Q.3; drops (one line) without the link, boundary-apply or the aperture */
+    s->sio_boundary_apply = true;  /* plan U.1; drops (one line) without darwin-link or timebase-quantum-ns */
     s->ddrc_cmd = true;            /* plan R.2; no prerequisite (the DDRC block is always mapped); =off keeps the forced bits */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
@@ -22033,6 +22050,12 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
  */
 #define A6700_SIO0_BASE      0xF1005000ULL
 #define A6700_SIO0_GIC_INPUT 0xE5          /* [O] GPL irqs.h: 261 - 32 */
+
+/* plan U.1.2: the SIO channel's stamped START asks for a stop at the cut (a min against the epoch's boundary) */
+static void a6700_sio_cut_stop(int64_t ns)
+{
+    a6700_timebase_cut(ns);
+}
 
 static void a6700_create_darwin_sio(DeviceState *gic)
 {
@@ -23495,6 +23518,11 @@ static void sony_a6700_init(MachineState *machine)
         error_report("pcie-mem-link=on needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (plan Q.3)");
         exit(1);
     }
+    if (ms->sio_boundary_apply && (ms->defon2_explicit & A6700_DEFON2_SIO_BOUNDARY_APPLY) &&
+        !(a6700_darwin_link && *a6700_darwin_link && ms->tb.quantum_ns)) {
+        error_report("sio-boundary-apply=on needs darwin-link and timebase-quantum-ns (plan U.1)");
+        exit(1);
+    }
     if (ms->spi0_link && *ms->spi0_link) {
         a6700_spi0_set_boundary_apply(ms->spi0_boundary_apply);   /* the HELLO version depends on it */
         a6700_spi0_set_prsnt(ms->pcie_prsnt_net);                 /* plan Q.1 */
@@ -23505,6 +23533,8 @@ static void sony_a6700_init(MachineState *machine)
         exit(1);
     }
     if (a6700_darwin_link && *a6700_darwin_link) {
+        a6700_sio_set_boundary_apply(ms->sio_boundary_apply);   /* plan U.1: HELLO version 2 and the stamped XFER */
+        a6700_sio_set_cut(a6700_sio_cut_stop);                  /* plan U.1.2: the AP's cut of the stop */
         a6700_create_darwin_sio(gic);   /* E6700011 */
     }
     if (ms->i2c_designware) {   /* AP-09; =off leaves both windows in the a6700-soc catch-all */
@@ -24228,6 +24258,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted "
                                           "option is dropped with one line otherwise); default: on; =off: MEM stays "
                                           "an unsupported request");
+    object_class_property_add_bool(oc, "sio-boundary-apply",
+                                   sony_a6700_get_sio_boundary_apply,
+                                   sony_a6700_set_sio_boundary_apply);
+    object_class_property_set_description(oc, "sio-boundary-apply",
+                                          "[model] plan U.1 (paused-time AP SIO link): the START sends a stamped "
+                                          "XFER (HELLO version 2), the epoch stops at the SIO cut (plan U.1.2), "
+                                          "the answer is applied by Darwin at its stamp; needs darwin-link and "
+                                          "timebase-quantum-ns (a defaulted option is dropped with one line "
+                                          "otherwise); default: on; =off is the on-arrival link");
     object_class_property_add_bool(oc, "ddrc-cmd",
                                    sony_a6700_get_ddrc_cmd,
                                    sony_a6700_set_ddrc_cmd);

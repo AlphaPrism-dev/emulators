@@ -560,6 +560,10 @@
     "group": "model",
     "type": "bool"
    },
+   "sio-boundary-apply": {
+    "group": "model",
+    "type": "bool"
+   },
    "spacc-engine": {
     "group": "stand-in",
     "type": "bool"
@@ -1059,6 +1063,14 @@
    "darwin-pins": {
     "group": "param",
     "type": "str"
+   },
+   "sio-boundary-apply": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sio-vclock-offset-ns": {
+    "group": "harness",
+    "type": "int"
    },
    "timebase-boundary": {
     "group": "harness",
