@@ -1032,6 +1032,10 @@
    }
   },
   "sony-a6700-darwin": {
+   "board-power-on": {
+    "group": "model",
+    "type": "bool"
+   },
    "darwin-adc": {
     "group": "param",
     "type": "str"
