@@ -1728,6 +1728,67 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 #define CP_ADAM_PT_MAX_CPUS 8   /* PT_MAX_CPUS of patch_rr_parallel_time.py: 4 CP cores + 2 Adam */
 #define CP_ADAM_RDY_NS 1000000  /* [A] P8.4 -> P9.7, as the adam-stub default */
 #define CP_ADAM_SR 0x00u        /* [A] RDSR byte: bits 7:2 clear [O 0x1608A2]; WIP and WEL clear */
+/*
+ * plan AI2 (adam=on, default on; file-scope state, layout-neutral): the devices the Adam loader
+ * needs (census adam-loader-census.md sections 3, 4 and 7). Offsets "+0x" are from the loader base
+ * 0x0FEC0000 (ld/M.txt). Labels: [O] loader code or evidence, [I] inference, [A] assumption,
+ * [U] unknown. Each rule names the loader write->poll pair it answers.
+ *   - INTROM handoff [I]: boot request 1 stores 1 at SRAM 0x0FE00100 (cp_adam_real_reg_write).
+ *   - GIC, SP804 timers, PL011, copy engine, storage pages, PHY APB, DDRC, DDR RAM and the CP
+ *     0xF8 RAM: cp_adam_devices_create. Snapshot: blob "cp-adam" instance 3 (cp_adam_dev, the
+ *     storage pages, DDRC and PHY buffers); the DDR and CP RAM are QEMU RAM blocks.
+ */
+#define CP_ADAM_GICD      0x01021000u   /* [O] GICv2 distributor */
+#define CP_ADAM_GICC      0x01022000u   /* [O] GICv2 CPU interface (PERIPHBASE 0x01020000 [I]) */
+#define CP_ADAM_NIRQ      192           /* [O] INTIDs 0..191: ICFGR stores at +0xC08..+0xC2C */
+#define CP_ADAM_TICK_INTID 53           /* [O] INTID 53 enabled (ISENABLER1 bit 21), target CPU0 */
+#define CP_ADAM_TIM_HZ    48000000u     /* [I] SP804 clock: LOAD 48000 = 1 ms tick (census 4, 0x01001000) */
+#define CP_ADAM_TIM_BASE  0x01000000u   /* [O] SP804 #0 (+0x0000, error delay), #1 (0x01001000), #2 (0x01002000) */
+#define CP_ADAM_DMA_BASE  0x0100B000u   /* [I identity, O registers] memory-to-memory copy engine */
+#define CP_ADAM_UART_BASE 0x0100D000u   /* [O] PL011: IBRD 0x34, FBRD 5, LCR_H 0x60, CR 0x301 */
+#define CP_ADAM_PHY_BASE  0x02000000u   /* [I DWC] PHY APB, 16-bit registers at 2 x regaddr */
+#define CP_ADAM_PHY_SIZE  0x00200000u   /* [O] registers 0x021A0008..0x021A0134 used; 2 MiB span (census 7) */
+#define CP_ADAM_PHY_D0004 0x001A0008u   /* UctWriteProtShadow, mailbox status: PHY reg 0xD0004 x2 */
+#define CP_ADAM_PHY_D0031 0x001A0062u   /* mailbox ack (write 0) */
+#define CP_ADAM_PHY_D0032 0x001A0064u   /* mailbox message */
+#define CP_ADAM_PHY_D0034 0x001A0068u   /* mailbox message, second word */
+#define CP_ADAM_PHY_D0099 0x001A0132u   /* MicroReset: write 0 releases the PHY uC and posts a message */
+#define CP_ADAM_DDRC_BASE 0x03200000u   /* [I] uMCTL2-class DDR controller and pad IO */
+#define CP_ADAM_DDRC_SIZE 0x00008000u   /* [O] 0x03200000..0x03207FFF (0x03205xxx pad IO inside) */
+#define CP_ADAM_DDR_BASE  0x10000000u   /* [I] DDR: 4 x 64 MiB banks (cp_adam_xlate, bank values 0..3 [O]) */
+#define CP_ADAM_DDR_SIZE  0x10000000u
+#define CP_ADAM_CPRAM_BASE 0xF8000000ULL /* [I] CP RAM for the buffer objects (census 6, loader-independent) */
+#define CP_ADAM_CPRAM_SIZE 0x01000000u   /* 16 MiB: M6 pages 0xF8000000..0xF8FFFFFF */
+#define CP_ADAM_NSTORE    7
+
+/* plain storage page (reset 0): the loader's clock, pad, GPIO and DDR sequencer blocks [O census 4] */
+typedef struct CpAdamPage {
+    const char *name;
+    uint32_t base, size;
+    bool self_clear;            /* 0x01033080 reads 0 at once after the write (loader +0x1B14..+0x1B24) */
+    uint8_t *buf;
+} CpAdamPage;
+
+static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
+    { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4) */
+    { "adam.crg", 0x01010000, 0x1000, false, NULL },       /* CRG; the CP's bank 0x800 and drive 0xC50 land here */
+    { "adam.gpio", 0x01013000, 0x1000, false, NULL },      /* +0x50, +0x60 */
+    { "adam.serial", 0x01032000, 0x1000, false, NULL },    /* +0x0C never busy (loader +0x0A98..+0x0B60 only if [r6+2]) */
+    { "adam.ddr-seq", 0x01033000, 0x1000, true, NULL },    /* +0x80 request/ack (loader +0x1B14, +0x1B24) */
+    { "adam.ddr-clk0", 0x03180000, 0x1000, false, NULL },  /* 0xFF stores (loader +0x25EC, +0x2600) */
+    { "adam.ddr-clk", 0x031C0000, 0x1000, false, NULL },   /* +0x120 gate (loader +0x1990) */
+};
+
+typedef struct CpAdamDev {
+    uint32_t phy_msg;           /* a training message is present: set by MicroReset 0, cleared by the ack */
+    uint32_t dma[0x40 / 4];     /* copy engine +0x00..+0x3C (loader +0x1680) */
+} CpAdamDev;
+
+static CpAdamDev cp_adam_dev;
+static uint8_t *cp_adam_phy;        /* PHY APB, 2 MiB */
+static uint8_t *cp_adam_ddrc;       /* DDR controller, 32 KiB */
+static AddressSpace cp_adam_as;     /* the Adam space, for the copy engine */
+static CPUState *cp_adam_cpu_all[CP_ADAM_NCPU];
 
 static void cp_adam_unmapped(const char *what, hwaddr addr, unsigned size, uint64_t val)
 {
@@ -1834,6 +1895,11 @@ static MemTxResult cp_adam_real_reg_write(hwaddr cpaddr, uint32_t adam, uint32_t
         fprintf(stderr, "adam: boot %u request entry=0x%08x pc=0x%08x\n", cp_adam.boots,
                 cp_adam.entry, cp_adam_pc());
         if (cp_adam.boots == 1) {
+            /*
+             * plan AI2 [I, INTROM handoff stand-in]: SRAM 0x0FE00100 := 1 before CPU0 starts. The loader's
+             * main requires it (+0x5DC4..+0x5DD0, else fatal(-2) at +0x5DD8); no Adam or CP code writes it.
+             */
+            stl_le_p(cp_adam_fe + 0x100, 1);
             async_run_on_cpu(cp_adam_cpu0, cp_adam_release_work, RUN_ON_CPU_NULL);
         }
         cp_adam_log_regions(cp_adam.boots == 1 ? "at boot 1" : "at boot 2");
@@ -1887,6 +1953,7 @@ static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val
             return cp_adam_refuse("bank value", cpaddr, adam, val, true);
         }
         cp_adam.bank = b;
+        stl_le_p(cp_adam_pages[1].buf + (adam - 0x01010000u), val);   /* plan AI2: the CRG page (+0x800) */
         return MEMTX_OK;
     }
     if (adam == CP_ADAM_DRIVE_REG) {
@@ -1894,6 +1961,7 @@ static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val
             return cp_adam_refuse("drive register value", cpaddr, adam, val, true);
         }
         cp_adam.drive = val;
+        stl_le_p(cp_adam_pages[1].buf + (adam - 0x01010000u), val);   /* plan AI2: the CRG page (+0xC50) */
         fprintf(stderr, "adam: drive 0x01010C50 <- 0x%06" PRIx64 " pc=0x%08x\n", val,
                 cp_adam_pc());
         return MEMTX_OK;
@@ -5945,6 +6013,9 @@ static void cp_adam_cpus_create(MemoryRegion *space)
         qdev_realize(DEVICE(cpuobj[i]), NULL, &error_fatal);
     }
     cp_adam_cpu0 = CPU(cpuobj[0]);
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        cp_adam_cpu_all[i] = CPU(cpuobj[i]);   /* plan AI2: the GIC wiring reaches both cores */
+    }
 }
 
 static void cp_adam_real_reset(void *opaque)
@@ -5957,6 +6028,386 @@ static void cp_adam_real_reset(void *opaque)
     cp_adam.bootreq = 0;
     memset(cp_adam_regpage, 0, sizeof(cp_adam_regpage));
     cp_adam_status_seen = false;
+    /* plan AI2: plain storage resets to 0 with the machine (the DDR and CP RAM keep their contents) */
+    for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
+        memset(cp_adam_pages[i].buf, 0, cp_adam_pages[i].size);
+    }
+    memset(cp_adam_ddrc, 0, CP_ADAM_DDRC_SIZE);
+    memset(cp_adam_phy, 0, CP_ADAM_PHY_SIZE);
+    memset(&cp_adam_dev, 0, sizeof(cp_adam_dev));
+}
+
+/* plan AI2: storage page access (plain bytes; the self-clearing request/ack word reads 0) */
+static uint64_t cp_adam_page_read(void *opaque, hwaddr off, unsigned size)
+{
+    const CpAdamPage *p = opaque;
+
+    if (off + size > p->size) {
+        return 0;
+    }
+    if (p->self_clear && off == 0x80) {
+        return 0;   /* [I self-clear, O poll] 0x01033080 reads 0 at once after the write (+0x1B24 etc.) */
+    }
+    return ldn_le_p(p->buf + off, size);
+}
+
+static void cp_adam_page_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    const CpAdamPage *p = opaque;
+
+    if (off + size <= p->size) {
+        stn_le_p(p->buf + off, size, val);
+    }
+}
+
+static const MemoryRegionOps cp_adam_page_ops = {
+    .read = cp_adam_page_read,
+    .write = cp_adam_page_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 copy engine (loader +0x1680, called once from +0x20E0 with count << 1 [O]): +0x00 control,
+ * +0x10 = length - 1, +0x14 source, +0x18 destination (= 0x02000000 + 2 x regaddr [O]), +0x1C/+0x20
+ * fixed, +0x28 = 0x11100000 starts the copy, +0x30 bit 16 is the busy poll (loader +0x1778 expects 0).
+ * The copy completes at once [A timing]; the registers are stored as written.
+ */
+static void cp_adam_dma_start(void)
+{
+    uint32_t len = cp_adam_dev.dma[0x10 / 4] + 1;
+    uint32_t src = cp_adam_dev.dma[0x14 / 4], dst = cp_adam_dev.dma[0x18 / 4];
+    g_autofree uint8_t *buf = NULL;
+    MemTxResult r;
+
+    if (len == 0 || len > CP_ADAM_DDR_SIZE) {
+        cp_adam_unmapped("dma length", CP_ADAM_DMA_BASE + 0x10, 4, len);
+        return;
+    }
+    buf = g_malloc(len);
+    r = address_space_read(&cp_adam_as, src, MEMTXATTRS_UNSPECIFIED, buf, len);
+    if (r == MEMTX_OK) {
+        r = address_space_write(&cp_adam_as, dst, MEMTXATTRS_UNSPECIFIED, buf, len);
+    }
+    fprintf(stderr, "adam: DMA copy src=0x%08x dst=0x%08x len=0x%x result=%u\n", src, dst, len,
+            (unsigned)r);
+    if (r != MEMTX_OK) {
+        cp_adam_unmapped("dma access", dst, len, r);
+    }
+}
+
+static uint64_t cp_adam_dma_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v;
+
+    if (off >= sizeof(cp_adam_dev.dma)) {
+        return 0;
+    }
+    v = cp_adam_dev.dma[off / 4];
+    if (off == 0x30) {
+        v &= ~(1u << 16);   /* copy done at once: busy bit clear */
+    }
+    return v;
+}
+
+static void cp_adam_dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off >= sizeof(cp_adam_dev.dma)) {
+        return;
+    }
+    cp_adam_dev.dma[off / 4] = val;
+    if (off == 0x28) {
+        cp_adam_dma_start();
+    }
+}
+
+static const MemoryRegionOps cp_adam_dma_ops = {
+    .read = cp_adam_dma_read,
+    .write = cp_adam_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 PHY APB (loader +0x1798 image writes, +0x15E8..+0x1674 mailbox). The firmware images are
+ * stored as written. Mailbox [O]: MicroReset D0099 written 0 (loader +0x3760, sequence +0x3748..+0x3770
+ * and +0x3800) posts message 0x07 (D0032) and sets D0004 bit 0 to 0; the loader reads it (+0x1614,
+ * +0x1630), writes 0 to D0031 (+0x1648) and polls bit 0 = 1 (+0x1660). Message 0x07 is a labelled
+ * stand-in for the PHY uC result [A]; D0034 is zero [U].
+ */
+static uint64_t cp_adam_phy_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint64_t v;
+
+    if (off + size > CP_ADAM_PHY_SIZE) {
+        return 0;
+    }
+    v = ldn_le_p(cp_adam_phy + off, size);
+    if (off <= CP_ADAM_PHY_D0004 && CP_ADAM_PHY_D0004 < off + size) {
+        unsigned sh = 8 * (CP_ADAM_PHY_D0004 - off);
+
+        v = (v & ~(1ULL << sh)) | ((uint64_t)!cp_adam_dev.phy_msg << sh);
+    }
+    return v;
+}
+
+static void cp_adam_phy_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off + size > CP_ADAM_PHY_SIZE) {
+        return;
+    }
+    stn_le_p(cp_adam_phy + off, size, val);
+    if (off <= CP_ADAM_PHY_D0099 && CP_ADAM_PHY_D0099 < off + size &&
+        ldn_le_p(cp_adam_phy + CP_ADAM_PHY_D0099, 2) == 0) {
+        cp_adam_dev.phy_msg = 1;
+        stw_le_p(cp_adam_phy + CP_ADAM_PHY_D0032, 0x07);   /* [A] training message 0x07 */
+        stw_le_p(cp_adam_phy + CP_ADAM_PHY_D0034, 0);      /* [U] second word, zero */
+        fprintf(stderr, "adam: PHY MicroReset release, message 0x07 posted (loader +0x3760)\n");
+    }
+    if (off <= CP_ADAM_PHY_D0031 && CP_ADAM_PHY_D0031 < off + size &&
+        ldn_le_p(cp_adam_phy + CP_ADAM_PHY_D0031, 2) == 0) {
+        cp_adam_dev.phy_msg = 0;   /* the ack (loader +0x1648), bit 0 reads 1 (+0x1660) */
+    }
+}
+
+static const MemoryRegionOps cp_adam_phy_ops = {
+    .read = cp_adam_phy_read,
+    .write = cp_adam_phy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 DDR controller. Plain storage (reset 0) with the three derived bits below; each names its
+ * loader write->poll pairs (revision 2 rules in the plan). Meaning of every rule [U].
+ */
+static uint64_t cp_adam_ddrc_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v;
+
+    if (off >= CP_ADAM_DDRC_SIZE) {
+        return 0;
+    }
+    v = ldl_le_p(cp_adam_ddrc + off);
+    if (off == 0x7800) {
+        /*
+         * [I, fitted; meaning U] bit 0 = bit 16 of the last 0x03207548 write XOR bit 31 of 0x03207504.
+         * Pairs: 0x1AC4 (0x80010000, 0x7504 set at 0x1A3C) -> 0 at 0x1AD8; 0x1C8C (0x80000000) -> 1 at
+         * 0x1CC4; 0x2638 (0x80010000, 0x7504 cleared at 0x1D0C) -> 1 at 0x2654 (helper 0x1404 expects 1).
+         */
+        uint32_t w548 = ldl_le_p(cp_adam_ddrc + 0x7548), w504 = ldl_le_p(cp_adam_ddrc + 0x7504);
+
+        v = (v & ~1u) | (((w548 >> 16) ^ (w504 >> 31)) & 1);
+    } else if (off == 0x7760) {
+        /*
+         * [O] bits 11:8 read 0 (poll 0x1A14, &0xF00 == 0); bits 7:4 = 1 when the last 0x03207710 write
+         * has bit 8 set and bit 9 clear, else 0. Pairs: 0x1AA0 (0x100) -> 0x1AB0 (&0xF0 == 0x10);
+         * 0x1CD8 (RMW 0x200, reads 0x300) -> 0x1CEC (&0xF0 == 0).
+         */
+        uint32_t w710 = ldl_le_p(cp_adam_ddrc + 0x7710);
+
+        v = (v & ~0xFF0u) | ((((w710 >> 8) & 1) && !((w710 >> 9) & 1)) ? 0x10u : 0);
+    }
+    return v;
+}
+
+static void cp_adam_ddrc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off >= CP_ADAM_DDRC_SIZE) {
+        return;
+    }
+    stl_le_p(cp_adam_ddrc + off, val);
+    if (off == 0x7680) {
+        /* [O pairs] 0x1A48 -> 0x1A58 and 0x1A64 -> 0x1A74 poll 0x7780 bit 0 = 1: the write sets it */
+        stl_le_p(cp_adam_ddrc + 0x7780, ldl_le_p(cp_adam_ddrc + 0x7780) | 1);
+    }
+}
+
+static const MemoryRegionOps cp_adam_ddrc_ops = {
+    .read = cp_adam_ddrc_read,
+    .write = cp_adam_ddrc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 UART output: the PL011 chardev of the Adam side. Each completed line goes to the CP log
+ * as "adam-uart: <line>" (CR dropped, a line of 255 bytes is cut). No launcher option.
+ */
+#define TYPE_CHARDEV_CP_ADAM_UART "chardev-cp-adam-uart"
+typedef struct CpAdamUartChardev {
+    Chardev parent;
+    char line[256];
+    unsigned len;
+} CpAdamUartChardev;
+
+#define CP_ADAM_UART_CHARDEV(obj) \
+    ((CpAdamUartChardev *)object_dynamic_cast(OBJECT(obj), TYPE_CHARDEV_CP_ADAM_UART))
+
+static int cp_adam_uart_chr_write(Chardev *chr, const uint8_t *buf, int len)
+{
+    CpAdamUartChardev *u = CP_ADAM_UART_CHARDEV(chr);
+
+    for (int i = 0; i < len; i++) {
+        if (buf[i] == '\r') {
+            continue;
+        }
+        if (buf[i] == '\n' || u->len == sizeof(u->line) - 1) {
+            u->line[u->len] = '\0';
+            fprintf(stderr, "adam-uart: %s\n", u->line);
+            u->len = 0;
+            if (buf[i] == '\n') {
+                continue;
+            }
+        }
+        u->line[u->len++] = buf[i];
+    }
+    return len;
+}
+
+#if A6700_QEMU_11
+/* 11.1: returning true without CHR_EVENT_OPENED is the old be_opened = false */
+static bool cp_adam_uart_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+{
+    return true;
+}
+#else
+static void cp_adam_uart_chr_open(Chardev *chr, ChardevBackend *backend, bool *be_opened,
+                                   Error **errp)
+{
+    *be_opened = false;
+}
+#endif
+
+static void cp_adam_uart_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
+{
+    ChardevClass *cc = CHARDEV_CLASS(oc);
+
+#if A6700_QEMU_11
+    cc->chr_open = cp_adam_uart_chr_open;
+#else
+    cc->open = cp_adam_uart_chr_open;
+#endif
+    cc->chr_write = cp_adam_uart_chr_write;
+}
+
+static Chardev *cp_adam_uart_chardev(void)
+{
+    static const TypeInfo info = {
+        .name = TYPE_CHARDEV_CP_ADAM_UART,
+        .parent = TYPE_CHARDEV,
+        .instance_size = sizeof(CpAdamUartChardev),
+        .class_init = cp_adam_uart_class_init,
+    };
+
+    if (!object_class_by_name(TYPE_CHARDEV_CP_ADAM_UART)) {
+        type_register_static(&info);
+    }
+    return qemu_chardev_new(NULL, TYPE_CHARDEV_CP_ADAM_UART, NULL, NULL, &error_fatal);
+}
+
+/* plan AI2 SP804 (qdev "sp804"): both clocks 48 MHz [I]; the sysbus IRQ merges both timers */
+static DeviceState *cp_adam_sp804(MemoryRegion *space, uint32_t base)
+{
+    DeviceState *dev = qdev_new("sp804");
+
+    qdev_prop_set_uint32(dev, "freq0", CP_ADAM_TIM_HZ);
+    qdev_prop_set_uint32(dev, "freq1", CP_ADAM_TIM_HZ);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(space, base, sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
+    return dev;
+}
+
+/*
+ * plan AI2 (adam=on): the Adam devices and the CP 0xF8 RAM, after the Adam cores exist. The GIC has
+ * num-cpu 2 and 192 INTIDs (QEMU arm_gic, revision 2); its IRQ/FIQ and the generic-timer PPIs of
+ * each core are wired as the CP's (cp_adam_cpus_create order, PPI base as in the CP's wiring).
+ * The copy engine uses cp_adam_as, the Adam space itself.
+ */
+static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
+{
+    DeviceState *gic = qdev_new(TYPE_ARM_GIC);
+    SysBusDevice *gicbus = SYS_BUS_DEVICE(gic);
+    DeviceState *tick, *uart;
+    MemoryRegion *mr, *ddr, *f8;
+    A6700SnapBlob *b;
+
+    qdev_prop_set_uint32(gic, "revision", 2);
+    qdev_prop_set_uint32(gic, "num-cpu", CP_ADAM_NCPU);
+    qdev_prop_set_uint32(gic, "num-irq", CP_ADAM_NIRQ);
+    qdev_prop_set_bit(gic, "has-security-extensions", false);
+    sysbus_realize_and_unref(gicbus, &error_fatal);
+    memory_region_add_subregion(space, CP_ADAM_GICD, sysbus_mmio_get_region(gicbus, 0));
+    memory_region_add_subregion(space, CP_ADAM_GICC, sysbus_mmio_get_region(gicbus, 1));
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        DeviceState *cpudev = DEVICE(cp_adam_cpu_all[i]);
+        int ppibase = (CP_ADAM_NIRQ - GIC_INTERNAL) + i * GIC_INTERNAL + GIC_NR_SGIS;
+
+        sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(gicbus, i + CP_ADAM_NCPU, qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        qdev_connect_gpio_out(cpudev, GTIMER_PHYS, qdev_get_gpio_in(gic, ppibase + 14));
+        qdev_connect_gpio_out(cpudev, GTIMER_VIRT, qdev_get_gpio_in(gic, ppibase + 11));
+        qdev_connect_gpio_out(cpudev, GTIMER_HYP, qdev_get_gpio_in(gic, ppibase + 10));
+        qdev_connect_gpio_out(cpudev, GTIMER_SEC, qdev_get_gpio_in(gic, ppibase + 13));
+    }
+
+    /* [O] SP804 #0 error delay (output unconnected, polled), #1 the 1 ms tick (INTID 53), #2 timebase */
+    cp_adam_sp804(space, CP_ADAM_TIM_BASE);
+    tick = cp_adam_sp804(space, CP_ADAM_TIM_BASE + 0x1000);
+    cp_adam_sp804(space, CP_ADAM_TIM_BASE + 0x2000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(tick), 0, qdev_get_gpio_in(gic, CP_ADAM_TICK_INTID - 32));
+
+    /* [O] PL011 at 0x0100D000, output to the log (cp_adam_uart_chardev) */
+    uart = qdev_new("pl011");
+    qdev_prop_set_chr(uart, "chardev", cp_adam_uart_chardev());
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    memory_region_add_subregion(space, CP_ADAM_UART_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0));
+
+    address_space_init(&cp_adam_as, space, "adam");
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &cp_adam_dma_ops, NULL, "adam.dma", 0x1000);
+    memory_region_add_subregion(space, CP_ADAM_DMA_BASE, mr);
+
+    for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
+        CpAdamPage *p = &cp_adam_pages[i];
+
+        p->buf = g_malloc0(p->size);
+        mr = g_new0(MemoryRegion, 1);
+        memory_region_init_io(mr, NULL, &cp_adam_page_ops, p, p->name, p->size);
+        memory_region_add_subregion(space, p->base, mr);
+    }
+
+    cp_adam_phy = g_malloc0(CP_ADAM_PHY_SIZE);
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &cp_adam_phy_ops, NULL, "adam.phy", CP_ADAM_PHY_SIZE);
+    memory_region_add_subregion(space, CP_ADAM_PHY_BASE, mr);
+
+    cp_adam_ddrc = g_malloc0(CP_ADAM_DDRC_SIZE);
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &cp_adam_ddrc_ops, NULL, "adam.ddrc", CP_ADAM_DDRC_SIZE);
+    memory_region_add_subregion(space, CP_ADAM_DDRC_BASE, mr);
+
+    /* [I] DDR as RAM (a QEMU RAM block, saved with the machine); no DDR init is modelled */
+    ddr = g_new0(MemoryRegion, 1);
+    memory_region_init_ram(ddr, NULL, "adam.ddr", CP_ADAM_DDR_SIZE, &error_fatal);
+    memory_region_add_subregion(space, CP_ADAM_DDR_BASE, ddr);
+
+    /* [I] CP RAM 0xF8000000..0xF8FFFFFF: the buffer object pages of the CP's log (census 6) */
+    f8 = g_new0(MemoryRegion, 1);
+    memory_region_init_ram(f8, NULL, "cp.adam-buffers", CP_ADAM_CPRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, CP_ADAM_CPRAM_BASE, f8);
+
+    b = a6700_snap_register("cp-adam", 3, &cp_adam_dev, sizeof(cp_adam_dev));
+    for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
+        a6700_snap_buf(b, cp_adam_pages[i].buf, cp_adam_pages[i].size);
+    }
+    a6700_snap_buf(b, cp_adam_ddrc, CP_ADAM_DDRC_SIZE);
+    a6700_snap_buf(b, cp_adam_phy, CP_ADAM_PHY_SIZE);
+    error_printf("sony-a6700-cp: adam devices (plan AI2): GIC 0x%x/0x%x 192 INTIDs, SP804 x3 48 MHz, "
+                 "PL011 0x%x (log), copy engine 0x%x, %u storage pages, PHY 2 MiB, DDRC 32 KiB, "
+                 "DDR 256 MiB, CP RAM 0xF8000000 16 MiB\n", CP_ADAM_GICD, CP_ADAM_GICC,
+                 CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
 }
 
 /*
@@ -5994,6 +6445,7 @@ static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
     memory_region_init_io(regs, NULL, &cp_adam_rp_ops, NULL, "adam.regpage", CP_ADAM_REG_SIZE);
     memory_region_add_subregion(space, CP_ADAM_REG_BASE, regs);
     cp_adam_cpus_create(space);
+    cp_adam_devices_create(space, sysmem);
 
     memory_region_init_io(win, NULL, &cp_adam_real_win_ops, NULL, "cp-adam-window",
                           CP_ADAM_WIN_SIZE);
