@@ -6644,6 +6644,13 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     qdev_prop_set_uint32(gic, "num-cpu", CP_ADAM_NCPU);
     qdev_prop_set_uint32(gic, "num-irq", CP_ADAM_NIRQ);
     qdev_prop_set_bit(gic, "has-security-extensions", false);
+    /*
+     * The Adam cores come after the 4 CP cores in QEMU's cpu_index order. arm_gic picks the banked CPU interface by
+     * cpu_index - first-cpu-index. Without this property Adam CPU0's GICC_PMR/CTLR and its banked distributor words
+     * (loader +0x0EA8..+0x1004) went to interface 4, so the loader's 1 ms tick never reached CPU0. Its `wfi` loop
+     * waiting for boot 2 (+0x5F14) then never woke (run ao-acc3).
+     */
+    qdev_prop_set_uint32(gic, "first-cpu-index", CPU(cp_adam_cpu_all[0])->cpu_index);
     sysbus_realize_and_unref(gicbus, &error_fatal);
     memory_region_add_subregion(space, CP_ADAM_GICD, sysbus_mmio_get_region(gicbus, 0));
     memory_region_add_subregion(space, CP_ADAM_GICC, sysbus_mmio_get_region(gicbus, 1));
