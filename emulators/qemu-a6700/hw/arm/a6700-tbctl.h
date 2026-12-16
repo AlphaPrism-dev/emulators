@@ -18,8 +18,9 @@
  *   C        "R ok"       qmp_cont(), the function behind QMP `cont`
  *
  * A failed request answers "E <message>".  After every stop of a running VM (the transition at which QEMU sends
- * the QMP STOP event) the machine writes "P <epoch> <run state>" from a bottom half, that is after do_vm_stop()
- * has returned; the launcher expects exactly one P per C and fails closed on any other.  The P/STOP equality
+ * the QMP STOP event) the machine writes "P <epoch> <run state>" from a bottom half on the iohandler context,
+ * the context its requests are served on, so the P leaves after do_vm_stop() has returned (a main-context BH could
+ * run inside the drain of do_vm_stop); the launcher expects exactly one P per C and fails closed on any other.  The P/STOP equality
  * holds because the P comes from the vm change state notification of do_vm_stop(); the P-003b barrier
  * (a6700-tbbarrier.h) also notifies on its silent stops, so the two channels refuse each other.
  *
@@ -40,6 +41,7 @@
 #include <sys/time.h>
 #include "qemu/cutils.h"
 #include "qemu/main-loop.h"
+#include "qemu/aio.h"                     /* aio_bh_new on the iohandler context */
 #include "qapi/qapi-commands-misc.h"       /* qmp_cont */
 #include "qapi/qapi-commands-run-state.h"  /* qmp_query_status */
 #include "system/runstate.h"
@@ -270,13 +272,17 @@ static bool a6700_tbctl_open(Object *machine, const char *spec, Error **errp)
     a6700_tbctl.fd = fd;
     a6700_tbctl.spec = g_strdup(spec);
     a6700_tbctl.machine = machine;
-    a6700_tbctl.stop_bh = qemu_bh_new(a6700_tbctl_stop_bh, NULL);
+    a6700_tbctl.stop_bh = aio_bh_new(iohandler_get_aio_context(), a6700_tbctl_stop_bh, NULL);
     a6700_tbctl.vmse = qemu_add_vm_change_state_handler(a6700_tbctl_vmstate, NULL);
     qemu_set_fd_handler(fd, a6700_tbctl_read, NULL, NULL);
     hello = g_strdup_printf("H %d %s\n", A6700_TBCTL_VERSION, object_get_typename(machine));
     a6700_tbctl_write(hello);
     g_free(hello);
-    return a6700_tbctl.fd >= 0;
+    if (a6700_tbctl.fd < 0) {
+        error_setg(errp, "timebase-ctl: the hello to %s was not sent", path);
+        return false;
+    }
+    return true;
 }
 
 #define A6700_TBCTL_DEFINE_PROPS(pfx)                                                     \
