@@ -487,7 +487,7 @@ static const hwaddr cp_rdcl0_group_bases[CP_RDCL0_GROUPS] = {
     0xF3510000ULL,
 };
 /*
- * [O] cp-camcore (plan AG; file-scope cp_camcore, default on; =off leaves all 45 pages
+ * [O] cp-camcore (plan AG; file-scope cp_camcore, default on; =off leaves all 64 pages
  * unmapped, the fail-closed state of the stop below). The CamCore register space that the
  * construction chain FUN_0077311A (from FUN_00760B70 <- Liro_Start 0x4AAF3C) touches before the
  * CP app's first front-media notify. Census cp-camcore-census.md §2.1-2.4 (the 39 pages unmapped
@@ -503,11 +503,16 @@ static const hwaddr cp_rdcl0_group_bases[CP_RDCL0_GROUPS] = {
  * the last store of the CamHead constructor FUN_0076CA60 (`str.w r5,[r4,#0x158]`). E9291 §4.5
  * attributed +0x158 to RdcL0; it belongs to CamHead (cp-rdcl0-contract §0, census §0).
  *
- * Pinned word [I] (census §3.1): the L2 +0x810 word of F3830000, F3930000 and F3C30000. FUN_00262E34
+ * Pinned word [I] (census §3.1): the L2 +0x810 word of F3830000, F3930000, F3A30000 and F3C30000
+ * (plan AJ adds F3A30000, parity with the others). FUN_00262E34
  * (0x262E9E..0x262EB2) sets bit 0, spins while bit 0 is set, then spins while bit 16 is set. Plain
  * storage would keep bit 0 set and the CAM_INIT thread would wedge at 0x262EA8 with no UNMAPPED line.
  * cp_camcore_written stores the write with bits 0 and 16 cleared, so both read 0; the operation
  * completes at once [A: no timing known].
+ *
+ * plan AJ (E6700045): the CAM2 channel (L0 F3610000 slot, L1 F3A20000, L2 F3A30000 groups, parity
+ * with CAM1) and the +0x7000 LUT page of all four L0 units (F3417000, F3517000, F3617000, F3C17000;
+ * the boot copy at 0xAB4A16 writes ch2 and ch3 [O]). Labels per entry below.
  *
  * Everything else is plain storage. CamHead +0x410 stays plain: the stop loop at 0x76CACA..0x76CAD4
  * exits on reset 0 and bit 0 is not self-cleared (slot 5 reads it as state). B+0x1000 of the L0
@@ -519,7 +524,7 @@ static const hwaddr cp_rdcl0_group_bases[CP_RDCL0_GROUPS] = {
  * probably literal-pool constants [U]); and F3000000, F3010000, F341A000 (census §6, low confidence,
  * not CamCore).
  */
-#define CP_CAMCORE_PAGES 45
+#define CP_CAMCORE_PAGES 64
 #define CP_CAMCORE_PAGE  0x1000
 static bool cp_camcore = true;
 static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
@@ -529,6 +534,7 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
     0xF3414000ULL,  /* CAM0 L0 sub-block [I] */
     0xF3415000ULL,  /* CAM0 L0 +0x5000, CUC/VATR reads [I] */
     0xF3416000ULL,  /* CAM0 L0 sub-block [I] */
+    0xF3417000ULL,  /* CAM0 L0 +0x7000, LUT page (512 words) [I] */
     0xF3820000ULL,  /* CAM0 L1 CamArc/CamCas/CamCtrl/RdcL1 [O] */
     0xF3823000ULL,  /* CAM0 L1 sub page [O] */
     0xF382C000ULL,  /* CAM0 L1 [O] */
@@ -544,6 +550,7 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
     0xF3514000ULL,  /* CAM1 L0 sub-block [I] */
     0xF3515000ULL,  /* CAM1 L0 +0x5000, CUC/VATR reads [I] */
     0xF3516000ULL,  /* CAM1 L0 sub-block [I] */
+    0xF3517000ULL,  /* CAM1 L0 +0x7000, LUT page (512 words) [I] */
     0xF3920000ULL,  /* CAM1 L1 [I] */
     0xF3923000ULL,  /* CAM1 L1 sub page [I] */
     0xF392C000ULL,  /* CAM1 L1 [I] */
@@ -553,6 +560,22 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
     0xF3939000ULL,  /* CAM1 L2 sub-block [I] */
     0xF393A000ULL,  /* CAM1 L2 sub-block [I] */
     0xF393B000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF3610000ULL,  /* CAM2 L0 CamHead/CTRL-L0/RdcL0, +0x108 at boot [O base, I naming] */
+    0xF3612000ULL,  /* CAM2 L0 sub page [I] */
+    0xF3613000ULL,  /* CAM2 L0 +0x3000, RdcL0 slot 8 [I] */
+    0xF3614000ULL,  /* CAM2 L0 sub-block [I] */
+    0xF3615000ULL,  /* CAM2 L0 +0x5000, +0x5C04/+0x5CA8 at boot (Init_PQD) [O] */
+    0xF3616000ULL,  /* CAM2 L0 sub-block [I] */
+    0xF3617000ULL,  /* CAM2 L0 +0x7000, LUT page, boot copy 0xAB4A16 [O] */
+    0xF3A20000ULL,  /* CAM2 L1 [I] */
+    0xF3A23000ULL,  /* CAM2 L1 sub page [I] */
+    0xF3A2C000ULL,  /* CAM2 L1 [I] */
+    0xF3A30000ULL,  /* CAM2 L2, +0x810 pinned [I] */
+    0xF3A33000ULL,  /* CAM2 L2 sub page [I] */
+    0xF3A37000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3A39000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3A3A000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3A3B000ULL,  /* CAM2 L2 sub-block [I] */
     0xF3C00000ULL,  /* CLV aux, FUN_0076DE6E [I] */
     0xF3C10000ULL,  /* CLV L0 CamHead/CTRL-L0/RdcClvL0 [I] */
     0xF3C12000ULL,  /* CLV L0 sub page [I] */
@@ -560,6 +583,7 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
     0xF3C14000ULL,  /* CLV L0 sub-block [I] */
     0xF3C15000ULL,  /* CLV L0 +0x5000 [I] */
     0xF3C16000ULL,  /* CLV L0 sub-block [I] */
+    0xF3C17000ULL,  /* CLV L0 +0x7000, LUT page, boot copy 0xAB4A16 [O] */
     0xF3C20000ULL,  /* CLV L1 [I] */
     0xF3C30000ULL,  /* CLV L2, +0x810 pinned [I] */
     0xF3C33000ULL,  /* CLV L2 sub page [I] */
@@ -569,6 +593,29 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
     0xF3C3B000ULL,  /* CLV L2 sub-block [I] */
     0xF3581000ULL,  /* FOPD (F3580000 object +0x1400) [I] */
 };
+/*
+ * [O/I] cp-stp (plan AJ, E6700045; file-scope cp_stp, default on; =off leaves the seven units
+ * unmapped, the fail-closed state). The STP block of the CP PBL driver: "[STP_BOOT]: boot_init_stp"
+ * (0x53C6EC), the acl_stp_* HAL (0xB8D6xx..0xB8DB30) and the boot init ctor 0xB8EEDC. Base table at
+ * VA 0x119E5A0 [O]: unit n at 0xF4030000 + n*0x100000, n = 0..6 [O]. Each unit is one 0x2000 window
+ * (the highest offset the driver uses is +0x141C [O]), plain 32-bit storage: reset 0, writes read
+ * back. +0x1000 (ACL_STP_REG_READY, polled == 1 before a job) resets to 1 [I]: it is seeded when the
+ * window is created, and no reset path clears CpRegs storage, so the seed holds after a system reset.
+ * The boot path drives unit 4 (F4430000) only [O: hard-coded #4 in 0xB8EEA6]; the other six units are
+ * mapped as the same device [I].
+ * +0x1028 (interrupt factor) and +0x102C (ack/enable) are plain storage. No interrupt source is
+ * modelled and no boot-path wait on one is known [I]: INTIDs 0x86..0x89 are only enabled at boot.
+ * The +0x1400/+0x1404 bit 0 polls are runtime only and stay plain storage [U].
+ *
+ * NOT modelled: STP interrupts, any +0x1400/+0x1404 behaviour, the +0x102C W1C semantics and the
+ * function of the engine [U].
+ */
+#define CP_STP_UNITS     7
+#define CP_STP_BASE      0xF4030000ULL
+#define CP_STP_STRIDE    0x100000ULL
+#define CP_STP_SIZE      0x2000
+#define CP_STP_READY_OFF 0x1000
+static bool cp_stp = true;
 /*
  * [O] The AIC port page family of the TDL groups, in the measured first-touch
  * order of E9265 cp-run-212 (E9268 §2-§3 and §6, E9266 for the first page):
@@ -5776,7 +5823,8 @@ static void cp_camcore_written(CpRegs *r, hwaddr word)
 {
     hwaddr abs = r->base + word;
 
-    if (cp_camcore && (abs == 0xF3830810ULL || abs == 0xF3930810ULL || abs == 0xF3C30810ULL)) {
+    if (cp_camcore && (abs == 0xF3830810ULL || abs == 0xF3930810ULL ||
+                       abs == 0xF3A30810ULL || abs == 0xF3C30810ULL)) {
         r->r[word >> 2] &= ~(BIT(0) | BIT(16));     /* start and busy bits: complete at once, read 0 */
     }
 }
@@ -10210,7 +10258,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (cp_camcore) {
         /*
-         * [O/I] cp-camcore (plan AG, census §2-§4): the 45 pages of cp_camcore_pages above, each one
+         * [O/I] cp-camcore (plan AG, census §2-§4): the 64 pages of cp_camcore_pages above, each one
          * plain 4 KiB register file (reset 0, writes read back, byte and half writes merge). The
          * +0x810 word of the L2 pages is pinned by cp_camcore_written. Nothing else is non-storage.
          */
@@ -10218,6 +10266,19 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             g_autofree char *name = g_strdup_printf("cp-camcore%d", (int)i);
 
             cp_create_regs(sysmem, name, cp_camcore_pages[i], CP_CAMCORE_PAGE, false);
+        }
+    }
+    if (cp_stp) {
+        /*
+         * [O/I] cp-stp (plan AJ): seven plain 0x2000 STP windows; +0x1000 (ACL_STP_REG_READY)
+         * starts at 1, set on each created region as the DDRC word +0x2CC is seeded in cp_create_regs.
+         */
+        for (unsigned i = 0; i < CP_STP_UNITS; i++) {
+            g_autofree char *name = g_strdup_printf("cp-stp%d", (int)i);
+            MemoryRegion *mr = cp_create_regs(sysmem, name, CP_STP_BASE + i * CP_STP_STRIDE,
+                                              CP_STP_SIZE, false);
+
+            container_of(mr, CpRegs, mr)->r[CP_STP_READY_OFF / 4] = 1;
         }
     }
     if (s->loader_exec) {
@@ -11351,6 +11412,17 @@ static void cp_set_cp_camcore(Object *obj, bool value, Error **errp)
     cp_camcore = value;
 }
 
+/* cp-stp (default on; file-scope cp_stp, plan AJ) */
+static bool cp_get_cp_stp(Object *obj, Error **errp)
+{
+    return cp_stp;
+}
+
+static void cp_set_cp_stp(Object *obj, bool value, Error **errp)
+{
+    cp_stp = value;
+}
+
 /* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
 static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
 {
@@ -12365,12 +12437,18 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "per a6700-ddr.c. =off leaves these windows in the cp.unmapped refusal (default: on)");
     object_class_property_add_bool(oc, "cp-camcore", cp_get_cp_camcore, cp_set_cp_camcore);
     object_class_property_set_description(oc, "cp-camcore",
-        "[model] plan AG CamCore register space (census FUN_0077311A, cp-camcore-census.md): 45 CAM0/CAM1/CLV "
-        "pages F34xx/F35xx/F38xx/F39xx/F3Cxx and F3581000 as plain 4 KiB 32-bit storage (reset 0, "
-        "read back); the +0x810 word of F3830000/F3930000/F3C30000 stores its value with bits 0 and 16 "
-        "cleared (FUN_00262E34 completes at once). B+0x1000 of the RdcL0 groups stays with cp-aif-window. "
-        "Ignores cp-rdcl0-groups (one log line). =off: these pages stay unmapped (fail-closed, the "
-        "stop at F3410158). Default on");
+        "[model] plan AG CamCore register space (census FUN_0077311A, cp-camcore-census.md): 64 CAM0/CAM1/CAM2/CLV "
+        "pages F34xx/F35xx/F36xx/F38xx/F39xx/F3Axx/F3Cxx and F3581000 as plain 4 KiB 32-bit storage (reset 0, "
+        "read back; plan AJ adds CAM2 and the +0x7000 LUT pages); the +0x810 word of F3830000/F3930000/"
+        "F3A30000/F3C30000 stores its value with bits 0 and 16 cleared (FUN_00262E34 completes at once). "
+        "B+0x1000 of the RdcL0 groups stays with cp-aif-window. Ignores cp-rdcl0-groups (one log line). "
+        "=off: these pages stay unmapped (fail-closed, the stop at F3410158). Default on");
+    object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
+    object_class_property_set_description(oc, "cp-stp",
+        "[model] plan AJ STP block (PBL STP engine, boot_init_stp, base table 0x119E5A0, E6700045): 7 units at "
+        "0xF4030000 + n*0x100000 (n = 0..6), each a 0x2000 plain 32-bit storage window (reset 0, writes read "
+        "back) with +0x1000 (ACL_STP_REG_READY) reset 1; no interrupt, job or status bit. Labels per "
+        "sony-a6700-cp.c. =off: these pages stay unmapped (fail-closed) (default: on)");
     object_class_property_add_bool(oc, "cp-ddrc-cmd", cp_get_cp_ddrc_cmd, cp_set_cp_ddrc_cmd);
     object_class_property_set_description(oc, "cp-ddrc-cmd",
         "[model] plan W.1 CP DDRC command model (2026-12-15, the AP model of ddrc-cmd on the CP DDRC "

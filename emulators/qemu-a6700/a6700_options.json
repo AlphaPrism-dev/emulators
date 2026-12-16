@@ -954,6 +954,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "cp-stp": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-tdlaif-ports": {
     "group": "param",
     "type": "uint32"
