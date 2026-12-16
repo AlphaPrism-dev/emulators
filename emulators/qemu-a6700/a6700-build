@@ -207,7 +207,7 @@ echo "a6700-build: plugins -> $PLUG_DST"
 keep_tree; SRC="$FINAL_SRC"
 
 # Build record (a6700-build/1).
-python3 -"$DEST" "$BUILD_ID" "$REV_SHA" "$HEAD_SHA" "$EPATH" "$TARSHA" "$PDIR" "$SRC" "$SHA" \
+python3 - "$DEST" "$BUILD_ID" "$REV_SHA" "$HEAD_SHA" "$EPATH" "$TARSHA" "$PDIR" "$SRC" "$SHA" \
   "$(cat "$SRC/VERSION")" "$(uname -srm)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SRC/build" <<'PY'
 import hashlib, json, os, sys
 (dest, build_id, rev, head, epath, tarsha, pdir, src, sha, version, host, created, bdir) = sys.argv[1:14]
