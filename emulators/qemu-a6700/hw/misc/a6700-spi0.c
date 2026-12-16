@@ -66,6 +66,10 @@
  * (HELLO version 3) carries the AP -> CP memory link: MEM_WR posted stores (sent at the AP stop only,
  * applied by the CP at their AP stamps), MEM_RD loads answered at once by the paused CP, and the
  * MEM_RD_RESP status (see the memory link section).  MEM frames bypass spi0-apply and the SPI0 counters.
+ * plan AM (HELLO version 4): the same MEM frames run in both directions (the receiving role decides: the
+ * slave takes AP -> CP stores and loads, the master takes CP -> AP ones), MEM_LINE carries the four doorbell
+ * pulses (ids 3..6) in the same stamped stream, and the AP applies the CP's stores and pulses at its next
+ * boundary (spi0-apply), in stamp order.  The AP-CP board link is one link (SPI0, board lines, PCIe).
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
@@ -94,7 +98,8 @@
 OBJECT_DECLARE_SIMPLE_TYPE(A6700Spi0State, A6700_SPI0)
 
 #define SPI0_FIFO          8
-#define SPI0_MAX_PAYLOAD   1024
+/* plan AM: a 4 KiB reverse load reply (status 4 + data 4096) with its sender stamp and header fits (5 KiB). */
+#define SPI0_MAX_PAYLOAD   5120
 #define SPI0_MAX_WORDS     (SPI0_MAX_PAYLOAD / 2)
 #define SPI0_HDR           4
 
@@ -132,7 +137,7 @@ static bool spi0_host_only(uint8_t type)
 static bool spi0_mem_type(uint8_t type)
 {
     return type == A6700_SPI0_LINK_MEM_WR || type == A6700_SPI0_LINK_MEM_RD ||
-           type == A6700_SPI0_LINK_MEM_RD_RESP;
+           type == A6700_SPI0_LINK_MEM_RD_RESP || type == A6700_SPI0_LINK_MEM_LINE;
 }
 
 /*
@@ -181,28 +186,42 @@ static bool spi0_cut_stop;      /* plan U.1: the current stop is an SIO cut (a67
 #define SPI0_MEM_MAX         A6700_SPI0_MEM_REC_BYTES /* data bytes per record */
 #define SPI0_MEM_QUEUE_MAX   65536                  /* records per queue (plan Q.3 bound) */
 #define SPI0_MEM_WAIT_US     (10 * G_USEC_PER_SEC)  /* host budget of one load answer [A] */
+#define SPI0_MEM_HDR         12                     /* plan AM: MEM_WR/MEM_RD body {u64 addr, u32 n} */
+#define SPI0_MEM_RD_FWD_MAX  8                      /* forward (AP -> CP) load size, as before plan AM */
+#define SPI0_MEM_RD_REV_MAX  A6700_SPI0_MEM_RD_REV_MAX  /* reverse (CP -> AP) load size per frame */
+
+/* plan AM: the kinds of a posted-store record: a store, or one doorbell pulse (addr = the line id). */
+enum { SPI0_REC_STORE, SPI0_REC_LINE };
 
 typedef struct Spi0MemRec {
     int64_t stamp;
-    uint32_t addr;
+    uint64_t addr;
     uint32_t len;
+    uint8_t kind;
     uint8_t data[SPI0_MEM_MAX];
 } Spi0MemRec;
 
 enum { SPI0_RX_OK, SPI0_RX_TIMEOUT, SPI0_RX_CLOSED };
 
 static bool spi0_prsnt_on;              /* pcie-prsnt-net (plan Q.1) */
-static bool spi0_mem_on;                /* pcie-mem-link (plan Q.3): HELLO version 3 */
+static bool spi0_mem_on;                /* pcie-mem-link (plan Q.3): HELLO version 3, plan AM: version 4 */
 static bool spi0_mem_dead;              /* a fail-stop was requested: later memory accesses refuse */
+/* forward (AP -> CP) and reverse (CP -> AP) counters; each process has one role, so each uses its own pair */
 static uint64_t spi0_mem_wr_tx, spi0_mem_wr_rx, spi0_mem_applied, spi0_mem_rd;
+static uint64_t spi0_mem_rev_wr_tx, spi0_mem_rev_wr_rx, spi0_mem_rev_applied, spi0_mem_rev_rd;
 static uint32_t spi0_mem_logged;
 static int64_t spi0_mem_last_stamp;
-static GQueue spi0_mwq = G_QUEUE_INIT;  /* AP: posted stores not yet sent */
-static GQueue spi0_mrq = G_QUEUE_INIT;  /* CP: received posted stores not yet applied */
+static GQueue spi0_mwq = G_QUEUE_INIT;  /* posted stores and pulses not yet sent (AP forward, CP reverse) */
+static GQueue spi0_mrq = G_QUEUE_INIT;  /* received posted stores and pulses not yet applied */
 static QEMUTimer *spi0_mem_timer;
 static bool spi0_rd_waiting, spi0_rd_got;
 static uint32_t spi0_rd_status, spi0_rd_len;
-static uint8_t spi0_rd_buf[8];
+static uint8_t spi0_rd_buf[SPI0_MEM_RD_REV_MAX];
+/* plan AM doorbell pulses: out[id - 3] (3 AP->CP 290, 4 AP->CP 289 on the CP; 5 and 6 on the AP: P17.4, P17.3) */
+static qemu_irq spi0_bell_out[4];
+static int spi0_bell_last[4];           /* the last level of each sender pin (reset: low, not a toggle) */
+static A6700Spi0RevFn spi0_rev_fn;      /* the AP machine's reverse check (a6700_spi0_set_rev_check) */
+static void *spi0_rev_opaque;
 
 static uint8_t spi0_version(void)
 {
@@ -340,8 +359,16 @@ static void spi0_fail(A6700Spi0State *s, const char *why);
 static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint32_t len);
 static void spi0_drain(A6700Spi0State *s, int64_t limit);
 static void spi0_parse(A6700Spi0State *s);
-static void spi0_mem_drain(int64_t limit);
+static void spi0_mem_drain(A6700Spi0State *s, int64_t limit);
 static void spi0_mem_flush(A6700Spi0State *s);
+
+/* plan AM: a frame that does not fit the payload limit is a named stop of the link, never a silent drop. */
+static void spi0_refuse_oversize(A6700Spi0State *s, uint8_t type, uint32_t len)
+{
+    error_printf("a6700-spi0 (%s): frame type 0x%02x of %u payload bytes exceeds %u: LINK-REFUSE\n",
+                 spi0_side(s), type, len, SPI0_MAX_PAYLOAD);
+    spi0_fail(s, "oversize frame (a payload above SPI0_MAX_PAYLOAD)");
+}
 
 /* Writes one frame; a stamped frame (spi0-boundary-apply) carries the sender stamp first. */
 static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uint8_t *body,
@@ -355,6 +382,7 @@ static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uin
         n = SPI0_STAMP;
     }
     if (n + len > SPI0_MAX_PAYLOAD) {
+        spi0_refuse_oversize(s, type, n + len);
         return;
     }
     frame[0] = A6700_SPI0_LINK_MAGIC;
@@ -365,8 +393,12 @@ static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uin
     }
     if (qemu_chr_fe_write_all(&s->chr, frame, SPI0_HDR + n + len) != (int)(SPI0_HDR + n + len)) {
         error_printf("a6700-spi0 (%s): link write failed (type 0x%02x)\n", spi0_side(s), type);
-    } else if (type == A6700_SPI0_LINK_MEM_WR) {
-        spi0_mem_wr_tx++;
+    } else if (type == A6700_SPI0_LINK_MEM_WR || type == A6700_SPI0_LINK_MEM_LINE) {
+        if (s->role == A6700_SPI0_ROLE_MASTER) {
+            spi0_mem_wr_tx++;          /* plan AM: lines count with the stores they are ordered with */
+        } else {
+            spi0_mem_rev_wr_tx++;
+        }
     } else if (!spi0_host_only(type) && !spi0_mem_type(type)) {
         spi0_frames_tx++;
     }
@@ -374,7 +406,11 @@ static void spi0_write(A6700Spi0State *s, uint8_t type, int64_t stamp, const uin
 
 static void spi0_send(A6700Spi0State *s, uint8_t type, const uint8_t *body, uint32_t len)
 {
-    if (!s->connected || s->failed || len > SPI0_MAX_PAYLOAD) {
+    if (!s->connected || s->failed) {
+        return;
+    }
+    if (len > SPI0_MAX_PAYLOAD) {
+        spi0_refuse_oversize(s, type, len);
         return;
     }
     if (spi0_bapply && type != A6700_SPI0_LINK_ERROR) {
@@ -681,9 +717,7 @@ static void spi0_flush(A6700Spi0State *s)
         spi0_master_flush(s);
     }
     spi0_out_flush(s);
-    if (s->role == A6700_SPI0_ROLE_MASTER) {
-        spi0_mem_flush(s);     /* plan Q.3: posted stores leave at the stop only */
-    }
+    spi0_mem_flush(s);         /* plan Q.3 / AM: posted stores and pulses leave at the stop only */
 }
 
 static void spi0_vm_change(void *opaque, bool running, RunState state)
@@ -694,7 +728,7 @@ static void spi0_vm_change(void *opaque, bool running, RunState state)
         spi0_flush(s);     /* plan U.1: an SIO cut stop keeps the outbox queued (flushed at the next boundary) */
     }
     if (running && spi0_mem_on && s->role == A6700_SPI0_ROLE_SLAVE) {
-        spi0_mem_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));   /* plan Q.3: stamps before resume fire now */
+        spi0_mem_drain(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));   /* plan Q.3: stamps before resume fire now */
     }
 }
 
@@ -747,31 +781,36 @@ static void spi0_mem_stop(A6700Spi0State *s, const char *why, const char *what)
     qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_ERROR);
 }
 
+/* plan AM: both roles may send and receive the memory link (the peer's role decides the direction). */
 static bool spi0_mem_ready(A6700Spi0State *s)
 {
-    return spi0_mem_on && s->role == A6700_SPI0_ROLE_MASTER && spi0_greeted(s);
+    return spi0_mem_on && spi0_greeted(s);
 }
 
 /* plan Q.2/Q.3: n bytes at a CP local address that are RAM (not ROM, not MMIO, not unmapped). */
-static bool spi0_mem_ram_ok(uint32_t addr, uint32_t n)
+static bool spi0_mem_ram_ok(uint64_t addr, uint32_t n)
 {
     hwaddr xlat, len = n;
-    MemoryRegion *mr = address_space_translate(&address_space_memory, addr, &xlat, &len, false,
-                                               MEMTXATTRS_UNSPECIFIED);
+    MemoryRegion *mr;
 
+    if (addr >> 32) {
+        return false;
+    }
+    mr = address_space_translate(&address_space_memory, addr, &xlat, &len, false,
+                                 MEMTXATTRS_UNSPECIFIED);
     return memory_region_is_ram(mr) && !memory_region_is_rom(mr) &&
            !memory_region_is_romd(mr) && len >= n;
 }
 
 /* Overlays the bytes of the records in queue order on buf (the bytes at addr, n long). */
-static void spi0_mem_overlay(GQueue *q, uint32_t addr, uint8_t *buf, uint32_t n)
+static void spi0_mem_overlay(GQueue *q, uint64_t addr, uint8_t *buf, uint32_t n)
 {
     GList *l;
 
     for (l = q->head; l; l = l->next) {
         Spi0MemRec *r = l->data;
-        uint64_t lo = MAX((uint64_t)addr, (uint64_t)r->addr);
-        uint64_t hi = MIN((uint64_t)addr + n, (uint64_t)r->addr + r->len);
+        uint64_t lo = MAX(addr, r->addr);
+        uint64_t hi = MIN(addr + n, r->addr + r->len);
         uint64_t x;
 
         for (x = lo; x < hi; x++) {
@@ -780,14 +819,27 @@ static void spi0_mem_overlay(GQueue *q, uint32_t addr, uint8_t *buf, uint32_t n)
     }
 }
 
-/* CP: applies one received store at its stamp; a store outside RAM is dropped as UR, logged. */
+/* plan AM: the doorbell pulse on one output (0-1-0 at the receiver's input, as the AP and CP bell models). */
+static void spi0_pulse(qemu_irq irq)
+{
+    qemu_set_irq(irq, 0);
+    qemu_set_irq(irq, 1);
+    qemu_set_irq(irq, 0);
+}
+
+/* CP: applies one received forward record at its stamp; a store outside RAM is dropped as UR, logged. */
 static void spi0_mem_apply(Spi0MemRec *r)
 {
+    if (r->kind == SPI0_REC_LINE) {
+        spi0_pulse(spi0_bell_out[r->addr - A6700_SPI0_LINE_AP_P18_9]);
+        spi0_mem_applied++;
+        return;
+    }
     if (!spi0_mem_ram_ok(r->addr, r->len)) {
         if (spi0_mem_logged < SPI0_LOG_MAX) {
             spi0_mem_logged++;
             error_printf("a6700-spi0 (CP slave): posted store of %u byte(s) at 0x%08x is not RAM: "
-                         "dropped as unsupported request (plan Q.2)\n", r->len, r->addr);
+                         "dropped as unsupported request (plan Q.2)\n", r->len, (uint32_t)r->addr);
         }
     } else {
         address_space_write(&address_space_memory, r->addr, MEMTXATTRS_UNSPECIFIED, r->data,
@@ -796,27 +848,70 @@ static void spi0_mem_apply(Spi0MemRec *r)
     spi0_mem_applied++;
 }
 
-static void spi0_mem_arm(void);
+/*
+ * plan AM: AP, applies one reverse record (a CP store or pulse) at the AP's boundary.  The AP machine checks
+ * the bus address (0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx, AP-owned ring words refused); anything else, and any
+ * address outside AP DRAM, fails closed (the VM stops, named).
+ */
+static void spi0_rev_apply(A6700Spi0State *s, Spi0MemRec *r)
+{
+    uint64_t pa = 0;
+    const char *why;
 
-/* Applies the queued stores due by limit, in queue (stamp) order, then re-arms the timer. */
-static void spi0_mem_drain(int64_t limit)
+    if (r->kind == SPI0_REC_LINE) {
+        spi0_pulse(spi0_bell_out[r->addr - A6700_SPI0_LINE_AP_P18_9]);
+        spi0_mem_rev_applied++;
+        return;
+    }
+    why = spi0_rev_fn ? spi0_rev_fn(spi0_rev_opaque, r->addr, r->len, true, &pa) : "no AP reverse check";
+    if (why) {
+        spi0_mem_stop(s, "pcie-mem-reverse", why);
+        return;
+    }
+    if (!spi0_mem_ram_ok(pa, r->len)) {
+        spi0_mem_stop(s, "pcie-mem-reverse", "store outside AP DRAM (fail closed)");
+        return;
+    }
+    address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, r->data, r->len);
+    spi0_mem_rev_applied++;
+}
+
+static void spi0_mem_arm(A6700Spi0State *s);
+
+/*
+ * Applies the queued records due by limit, in queue (stamp) order, then re-arms the timer.  The CP (slave)
+ * applies its received forward records at their stamps; the AP (master) applies the CP's reverse records at
+ * its boundary (spi0-apply), in stamp order, with no timer.
+ */
+static void spi0_mem_drain(A6700Spi0State *s, int64_t limit)
 {
     Spi0MemRec *r;
 
     while ((r = g_queue_peek_head(&spi0_mrq)) && r->stamp <= limit) {
         g_queue_pop_head(&spi0_mrq);
-        spi0_mem_apply(r);
+        if (s->role == A6700_SPI0_ROLE_MASTER) {
+            spi0_rev_apply(s, r);
+        } else {
+            spi0_mem_apply(r);
+        }
         g_free(r);
+        if (spi0_mem_dead) {
+            break;
+        }
     }
-    spi0_mem_arm();
+    if (s->role == A6700_SPI0_ROLE_SLAVE) {
+        spi0_mem_arm(s);
+    }
 }
 
 static void spi0_mem_fire(void *opaque)
 {
-    spi0_mem_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    A6700Spi0State *s = opaque;
+
+    spi0_mem_drain(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
-static void spi0_mem_arm(void)
+static void spi0_mem_arm(A6700Spi0State *s)
 {
     Spi0MemRec *head = g_queue_peek_head(&spi0_mrq);
 
@@ -827,60 +922,75 @@ static void spi0_mem_arm(void)
         return;
     }
     if (!spi0_mem_timer) {
-        spi0_mem_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi0_mem_fire, NULL);
+        spi0_mem_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, spi0_mem_fire, s);
     }
     timer_mod(spi0_mem_timer, head->stamp);
 }
 
-/* CP: a posted store arrived (paused, drained by the launcher); queued until the CP resumes. */
-static void spi0_mem_rx_write(A6700Spi0State *s, int64_t stamp, uint32_t addr, const uint8_t *data,
-                              uint32_t n)
+/*
+ * A posted store (kind SPI0_REC_STORE, n bytes at addr) or a doorbell pulse (SPI0_REC_LINE, addr = the line id)
+ * arrived.  The CP (slave) queues forward records until its stamps; the AP (master) queues the CP's reverse
+ * records until its boundary.  Arrival while the receiving side runs is a named stop (plan Q.4, plan AM).
+ */
+static void spi0_mem_rx(A6700Spi0State *s, int64_t stamp, uint8_t kind, uint64_t addr, const uint8_t *data,
+                        uint32_t n)
 {
+    bool master = s->role == A6700_SPI0_ROLE_MASTER;
     Spi0MemRec *r;
 
     if (runstate_is_running()) {
-        spi0_mem_stop(s, "pcie-mem-unstaggered", "posted store arrived while the CP runs (plan Q.4)");
+        spi0_mem_stop(s, "pcie-mem-unstaggered",
+                      master ? "CP store or pulse arrived while the AP runs (plan AM: reverse link)"
+                             : "posted store arrived while the CP runs (plan Q.4)");
         return;
     }
     if (stamp < spi0_mem_last_stamp) {
-        spi0_fail(s, "MEM_WR sender stamp out of order");
+        spi0_fail(s, "MEM sender stamp out of order");
         return;
     }
     if (g_queue_get_length(&spi0_mrq) >= SPI0_MEM_QUEUE_MAX) {
-        spi0_mem_stop(s, "pcie-mem-overflow", "the CP received-store queue is full (plan Q.3)");
+        spi0_mem_stop(s, "pcie-mem-overflow", "the received store queue is full (plan Q.3)");
         return;
     }
     r = g_malloc(sizeof(*r));
     r->stamp = stamp;
     r->addr = addr;
     r->len = n;
-    memcpy(r->data, data, n);
+    r->kind = kind;
+    if (n) {
+        memcpy(r->data, data, n);
+    }
     g_queue_push_tail(&spi0_mrq, r);
     spi0_mem_last_stamp = stamp;
-    spi0_mem_wr_rx++;
-    spi0_mem_arm();
+    if (master) {
+        spi0_mem_rev_wr_rx++;
+    } else {
+        spi0_mem_wr_rx++;
+        spi0_mem_arm(s);
+    }
 }
 
 /*
  * CP: a load, answered at once from the paused CP (no queueing).  RAM only; the stored bytes that are
  * still queued overlay the memory (plan Q.3).  A running CP refuses, and the AP stops.
  */
-static void spi0_mem_answer(A6700Spi0State *s, uint32_t addr, uint32_t n)
+static void spi0_mem_answer(A6700Spi0State *s, uint64_t addr, uint32_t n)
 {
-    uint8_t out[4 + 8];
+    uint8_t out[4 + SPI0_MEM_RD_FWD_MAX];
     uint32_t status = A6700_SPI0_MEM_OK;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     if (runstate_is_running()) {
         status = A6700_SPI0_MEM_UNSTAGGERED;
         error_printf("a6700-spi0 (CP slave): load of %u byte(s) at 0x%08x while the CP runs: "
-                     "refused (pcie-mem-unstaggered, plan Q.4)\n", n, addr);
+                     "refused (pcie-mem-unstaggered, plan Q.4)\n", n, (uint32_t)addr);
     } else if (!spi0_mem_ram_ok(addr, n)) {
         status = A6700_SPI0_MEM_UR;
         if (spi0_mem_logged < SPI0_LOG_MAX) {
             spi0_mem_logged++;
             error_printf("a6700-spi0 (CP slave): load of %u byte(s) at 0x%08x is not RAM: "
-                         "completed with all ones (unsupported request, plan Q.2)\n", n, addr);
+                         "completed with all ones (unsupported request, plan Q.2)\n", n,
+                         (uint32_t)addr);
         }
     } else {
         address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, out + 4, n);
@@ -890,6 +1000,42 @@ static void spi0_mem_answer(A6700Spi0State *s, uint32_t addr, uint32_t n)
     spi0_write(s, A6700_SPI0_LINK_MEM_RD_RESP, now, out,
                status == A6700_SPI0_MEM_OK ? 4 + n : 4);
     spi0_mem_rd++;
+}
+
+/*
+ * plan AM: the AP answers a CP load from the paused AP (no queueing).  The AP's RAM, with the CP's reverse
+ * stores that are still queued overlaying it in order.  A running AP, a bus address outside the rule or an
+ * address outside AP DRAM is refused; the AP stops too (fail closed), and the CP stops on the refusal.
+ */
+static void spi0_mem_answer_rev(A6700Spi0State *s, uint64_t bus, uint32_t n)
+{
+    uint8_t out[4 + A6700_SPI0_MEM_RD_REV_MAX];
+    uint32_t status = A6700_SPI0_MEM_OK;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const char *why = NULL;
+    uint64_t pa = 0;
+
+    if (runstate_is_running()) {
+        status = A6700_SPI0_MEM_UNSTAGGERED;
+        error_printf("a6700-spi0 (AP master): CP load of %u byte(s) at 0x%" PRIx64 " while the AP runs: "
+                     "refused (pcie-mem-unstaggered, plan AM)\n", n, bus);
+    } else {
+        why = spi0_rev_fn ? spi0_rev_fn(spi0_rev_opaque, bus, n, false, &pa) : "no AP reverse check";
+        if (why) {
+            status = A6700_SPI0_MEM_FAIL;
+            spi0_mem_stop(s, "pcie-mem-reverse", why);
+        } else if (!spi0_mem_ram_ok(pa, n)) {
+            status = A6700_SPI0_MEM_FAIL;
+            spi0_mem_stop(s, "pcie-mem-reverse", "load outside AP DRAM (fail closed)");
+        } else {
+            address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, out + 4, n);
+            spi0_mem_overlay(&spi0_mrq, bus, out + 4, n);
+        }
+    }
+    stl_le_p(out, status);
+    spi0_write(s, A6700_SPI0_LINK_MEM_RD_RESP, now, out,
+               status == A6700_SPI0_MEM_OK ? 4 + n : 4);
+    spi0_mem_rev_rd++;
 }
 
 /* A memory-link frame (MEM_WR, MEM_RD, MEM_RD_RESP): stamped; applied on arrival, never via spi0_inq. */
@@ -903,9 +1049,8 @@ static void spi0_mem_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, ui
         spi0_fail(s, "frame before HELLO");
         return;
     }
-    if (!spi0_mem_on || (master && type != A6700_SPI0_LINK_MEM_RD_RESP) ||
-        (!master && type == A6700_SPI0_LINK_MEM_RD_RESP)) {
-        spi0_fail(s, "MEM frame without pcie-mem-link or in the wrong direction");
+    if (!spi0_mem_on) {
+        spi0_fail(s, "MEM frame without pcie-mem-link");
         return;
     }
     if (len < SPI0_STAMP) {
@@ -916,18 +1061,32 @@ static void spi0_mem_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, ui
     n = len - SPI0_STAMP;
     switch (type) {
     case A6700_SPI0_LINK_MEM_WR:
-        if (n < 8 || n - 8 == 0 || n - 8 > SPI0_MEM_MAX || ldl_le_p(b + 4) != n - 8) {
+        if (n < SPI0_MEM_HDR + 1 || n - SPI0_MEM_HDR > SPI0_MEM_MAX || ldl_le_p(b + 8) != n - SPI0_MEM_HDR) {
             spi0_fail(s, "MEM_WR length");
             return;
         }
-        spi0_mem_rx_write(s, (int64_t)ldq_le_p(p), ldl_le_p(b), b + 8, n - 8);
+        spi0_mem_rx(s, (int64_t)ldq_le_p(p), SPI0_REC_STORE, ldq_le_p(b), b + SPI0_MEM_HDR,
+                    n - SPI0_MEM_HDR);
+        return;
+    case A6700_SPI0_LINK_MEM_LINE:
+        /* plan AM: AP -> CP ids 3 and 4, CP -> AP ids 5 and 6; a pulse for the other side is refused */
+        if (n != 4 || b[1] || b[2] || b[3] || (master ? b[0] < 5 : b[0] > 4) || b[0] < 3 || b[0] > 6) {
+            spi0_fail(s, "MEM_LINE id or direction");
+            return;
+        }
+        spi0_mem_rx(s, (int64_t)ldq_le_p(p), SPI0_REC_LINE, b[0], NULL, 0);
         return;
     case A6700_SPI0_LINK_MEM_RD:
-        if (n != 8 || ldl_le_p(b + 4) == 0 || ldl_le_p(b + 4) > sizeof(spi0_rd_buf)) {
+        if (n != SPI0_MEM_HDR || ldl_le_p(b + 8) == 0 ||
+            ldl_le_p(b + 8) > (master ? A6700_SPI0_MEM_RD_REV_MAX : SPI0_MEM_RD_FWD_MAX)) {
             spi0_fail(s, "MEM_RD length or size");
             return;
         }
-        spi0_mem_answer(s, ldl_le_p(b), ldl_le_p(b + 4));
+        if (master) {
+            spi0_mem_answer_rev(s, ldq_le_p(b), ldl_le_p(b + 8));    /* plan AM: the CP reads AP DRAM */
+        } else {
+            spi0_mem_answer(s, ldq_le_p(b), ldl_le_p(b + 8));
+        }
         return;
     case A6700_SPI0_LINK_MEM_RD_RESP:
         if (!spi0_rd_waiting || n < 4 || n - 4 > sizeof(spi0_rd_buf)) {
@@ -994,18 +1153,27 @@ static int spi0_mem_wait(A6700Spi0State *s, int64_t deadline)
     }
 }
 
-/* AP: the stop flush sends the posted stores, each with its own AP stamp (plan Q.3 outbox rule). */
+/*
+ * The stop flush sends the posted stores and pulses, each with its own sender stamp (plan Q.3 outbox rule;
+ * plan AM: the AP's forward records and the CP's reverse ones, the same way).
+ */
 static void spi0_mem_flush(A6700Spi0State *s)
 {
     Spi0MemRec *r;
-    uint8_t body[8 + SPI0_MEM_MAX];
+    uint8_t body[SPI0_MEM_HDR + SPI0_MEM_MAX];
 
     while ((r = g_queue_pop_head(&spi0_mwq))) {
         if (s->connected && !s->failed) {
-            stl_le_p(body, r->addr);
-            stl_le_p(body + 4, r->len);
-            memcpy(body + 8, r->data, r->len);
-            spi0_write(s, A6700_SPI0_LINK_MEM_WR, r->stamp, body, 8 + r->len);
+            if (r->kind == SPI0_REC_LINE) {
+                memset(body, 0, 4);
+                body[0] = (uint8_t)r->addr;
+                spi0_write(s, A6700_SPI0_LINK_MEM_LINE, r->stamp, body, 4);
+            } else {
+                stq_le_p(body, r->addr);
+                stl_le_p(body + 8, r->len);
+                memcpy(body + SPI0_MEM_HDR, r->data, r->len);
+                spi0_write(s, A6700_SPI0_LINK_MEM_WR, r->stamp, body, SPI0_MEM_HDR + r->len);
+            }
         }
         g_free(r);
     }
@@ -1043,6 +1211,11 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
     if (type == A6700_SPI0_LINK_HELLO) {
         uint8_t want = master ? A6700_SPI0_ROLE_SLAVE : A6700_SPI0_ROLE_MASTER;
 
+        if (len == 4 && spi0_mem_on && p[0] == 3) {
+            /* plan AM: a Q.3 peer has no reverse MEM frames and no doorbell lines; refused, never adapted */
+            spi0_fail(s, "peer speaks HELLO version 3 (plan Q.3 link); this build needs version 4 (plan AM)");
+            return;
+        }
         if (len != 4 || p[0] != spi0_version() || p[1] != want || s->hello_rx) {
             spi0_fail(s, "HELLO version/role/length or a second HELLO");
             return;
@@ -1396,6 +1569,9 @@ const char *a6700_spi0_apply(DeviceState *dev)
     while ((f = g_queue_pop_head(&spi0_inq))) {
         spi0_take(s, f, spi0_boundary);
     }
+    if (s->role == A6700_SPI0_ROLE_MASTER) {
+        spi0_mem_drain(s, spi0_boundary);     /* plan AM: the CP's reverse stores and pulses, in stamp order */
+    }
     spi0_flush(s);
     return NULL;
 }
@@ -1427,28 +1603,21 @@ uint32_t a6700_spi0_mem_free(void)
  * plan Q.3 AP store: queued with the AP guest stamp (contiguous stores of one epoch coalesced, the first
  * store's stamp kept), sent at the stop.  No peer or a stopped link: fail-stop, false.
  */
-bool a6700_spi0_mem_write(DeviceState *dev, uint32_t addr, uint64_t data, unsigned size)
+static bool spi0_mem_store(A6700Spi0State *s, uint64_t addr, uint64_t data, unsigned size)
 {
-    A6700Spi0State *s = A6700_SPI0(dev);
     Spi0MemRec *r = g_queue_peek_tail(&spi0_mwq);
     unsigned i;
 
-    if (spi0_mem_dead) {
-        return false;
-    }
-    if (!spi0_mem_ready(s)) {
-        spi0_mem_stop(s, "pcie-mem-nopeer", "a store with no SPI0 peer or pcie-mem-link off (plan Q.3)");
-        return false;
-    }
-    if (!r || (uint64_t)r->addr + r->len != addr || r->len + size > SPI0_MEM_MAX) {
+    if (!r || r->kind != SPI0_REC_STORE || r->addr + r->len != addr || r->len + size > SPI0_MEM_MAX) {
         if (g_queue_get_length(&spi0_mwq) >= SPI0_MEM_QUEUE_MAX) {
-            spi0_mem_stop(s, "pcie-mem-overflow", "the AP posted-store queue is full (plan Q.3)");
+            spi0_mem_stop(s, "pcie-mem-overflow", "the posted-store queue is full (plan Q.3)");
             return false;
         }
         r = g_malloc(sizeof(*r));
         r->stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         r->addr = addr;
         r->len = 0;
+        r->kind = SPI0_REC_STORE;
         g_queue_push_tail(&spi0_mwq, r);
     }
     for (i = 0; i < size; i++) {
@@ -1458,36 +1627,75 @@ bool a6700_spi0_mem_write(DeviceState *dev, uint32_t addr, uint64_t data, unsign
     return true;
 }
 
+bool a6700_spi0_mem_write(DeviceState *dev, uint64_t addr, uint64_t data, unsigned size)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+
+    if (spi0_mem_dead) {
+        return false;
+    }
+    if (!spi0_mem_ready(s) || s->role != A6700_SPI0_ROLE_MASTER) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a store with no SPI0 peer or pcie-mem-link off (plan Q.3)");
+        return false;
+    }
+    return spi0_mem_store(s, addr, data, size);
+}
+
+/*
+ * plan AM reverse store (CP side): the CP's bus address 0x8_xxxxxxxx.  Any other high word fails closed here,
+ * where the source and the pc are known; the AP checks the ring words and the AP DRAM range when it applies.
+ */
+bool a6700_spi0_mem_write_rev(DeviceState *dev, uint64_t bus, uint64_t data, unsigned size, const char *src,
+                              uint64_t pc)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+    char what[192];
+
+    if (spi0_mem_dead) {
+        return false;
+    }
+    if (!spi0_mem_ready(s) || s->role != A6700_SPI0_ROLE_SLAVE) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a reverse store with no SPI0 peer or pcie-mem-link off (plan AM)");
+        return false;
+    }
+    if ((bus >> 32) != 0x8) {
+        g_snprintf(what, sizeof(what), "store of %u byte(s) at 0x%" PRIx64 " from %s pc 0x%" PRIx64
+                   ": bus high word is not 0x8 (reverse rule: 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx)",
+                   size, bus, src, pc);
+        spi0_mem_stop(s, "pcie-mem-reverse-address", what);
+        return false;
+    }
+    return spi0_mem_store(s, bus, data, size);
+}
+
 /*
  * plan Q.3 AP load: MEM_RD sent at once from the vCPU; the paused CP answers from its chardev handler.
  * The AP's queued stores overlay the answer last (PCIe order).  true: *data holds the value (an
  * unsupported request reads all ones); false: the VM is stopped, no value is produced.
  */
-bool a6700_spi0_mem_read(DeviceState *dev, uint32_t addr, unsigned size, uint64_t *data)
+/*
+ * plan Q.3 / AM: one load request on the link (MEM_RD {u64 addr, u32 n}) and its answer in spi0_rd_status and
+ * spi0_rd_buf.  peer names the answering side in a stop.  false: the VM is stopped (named), no value.
+ */
+static bool spi0_rd_request(A6700Spi0State *s, uint64_t addr, uint32_t n, const char *peer)
 {
-    A6700Spi0State *s = A6700_SPI0(dev);
-    uint8_t body[8], buf[8];
+    uint8_t body[SPI0_MEM_HDR];
     int64_t deadline;
     int rc;
 
-    if (spi0_mem_dead) {
-        return false;
-    }
-    if (!spi0_mem_ready(s)) {
-        spi0_mem_stop(s, "pcie-mem-nopeer", "a load with no SPI0 peer or pcie-mem-link off (plan Q.3)");
-        return false;
-    }
-    stl_le_p(body, addr);
-    stl_le_p(body + 4, size);
+    stq_le_p(body, addr);
+    stl_le_p(body + 8, n);
     spi0_rd_got = false;
     spi0_rd_waiting = true;
     spi0_write(s, A6700_SPI0_LINK_MEM_RD, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), body, sizeof(body));
-    spi0_mem_rd++;
     deadline = g_get_monotonic_time() + SPI0_MEM_WAIT_US;
     rc = spi0_mem_wait(s, deadline);
     spi0_rd_waiting = false;
     if (rc == SPI0_RX_TIMEOUT) {
-        spi0_mem_stop(s, "pcie-mem-timeout", "the CP did not answer a load within 10 s (host safety)");
+        char what[64];
+
+        g_snprintf(what, sizeof(what), "the %s did not answer a load within 10 s (host safety)", peer);
+        spi0_mem_stop(s, "pcie-mem-timeout", what);
         return false;
     }
     if (rc != SPI0_RX_OK) {
@@ -1496,6 +1704,25 @@ bool a6700_spi0_mem_read(DeviceState *dev, uint32_t addr, unsigned size, uint64_
     }
     spi0_rd_got = false;
     spi0_parse(s);          /* frames that followed the answer */
+    return true;
+}
+
+bool a6700_spi0_mem_read(DeviceState *dev, uint64_t addr, unsigned size, uint64_t *data)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+    uint8_t buf[8];
+
+    if (spi0_mem_dead) {
+        return false;
+    }
+    if (!spi0_mem_ready(s) || s->role != A6700_SPI0_ROLE_MASTER) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a load with no SPI0 peer or pcie-mem-link off (plan Q.3)");
+        return false;
+    }
+    spi0_mem_rd++;
+    if (!spi0_rd_request(s, addr, size, "CP")) {
+        return false;
+    }
     switch (spi0_rd_status) {
     case A6700_SPI0_MEM_OK:
         if (spi0_rd_len != size) {
@@ -1518,19 +1745,89 @@ bool a6700_spi0_mem_read(DeviceState *dev, uint32_t addr, unsigned size, uint64_
     }
 }
 
-/* plan Q.3 counters for the boundary JSON: the AP's sent stores and loads, or the CP's received ones. */
+/*
+ * plan AM reverse load (CP side): n bytes (at most A6700_SPI0_MEM_RD_REV_MAX) from the AP's DRAM at the
+ * CP's bus address; the paused AP answers.  The CP's own unsent reverse stores overlay the answer (PCIe order).
+ */
+bool a6700_spi0_mem_read_rev(DeviceState *dev, uint64_t bus, uint32_t n, uint8_t *buf, const char *src,
+                             uint64_t pc)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+    char what[192];
+
+    if (spi0_mem_dead) {
+        return false;
+    }
+    if (!spi0_mem_ready(s) || s->role != A6700_SPI0_ROLE_SLAVE) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a reverse load with no SPI0 peer or pcie-mem-link off (plan AM)");
+        return false;
+    }
+    if ((bus >> 32) != 0x8) {
+        g_snprintf(what, sizeof(what), "load of %u byte(s) at 0x%" PRIx64 " from %s pc 0x%" PRIx64
+                   ": bus high word is not 0x8 (reverse rule: 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx)",
+                   n, bus, src, pc);
+        spi0_mem_stop(s, "pcie-mem-reverse-address", what);
+        return false;
+    }
+    if (n == 0 || n > A6700_SPI0_MEM_RD_REV_MAX) {
+        g_snprintf(what, sizeof(what), "load of %u byte(s) at 0x%" PRIx64 " from %s pc 0x%" PRIx64
+                   ": outside 1..%u bytes per frame", n, bus, src, pc, A6700_SPI0_MEM_RD_REV_MAX);
+        spi0_mem_stop(s, "pcie-mem-reverse", what);
+        return false;
+    }
+    spi0_mem_rev_rd++;
+    if (!spi0_rd_request(s, bus, n, "AP")) {
+        return false;
+    }
+    switch (spi0_rd_status) {
+    case A6700_SPI0_MEM_OK:
+        if (spi0_rd_len != n) {
+            spi0_mem_stop(s, "pcie-mem-refuse", "reverse MEM_RD_RESP length differs from the load");
+            return false;
+        }
+        memcpy(buf, spi0_rd_buf, n);
+        spi0_mem_overlay(&spi0_mwq, bus, buf, n);
+        return true;
+    case A6700_SPI0_MEM_UNSTAGGERED:
+        spi0_mem_stop(s, "pcie-mem-unstaggered",
+                      "a reverse load while the AP runs: the epochs are not staggered (plan AM)");
+        return false;
+    case A6700_SPI0_MEM_FAIL:
+        spi0_mem_stop(s, "pcie-mem-reverse", "the AP refused the reverse load (fail closed, plan AM)");
+        return false;
+    default:
+        spi0_mem_stop(s, "pcie-mem-refuse", "reverse MEM_RD_RESP with an unexpected status (plan AM)");
+        return false;
+    }
+}
+
+/* plan AM: the AP machine's reverse check (a6700_spi0_set_rev_check); a process has one SPI0 endpoint. */
+void a6700_spi0_set_rev_check(DeviceState *dev, A6700Spi0RevFn fn, void *opaque)
+{
+    (void)dev;
+    spi0_rev_fn = fn;
+    spi0_rev_opaque = opaque;
+}
+
+/*
+ * plan Q.3 / AM counters for the boundary JSON.  Both pairs are written by both roles (a role's zeros are
+ * the other role's counters): wr_tx/wr_rx and rd are the forward (AP -> CP) pair, rev_wr_tx/rev_wr_rx and rev_rd
+ * the reverse pair; applied and pending count the records each side applies at its boundary (forward: CP at
+ * the stamps; reverse: AP at its boundary).
+ */
 char *a6700_spi0_mem_json(DeviceState *dev)
 {
     A6700Spi0State *s = A6700_SPI0(dev);
+    bool master = s->role == A6700_SPI0_ROLE_MASTER;
 
-    if (s->role == A6700_SPI0_ROLE_MASTER) {
-        return g_strdup_printf("\"pcie_mem\":{\"wr_tx\":%" PRIu64 ",\"rd\":%" PRIu64 "}",
-                               spi0_mem_wr_tx, spi0_mem_rd);
-    }
-    return g_strdup_printf("\"pcie_mem\":{\"wr_rx\":%" PRIu64 ",\"wr_applied\":%" PRIu64
-                           ",\"wr_pending\":%u,\"rd\":%" PRIu64 "}",
-                           spi0_mem_wr_rx, spi0_mem_applied,
-                           g_queue_get_length(&spi0_mrq), spi0_mem_rd);
+    return g_strdup_printf("\"pcie_mem\":{\"wr_tx\":%" PRIu64 ",\"wr_rx\":%" PRIu64 ",\"wr_applied\":%" PRIu64
+                           ",\"wr_pending\":%u,\"rd\":%" PRIu64 ",\"rev_wr_tx\":%" PRIu64
+                           ",\"rev_wr_rx\":%" PRIu64 ",\"rev_applied\":%" PRIu64 ",\"rev_pending\":%u,"
+                           "\"rev_rd\":%" PRIu64 "}",
+                           spi0_mem_wr_tx, spi0_mem_wr_rx, spi0_mem_applied,
+                           master ? 0 : g_queue_get_length(&spi0_mrq), spi0_mem_rd,
+                           spi0_mem_rev_wr_tx, spi0_mem_rev_wr_rx, spi0_mem_rev_applied,
+                           master ? g_queue_get_length(&spi0_mrq) : 0, spi0_mem_rev_rd);
 }
 
 /* ------------------------------------------------------------------ device */
@@ -1556,6 +1853,40 @@ static void spi0_prsnt_in(void *opaque, int n, int level)
     }
     s->local_prsnt = !!level;
     spi0_send_prsnt(s);
+}
+
+/*
+ * plan AM doorbell: every level change of a sender pin is one MEM_LINE pulse, stamped now and queued with the
+ * stores (a pulse never coalesces with a store).  in 0 = AP P18.9 (id 3), 1 = AP P18.8 (id 4), 2 = CP P18.3
+ * (id 5), 3 = CP P18.2 (id 6).  A pin wired to the other side is a named stop (fail closed).
+ */
+static void spi0_bell_in(void *opaque, int n, int level)
+{
+    A6700Spi0State *s = opaque;
+    Spi0MemRec *r;
+
+    if (!!level == spi0_bell_last[n] || spi0_mem_dead) {
+        spi0_bell_last[n] = !!level;
+        return;
+    }
+    spi0_bell_last[n] = !!level;
+    if ((s->role == A6700_SPI0_ROLE_MASTER) != (n < 2)) {
+        spi0_mem_stop(s, "pcie-mem-line", "a doorbell pin is wired to the other side of the link (plan AM)");
+        return;
+    }
+    if (!spi0_mem_ready(s)) {
+        spi0_mem_stop(s, "pcie-mem-nopeer", "a doorbell pulse with no SPI0 peer or pcie-mem-link off (plan AM)");
+        return;
+    }
+    if (g_queue_get_length(&spi0_mwq) >= SPI0_MEM_QUEUE_MAX) {
+        spi0_mem_stop(s, "pcie-mem-overflow", "the posted-store queue is full (plan AM)");
+        return;
+    }
+    r = g_malloc0(sizeof(*r));
+    r->stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    r->addr = A6700_SPI0_LINE_AP_P18_9 + n;
+    r->kind = SPI0_REC_LINE;
+    g_queue_push_tail(&spi0_mwq, r);
 }
 
 static void spi0_reset(DeviceState *dev)
@@ -1618,6 +1949,8 @@ static void spi0_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->line_out, "line-out", 1);
     qdev_init_gpio_in_named(DEVICE(obj), spi0_prsnt_in, "prsnt-in", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->prsnt_out, "prsnt-out", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), spi0_bell_in, "bell-in", 4);
+    qdev_init_gpio_out_named(DEVICE(obj), spi0_bell_out, "bell-out", 4);
 }
 
 /* Reject a snapshot whose FIFO indices would index past tx[]/rx[] (fail-closed load). */

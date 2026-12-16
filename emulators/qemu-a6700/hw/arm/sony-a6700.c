@@ -7889,6 +7889,40 @@ static bool a6700_cp_peer_put(A6700CpStub *s, uint64_t page, uint32_t woff,
     return true;
 }
 
+/*
+ * plan AM reverse link (a6700-spi0.c): one CP store or load at its bus address 0x8_xxxxxxxx, which is AP PA
+ * 0x4_xxxxxxxx [I, E9240 2.1].  A store into an AP ring page must pass the same allow-list as the peer
+ * producer (a6700_cp_peer_put_ok: slot descriptors and the tail/flag words, E9240 5.4), so the AP head, const
+ * and index words are refused.  Any other high word is refused by the SPI0 side with its source and pc.
+ */
+static const char *a6700_spi0_rev_check(void *opaque, uint64_t bus, uint32_t len, bool write, uint64_t *pa)
+{
+    unsigned pg = 0, pg_end = 0;
+    uint32_t woff = 0, woff_end = 0;
+    bool in_start, in_end;
+
+    (void)opaque;
+    if ((bus >> 32) != 0x8) {
+        return "bus address is outside the reverse rule (0x8_xxxxxxxx)";
+    }
+    *pa = A6700_RAM_BASE + (bus & 0xFFFFFFFFULL);
+    if (!write || !len) {
+        return NULL;
+    }
+    in_start = a6700_cp_page_of(*pa, &pg, &woff);
+    in_end = a6700_cp_page_of(*pa + len - 1, &pg_end, &woff_end);
+    if (!in_start && !in_end) {
+        return NULL;                        /* plain AP DRAM outside the ring pages */
+    }
+    if (!in_start || !in_end || pg != pg_end || woff + len > A6700_CP_PAGE_SIZE) {
+        return "store crosses an AP ring page";
+    }
+    if (!a6700_cp_peer_put_ok(woff, len)) {
+        return "store to an AP-owned ring word (head, const or index; E9240 5.4)";
+    }
+    return NULL;
+}
+
 static bool a6700_cp_peer_put32(A6700CpStub *s, uint64_t page, uint32_t woff,
                                 uint32_t v)
 {
@@ -22443,6 +22477,27 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
                                     qdev_get_gpio_in(ms->gpio_dev, A6700_PRSNT_GPIO_LINE));
     }
     a6700_spi0_dev = dev;
+    a6700_spi0_set_rev_check(dev, a6700_spi0_rev_check, NULL);     /* plan AM: CP -> AP stores and loads */
+    if (ms->pcie_mem_link && !(ms->cp_link && *ms->cp_link) && ms->gpio_dev) {
+        /*
+         * plan AM doorbell lines (the AP-CP board link, E9240 1.3-1.4, E9864 H7 [A]): each level change of
+         * AP P18.9 / P18.8 is one 0-1-0 pulse on CP INTID 290 / 289 (the CP's GIC input); each level change of
+         * CP P18.3 / P18.2 is one pulse on AP P17.4 (INTID 92) / P17.3 (INTID 91).  The AP latch is read back
+         * (RDATA = driven level, as the pcie-if read-and-invert needs), with no cp-link chardev (cp-link-bell is
+         * inert on this path).
+         */
+        qdev_connect_gpio_out_named(ms->gpio_dev, "out", 18 * A6700_GPIO_NPIN + 9,
+                                    qdev_get_gpio_in_named(dev, "bell-in", 0));
+        qdev_connect_gpio_out_named(ms->gpio_dev, "out", 18 * A6700_GPIO_NPIN + 8,
+                                    qdev_get_gpio_in_named(dev, "bell-in", 1));
+        qdev_connect_gpio_out_named(dev, "bell-out", 2,
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 4));
+        qdev_connect_gpio_out_named(dev, "bell-out", 3,
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 3));
+        A6700_GPIO(ms->gpio_dev)->p18_latch_rdata = true;
+        error_printf("a6700-spi0: plan AM doorbell lines on: AP P18.9 -> CP INTID 290, P18.8 -> INTID 289; "
+                     "CP P18.3 -> AP P17.4 (INTID 92), P18.2 -> P17.3 (INTID 91) [A wire]\n");
+    }
     error_printf("a6700-spi0: AP SPI0 master (PL022) at 0x%llx on chardev '%s', IRQ SPI %u; "
                  "REQ %s, ACK %s; SCU +0xF1C/+0xF20 writes forwarded (E6700003)\n",
                  (unsigned long long)A6700_SPI0_BASE, ms->spi0_link, A6700_SPI0_GIC_INPUT,
@@ -24914,12 +24969,15 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_pcie_mem_link,
                                    sony_a6700_set_pcie_mem_link);
     object_class_property_set_description(oc, "pcie-mem-link",
-                                          "[model] plan Q.3 (AP -> CP memory over the SPI0 link): the outbound "
-                                          "MEM region at bus 0xB_xxxxxxxx reaches CP local xxxxxxxx (posted "
-                                          "stores at the AP stop, loads from the paused CP; HELLO version 3); "
-                                          "needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted "
-                                          "option is dropped with one line otherwise); default: on; =off: MEM stays "
-                                          "an unsupported request");
+                                          "[model] plan Q.3 / AM (the AP-CP PCIe link over the SPI0 link): AP -> CP "
+                                          "memory at bus 0xB_xxxxxxxx reaches CP local xxxxxxxx (posted stores at "
+                                          "the AP stop, loads from the paused CP); CP -> AP posted stores and loads "
+                                          "into AP DRAM (bus 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx, applied at the AP "
+                                          "boundary); the doorbell lines P18.9/P18.8 -> CP INTID 290/289 and "
+                                          "P18.3/P18.2 -> AP P17.4/P17.3 (without cp-link); HELLO version 4; needs "
+                                          "spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted option "
+                                          "is dropped with one line otherwise); default: on; =off: MEM stays an "
+                                          "unsupported request, HELLO version 2");
     object_class_property_add_bool(oc, "pciedma-dw",
                                    sony_a6700_get_pciedma_dw,
                                    sony_a6700_set_pciedma_dw);

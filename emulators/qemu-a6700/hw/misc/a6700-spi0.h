@@ -20,27 +20,42 @@
 #define A6700_SPI0_LINK_SCU       0x30  /* master -> slave: {u32 AP SCU offset 0xF1C/0xF20, u32 value} */
 #define A6700_SPI0_LINK_SYNC      0x40  /* master -> slave: {u8 max RX level, 3 x 0} (host flow control) */
 #define A6700_SPI0_LINK_SYNC_RESP 0x41  /* {u8 rx level, u8 tx level, u8 cr1, u8 0, u32 overruns} */
-#define A6700_SPI0_LINK_MEM_WR      0x50  /* plan Q.3: AP -> CP {u32 CP local addr, u32 n, n bytes}, posted */
-#define A6700_SPI0_LINK_MEM_RD      0x51  /* plan Q.3: AP -> CP {u32 CP local addr, u32 n}, answered at once */
-#define A6700_SPI0_LINK_MEM_RD_RESP 0x52  /* plan Q.3: CP -> AP {u32 status, n bytes when status 0} */
+#define A6700_SPI0_LINK_MEM_WR      0x50  /* plan Q.3 / AM: {u64 addr, u32 n, n bytes}, posted; AP -> CP and CP -> AP */
+#define A6700_SPI0_LINK_MEM_RD      0x51  /* plan Q.3 / AM: {u64 addr, u32 n}, answered at once by the paused peer */
+#define A6700_SPI0_LINK_MEM_RD_RESP 0x52  /* plan Q.3 / AM: {u32 status, n bytes when status 0} */
+#define A6700_SPI0_LINK_MEM_LINE    0x54  /* plan AM: {u8 line 3..6, 3 x 0}, one doorbell pulse, in the MEM stream */
 #define A6700_SPI0_LINK_ERROR     0x7F  /* text */
 
 /* plan Q.1: LINE id of the PRSNT net (CP -> AP, level 1 = CP drives P0.21 high; plan R.1); ids 0 and 1 are REQ and ACK. */
 #define A6700_SPI0_LINE_PRSNT     2
 
-/* plan Q.3 MEM_RD_RESP status */
+/*
+ * plan AM doorbell lines (MEM_LINE ids; the AP-CP board link).  Each level change of the sender's pin is one
+ * 0-1-0 pulse at the receiver's input at the sender's stamp (E9864 H7 [A]: the wire is not declared by any
+ * image).  AP -> CP: P18.9 -> CP GIC INTID 290, P18.8 -> INTID 289.  CP -> AP: P18.3 -> AP GPIO P17.4 (INTID 92),
+ * P18.2 -> AP GPIO P17.3 (INTID 91).
+ */
+#define A6700_SPI0_LINE_AP_P18_9  3
+#define A6700_SPI0_LINE_AP_P18_8  4
+#define A6700_SPI0_LINE_CP_P18_3  5
+#define A6700_SPI0_LINE_CP_P18_2  6
+
+/* plan Q.3 / AM MEM_RD_RESP status */
 #define A6700_SPI0_MEM_OK          0  /* the n bytes follow */
 #define A6700_SPI0_MEM_UR          1  /* not RAM on the CP: unsupported request (all ones) */
-#define A6700_SPI0_MEM_UNSTAGGERED 2  /* the CP is running: the AP stops (pcie-mem-unstaggered) */
+#define A6700_SPI0_MEM_UNSTAGGERED 2  /* the peer is running: the link stops (pcie-mem-unstaggered) */
+#define A6700_SPI0_MEM_FAIL        3  /* plan AM: the AP refused a reverse access (fail closed; it stops too) */
 
 /*
  * spi0-boundary-apply (plan P.1): HELLO version 2 when on; every frame except HELLO and ERROR then
  * carries an 8-byte little-endian sender stamp ahead of its payload (data: the boundary ns of its
  * flush; LINE/SCU: the sender's guest ns at the write). A peer without stamps fails the link.
  * pcie-mem-link (plan Q.3): HELLO version 3 when on (stamped, plus the MEM frames); peers must agree.
+ * plan AM: HELLO version 4 when on (the MEM frames carry u64 bus addresses, the reverse direction and the
+ * doorbell lines); a version 3 peer is refused.
  */
 #define A6700_SPI0_LINK_VERSION_STAMPED 2
-#define A6700_SPI0_LINK_VERSION_MEM     3
+#define A6700_SPI0_LINK_VERSION_MEM     4
 
 #define A6700_SPI0_ROLE_MASTER 1
 #define A6700_SPI0_ROLE_SLAVE  2
@@ -77,13 +92,33 @@ void a6700_spi0_set_prsnt(bool on);
 void a6700_spi0_set_mem_link(bool on);
 /* plan Q.1: the PRSNT net level this device drives (CP side, 0 = not driven high, plan R.1). */
 int a6700_spi0_prsnt_level(DeviceState *dev);
-/* plan Q.3 AP side: a posted store (queued, sent at the stop) and a load (sync, paused CP). */
-bool a6700_spi0_mem_write(DeviceState *dev, uint32_t addr, uint64_t data, unsigned size);
-bool a6700_spi0_mem_read(DeviceState *dev, uint32_t addr, unsigned size, uint64_t *data);
+/*
+ * plan Q.3 AP side: a posted store (queued, sent at the stop) and a load (sync, paused CP).
+ * Forward: addr is the CP local address.
+ */
+bool a6700_spi0_mem_write(DeviceState *dev, uint64_t addr, uint64_t data, unsigned size);
+bool a6700_spi0_mem_read(DeviceState *dev, uint64_t addr, unsigned size, uint64_t *data);
 /* plan AC.1: data bytes per posted-store record, and the free records left in the AP posted-store queue. */
 #define A6700_SPI0_MEM_REC_BYTES 256
 uint32_t a6700_spi0_mem_free(void);
 /* plan Q.3 counters: the "pcie_mem" object of the boundary JSON for this device's role. */
 char *a6700_spi0_mem_json(DeviceState *dev);
+
+/*
+ * plan AM reverse link (file scope, one SPI0 endpoint per process).  The CP side (slave) issues reverse stores
+ * and loads at CP bus addresses 0x8_xxxxxxxx; src and pc name the caller in a refusal (fail closed: the VM stops).
+ * A load returns at most A6700_SPI0_MEM_RD_REV_MAX bytes per frame.
+ */
+#define A6700_SPI0_MEM_RD_REV_MAX 4096
+bool a6700_spi0_mem_write_rev(DeviceState *dev, uint64_t bus, uint64_t data, unsigned size, const char *src,
+                              uint64_t pc);
+bool a6700_spi0_mem_read_rev(DeviceState *dev, uint64_t bus, uint32_t n, uint8_t *buf, const char *src,
+                             uint64_t pc);
+/*
+ * plan AM: the AP machine's check of one reverse access at bus address bus (len bytes; write: a store).
+ * Returns NULL with the AP physical address in *pa, or the refusal (the link stops with it).
+ */
+typedef const char *(*A6700Spi0RevFn)(void *opaque, uint64_t bus, uint32_t len, bool write, uint64_t *pa);
+void a6700_spi0_set_rev_check(DeviceState *dev, A6700Spi0RevFn fn, void *opaque);
 
 #endif

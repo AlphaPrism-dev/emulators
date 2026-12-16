@@ -5772,7 +5772,7 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
     vm_start();
 }
 
-static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
+static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio, DeviceState *gic)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_SPI0);
     const char *req_s = cp_spi0_pin_str(s->spi0_req, CP_SPI0_REQ_DEFAULT);
@@ -5810,6 +5810,19 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
     cp_spi0_bootmode_base = cp_scu_bootmode;
     a6700_spi0_set_scu_handler(dev, cp_spi0_scu, s);
     cp_spi0_dev = dev;
+    if (cp_pcie_mem_link && !s->cp_link_dev) {
+        /*
+         * plan AM doorbell lines: CP P18.3 / P18.2 level changes are pulses on AP P17.4 / P17.3 (the peer wire [A]);
+         * AP P18.9 / P18.8 pulses land on CP INTID 290 / 289, driven straight into the GIC as the old link did
+         * (E9240 1.3: edge, core 0; SPI = INTID - 32).
+         */
+        qdev_connect_gpio_out_named(gpio, "out", 18 * 32 + 3, qdev_get_gpio_in_named(dev, "bell-in", 2));
+        qdev_connect_gpio_out_named(gpio, "out", 18 * 32 + 2, qdev_get_gpio_in_named(dev, "bell-in", 3));
+        qdev_connect_gpio_out_named(dev, "bell-out", 0, qdev_get_gpio_in(gic, 290 - 32));
+        qdev_connect_gpio_out_named(dev, "bell-out", 1, qdev_get_gpio_in(gic, 289 - 32));
+        error_printf("a6700-cp: plan AM doorbell lines on: CP P18.3 -> AP P17.4, P18.2 -> AP P17.3; AP P18.9 -> "
+                     "INTID 290, P18.8 -> INTID 289 [A wire]\n");
+    }
     error_printf("a6700-cp: SPI0 slave (a6700-spi0) at 0xF1017000, REQ in %s, ACK out %s, %s "
                  "(E6700003)\n", req_s, ack_s,
                  link ? "link on chardev (SCU CP_RESET/CP_BOOTMODE follow the AP)"
@@ -10353,6 +10366,10 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         /* [A] M5c: the latch is read back (RDATA = driven level) for P18.3/2. */
         qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
         qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
+    } else if (cp_pcie_mem_link && !s->cp_link_dev) {
+        /* plan AM (Rev 2): the P18.3/2 latch is read back under pcie-mem-link without a cp-link chardev */
+        qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
+        qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
     }
     {
         /*
@@ -10382,7 +10399,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_gpioint(sysmem);
     }
     if (s->spi0_slave) {
-        cp_create_spi0(s, gpio);
+        cp_create_spi0(s, gpio, gic);
     }
     if (s->adam_stub) {
         if (!s->ospi_model || !s->ospi_flash || !s->dma330) {
@@ -12466,10 +12483,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "(a defaulted option is dropped with one line otherwise); default: on; =off: no LINE id 2");
     object_class_property_add_bool(oc, "pcie-mem-link", cp_get_pcie_mem_link, cp_set_pcie_mem_link);
     object_class_property_set_description(oc, "pcie-mem-link",
-        "[model] plan Q.3 (AP -> CP memory over the SPI0 link): posted stores are applied to CP RAM at their AP "
-        "stamps, loads are answered by the paused CP; HELLO version 3; needs cp-spi0-slave, cp-spi0-link, "
-        "spi0-boundary-apply and cp-pcie-b-alias (a defaulted option is dropped with one line otherwise); "
-        "default: on; =off: HELLO version 2");
+        "[model] plan Q.3 / AM (the CP end of the AP-CP PCIe link over the SPI0 link): posted stores from the AP "
+        "are applied to CP RAM at their AP stamps, loads are answered by the paused CP; CP -> AP posted stores and "
+        "loads are queued for the AP's boundary (bus 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx); the doorbell lines "
+        "P18.3/P18.2 -> AP P17.4/P17.3 and AP P18.9/P18.8 -> INTID 290/289 (without cp-link); HELLO version 4; "
+        "needs cp-spi0-slave, cp-spi0-link, spi0-boundary-apply and cp-pcie-b-alias (a defaulted option is dropped "
+        "with one line otherwise); default: on; =off: HELLO version 2");
     object_class_property_add_bool(oc, "cp-pcie-b-alias", cp_get_cp_pcie_b_alias, cp_set_cp_pcie_b_alias);
     object_class_property_set_description(oc, "cp-pcie-b-alias",
         "[model] plan Q.2: the CPUs also see the RAM below 4 GiB at 0xB_0000_0000 + base (CPU view only; "
