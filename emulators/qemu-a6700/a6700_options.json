@@ -694,6 +694,10 @@
     "group": "param",
     "type": "str"
    },
+   "cp-camcore": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-camtdl-ports": {
     "group": "param",
     "type": "uint32"

@@ -474,6 +474,8 @@ static const hwaddr cp_tdlaif_ports_bases[CP_TDLAIF_PORTS_PAGES] = {
  * no exception word, no status, no clock, no interrupt, no transfer
  * (E9291 §6). The kick word B+0x2004 and the RMW reads of B+0xA0/B+0xAC are
  * stored as the guest wrote them; their hardware meaning is [U].
+ * With cp-camcore=on (plan AG, default) this family is ignored: its pages are
+ * part of the cp-camcore family below.
  */
 #define CP_RDCL0_GROUPS 2
 #define CP_RDCL0_PAGE   0x1000
@@ -481,6 +483,89 @@ static const hwaddr cp_tdlaif_ports_bases[CP_TDLAIF_PORTS_PAGES] = {
 static const hwaddr cp_rdcl0_group_bases[CP_RDCL0_GROUPS] = {
     0xF3410000ULL,
     0xF3510000ULL,
+};
+/*
+ * [O] cp-camcore (plan AG; file-scope cp_camcore, default on; =off leaves all 45 pages
+ * unmapped, the fail-closed state of the stop below). The CamCore register space that the
+ * construction chain FUN_0077311A (from FUN_00760B70 <- Liro_Start 0x4AAF3C) touches before the
+ * CP app's first front-media notify. Census cp-camcore-census.md §2.1-2.4 (the 39 pages unmapped
+ * by default) and §4 (the B+0x3000 and B+0x5000 pages of the three L0 groups, plan AG item 1).
+ * Per row: [O] measured (cp-run-251 first-touch prefix, E9281 §12) or a source line; [I] by the
+ * constant-propagation walker (census §0). Units: L0 = CamHead, CTRL-L0 and 3x RdcL0 (B..B+0x6FFF
+ * without B+0x1000); L1 = CamArc, CamCas, CamCtrl and RdcL1 (F382x/F392x); L2 = CamNrs, CamSig,
+ * CamLrc, CamDev, CamCtrl and RdcL2 (F383x/F393x); the 0x773BD0 sub-blocks (FUN_002634A4,
+ * FUN_00263654, FUN_00263600, FUN_00263140); CLV aux F3C00000 (FUN_0076DE6E); FOPD F3581000
+ * (FUN_0076E540, the F3580000 object's +0x1400 register, E9280 W25).
+ *
+ * Stop (af-det3 and af-det4, build bd27eb5): `UNMAPPED write addr=0xf3410158 val=0x1 pc=0x0076ca86`,
+ * the last store of the CamHead constructor FUN_0076CA60 (`str.w r5,[r4,#0x158]`). E9291 §4.5
+ * attributed +0x158 to RdcL0; it belongs to CamHead (cp-rdcl0-contract §0, census §0).
+ *
+ * Pinned word [I] (census §3.1): the L2 +0x810 word of F3830000, F3930000 and F3C30000. FUN_00262E34
+ * (0x262E9E..0x262EB2) sets bit 0, spins while bit 0 is set, then spins while bit 16 is set. Plain
+ * storage would keep bit 0 set and the CAM_INIT thread would wedge at 0x262EA8 with no UNMAPPED line.
+ * cp_camcore_written stores the write with bits 0 and 16 cleared, so both read 0; the operation
+ * completes at once [A: no timing known].
+ *
+ * Everything else is plain storage. CamHead +0x410 stays plain: the stop loop at 0x76CACA..0x76CAD4
+ * exits on reset 0 and bit 0 is not self-cleared (slot 5 reads it as state). B+0x1000 of the L0
+ * groups is never created here (AIF port page of cp-aif-window / cp-aif-window2).
+ *
+ * NOT modelled: interrupt sources (INTIDs 0x30..0x34, 0xBC and 0x68..0x6B are enabled without a
+ * source; no boot-path wait on them is known [I], whether the first front notify needs one is [U]);
+ * the hardware meaning of any word; no DMA, transfer, clock or status bit; F3C24000 (census §4,
+ * probably literal-pool constants [U]); and F3000000, F3010000, F341A000 (census §6, low confidence,
+ * not CamCore).
+ */
+#define CP_CAMCORE_PAGES 45
+#define CP_CAMCORE_PAGE  0x1000
+static bool cp_camcore = true;
+static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
+    0xF3410000ULL,  /* CAM0 L0 CamHead/CTRL-L0/RdcL0 [O] */
+    0xF3412000ULL,  /* CAM0 L0 sub page [O] */
+    0xF3413000ULL,  /* CAM0 L0 +0x3000, RdcL0 slot 8 [I] */
+    0xF3414000ULL,  /* CAM0 L0 sub-block [I] */
+    0xF3415000ULL,  /* CAM0 L0 +0x5000, CUC/VATR reads [I] */
+    0xF3416000ULL,  /* CAM0 L0 sub-block [I] */
+    0xF3820000ULL,  /* CAM0 L1 CamArc/CamCas/CamCtrl/RdcL1 [O] */
+    0xF3823000ULL,  /* CAM0 L1 sub page [O] */
+    0xF382C000ULL,  /* CAM0 L1 [O] */
+    0xF3830000ULL,  /* CAM0 L2 CamNrs/CamSig/CamLrc/CamDev/RdcL2, +0x810 pinned [O] */
+    0xF3833000ULL,  /* CAM0 L2 sub page [O] */
+    0xF3837000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF3839000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF383A000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF383B000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF3510000ULL,  /* CAM1 L0 CamHead/CTRL-L0/RdcL0 [O] */
+    0xF3512000ULL,  /* CAM1 L0 sub page [O] */
+    0xF3513000ULL,  /* CAM1 L0 +0x3000, RdcL0 slot 8 [I] */
+    0xF3514000ULL,  /* CAM1 L0 sub-block [I] */
+    0xF3515000ULL,  /* CAM1 L0 +0x5000, CUC/VATR reads [I] */
+    0xF3516000ULL,  /* CAM1 L0 sub-block [I] */
+    0xF3920000ULL,  /* CAM1 L1 [I] */
+    0xF3923000ULL,  /* CAM1 L1 sub page [I] */
+    0xF392C000ULL,  /* CAM1 L1 [I] */
+    0xF3930000ULL,  /* CAM1 L2, +0x810 pinned [I] */
+    0xF3933000ULL,  /* CAM1 L2 sub page [I] */
+    0xF3937000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF3939000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF393A000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF393B000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF3C00000ULL,  /* CLV aux, FUN_0076DE6E [I] */
+    0xF3C10000ULL,  /* CLV L0 CamHead/CTRL-L0/RdcClvL0 [I] */
+    0xF3C12000ULL,  /* CLV L0 sub page [I] */
+    0xF3C13000ULL,  /* CLV L0 +0x3000 [I] */
+    0xF3C14000ULL,  /* CLV L0 sub-block [I] */
+    0xF3C15000ULL,  /* CLV L0 +0x5000 [I] */
+    0xF3C16000ULL,  /* CLV L0 sub-block [I] */
+    0xF3C20000ULL,  /* CLV L1 [I] */
+    0xF3C30000ULL,  /* CLV L2, +0x810 pinned [I] */
+    0xF3C33000ULL,  /* CLV L2 sub page [I] */
+    0xF3C37000ULL,  /* CLV L2 sub-block [I] */
+    0xF3C39000ULL,  /* CLV L2 sub-block [I] */
+    0xF3C3A000ULL,  /* CLV L2 sub-block [I] */
+    0xF3C3B000ULL,  /* CLV L2 sub-block [I] */
+    0xF3581000ULL,  /* FOPD (F3580000 object +0x1400) [I] */
 };
 /*
  * [O] The AIC port page family of the TDL groups, in the measured first-touch
@@ -5242,6 +5327,16 @@ static bool cp_ddrc_cmd = true;
 static bool cp_ddrc_cmd_explicit;   /* cp-ddrc-cmd set by QOM (an explicit =on needs cp-ddr-phy) */
 static A6700DdrcCmdState cp_ddrc_cmd_st;
 
+/* Called from cp_regs_write after the store (any CpRegs). plan AG: the +0x810 word of the L2 groups */
+static void cp_camcore_written(CpRegs *r, hwaddr word)
+{
+    hwaddr abs = r->base + word;
+
+    if (cp_camcore && (abs == 0xF3830810ULL || abs == 0xF3930810ULL || abs == 0xF3C30810ULL)) {
+        r->r[word >> 2] &= ~(BIT(0) | BIT(16));     /* start and busy bits: complete at once, read 0 */
+    }
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -5306,6 +5401,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_evr1_written(s, word);   /* E9870: no-op unless cp-evsel-u1=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
+        cp_camcore_written(s, word);    /* plan AG: no-op unless cp-camcore=on (+0x810 bits 0/16) */
         return;
     }
     switch (word & 0xC) {
@@ -9113,7 +9209,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, name, cp_camtdl_ports_bases[i],
                        CP_CAMTDL_PORTS_PAGE, false);
     }
-    for (unsigned i = 0; i < s->rdcl0_groups; i++) {
+    if (cp_camcore && s->rdcl0_groups) {
+        error_printf("sony-a6700-cp: cp-rdcl0-groups=%u ignored with cp-camcore=on (plan AG: "
+                     "the same pages are in the cp-camcore family)\n", (unsigned)s->rdcl0_groups);
+    }
+    for (unsigned i = 0; !cp_camcore && i < s->rdcl0_groups; i++) {
         /*
          * [A] cp-rdcl0-groups: for each of the first N groups (E9291 §8.1),
          * exactly the two measured pages B (control, E9291 §4.1 entries
@@ -9130,6 +9230,18 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, sub,
                        cp_rdcl0_group_bases[i] + CP_RDCL0_SUB_OFFSET,
                        CP_RDCL0_PAGE, false);
+    }
+    if (cp_camcore) {
+        /*
+         * [O/I] cp-camcore (plan AG, census §2-§4): the 45 pages of cp_camcore_pages above, each one
+         * plain 4 KiB register file (reset 0, writes read back, byte and half writes merge). The
+         * +0x810 word of the L2 pages is pinned by cp_camcore_written. Nothing else is non-storage.
+         */
+        for (unsigned i = 0; i < CP_CAMCORE_PAGES; i++) {
+            g_autofree char *name = g_strdup_printf("cp-camcore%d", (int)i);
+
+            cp_create_regs(sysmem, name, cp_camcore_pages[i], CP_CAMCORE_PAGE, false);
+        }
     }
     if (s->loader_exec) {
         /*
@@ -10246,6 +10358,17 @@ static void cp_set_cp_ddrc_cmd(Object *obj, bool value, Error **errp)
     cp_ddrc_cmd_explicit = true;
 }
 
+/* cp-camcore (default on; file-scope cp_camcore, plan AG) */
+static bool cp_get_cp_camcore(Object *obj, Error **errp)
+{
+    return cp_camcore;
+}
+
+static void cp_set_cp_camcore(Object *obj, bool value, Error **errp)
+{
+    cp_camcore = value;
+}
+
 /* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
 static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
 {
@@ -11058,7 +11181,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "plain-storage pages B and B+0x2000, "
                                           "reset 0, writes read back, no side "
                                           "effect; B+0x1000 (the AIF port page) "
-                                          "is never mapped by this property "
+                                          "is never mapped by this property; "
+                                          "ignored (one log line) while "
+                                          "cp-camcore=on (plan AG) "
                                           "(default: 0/none)");
     object_class_property_add_bool(oc, "cp-hs-latch", cp_get_gap_hs_latch, cp_set_gap_hs_latch);
     object_class_property_set_description(oc, "cp-hs-latch",
@@ -11240,6 +11365,14 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "byte 0x05), DDR PHY 0xF105E000..0xF1061FFF (4 channels, B+0x400 status driven by B+0x050, "
         "readback seeds from the CP nor_ldr MIS) and eFuse 0xF13B8000..0xF13B8013 (read-only). Labels "
         "per a6700-ddr.c. =off leaves these windows in the cp.unmapped refusal (default: on)");
+    object_class_property_add_bool(oc, "cp-camcore", cp_get_cp_camcore, cp_set_cp_camcore);
+    object_class_property_set_description(oc, "cp-camcore",
+        "[model] plan AG CamCore register space (census FUN_0077311A, cp-camcore-census.md): 45 CAM0/CAM1/CLV "
+        "pages F34xx/F35xx/F38xx/F39xx/F3Cxx and F3581000 as plain 4 KiB 32-bit storage (reset 0, "
+        "read back); the +0x810 word of F3830000/F3930000/F3C30000 stores its value with bits 0 and 16 "
+        "cleared (FUN_00262E34 completes at once). B+0x1000 of the RdcL0 groups stays with cp-aif-window. "
+        "Ignores cp-rdcl0-groups (one log line). =off: these pages stay unmapped (fail-closed, the "
+        "stop at F3410158). Default on");
     object_class_property_add_bool(oc, "cp-ddrc-cmd", cp_get_cp_ddrc_cmd, cp_set_cp_ddrc_cmd);
     object_class_property_set_description(oc, "cp-ddrc-cmd",
         "[model] plan W.1 CP DDRC command model (2026-12-15, the AP model of ddrc-cmd on the CP DDRC "
