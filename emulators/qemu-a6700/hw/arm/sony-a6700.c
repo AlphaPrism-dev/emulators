@@ -7891,9 +7891,8 @@ static bool a6700_cp_peer_put(A6700CpStub *s, uint64_t page, uint32_t woff,
 
 /*
  * plan AM reverse link (a6700-spi0.c): one CP store or load at its bus address 0x8_xxxxxxxx, which is AP PA
- * 0x4_xxxxxxxx [I, E9240 2.1].  A store into an AP ring page must pass the same allow-list as the peer
- * producer (a6700_cp_peer_put_ok: slot descriptors and the tail/flag words, E9240 5.4), so the AP head, const
- * and index words are refused.  Any other high word is refused by the SPI0 side with its source and pc.
+ * 0x4_xxxxxxxx [I, E9240 2.1].  A store into an AP ring page must not overlap the AP-owned head, const and
+ * index words (ownership rule, E9240 5.4).  Any other high word is refused by the SPI0 side with its source and pc.
  */
 static const char *a6700_spi0_rev_check(void *opaque, uint64_t bus, uint32_t len, bool write, uint64_t *pa)
 {
@@ -7917,8 +7916,17 @@ static const char *a6700_spi0_rev_check(void *opaque, uint64_t bus, uint32_t len
     if (!in_start || !in_end || pg != pg_end || woff + len > A6700_CP_PAGE_SIZE) {
         return "store crosses an AP ring page";
     }
-    if (!a6700_cp_peer_put_ok(woff, len)) {
-        return "store to an AP-owned ring word (head, const or index; E9240 5.4)";
+    /*
+     * Ownership rule only (E9240 5.4): each side owns the head, const and index words of its own page, and the
+     * peer never writes them. In each window (base 0 and 0x2000), those are +0x0 (head), +0x1CE0 (const) and
+     * +0x1CE4 (index). Any other store into the page (descriptors, tail, flag, payload) is a normal DMA write. The
+     * stub's slot/tail allow-list is a stand-in rule and does not apply here.
+     */
+    static const uint32_t owned[] = { 0x0000, 0x1CE0, 0x1CE4, 0x2000, 0x3CE0, 0x3CE4 };
+    for (unsigned i = 0; i < ARRAY_SIZE(owned); i++) {
+        if (woff < owned[i] + 4 && owned[i] < woff + len) {
+            return "store to an AP-owned ring word (head, const or index; E9240 5.4)";
+        }
     }
     return NULL;
 }
