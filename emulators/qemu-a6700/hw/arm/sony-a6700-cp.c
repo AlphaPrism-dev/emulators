@@ -649,6 +649,7 @@ typedef struct SonyA6700CpState {
     bool cp_vout_ready;      /* E9883 cp-vout-ready: video output units 0xF1246000/0xF1247000 status +0x010 */
     bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
     bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
+    bool cp_gpioint;         /* cp-gpioint: FUSB GPIO-interrupt block 0xF1030000 (file-scope state) */
     bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     bool cp_sio_peer_bonobo; /* E9873 cp-sio-peer-bonobo (stand-in, opt-in): Bonobo H8 peer on SIO channel 4 (needs cp-sio-xfer) */
@@ -5582,6 +5583,90 @@ static void cp_create_pcie_ep(MemoryRegion *sysmem)
                     A6700_SNAP_FIELD(CpPcieEp, mr));
 }
 
+/*
+ * cp-gpioint (default on, =off leaves 0xF1030000 unmapped): the FUSB GPIO-interrupt block, the
+ * page after the a6700-gpio model (CXD900XX_GPIO(19) = 0xF1030000) [O GPL
+ * udif_usb_otg_gpioint.c:27-50]. Five 32-bit words: INV +0x00, TTS +0x10 (0 edge, 1 level),
+ * HE +0x20, LE +0x30 and OEMASK +0x50. Each has a SET alias at +4 (OR) and a CLR alias at +8
+ * (AND-NOT); the aliases read 0, as in a6700-gpio and the SCU. The OEMASK aliases +0x54/+0x58
+ * are [I]. Reset 0 [A]. Other offsets read 0 and ignore writes (one log line). No interrupt
+ * output: the pin sources and the INTID are unknown [U]. File-scope state (layout-neutral).
+ */
+static uint32_t cp_gpioint_reg[5];
+
+/* index of the register whose 16-byte group starts at grp, -1 when the block has none there */
+static int cp_gpioint_group(hwaddr grp)
+{
+    switch (grp) {
+    case 0x00: return 0;
+    case 0x10: return 1;
+    case 0x20: return 2;
+    case 0x30: return 3;
+    case 0x50: return 4;
+    default:   return -1;
+    }
+}
+
+static void cp_gpioint_unmodelled(hwaddr word)
+{
+    static bool logged;
+
+    if (!logged) {
+        logged = true;
+        error_printf("cp-gpioint: first access to unmodelled +0x%x (reads 0, writes ignored)\n",
+                     (unsigned)word);
+    }
+}
+
+static uint64_t cp_gpioint_read(void *opaque, hwaddr off, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    int i = cp_gpioint_group(word & ~0xFULL);
+    uint32_t v = 0;
+
+    if (i < 0 || (word & 0xC) == 0xC) {
+        cp_gpioint_unmodelled(word);
+    } else if ((word & 0xC) == 0) {
+        v = cp_gpioint_reg[i];
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void cp_gpioint_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    int i = cp_gpioint_group(word & ~0xFULL);
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+    uint32_t lane = ((uint32_t)val << shift) & mask;
+
+    if (i < 0 || (word & 0xC) == 0xC) {
+        cp_gpioint_unmodelled(word);
+        return;
+    }
+    switch (word & 0xC) {
+    case 0x0: cp_gpioint_reg[i] = (cp_gpioint_reg[i] & ~mask) | lane; break;
+    case 0x4: cp_gpioint_reg[i] |= lane; break;
+    case 0x8: cp_gpioint_reg[i] &= ~lane; break;
+    }
+}
+
+static const MemoryRegionOps cp_gpioint_ops = {
+    .read = cp_gpioint_read,
+    .write = cp_gpioint_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cp_create_gpioint(MemoryRegion *sysmem)
+{
+    MemoryRegion *mr = g_new0(MemoryRegion, 1);
+
+    memory_region_init_io(mr, NULL, &cp_gpioint_ops, NULL, "cp-gpioint", 0x1000);
+    memory_region_add_subregion_overlap(sysmem, 0xF1030000ULL, mr, 1);
+}
+
 /* cp-link publish hooks, implemented with the link endpoint further below. */
 static void cp_link_publish(CpLinkChardev *l, uint32_t off,
                             const uint8_t *bytes, uint32_t len);
@@ -8690,6 +8775,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
             { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
             { 0xF3003000, "cp-store-f3003" },
+            /* FB0000 records 0-5 of Ld Config REG: +0x000=0x10, +0x100=0x05040100, same shape in all
+             * three; semantics [U] */
+            { 0xF138E000, "cp-store-f138e" },
+            { 0xF1393000, "cp-store-f1393" },
+            { 0xF1394000, "cp-store-f1394" },
         };
 
         for (unsigned i = 0; i < ARRAY_SIZE(pages); i++) {
@@ -8701,7 +8791,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         }
         error_printf("sony-a6700-cp: cp-reg-store=on (E9870): %zu pages as plain storage "
                      "(0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-                     "0xF128C000, 0xF3003000%s); semantics [U], no status/interrupt\n",
+                     "0xF128C000, 0xF3003000, 0xF138E000, 0xF1393000, 0xF1394000%s); "
+                     "semantics [U], no status/interrupt\n",
                      ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1),
                      cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)");
     }
@@ -9092,6 +9183,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
+    if (s->cp_gpioint) {
+        cp_create_gpioint(sysmem);
+    }
     if (s->spi0_slave) {
         cp_create_spi0(s, gpio);
     }
@@ -10092,6 +10186,16 @@ static void cp_set_cp_reg_store(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = value;
 }
 
+static bool cp_get_cp_gpioint(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_gpioint;
+}
+
+static void cp_set_cp_gpioint(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_gpioint = value;
+}
+
 /* E6700002 cp-uart (default on; file-scope cp_uart_pl011, defined with its contract before cp_regs_read) */
 static bool cp_get_cp_uart(Object *obj, Error **errp)
 {
@@ -10664,6 +10768,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_disp_latch = true;       /* E9882 */
     SONY_A6700_CP_MACHINE(obj)->cp_vout_ready = true;       /* E9883 */
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_gpioint = true;
     SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
@@ -11130,12 +11235,18 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 11 pages the firmware touches with no model and no sibling "
+        "interrupt or side effect) for 14 pages the firmware touches with no model and no sibling "
         "contract: 0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-        "0xF128C000, 0xF3003000 (E9867 unmodelled list; 0xF1001000 only with cp-uart=off, it is a "
-        "PL011 otherwise); register semantics [U], a "
+        "0xF128C000, 0xF3003000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; 0xF1001000 "
+        "only with cp-uart=off, it is a PL011 otherwise); register semantics [U], a "
         "polled register on these pages still needs a real model (default: on, =off restores "
         "the unmapped pages)");
+    object_class_property_add_bool(oc, "cp-gpioint", cp_get_cp_gpioint, cp_set_cp_gpioint);
+    object_class_property_set_description(oc, "cp-gpioint",
+        "[model] FUSB GPIO-interrupt block 0xF1030000 (GPL udif_usb_otg_gpioint.c:27-50): INV +0x00, "
+        "TTS +0x10, HE +0x20, LE +0x30, OEMASK +0x50 as 32-bit words with SET (+4) and CLR (+8) aliases "
+        "reading 0, OEMASK aliases +0x54/+0x58 [I], reset 0 [A]; other offsets read 0 and ignore writes; "
+        "no interrupt output (pin sources and INTID [U]) (default: on, =off leaves 0xF1030000 unmapped)");
     object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
     object_class_property_set_description(oc, "cp-idt-sa",
         "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000 as storage), INTIDs "

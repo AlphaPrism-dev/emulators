@@ -754,6 +754,10 @@
     "group": "param",
     "type": "str"
    },
+   "cp-gpioint": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-hs-latch": {
     "group": "model",
     "type": "bool"
