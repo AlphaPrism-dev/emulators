@@ -5917,22 +5917,29 @@ static void cp_adam_cpus_create(MemoryRegion *space)
     static const char *const names[CP_ADAM_NCPU] = { "adam-cpu0", "adam-cpu1" };
     DeviceState *cluster = qdev_new(TYPE_CPU_CLUSTER);
 
+    Object *cpuobj[CP_ADAM_NCPU];
+
     qdev_prop_set_uint32(cluster, "cluster-id", 1);
     for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
-        Object *cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
-
-        object_property_set_bool(cpuobj, "has_el3", false, &error_abort);
-        object_property_set_bool(cpuobj, "has_el2", false, &error_abort);
-        object_property_set_bool(cpuobj, "start-powered-off", true, &error_abort);
-        object_property_set_uint(cpuobj, "mp-affinity", i, &error_abort);
-        object_property_set_link(cpuobj, "memory", OBJECT(space), &error_abort);
-        object_property_add_child(OBJECT(cluster), names[i], cpuobj);
-        qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
-        if (i == 0) {
-            cp_adam_cpu0 = CPU(cpuobj);
-        }
+        cpuobj[i] = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
+        object_property_set_bool(cpuobj[i], "has_el3", false, &error_abort);
+        object_property_set_bool(cpuobj[i], "has_el2", false, &error_abort);
+        object_property_set_bool(cpuobj[i], "start-powered-off", true, &error_abort);
+        object_property_set_uint(cpuobj[i], "mp-affinity", i, &error_abort);
+        object_property_set_link(cpuobj[i], "memory", OBJECT(space), &error_abort);
+        object_property_add_child(OBJECT(cluster), names[i], cpuobj[i]);
     }
+    /*
+     * The cluster is realized before its CPUs (as xlnx-zynqmp): realizing it assigns cluster_index 1,
+     * which the vCPU realize bakes into the TB flags (tcg_cpu_init_cflags). A CPU realized first keeps
+     * the unassigned index of the loose CP cores and would share their translated blocks, although
+     * Adam 0x0FEC0000 and CP 0x0FEC0000 are different memory.
+     */
     qdev_realize(cluster, NULL, &error_fatal);
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        qdev_realize(DEVICE(cpuobj[i]), NULL, &error_fatal);
+    }
+    cp_adam_cpu0 = CPU(cpuobj[0]);
 }
 
 static void cp_adam_real_reset(void *opaque)
