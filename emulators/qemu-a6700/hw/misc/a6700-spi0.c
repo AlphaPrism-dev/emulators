@@ -788,14 +788,22 @@ static bool spi0_mem_ready(A6700Spi0State *s)
 }
 
 /* plan Q.2/Q.3: n bytes at a CP local address that are RAM (not ROM, not MMIO, not unmapped). */
+static bool spi0_mem_ram_any(uint64_t addr, uint32_t n);
+
 static bool spi0_mem_ram_ok(uint64_t addr, uint32_t n)
+{
+    if (addr >> 32) {
+        return false;
+    }
+    return spi0_mem_ram_any(addr, n);
+}
+
+/* plan AM: the same RAM test at any physical address (the AP's DRAM is at PA 0x4_xxxxxxxx). */
+static bool spi0_mem_ram_any(uint64_t addr, uint32_t n)
 {
     hwaddr xlat, len = n;
     MemoryRegion *mr;
 
-    if (addr >> 32) {
-        return false;
-    }
     mr = address_space_translate(&address_space_memory, addr, &xlat, &len, false,
                                  MEMTXATTRS_UNSPECIFIED);
     return memory_region_is_ram(mr) && !memory_region_is_rom(mr) &&
@@ -813,6 +821,9 @@ static void spi0_mem_overlay(GQueue *q, uint64_t addr, uint8_t *buf, uint32_t n)
         uint64_t hi = MIN(addr + n, r->addr + r->len);
         uint64_t x;
 
+        if (r->kind == SPI0_REC_LINE) {
+            continue;                       /* a pulse carries a line id, not bytes */
+        }
         for (x = lo; x < hi; x++) {
             buf[x - addr] = r->data[x - r->addr];
         }
@@ -864,12 +875,13 @@ static void spi0_rev_apply(A6700Spi0State *s, Spi0MemRec *r)
         return;
     }
     why = spi0_rev_fn ? spi0_rev_fn(spi0_rev_opaque, r->addr, r->len, true, &pa) : "no AP reverse check";
-    if (why) {
-        spi0_mem_stop(s, "pcie-mem-reverse", why);
-        return;
+    if (!why && !spi0_mem_ram_any(pa, r->len)) {
+        why = "store outside AP DRAM (fail closed)";
     }
-    if (!spi0_mem_ram_ok(pa, r->len)) {
-        spi0_mem_stop(s, "pcie-mem-reverse", "store outside AP DRAM (fail closed)");
+    if (why) {
+        error_printf("a6700-spi0 (AP master): refused CP store of %u byte(s) at bus 0x%" PRIx64 " (AP PA 0x%"
+                     PRIx64 ", stamp %" PRId64 " ns)\n", r->len, r->addr, pa, r->stamp);
+        spi0_mem_stop(s, "pcie-mem-reverse", why);
         return;
     }
     address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, r->data, r->len);
@@ -1021,12 +1033,14 @@ static void spi0_mem_answer_rev(A6700Spi0State *s, uint64_t bus, uint32_t n)
                      "refused (pcie-mem-unstaggered, plan AM)\n", n, bus);
     } else {
         why = spi0_rev_fn ? spi0_rev_fn(spi0_rev_opaque, bus, n, false, &pa) : "no AP reverse check";
+        if (!why && !spi0_mem_ram_any(pa, n)) {
+            why = "load outside AP DRAM (fail closed)";
+        }
         if (why) {
             status = A6700_SPI0_MEM_FAIL;
+            error_printf("a6700-spi0 (AP master): refused CP load of %u byte(s) at bus 0x%" PRIx64
+                         " (AP PA 0x%" PRIx64 ")\n", n, bus, pa);
             spi0_mem_stop(s, "pcie-mem-reverse", why);
-        } else if (!spi0_mem_ram_ok(pa, n)) {
-            status = A6700_SPI0_MEM_FAIL;
-            spi0_mem_stop(s, "pcie-mem-reverse", "load outside AP DRAM (fail closed)");
         } else {
             address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, out + 4, n);
             spi0_mem_overlay(&spi0_mrq, bus, out + 4, n);
