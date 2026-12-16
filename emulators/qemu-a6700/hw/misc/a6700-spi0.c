@@ -783,8 +783,8 @@ static void spi0_mem_overlay(GQueue *q, uint32_t addr, uint8_t *buf, uint32_t n)
 
 /*
  * AA evidence (log only; runs of 64 KiB or more, the first 8): the CRC-32 of the CP RAM bytes applied
- * from MEM_WR records, contiguous and in arrival order.  A run ends at a gap, or when the applied queue
- * drains (the epoch flush), and is logged as [start, end) with its size and CRC.
+ * from MEM_WR records, contiguous and in arrival order.  A run ends only at a gap (the next applied
+ * address is not contiguous; a transfer spans many epochs), and is logged as [start, end) with its size and CRC.
  */
 #define SPI0_RUN_LOG_MIN (64 * 1024)
 #define SPI0_RUN_LOG_MAX 8
@@ -852,9 +852,6 @@ static void spi0_mem_drain(int64_t limit)
         g_queue_pop_head(&spi0_mrq);
         spi0_mem_apply(r);
         g_free(r);
-    }
-    if (g_queue_is_empty(&spi0_mrq)) {
-        spi0_run_close();               /* AA evidence: the applied queue drained (epoch flush) */
     }
     spi0_mem_arm();
 }
