@@ -12,9 +12,10 @@
 # Output: <build root>/bins/<C12>-<sha8>/ with qemu-system-aarch64, build.json, machine-identity.json
 # (layout record, macOS/research checkout only) and plugins/; the plugins are also copied to
 # <prism-research>/artifacts/a6700-boot/plugins/<BUILD_ID>/. The source tree is kept in
-# <build root>/src/q11.1.4-<C12>/.
+# <build root>/src/q11.1.4-<C12>/ (built at <build root>/src/q11.1.4-work and renamed; one build at a time).
 #
-# Environment: PRISM_RESEARCH_ROOT, A6700_QEMU_BUILD (build root; see build_qemu.sh).
+# Environment: PRISM_RESEARCH_ROOT, A6700_QEMU_BUILD (build root; see build_qemu.sh), A6700_CCACHE=0 (no
+# compiler cache), A6700_CCACHE_DIR (cache directory; default <build root>/ccache).
 set -e
 
 REV=""
@@ -87,9 +88,38 @@ else
 fi
 
 # Fresh source tree from the tarball, and the git archives of REV and HEAD (the emulators tree only).
-SRC="$BR/src/q11.1.4-$C12"
+# The tree is built at one fixed path (q11.1.4-work) so the compile commands, and with them the ccache keys and
+# the paths inside the binary, are the same for every commit; it is renamed to q11.1.4-<C12> at the end.
+# One build at a time: the fixed path is shared.
+mkdir -p "$BR/src"
+LOCK="$BR/src/.a6700-build.lock"
+mkdir "$LOCK" 2>/dev/null || { echo "a6700-build: another build holds $LOCK (remove it if no build runs; exit 2)" >&2; exit 2; }
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM
+FINAL_SRC="$BR/src/q11.1.4-$C12"
+SRC="$BR/src/q11.1.4-work"
 ARCH="$BR/src/q11.1.4-$C12.archives"
 rm -rf "$SRC" "$ARCH"; mkdir -p "$SRC" "$ARCH/rev" "$ARCH/head"
+# Keep the tree under its commit name (plugin headers, build.json src_tree); called on every exit path below.
+keep_tree() { rm -rf "$FINAL_SRC"; mv "$SRC" "$FINAL_SRC"; }
+
+# Compiler cache (default on; A6700_CCACHE=0 turns it off): wrappers in front of PATH, the cache inside the
+# build root (A6700_CCACHE_DIR overrides), never the home directory. A hit needs the same preprocessed source,
+# flags and compiler binary, so the output is the same as without the cache.
+if [ "${A6700_CCACHE:-1}" != 0 ] && command -v ccache >/dev/null 2>&1; then
+  CCW="$BR/ccache-bin"; mkdir -p "$CCW"
+  for c in cc clang c++ clang++; do
+    real="$(command -v "$c" 2>/dev/null)" || continue
+    case "$real" in "$CCW"/*) continue ;; esac
+    printf '#!/bin/sh\nexec ccache %s "$@"\n' "$real" > "$CCW/$c"; chmod +x "$CCW/$c"
+  done
+  PATH="$CCW:$PATH"; export PATH
+  CCACHE_DIR="${A6700_CCACHE_DIR:-$BR/ccache}"; CCACHE_COMPILERCHECK=content; export CCACHE_DIR CCACHE_COMPILERCHECK
+  ccache -z >/dev/null 2>&1 || true
+  echo "a6700-build: ccache on ($CCACHE_DIR)"
+else
+  echo "a6700-build: ccache off"
+fi
 tar -xJf "$TAR" -C "$SRC" --strip-components=1
 git -C "$REPO" archive -o "$ARCH/rev.tar" "$REV_SHA" "$EPATH"
 tar -xf "$ARCH/rev.tar" -C "$ARCH/rev"
@@ -128,6 +158,7 @@ mkdir -p "$SRC/build"; cd "$SRC/build"
   > "$ARCH/configure.log" 2>&1 || { tail -20 "$ARCH/configure.log" >&2; echo "a6700-build: configure failed (exit 2)" >&2; exit 2; }
 if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=$(sysctl -n hw.ncpu); fi
 ninja -j"$JOBS" qemu-system-aarch64
+if [ -n "$CCACHE_DIR" ]; then ccache -s 2>/dev/null | grep -E "^ *(Hits|Misses):" | head -2 | sed 's/^ */a6700-build: ccache /' || true; fi
 QOUT="$SRC/build/qemu-system-aarch64"
 SHA="$(sha256_of "$QOUT")"; SHA8="$(printf %s "$SHA" | cut -c1-8)"
 BUILD_ID="$C12-$SHA8"
@@ -137,11 +168,13 @@ DEST="$BR/bins/$BUILD_ID"
 if [ -e "$DEST" ]; then
   if [ -f "$DEST/qemu-system-aarch64" ] && [ "$(sha256_of "$DEST/qemu-system-aarch64")" = "$SHA" ]; then
     echo "a6700-build: $DEST already holds this binary (sha256 $SHA)"
+    keep_tree
     echo "BUILD_ID=$BUILD_ID"
     echo "QBIN=$DEST/qemu-system-aarch64"
     exit 0
   fi
   echo "a6700-build: $DEST exists with a different binary (exit 2)" >&2
+  keep_tree
   exit 2
 fi
 mkdir -p "$DEST/plugins"
@@ -171,8 +204,10 @@ echo "a6700-build: plugins -> $PLUG_DST"
 (cd "$RESEARCH" && "$PY" -m tools.research.a6700_layout record-bin "$DEST/qemu-system-aarch64") \
   || echo "WARNING: machine identity of $BUILD_ID not recorded" >&2
 
+keep_tree; SRC="$FINAL_SRC"
+
 # Build record (a6700-build/1).
-python3 - "$DEST" "$BUILD_ID" "$REV_SHA" "$HEAD_SHA" "$EPATH" "$TARSHA" "$PDIR" "$SRC" "$SHA" \
+python3 -"$DEST" "$BUILD_ID" "$REV_SHA" "$HEAD_SHA" "$EPATH" "$TARSHA" "$PDIR" "$SRC" "$SHA" \
   "$(cat "$SRC/VERSION")" "$(uname -srm)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SRC/build" <<'PY'
 import hashlib, json, os, sys
 (dest, build_id, rev, head, epath, tarsha, pdir, src, sha, version, host, created, bdir) = sys.argv[1:14]
