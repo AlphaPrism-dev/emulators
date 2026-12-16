@@ -211,6 +211,25 @@ static uint64_t spi0_mem_rev_wr_tx, spi0_mem_rev_wr_rx, spi0_mem_rev_applied, sp
 static uint32_t spi0_mem_logged;
 static int64_t spi0_mem_last_stamp;
 static GQueue spi0_mwq = G_QUEUE_INIT;  /* posted stores and pulses not yet sent (AP forward, CP reverse) */
+static int64_t spi0_mem_tx_stamp;       /* the last stamp put into spi0_mwq */
+
+/*
+ * The stamp of a new posted record. Under parallel time each vCPU reads its own local clock, and a timer
+ * (the timed DMA chunk engine) reads the round's global clock. So two records enqueued in this order can
+ * carry decreasing clocks. Enqueue order is the bus order of one requester, so the stamp is clamped to
+ * the previous one. The shift is at most one parallel-time round (10 us) [A], and the receiver keeps its
+ * strict in-order check.
+ */
+static int64_t spi0_mem_next_stamp(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (now < spi0_mem_tx_stamp) {
+        now = spi0_mem_tx_stamp;
+    }
+    spi0_mem_tx_stamp = now;
+    return now;
+}
 static GQueue spi0_mrq = G_QUEUE_INIT;  /* received posted stores and pulses not yet applied */
 static QEMUTimer *spi0_mem_timer;
 static bool spi0_rd_waiting, spi0_rd_got;
@@ -756,6 +775,7 @@ static void spi0_link_reset(void)
     spi0_last_due = 0;
     spi0_lvl_seen = false;
     spi0_mem_last_stamp = 0;
+    spi0_mem_tx_stamp = 0;
     spi0_rd_waiting = spi0_rd_got = false;
     if (spi0_timer) {
         timer_del(spi0_timer);
@@ -1633,7 +1653,7 @@ static bool spi0_mem_store(A6700Spi0State *s, uint64_t addr, uint64_t data, unsi
             return false;
         }
         r = g_malloc(sizeof(*r));
-        r->stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        r->stamp = spi0_mem_next_stamp();
         r->addr = addr;
         r->len = 0;
         r->kind = SPI0_REC_STORE;
@@ -1935,7 +1955,7 @@ static void spi0_bell_in(void *opaque, int n, int level)
         return;
     }
     r = g_malloc0(sizeof(*r));
-    r->stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    r->stamp = spi0_mem_next_stamp();
     r->addr = A6700_SPI0_LINE_AP_P18_9 + n;
     r->kind = SPI0_REC_LINE;
     g_queue_push_tail(&spi0_mwq, r);
