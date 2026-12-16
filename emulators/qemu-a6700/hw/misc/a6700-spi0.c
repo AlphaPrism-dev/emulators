@@ -1225,6 +1225,12 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
             spi0_send_hello(s);
         }
         error_printf("a6700-spi0 (%s): link open (peer role %u)\n", spi0_side(s), p[1]);
+        if (spi0_mem_on) {
+            /* plan AM: the two known differences of the reverse link, logged once per link (E6700048) */
+            error_printf("a6700-spi0 (%s): AP-CP link v4 [A]: the CP's reverse stores and pulses apply at the AP's "
+                         "next boundary, and the CP's loads are answered by the paused AP (both bounded by one "
+                         "quantum, known difference)\n", spi0_side(s));
+        }
         spi0_send_line(s);
         spi0_send_prsnt(s);
         if (master) {
