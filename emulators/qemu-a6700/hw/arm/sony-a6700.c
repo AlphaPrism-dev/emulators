@@ -23,6 +23,7 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/rr-resume.h"
 #include "qemu/error-report.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
@@ -19903,6 +19904,19 @@ static void sony_a6700_set_i2c_designware(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->i2c_designware = value;
 }
 
+/* plan AF parallel-time (file-scope ap_parallel_time, copied to the core flag a6700_parallel_time at init) */
+static bool ap_parallel_time = true;
+
+static bool sony_a6700_get_parallel_time(Object *obj, Error **errp)
+{
+    return ap_parallel_time;
+}
+
+static void sony_a6700_set_parallel_time(Object *obj, bool value, Error **errp)
+{
+    ap_parallel_time = value;
+}
+
 static bool sony_a6700_get_ap_ccg_hpi(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->ap_ccg_hpi;
@@ -22901,6 +22915,8 @@ static void sony_a6700_init(MachineState *machine)
     SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
     MemoryRegion *sysmem = get_system_memory();
     unsigned ncpus = machine->smp.cpus;
+
+    a6700_parallel_time = ap_parallel_time;   /* plan AF: before the vCPUs are created */
     DeviceState *gic;
     SysBusDevice *gicbus;
     A6700CryptWindow *crypt_window = NULL;
@@ -24976,6 +24992,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0xFC=0x44570140; master per the GPL driver (IC_ENABLE "
                                           "read back, RX FIFO, TX_ABRT with source). =off leaves both "
                                           "windows in the a6700-soc catch-all.");
+    object_class_property_add_bool(oc, "parallel-time",
+                                   sony_a6700_get_parallel_time,
+                                   sony_a6700_set_parallel_time);
+    object_class_property_set_description(oc, "parallel-time",
+        "[model] plan AF parallel virtual time (patch_rr_parallel_time.py): with the round-robin icount "
+        "each vCPU keeps its own clock inside a round of at most 10 us guest time, so the vCPUs' instructions "
+        "no longer add up to one shared clock (the cores run in parallel on the camera); a halted vCPU woken "
+        "by another runs again from the waker's time. Default on; =off: the upstream shared clock");
     object_class_property_add_bool(oc, "ap-ccg-hpi",
                                    sony_a6700_get_ap_ccg_hpi,
                                    sony_a6700_set_ap_ccg_hpi);

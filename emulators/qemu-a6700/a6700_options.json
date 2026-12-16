@@ -444,6 +444,10 @@
     "group": "param",
     "type": "str"
    },
+   "parallel-time": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-ep": {
     "group": "model",
     "type": "bool"
@@ -1013,6 +1017,10 @@
    "models": {
     "group": "param",
     "type": "str"
+   },
+   "parallel-time": {
+    "group": "model",
+    "type": "bool"
    },
    "pcie-mem-link": {
     "group": "model",

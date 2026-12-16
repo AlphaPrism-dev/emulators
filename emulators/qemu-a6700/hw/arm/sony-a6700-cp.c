@@ -34,6 +34,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
+#include "qemu/rr-resume.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
@@ -8063,8 +8064,12 @@ static void cp_standin_wake_fire2(void *opaque)
     s->standin_wake_tag = NULL;
 }
 
+/* plan AF parallel-time (file-scope cp_parallel_time, copied to the core flag a6700_parallel_time at init) */
+static bool cp_parallel_time = true;
+
 static void sony_a6700_cp_init(MachineState *machine)
 {
+    a6700_parallel_time = cp_parallel_time;   /* plan AF: before the vCPUs are created */
     a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
     cp_defon_resolve(SONY_A6700_CP_MACHINE(machine));
     sony_a6700_cp_init_body(machine);
@@ -10252,6 +10257,16 @@ static void cp_set_cp_reset_hold(Object *obj, bool value, Error **errp)
     cp_reset_hold = value;
 }
 
+static bool cp_get_parallel_time(Object *obj, Error **errp)
+{
+    return cp_parallel_time;
+}
+
+static void cp_set_parallel_time(Object *obj, bool value, Error **errp)
+{
+    cp_parallel_time = value;
+}
+
 /* cp-tlb-retention (plan V; file-scope cp_tlb_retention, read at CPU creation) */
 static bool cp_get_cp_tlb_retention(Object *obj, Error **errp)
 {
@@ -11176,6 +11191,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "reset again at release to the reset PC); the CP devices, timers and virtual clock keep "
         "running, so the machine stays in lockstep. =off: the whole VM pauses (vm_stop) and a machine "
         "reset releases it (the pre-2026-12-14 behaviour). Default on");
+    object_class_property_add_bool(oc, "parallel-time", cp_get_parallel_time,
+                                   cp_set_parallel_time);
+    object_class_property_set_description(oc, "parallel-time",
+        "[model] plan AF parallel virtual time (patch_rr_parallel_time.py): with the round-robin icount "
+        "each vCPU keeps its own clock inside a round of at most 10 us guest time, so the vCPUs' instructions "
+        "no longer add up to one shared clock (the cores run in parallel on the camera); a halted vCPU woken "
+        "by another runs again from the waker's time. Default on; =off: the upstream shared clock");
     object_class_property_add_bool(oc, "cp-tlb-retention", cp_get_cp_tlb_retention,
                                    cp_set_cp_tlb_retention);
     object_class_property_set_description(oc, "cp-tlb-retention",
