@@ -6561,6 +6561,7 @@ typedef struct SonyA6700MachineState {
     bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
     bool i2c_designware;        /* AP-09 default on: two DW_apb_i2c masters at 0xF1012000/0xF1013000 */
     bool ap_ccg_hpi;            /* plan AE default on: CCG HPI target at i2c0 0x08 (needs i2c-designware) */
+    bool parallel_time;         /* plan AF default on: per-vCPU clocks in a round-robin round (patch_rr_parallel_time.py) */
     bool ddr_phy;               /* DDR-PHY default on: DDRC latches, PHY 0xF105E000 and eFuse 0xF13B8000 */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
@@ -19904,17 +19905,14 @@ static void sony_a6700_set_i2c_designware(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->i2c_designware = value;
 }
 
-/* plan AF parallel-time (file-scope ap_parallel_time, copied to the core flag a6700_parallel_time at init) */
-static bool ap_parallel_time = true;
-
 static bool sony_a6700_get_parallel_time(Object *obj, Error **errp)
 {
-    return ap_parallel_time;
+    return ((SonyA6700MachineState *)obj)->parallel_time;
 }
 
 static void sony_a6700_set_parallel_time(Object *obj, bool value, Error **errp)
 {
-    ap_parallel_time = value;
+    ((SonyA6700MachineState *)obj)->parallel_time = value;
 }
 
 static bool sony_a6700_get_ap_ccg_hpi(Object *obj, Error **errp)
@@ -21656,6 +21654,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
     s->ap_ccg_hpi = true;          /* plan AE; drops (one line) without i2c-designware */
+    s->parallel_time = true;       /* plan AF; =off: the upstream shared clock */
     s->ddr_phy = true;             /* DDR-PHY; =off leaves 0xF105E000/0xF13B8000 in the catch-all, no latches */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
@@ -22916,7 +22915,7 @@ static void sony_a6700_init(MachineState *machine)
     MemoryRegion *sysmem = get_system_memory();
     unsigned ncpus = machine->smp.cpus;
 
-    a6700_parallel_time = ap_parallel_time;   /* plan AF: before the vCPUs are created */
+    a6700_parallel_time = ms->parallel_time;   /* plan AF: before the vCPUs are created */
     DeviceState *gic;
     SysBusDevice *gicbus;
     A6700CryptWindow *crypt_window = NULL;
