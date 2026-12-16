@@ -24,10 +24,15 @@ The round state is the vmstate subsection a6700-tcg-rr-pt of a6700-tcg-rr (writt
 the round is open). Only the round-robin thread, the icount clock, the plugin slice query and
 the interrupt hook change; with the flag off every new branch is inert.
 
+A round of length 0 (a due timer only the main loop runs, an AioContext list) is not opened:
+that iteration takes the upstream zero-budget slices, which drop the BQL. A vCPU that executes
+WFI (EXCP_HLT, cpu->halted) is done for the round, and a round in which every vCPU sleeps is
+closed before the idle warp, so the warp starts from the closed clock.
+
 Patch 0021 is applied after 0020 and before the build integration (0022).
 
 ---
- accel/tcg/tcg-accel-ops-rr.c     |  204 +++++++++++++++++++++++++++++++++++++-
+ accel/tcg/tcg-accel-ops-rr.c     |  214 +++++++++++++++++++++++++++++++++++++-
  accel/tcg/tcg-accel-ops-icount.c |   18 +++
  accel/tcg/tcg-accel-ops-icount.h |    1 
  accel/tcg/icount-common.c        |   20 ++++
@@ -35,7 +40,7 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
  include/exec/icount.h            |    1 
  include/qemu/rr-resume.h         |   12 ++
  plugins/api.c                    |    5 +
- 8 files changed, 266 insertions(+), 5 deletions(-)
+ 8 files changed, 276 insertions(+), 5 deletions(-)
 
 --- a/accel/tcg/tcg-accel-ops-rr.c
 +++ b/accel/tcg/tcg-accel-ops-rr.c
@@ -84,10 +89,11 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
      if (rr_resume.kick_expire >= 0) {
          if (!rr_kick_vcpu_timer && CPU_NEXT(first_cpu)) {
              rr_kick_vcpu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rr_kick_thread, NULL);
-@@ -258,6 +273,32 @@
+@@ -257,6 +272,32 @@
+     rr_cursor_restore = -1;
      return cpu ? cpu : first_cpu;
  }
- 
++
 +/*
 + * a6700 (patch_rr_parallel_time.py, plan AF): the round is written only while it is open; a snapshot
 + * without it loads as a closed round.
@@ -113,10 +119,9 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
 +        VMSTATE_END_OF_LIST()
 +    }
 +};
-+
+ 
  static const VMStateDescription vmstate_rr_resume = {
      .name = "a6700-tcg-rr",
-     .version_id = 1,
 @@ -266,7 +307,7 @@
      .post_load = rr_resume_post_load,
      /* a6700 (patch_rr_cursor.py, E9613) */
@@ -126,7 +131,7 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
      },
      .fields = (const VMStateField[]) {
          VMSTATE_BOOL(valid, RRResume),
-@@ -414,8 +455,139 @@
+@@ -414,8 +455,142 @@
      }
  
      return cpu_count;
@@ -174,7 +179,9 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
 +    CPUState *cpu;
 +    int i;
 +
-+    if (!a6700_parallel_time) {
++    /* no round of length 0: a due timer the main loop must run (an AioContext list) needs the upstream
++     * zero-budget path, which drops the BQL in the slice */
++    if (!a6700_parallel_time || target <= 0) {
 +        return;
 +    }
 +    CPU_FOREACH(cpu) {
@@ -189,8 +196,8 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
 +        rr_resume.pt_wake[i] = -1;
 +    }
 +    rr_resume.pt_open = true;
- }
- 
++}
++
 +/* a halted vCPU that an interrupt woke since it halted runs again from the waker's time */
 +static void rr_pt_wake(CPUState *cpu)
 +{
@@ -202,8 +209,8 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
 +    rr_resume.pt_local[i] = MAX(rr_resume.pt_local[i], rr_resume.pt_wake[i]);
 +    rr_resume.pt_wake[i] = -1;
 +    rr_resume.pt_done[i] = false;
-+}
-+
+ }
+ 
 +static int64_t rr_pt_budget(CPUState *cpu)
 +{
 +    return rr_resume.pt_target - rr_resume.pt_local[cpu->cpu_index];
@@ -225,13 +232,14 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
 +    return false;
 +}
 +
-+/* after a slice: true when the vCPU is done for the round (budget used up, or halted); false: an
-+ * early exit with round time left, so the pass stays on this vCPU */
++/* after a slice: true when the vCPU is done for the round (budget used up, or halted: WFI returns
++ * EXCP_HLT with cpu->halted set, an idle vCPU EXCP_HALTED); false: an early exit with round time
++ * left, so the pass stays on this vCPU */
 +static bool rr_pt_slice_over(CPUState *cpu, int r)
 +{
 +    int i = cpu->cpu_index;
 +
-+    if (r == EXCP_HALTED || rr_pt_budget(cpu) <= 0) {
++    if (r == EXCP_HALTED || cpu->halted || rr_pt_budget(cpu) <= 0) {
 +        rr_resume.pt_done[i] = true;
 +    }
 +    return rr_resume.pt_done[i];
@@ -266,7 +274,7 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
  /*
   * In the single-threaded case each vCPU is simulated in turn. If
   * there is more than a single vCPU we create a simple timer to kick
-@@ -463,6 +635,7 @@
+@@ -463,6 +638,7 @@
          int64_t cpu_budget = 0;
          int64_t first_left = -1;    /* a6700: resumed vCPU slice */
          bool resume;
@@ -274,7 +282,19 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
  
          if (cpu) {
              /*
-@@ -498,9 +671,13 @@
+@@ -474,6 +650,11 @@
+         }
+ 
+         if (icount_enabled() && all_cpu_threads_idle()) {
++            /* a6700 (patch_rr_parallel_time.py, plan AF): every vCPU sleeps, so none moves in this round:
++             * close it before the idle warp, which must start from the closed clock */
++            if (a6700_parallel_time && tcg_rr_pt_open()) {
++                rr_pt_close_round();
++            }
+             /*
+              * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
+              * in the main_loop, wake it up in order to start the warp timer.
+@@ -498,9 +679,15 @@
               * Run the timers here.  This is much more efficient than
               * waking up the I/O thread and waiting for completion.
               */
@@ -287,10 +307,12 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
 +                /* a6700 (patch_rr_parallel_time.py, plan AF): a parallel-time round opens here */
 +                tcg_rr_pt_open_round(a6700_parallel_time ? icount_pt_round_budget() : 0);
 +            }
++            /* a6700 (patch_rr_parallel_time.py, plan AF): no open round (length 0): upstream slices */
++            pt_on = pt_on && tcg_rr_pt_open();
          }
  
          replay_mutex_unlock();
-@@ -532,9 +709,17 @@
+@@ -532,9 +719,17 @@
              qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
                                (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
  
@@ -308,7 +330,7 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
                  bql_unlock();
                  if (icount_enabled()) {
                      icount_prepare_for_run(cpu, first_left >= 0 ? first_left
-@@ -557,6 +742,10 @@
+@@ -557,6 +752,10 @@
                      bql_lock();
                      break;
                  }
@@ -319,7 +341,7 @@ Patch 0021 is applied after 0020 and before the build integration (0022).
              } else if (cpu->stop) {
                  if (icount_enabled()) {
                      rr_resume_note_break(cpu, cpu_budget);
-@@ -572,6 +761,13 @@
+@@ -572,6 +771,13 @@
  
          /* a6700 (patch_rr_cursor.py, E9613): the position a stop would save */
          rr_cursor_now = cpu ? cpu->cpu_index : -1;
