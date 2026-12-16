@@ -24,7 +24,6 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qemu/error-report.h"
-#include "qemu/crc32.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
@@ -15414,7 +15413,6 @@ static bool a6700_dw_stop_logged;       /* doorbell bits above [2:0] are stored,
 static MemoryRegion a6700_dw_hi_mr;
 static A6700Pciedma *a6700_dw_dev;
 static unsigned a6700_dw_inflight;      /* transfers in flight (blocks pair snapshots, F3c) */
-static unsigned a6700_dw_evidence_n;    /* evidence lines logged (log only, first 4 transfers) */
 typedef struct A6700DwXfer {
     bool active, lie;
     unsigned bank, q;
@@ -15430,8 +15428,6 @@ typedef struct A6700DwElem {
 typedef struct A6700DwRun {
     unsigned n, idx;                    /* data elements, current element */
     uint32_t off;                       /* bytes of elem[idx] already handed out */
-    uint64_t bytes;                     /* bytes handed out (evidence) */
-    uint32_t crc;                       /* CRC-32 of the source bytes handed out (evidence) */
     A6700DwElem elem[A6700_DW_LL_MAX];
 } A6700DwRun;
 static A6700DwRun a6700_dw_run[2][8];
@@ -18510,15 +18506,6 @@ static bool a6700_dw_route(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t
     return true;
 }
 
-/* CRC-32 (reflected, polynomial 0xEDB88320), continued over n bytes; evidence only */
-static uint32_t a6700_dw_crc32(uint32_t crc, const uint8_t *p, uint32_t n)
-{
-    while (n--) {
-        crc = crc32_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
-    }
-    return crc;
-}
-
 /*
  * Posted stores of one chunk into CP local memory at pa, in the same queue and order as the iATU CPU
  * stores (F3b).  The 8/4/2/1 split is needed because ldn_le_p takes only those sizes.
@@ -18551,14 +18538,12 @@ static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, uint32_t *n_out)
     uint8_t buf[A6700_DW_CHUNK];
 
     address_space_rw(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED, buf, n, false);
-    r->crc = a6700_dw_crc32(r->crc, buf, n);
     if (a6700_pciedma_in_ram(s, dst, n)) {
         address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
     } else if (!a6700_dw_store((uint32_t)dst, buf, n)) {
         return false;
     }
     r->off += n;
-    r->bytes += n;
     if (r->off == e->size) {
         r->idx++;
         r->off = 0;
@@ -18677,19 +18662,6 @@ static void a6700_dw_refuse(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr b
     a6700_dw_finish(s, bank, q, base, false, false);
 }
 
-/* Evidence (log only, the first 4 transfers): the source bytes handed out, by CRC-32, with the extent */
-static void a6700_dw_evidence(A6700DwXfer *x, A6700DwRun *r)
-{
-    if (a6700_dw_evidence_n >= 4) {
-        return;
-    }
-    a6700_dw_evidence_n++;
-    error_printf("a6700-pciedma-dw: evidence bank %c ch %u done: src=0x%" PRIx64
-                 " dst=0x%" PRIx64 " len=0x%" PRIx64 " (%u element%s) crc32=0x%08x\n",
-                 x->bank ? 'B' : 'A', x->q, r->elem[0].src, r->elem[0].dst, r->bytes,
-                 r->n, r->n == 1 ? "" : "s", ~r->crc);
-}
-
 /*
  * [A] The modelled time, in QEMU_CLOCK_VIRTUAL, is the payload at A6700_DW_RATE_BPS.  Each chunk is
  * handed out at its tick and the next tick comes after that chunk's own time; the done bit is set
@@ -18703,7 +18675,6 @@ static void a6700_dw_step(A6700Pciedma *s, A6700DwXfer *x)
     if (r->idx == r->n) {
         x->active = false;
         a6700_dw_inflight--;
-        a6700_dw_evidence(x, r);
         a6700_dw_finish(s, x->bank, x->q, x->base, x->lie, true);
         return;
     }
@@ -18792,8 +18763,6 @@ static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr ba
     x->bank = bank;
     x->q = q;
     x->base = base;
-    r->bytes = 0;
-    r->crc = 0xFFFFFFFFu;
     a6700_dw_inflight++;
     if (!x->timer) {
         x->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_dw_fire, x);

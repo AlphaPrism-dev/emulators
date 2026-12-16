@@ -79,7 +79,6 @@
 #include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
-#include "qemu/crc32.h"
 #include "qemu/module.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
@@ -781,49 +780,6 @@ static void spi0_mem_overlay(GQueue *q, uint32_t addr, uint8_t *buf, uint32_t n)
     }
 }
 
-/*
- * AA evidence (log only; runs of 64 KiB or more, the first 8): the CRC-32 of the CP RAM bytes applied
- * from MEM_WR records, contiguous and in arrival order.  A run ends only at a gap (the next applied
- * address is not contiguous; a transfer spans many epochs), and is logged as [start, end) with its size and CRC.
- */
-#define SPI0_RUN_LOG_MIN (64 * 1024)
-#define SPI0_RUN_LOG_MAX 8
-static struct {
-    bool open;
-    uint64_t start, end;
-    uint32_t crc;
-    unsigned logged;
-} spi0_run;
-
-static void spi0_run_close(void)
-{
-    if (spi0_run.open && spi0_run.end - spi0_run.start >= SPI0_RUN_LOG_MIN &&
-        spi0_run.logged < SPI0_RUN_LOG_MAX) {
-        spi0_run.logged++;
-        error_printf("a6700-spi0 (CP slave): applied CP RAM [0x%08" PRIx64 ", 0x%08" PRIx64 ") "
-                     "%" PRIu64 " bytes crc32 0x%08x\n", spi0_run.start, spi0_run.end,
-                     spi0_run.end - spi0_run.start, ~spi0_run.crc);
-    }
-    spi0_run.open = false;
-}
-
-static void spi0_run_add(uint32_t addr, const uint8_t *data, uint32_t n)
-{
-    uint32_t i;
-
-    if (!spi0_run.open || addr != spi0_run.end) {
-        spi0_run_close();
-        spi0_run.open = true;
-        spi0_run.start = addr;
-        spi0_run.end = addr;
-        spi0_run.crc = 0xFFFFFFFFu;
-    }
-    for (i = 0; i < n; i++) {
-        spi0_run.crc = crc32_table[(spi0_run.crc ^ data[i]) & 0xff] ^ (spi0_run.crc >> 8);
-    }
-    spi0_run.end += n;
-}
-
 /* CP: applies one received store at its stamp; a store outside RAM is dropped as UR, logged. */
 static void spi0_mem_apply(Spi0MemRec *r)
 {
@@ -836,7 +792,6 @@ static void spi0_mem_apply(Spi0MemRec *r)
     } else {
         address_space_write(&address_space_memory, r->addr, MEMTXATTRS_UNSPECIFIED, r->data,
                             r->len);
-        spi0_run_add(r->addr, r->data, r->len);
     }
     spi0_mem_applied++;
 }
