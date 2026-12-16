@@ -1731,6 +1731,11 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 
 static void cp_adam_unmapped(const char *what, hwaddr addr, unsigned size, uint64_t val)
 {
+    /* diagnostic mmio-stop=off: log only the first distinct addresses, as the CP catch-all (the list is
+     * shared; bit 48 tags an Adam address, whose numbers overlap the CP's) */
+    if (!cp_mmio.stop && !cp_first_seen(addr | (1ULL << 48))) {
+        return;
+    }
     fprintf(stderr, "adam: UNMAPPED %s addr=0x%08" HWADDR_PRIx " size=%u val=0x%" PRIx64
             " pc=0x%08x\n", what, addr, size, val, cp_adam_pc());
     fflush(stderr);
