@@ -15842,7 +15842,21 @@ static bool a6700_pciedma_mem_bus(uint64_t a, uint32_t len)
  * is loads of the paused CP (8, 4, 2 or 1 bytes per load: the forward read limit is unchanged).  Otherwise the
  * AP-DRAM copy as before.  The caller completes the segment after this returns (posted, or answered).
  */
-static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
+/*
+ * plan AM (b): the peer side of a bank is a PCIe bus address. Bank A (write engine) has it as the destination,
+ * bank B (read engine) as the source (pciedma direction decode, E9215 section 5). Besides the 0xB_/0x8_ forms of
+ * the DW rule, a bus address below 4 GiB is CP local at the same address [I]. The kernel assigns the EP's 64-bit
+ * BAR2 at bus 0x0..0xF_FFFFFFFF (real dmesg `BAR 2: assigned [mem 0x0-0xfffffffff 64bit]`). The kernel's bank-B
+ * pulls carry plain CP addresses (run am-b2: src 0x01E1FFC0), and the old link decoder read them as CP pool
+ * addresses. The inbound translation from BAR2 to the CP address is [U].
+ */
+static bool a6700_pciedma_peer_bus(uint64_t a, uint32_t len)
+{
+    return a6700_pciedma_mem_bus(a, len) ||
+           (a6700_pcie_mem_link && a6700_spi0_dev && (a >> 32) == 0 && a + len <= 0x100000000ULL);
+}
+
+static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned bank, unsigned q, uint32_t kind,
                                   uint32_t len, uint64_t src, uint64_t dst)
 {
     bool src_mem, dst_mem;
@@ -15853,8 +15867,9 @@ static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
         a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
         return false;
     }
-    dst_mem = !a6700_pciedma_in_ram(s, dst, len) && a6700_pciedma_mem_bus(dst, len);
-    src_mem = !a6700_pciedma_in_ram(s, src, len) && a6700_pciedma_mem_bus(src, len);
+    /* the local side is AP DRAM; only the bank's peer side may be a bus address */
+    dst_mem = bank == 0 && !a6700_pciedma_in_ram(s, dst, len) && a6700_pciedma_peer_bus(dst, len);
+    src_mem = bank == 1 && !a6700_pciedma_in_ram(s, src, len) && a6700_pciedma_peer_bus(src, len);
     if (len > A6700_PCIEDMA_MAX_COPY || (dst_mem && src_mem) ||
         (!dst_mem && !a6700_pciedma_in_ram(s, dst, len)) ||
         (!src_mem && !a6700_pciedma_in_ram(s, src, len))) {
@@ -18971,7 +18986,7 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
         uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);
         uint64_t dst = a6700_pciedma_reg64(s, base + 0x14);
 
-        ok = a6700_pciedma_segment(s, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
+        ok = a6700_pciedma_segment(s, bank, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
     } else if (cmd == A6700_PCIEDMA_CMD_LIST) {
         uint64_t list = a6700_pciedma_reg64(s, base + 0x1C);
         unsigned i;
@@ -19021,7 +19036,7 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
                 if (kind == A6700_PCIEDMA_KIND_END) {
                     break;
                 }
-                if (!a6700_pciedma_segment(s, q, kind, len, src, dst)) {
+                if (!a6700_pciedma_segment(s, bank, q, kind, len, src, dst)) {
                     ok = false;
                     break;
                 }
