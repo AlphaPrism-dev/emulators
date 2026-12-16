@@ -1252,13 +1252,15 @@ static uint8_t dw_ccg_get(uint16_t a)
     return dw_ccg_mem[sec][part][a & 0xFF];
 }
 
-/* power-on: RESET_COMPLETE in RESPONSE [O, 0x80] and INTR bit 0 set [I]; the rest is zero: the device information (DEVICE_MODE,
- * SILICON_ID) is not defined by the header, so it is zero [A] (the boot path does not read it [O, Z3]) */
+/* power-on: RESET_COMPLETE in RESPONSE [O, 0x80] and INTR bit 0 set [I]; the rest is zero: the device information (SILICON_ID)
+ * is not defined by the header, so it is zero [A] (the boot path does not read it [O, Z3]). DEVICE_MODE is 0x01 (FW1) [A],
+ * the same value as the AP's CCG HPI model (plan AE) */
 static void dw_ccg_reset(void)
 {
     memset(dw_ccg_mem, 0, sizeof(dw_ccg_mem));
     dw_ccg.addr = 0;
     dw_ccg.an = 0;
+    dw_ccg_mem[0][0][0x00] = 0x01;                               /* DEVICE_MODE [A] */
     dw_ccg_mem[0][0][DW_CCG_RESP] = DW_CCG_RESET;
     dw_ccg_mem[0][0][DW_CCG_RESP + 1] = 0x00;                    /* RESPONSE_LEN [A] */
     dw_ccg_mem[0][0][DW_CCG_INTR] = 0x01;
