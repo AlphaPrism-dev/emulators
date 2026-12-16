@@ -64,6 +64,7 @@ typedef struct A6700Timebase {
 } A6700Timebase;
 
 #include "a6700-tbbarrier.h"   /* P-003b opt-in direct epoch barrier (run-time switch, off) */
+#include "a6700-tbctl.h"       /* power-on boundary control channel (run-time switch, off unless set) */
 
 /* E9413: a lockstep snapshot is valid only with the clock exactly at the last boundary. */
 static int a6700_timebase_pre_save(void *opaque)
@@ -341,6 +342,7 @@ static inline char *a6700_timebase_boundary_json(char *link_json)
  */
 #define A6700_TIMEBASE_DEFINE_PROPS(pfx, StateType)                                  \
 A6700_TBBARRIER_DEFINE_PROPS(pfx)                                                    \
+A6700_TBCTL_DEFINE_PROPS(pfx)                                                        \
 static void pfx##_tb_get_quantum(Object *obj, Visitor *v, const char *name,         \
                                  void *opaque, Error **errp)                         \
 {                                                                                    \
@@ -385,6 +387,7 @@ static void pfx##_tb_class_props(ObjectClass *oc)                               
     object_class_property_set_description(oc, "vclock-ns",                           \
         "Read-only: QEMU_CLOCK_VIRTUAL in ns (the AP/CP skew source)");              \
     pfx##_bar_class_props(oc);                                                       \
+    pfx##_ctl_class_props(oc);                                                       \
 }
 
 #endif /* A6700_TIMEBASE_H */
