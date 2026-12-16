@@ -15849,11 +15849,17 @@ static bool a6700_pciedma_mem_bus(uint64_t a, uint32_t len)
  * BAR2 at bus 0x0..0xF_FFFFFFFF (real dmesg `BAR 2: assigned [mem 0x0-0xfffffffff 64bit]`). The kernel's bank-B
  * pulls carry plain CP addresses (run am-b2: src 0x01E1FFC0), and the old link decoder read them as CP pool
  * addresses. The inbound translation from BAR2 to the CP address is [U].
+ * A peer address with high word 4 is the AP's view of the CP DRAM (E9240 2.1: the AP side's bit 34 is the bus's
+ * bit 35, so 0x4_xxxxxxxx is bus 0x8_xxxxxxxx, CP local xxxxxxxx) [I]. The AP's acks write its page words to
+ * 0x4_03F8xxxx with bank A (run am-b3). The CP does the same with 0x8_ toward the AP.
  */
 static bool a6700_pciedma_peer_bus(uint64_t a, uint32_t len)
 {
+    uint64_t hi = a >> 32;
+
     return a6700_pciedma_mem_bus(a, len) ||
-           (a6700_pcie_mem_link && a6700_spi0_dev && (a >> 32) == 0 && a + len <= 0x100000000ULL);
+           (a6700_pcie_mem_link && a6700_spi0_dev && (hi == 0 || hi == 4) &&
+            (a & 0xFFFFFFFFULL) + len <= 0x100000000ULL);
 }
 
 static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned bank, unsigned q, uint32_t kind,
@@ -15867,9 +15873,22 @@ static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned bank, unsigned q, ui
         a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
         return false;
     }
-    /* the local side is AP DRAM; only the bank's peer side may be a bus address */
-    dst_mem = bank == 0 && !a6700_pciedma_in_ram(s, dst, len) && a6700_pciedma_peer_bus(dst, len);
-    src_mem = bank == 1 && !a6700_pciedma_in_ram(s, src, len) && a6700_pciedma_peer_bus(src, len);
+    /*
+     * Route by bank, not by address (E9215 3.4, section 5). When the link is up, the bank's peer side is always the
+     * CP: bank A's destination and bank B's source. Its local side is AP DRAM. A peer address that the rule does not
+     * map fails closed below. Without the link, both sides stay AP DRAM as before plan AM.
+     */
+    if (a6700_pcie_mem_link && a6700_spi0_dev) {
+        dst_mem = bank == 0 && a6700_pciedma_peer_bus(dst, len);
+        src_mem = bank == 1 && a6700_pciedma_peer_bus(src, len);
+        if ((bank == 0 && !dst_mem) || (bank == 1 && !src_mem)) {
+            a6700_pciedma_bad(s, bank ? "bank B source is not a mapped peer bus address"
+                                      : "bank A destination is not a mapped peer bus address", src, dst, len);
+            return false;
+        }
+    } else {
+        dst_mem = src_mem = false;
+    }
     if (len > A6700_PCIEDMA_MAX_COPY || (dst_mem && src_mem) ||
         (!dst_mem && !a6700_pciedma_in_ram(s, dst, len)) ||
         (!src_mem && !a6700_pciedma_in_ram(s, src, len))) {
