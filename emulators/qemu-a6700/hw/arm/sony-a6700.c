@@ -15889,7 +15889,12 @@ static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned bank, unsigned q, ui
     } else {
         dst_mem = src_mem = false;
     }
-    if (len > A6700_PCIEDMA_MAX_COPY || (dst_mem && src_mem) ||
+    /*
+     * The pcie-if ring bound of 0x100000 bytes applies to ring payloads only. A link segment can be longer: the Icdt
+     * driver issues 0x1D2300 bytes in one slot (run am-b5) [O]. On the link the bound is the posted-store queue,
+     * which stops with a named overflow.
+     */
+    if ((len > A6700_PCIEDMA_MAX_COPY && !dst_mem && !src_mem) || (dst_mem && src_mem) ||
         (!dst_mem && !a6700_pciedma_in_ram(s, dst, len)) ||
         (!src_mem && !a6700_pciedma_in_ram(s, src, len))) {
         a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
