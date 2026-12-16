@@ -66,6 +66,7 @@
 #include "a6700-logrl.h"
 #include "a6700-snap.h"
 #include "../misc/a6700-spi0.h"
+#include "../misc/a6700-busform.h"
 #include "../misc/a6700-ddr.h"
 
 #define CP_ENTRY        0x00108000ULL
@@ -7114,9 +7115,20 @@ static bool cp_dmac_ranges_overlap(uint64_t a, uint64_t alen,
     return a < b + blen && b < a + alen;
 }
 
+/*
+ * plan AO (G5): a CP local operand is any RAM-backed range in one region (cp.dram, memcfg2, memcfg3, memcfg4, the
+ * cp-dram-window), the RAM test of spi0_mem_ram_any.  It was cp.dram [0, 0x10000000) alone; a buffer in the other CP
+ * RAM was aborted by name while the firmware does not check the pull status (E9422).  The guest-owned ranges of
+ * cp_dmac_protected[] stay refused for a bank-B destination.
+ */
 static bool cp_dmac_local_ok(uint64_t addr, uint32_t len)
 {
-    return addr < CP_DMAC_LOCAL_SIZE && len <= CP_DMAC_LOCAL_SIZE - addr;
+    hwaddr xlat, l = len;
+    MemoryRegion *mr;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, addr, &xlat, &l, false, MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && !memory_region_is_rom(mr) && !memory_region_is_romd(mr) && l >= len;
 }
 
 /* C15: a peer operand's high word must be 8 and its page index 0..3. */
@@ -7151,16 +7163,25 @@ static bool cp_dmac_reverse(CpDmac *s)
  *  - high word 4: the AP PA itself, which the AP puts into its request descriptors. Bank-B pulls use it, for example
  *    src 0x4_08A15A00 in run am-b4 [O]. It goes upstream to the root complex unchanged [I].
  * Both mean AP PA 0x4_ + low, and the link carries them in the 0x8_ form. Any other high word is refused, with no
- * remap.
+ * remap.  plan AO: the decision is a6700_busform_to_ap, the one the AP's reverse check shares; the first use of each
+ * (bank, high word) is logged once (G11).
  */
-static bool cp_dmac_bus_low(uint64_t addr, uint32_t len, uint32_t *low)
+static bool cp_dmac_bus_low(unsigned bank, uint64_t addr, uint32_t len, uint32_t *low)
 {
-    uint64_t hi = addr >> 32;
+    static unsigned seen;       /* plan AO (G11): the first use of each (bank, high word) is logged once */
+    unsigned bit = bank * 2 + (addr >> 32 == 8);
+    uint64_t ap_pa;
 
-    if ((hi != 8 && hi != 4) || (addr & 0xFFFFFFFFULL) + len > 0x100000000ULL) {
+    if (!a6700_busform_to_ap(true, addr, len, &ap_pa)) {
         return false;
     }
-    *low = (uint32_t)(addr & 0xFFFFFFFFULL);
+    *low = (uint32_t)ap_pa;
+    if (!(seen & BIT(bit))) {
+        seen |= BIT(bit);
+        cp_dmac_log("first bank %c %s with bus high word 0x%x: bus 0x%llx len 0x%x -> AP PA 0x%llx",
+                    bank ? 'B' : 'A', bank ? "load" : "store", (unsigned)(addr >> 32), (unsigned long long)addr, len,
+                    (unsigned long long)ap_pa);
+    }
     return true;
 }
 
@@ -7194,9 +7215,9 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
     bool reverse = cp_dmac_reverse(s);     /* plan AM: the peer is the AP's DRAM over the link */
     static char reason[160];
 
-    if (llp >= CP_DMAC_LOCAL_SIZE) {
+    if (!cp_dmac_local_ok(llp, 0x18)) {
         snprintf(reason, sizeof(reason),
-                 "list entry 0 at 0x%llx is outside CP DRAM",
+                 "list entry 0 at 0x%llx is outside CP RAM",
                  (unsigned long long)llp);
         return reason;
     }
@@ -7212,9 +7233,9 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             return reason;
         }
         ea = llp + 0x18ULL * i;
-        if (ea + 0x18ULL > CP_DMAC_LOCAL_SIZE) {
+        if (!cp_dmac_local_ok(ea, 0x18)) {
             snprintf(reason, sizeof(reason),
-                     "list entry %u at 0x%llx is outside CP DRAM",
+                     "list entry %u at 0x%llx is outside CP RAM",
                      i, (unsigned long long)ea);
             return reason;
         }
@@ -7245,12 +7266,12 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             /* C9: bank A is local -> peer; a local dst is the loopback. */
             if (!cp_dmac_local_ok(src, len)) {
                 snprintf(reason, sizeof(reason),
-                         "entry %u src 0x%llx is not CP DRAM [0, 0x10000000)",
+                         "entry %u src 0x%llx is not CP RAM",
                          i, (unsigned long long)src);
                 return reason;
             }
             if (reverse) {
-                if (!cp_dmac_bus_low(dst, len, &off)) {
+                if (!cp_dmac_bus_low(bank, dst, len, &off)) {
                     snprintf(reason, sizeof(reason),
                              "entry %u dst 0x%llx: high word is not 0x8 or 0x4 "
                              "(reverse rule 0x8_/0x4_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
@@ -7269,7 +7290,7 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
         } else {
             /* C10: bank B is peer -> local, dst never guest-owned. */
             if (reverse) {
-                if (!cp_dmac_bus_low(src, len, &off)) {
+                if (!cp_dmac_bus_low(bank, src, len, &off)) {
                     snprintf(reason, sizeof(reason),
                              "entry %u src 0x%llx: high word is not 0x8 or 0x4 "
                              "(reverse rule 0x8_/0x4_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
@@ -7285,7 +7306,7 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             }
             if (!cp_dmac_local_ok(dst, len)) {
                 snprintf(reason, sizeof(reason),
-                         "entry %u dst 0x%llx is not CP DRAM [0, 0x10000000)",
+                         "entry %u dst 0x%llx is not CP RAM",
                          i, (unsigned long long)dst);
                 return reason;
             }
@@ -7560,6 +7581,17 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
                     "INTID %d line %d", bank ? 'B' : 'A', q, reason,
                     s->status[bank], CP_DMAC_INTID,
                     s->status[0] != 0 || s->status[1] != 0);
+        if (bank == 1 && cp_dmac_reverse(s)) {
+            /*
+             * plan AO (G5): the firmware does not check the pull status (E9422 [I]), so an aborted pull would go on
+             * with an unfilled buffer, a silent data loss.  On the link it is a named stop (fail closed).
+             */
+            char what[256];
+
+            snprintf(what, sizeof(what), "bank B q %u pull aborted: %s (the firmware ignores the pull status)",
+                     q, reason);
+            a6700_spi0_mem_fail(cp_spi0_dev, "pcie-mem-dmac-pull", what);
+        }
         return;
     }
     total = cp_dmac_reverse(s) ? cp_dmac_do_reverse(s, bank, copies, ncopies)

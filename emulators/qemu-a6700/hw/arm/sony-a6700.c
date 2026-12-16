@@ -62,6 +62,7 @@
 #include "a6700-uart-tap.h"
 #include "a6700-logrl.h"
 #include "../misc/a6700-spi0.h"
+#include "../misc/a6700-busform.h"
 #include "../misc/a6700-sio.h"
 #include "../misc/a6700-ddr.h"
 
@@ -7901,10 +7902,9 @@ static const char *a6700_spi0_rev_check(void *opaque, uint64_t bus, uint32_t len
     bool in_start, in_end;
 
     (void)opaque;
-    if ((bus >> 32) != 0x8) {
+    if (!a6700_busform_to_ap(false, bus, len, pa)) {      /* plan AO: the shared reverse form, whole range */
         return "bus address is outside the reverse rule (0x8_xxxxxxxx)";
     }
-    *pa = A6700_RAM_BASE + (bus & 0xFFFFFFFFULL);
     if (!write || !len) {
         return NULL;
     }
@@ -14278,6 +14278,25 @@ typedef struct A6700PcieEp {
 } A6700PcieEp;
 
 /*
+ * plan AO (G9): the endpoint header words the guest writes, with pcie-ep-caps-live (the cpcfg.bin layout); =off keeps the
+ * read-only header.  [O E6700013] command 0x0406 after the kernel's enumeration; BAR2 (0x18) reads 0x00000004, a 64-bit
+ * memory BAR with BAR3 as its upper half, and the kernel prints `reg 0x18: [mem 0x00000000-0xfffffffff 64bit]` and
+ * `BAR 2: assigned [mem 0x0-0xfffffffff 64bit]`.  A 64 GiB BAR [I size from that line] has no address bits in its low
+ * dword, so the all-ones sizing write reads back 0x00000004 / 0xFFFFFFF0 (bits [63:36] are the writable ones); the
+ * assigned address is stored.  Command RW bits [I PCIe EP header]: memory, bus master, parity response, SERR, INTx
+ * disable.  MSI control (cap 0x50 [O]): enable and multiple-message-enable are stored; no vector is raised.
+ * File scope (layout-neutral).
+ */
+#define A6700_PCIE_EP_CMD_RW   0x0546
+#define A6700_PCIE_EP_MSI_RW   0x0071
+static uint16_t a6700_pcie_ep_cmd;
+static uint8_t a6700_pcie_ep_cls;                   /* 0x0C [7:0] cache line size */
+static uint8_t a6700_pcie_ep_iline = 0xFF;          /* 0x3C [7:0] interrupt line (live 0xFF: unassigned) */
+static uint32_t a6700_pcie_ep_bar2_hi;              /* 0x1C, BAR2's upper half */
+static uint16_t a6700_pcie_ep_msi_ctl;
+static bool a6700_pcie_ep_msi_logged;
+
+/*
  * LNKSTA as the endpoint reports it. The link is either trained (L0) or in
  * training; there is no third state this model can observe. 0x2011 is
  * CLS=1 (2.5 GT/s), NLW=1 (x1), DLL active, matching the RC's
@@ -14318,7 +14337,7 @@ static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
         switch (reg) {
         case 0x40: return 0x5FC35001;   /* PM cap: id 0x01, next 0x50 [O] */
         case 0x44: return 0x00000008;   /* PM cap: PMC [O] */
-        case 0x50: return 0x01807005;   /* MSI cap: id 0x05, next 0x70 [O] */
+        case 0x50: return 0x01807005 | ((uint32_t)a6700_pcie_ep_msi_ctl << 16);   /* MSI cap: id 0x05, next 0x70 [O] */
         case 0x70: return 0x0002B010;   /* PCIe cap: id 0x10, next 0xB0, v2, endpoint [O] */
         case 0x74: return 0x00C08FE1;   /* device capabilities [O] */
         case 0x78: return ((uint32_t)s->dev_status << 16) | s->dev_ctl;
@@ -14385,6 +14404,47 @@ static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
         return s->lnk_ctl2;
     }
     return 0;
+}
+
+/* The header dword at d (0..0x3C).  Without pcie-ep-caps-live the words are the constant table. */
+static uint32_t a6700_pcie_ep_hdr_read(A6700PcieEp *s, hwaddr d)
+{
+    uint32_t v = a6700_pcie_ep_cfg[d >> 2];
+
+    if (s->caps_live) {
+        /* AP-08 (cpcfg.bin): class 0x100000, BAR2 64-bit type, 0x3C = 0xFF [O]; the rest keeps the =off values. */
+        switch (d) {
+        case 0x04: v |= a6700_pcie_ep_cmd; break;
+        case 0x08: v = 0x10000000; break;
+        case 0x0C: v |= a6700_pcie_ep_cls; break;
+        case 0x18: v = 0x00000004; break;
+        case 0x1C: v = a6700_pcie_ep_bar2_hi; break;
+        case 0x3C: v = a6700_pcie_ep_iline; break;
+        default: break;
+        }
+    }
+    return v;
+}
+
+/*
+ * plan AO (G9): a header write.  Stored: the command RW bits, the cache line size, BAR2's upper half (bits [63:36]) and
+ * the interrupt line.  Everything else (ids, class, BAR2's low dword and the other BARs, ROM base, capability pointer,
+ * status) is read-only; the status error bits are never set here, so no RW1C is modelled.
+ */
+static void a6700_pcie_ep_hdr_write(A6700PcieEp *s, hwaddr reg, uint64_t val, unsigned size)
+{
+    hwaddr d = reg & ~3ULL;
+    unsigned shift = (reg & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+    uint32_t nv = (a6700_pcie_ep_hdr_read(s, d) & ~mask) | (((uint32_t)val << shift) & mask);
+
+    switch (d) {
+    case 0x04: a6700_pcie_ep_cmd = nv & A6700_PCIE_EP_CMD_RW; break;
+    case 0x0C: a6700_pcie_ep_cls = nv & 0xFF; break;
+    case 0x1C: a6700_pcie_ep_bar2_hi = nv & 0xFFFFFFF0u; break;
+    case 0x3C: a6700_pcie_ep_iline = nv & 0xFF; break;
+    default: break;
+    }
 }
 
 /*
@@ -14536,17 +14596,7 @@ static uint64_t a6700_pcie_ep_read_reg(A6700PcieEp *s, hwaddr reg, unsigned size
         a6700_pcie_phy_update(s->phy);
     }
     if (reg < 0x40) {
-        v = a6700_pcie_ep_cfg[reg >> 2];
-        if (s->caps_live) {
-            /* AP-08 (cpcfg.bin): class 0x100000, BAR0 64-bit type with
-             * address 0, 0x3C = 0xFF [O]; the rest keeps the =off values. */
-            switch (reg) {
-            case 0x08: v = 0x10000000; break;
-            case 0x18: v = 0x00000004; break;
-            case 0x3C: v = 0x000000FF; break;
-            default: break;
-            }
-        }
+        v = a6700_pcie_ep_hdr_read(s, reg & ~3ULL);
     } else if (reg < 0x200) {
         v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
     } else {
@@ -14591,7 +14641,10 @@ static void a6700_pcie_ep_write_reg(A6700PcieEp *s, hwaddr reg, uint64_t val,
                                     unsigned size)
 {
     if (reg < 0x40) {
-        /* Header/BAR words are read-only: no BAR is claimed. */
+        if (s->caps_live) {
+            a6700_pcie_ep_hdr_write(s, reg, val, size);
+        }
+        /* =off: header/BAR words are read-only, no BAR is claimed. */
         return;
     }
     if (reg < 0x200) {
@@ -14635,6 +14688,14 @@ static void a6700_pcie_ep_write_reg(A6700PcieEp *s, hwaddr reg, uint64_t val,
              * a fabricated faster link.
              */
             s->lnk_ctl2 = nv & 0xFFFF;
+        } else if (s->caps_live && r == 0x50) {
+            /* plan AO (G9): MSI control (cap 0x50 [O]) is stored; no vector is raised, and the first write says so. */
+            a6700_pcie_ep_msi_ctl = (nv >> 16) & A6700_PCIE_EP_MSI_RW;
+            if (!a6700_pcie_ep_msi_logged) {
+                a6700_pcie_ep_msi_logged = true;
+                error_printf("a6700-pcie-ep: MSI control <- 0x%04x (enable %u): stored; the endpoint raises no "
+                             "vector\n", a6700_pcie_ep_msi_ctl, a6700_pcie_ep_msi_ctl & 1);
+            }
         } else {
             s->unimpl_writes++;
             if (s->unimpl_writes == 1 || s->unimpl_writes % 1000 == 0) {
@@ -14709,9 +14770,43 @@ enum {
 };
 
 /*
+ * plan AO (G4, G11, G12): the AP -> CP bus forms of the MEM route, one decision for the GPL slot's peer side, the DW
+ * eDMA destination and the outbound aperture (the table is in a6700-busform.h).  Besides the link gate, this adds the
+ * first-use log: one line per (user class, direction, bank, high word), so the forms the firmware really emits show
+ * in the log (the window table's hardware role is [I]).  A refusal is named by the caller.  File scope: the machine
+ * layout stays neutral.
+ */
+static uint16_t a6700_bus_seen[A6700_BUS_CLASSES][2][3];   /* [class][load][bank, 2 = none]: bitmask of high words */
+
+/* The decision alone, no log: DW chunks translate their slice again, the whole element passed the route check. */
+static bool a6700_bus_form(unsigned cls, uint64_t bus, uint64_t len, uint32_t *cp_pa)
+{
+    return a6700_pcie_mem_link && a6700_spi0_dev &&
+           a6700_busform_to_cp(cls, a6700_pcie_mem_cp_map, bus, len, cp_pa);
+}
+
+static bool a6700_bus_to_cp(unsigned cls, bool load, unsigned bank, uint64_t bus, uint64_t len, uint32_t *cp_pa)
+{
+    static const char *const names[A6700_BUS_CLASSES] = { "gpl", "dw", "ob" };
+    unsigned hi = bus >> 32;
+
+    if (!a6700_bus_form(cls, bus, len, cp_pa)) {
+        return false;
+    }
+    if (hi < 16 && !(a6700_bus_seen[cls][load][bank] & BIT(hi))) {
+        a6700_bus_seen[cls][load][bank] |= BIT(hi);
+        error_printf("a6700-pcie-bus: first %s %s%s with bus high word 0x%x: bus 0x%" PRIx64 " len 0x%" PRIx64
+                     " -> CP PA 0x%08x\n", names[cls], load ? "load" : "store",
+                     bank == 0 ? " bank A" : bank == 1 ? " bank B" : "", hi, bus, len, *cp_pa);
+    }
+    return true;
+}
+
+/*
  * plan Q.3 (pcie-mem-link): a MEM region (iATU type 0) whose bus address is 0xB_0000_0000..0xB_FFFF_FFFF
  * reaches the CP at its local address (bus & 0xFFFFFFFF) [I, plan Q.2 alias]; any other bus address
- * stays an unsupported request as before.  Loads and stores go through the SPI0 link (a6700-spi0.c).
+ * stays an unsupported request as before (plan AO: the forms a6700_bus_to_cp maps for the OB class).
+ * Loads and stores go through the SPI0 link (a6700-spi0.c).
  */
 static bool a6700_pcie_mem_window_scan(void)
 {
@@ -14737,7 +14832,7 @@ static bool a6700_pcie_ob_ur_type_logged;
 static bool a6700_pcie_ob_ur_reg_logged;
 static uint32_t a6700_pcie_ob_ur_bdf_logged[0x10000 / 32];
 
-static int a6700_pcie_ob_route(hwaddr a, hwaddr *reg)
+static int a6700_pcie_ob_route(hwaddr a, unsigned size, bool load, hwaddr *reg)
 {
     A6700Regs *itu = a6700_pcie_iatu;
     unsigned r;
@@ -14745,7 +14840,7 @@ static int a6700_pcie_ob_route(hwaddr a, hwaddr *reg)
     for (r = 0; r < A6700_PCIE_I_ATU_SLOTS; r++) {
         hwaddr slot = r * A6700_PCIE_I_ATU_SLOT;
         uint64_t base, limit, t;
-        uint32_t type, bdf;
+        uint32_t type, bdf, cp;
 
         if (!(a6700_regs_word(itu, slot + 0x04) & BIT(31))) {
             continue;
@@ -14760,18 +14855,17 @@ static int a6700_pcie_ob_route(hwaddr a, hwaddr *reg)
         t = (a - base) + (a6700_regs_word(itu, slot + 0x14) |
                           (uint64_t)a6700_regs_word(itu, slot + 0x18) << 32);
         type = a6700_regs_word(itu, slot) & 0x1F;
-        if (type == 0 && a6700_pcie_mem_link &&
-            ((t >> 32) == 0xB || (a6700_pcie_mem_cp_map && (t >> 32) == 0x8))) {
-            /* plan Q.3: bus 0xB_xxxxxxxx = CP local xxxxxxxx; AA.2 (F1): bus 0x8_xxxxxxxx the same way */
-            *reg = t & 0xFFFFFFFFULL;
+        if (type == 0 && a6700_bus_to_cp(A6700_BUS_OB, load, 2, t, size, &cp)) {
+            /* plan Q.3: bus 0xB_xxxxxxxx = CP local xxxxxxxx; AA.2 (F1): bus 0x8_xxxxxxxx; plan AO: 0x5_ (G4/G12) */
+            *reg = cp;
             return A6700_OB_MEM;
         }
         if (type != 4 && type != 5) {
             if (!a6700_pcie_ob_ur_type_logged) {
                 a6700_pcie_ob_ur_type_logged = true;
-                error_printf("a6700-pcie-ob: region %u type %u at 0x%llx: unsupported "
+                error_printf("a6700-pcie-ob: region %u type %u at 0x%llx target 0x%llx: unsupported "
                              "request (all ones, logged once)\n", r, type,
-                             (unsigned long long)a);
+                             (unsigned long long)a, (unsigned long long)t);
             }
             return A6700_OB_UR;
         }
@@ -14806,7 +14900,7 @@ static MemTxResult a6700_pcie_ob_read(void *opaque, hwaddr off, uint64_t *data,
     A6700PcieEp *s = opaque;
     hwaddr reg = 0;
 
-    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, &reg)) {
+    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, size, true, &reg)) {
     case A6700_OB_EP:
         *data = a6700_pcie_ep_read_reg(s, reg, size);
         return MEMTX_OK;
@@ -14832,7 +14926,7 @@ static MemTxResult a6700_pcie_ob_write(void *opaque, hwaddr off, uint64_t data,
     A6700PcieEp *s = opaque;
     hwaddr reg = 0;
 
-    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, &reg)) {
+    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, size, false, &reg)) {
     case A6700_OB_EP:
         a6700_pcie_ep_write_reg(s, reg, data, size);
         return MEMTX_OK;
@@ -15820,136 +15914,38 @@ static void a6700_pciedma_bad(A6700Pciedma *s, const char *what, uint64_t a,
     }
 }
 
-/* Returns true when the segment was copied, false when it was rejected. */
-static bool a6700_dw_store(uint32_t pa, const uint8_t *buf, uint32_t n);
-static bool a6700_pciedma_mem_logged;   /* plan AM (b): the first segment routed over the MEM link is logged once */
-
 /*
- * plan AM (b): a bus address the forward MEM route serves, with the same rule as the DW eDMA route
- * (a6700_dw_route): bus 0xB_xxxxxxxx, or 0x8_xxxxxxxx with pcie-mem-cp-map, is CP local xxxxxxxx.
+ * [O] Positive gate marker: the first segment the transport really moved says the ring DMA path is live, which the
+ * refusal lines cannot show.
  */
-static bool a6700_pciedma_mem_bus(uint64_t a, uint32_t len)
+static void a6700_pciedma_first_copy(A6700Pciedma *s, unsigned q, uint32_t len, uint64_t src, uint64_t dst)
 {
-    uint64_t hi = a >> 32, pa = a & 0xFFFFFFFFULL;
-
-    return a6700_pcie_mem_link && a6700_spi0_dev &&
-           (hi == 0xB || (a6700_pcie_mem_cp_map && hi == 0x8)) && pa + len <= 0x100000000ULL;
-}
-
-/*
- * plan AM (b): one GPL slot segment in the default branch (no cp-peer, no cp-link).  A destination outside AP DRAM
- * on the MEM route is posted stores (in order, queued for the CP's stop); a source outside AP DRAM on the MEM route
- * is loads of the paused CP (8, 4, 2 or 1 bytes per load: the forward read limit is unchanged).  Otherwise the
- * AP-DRAM copy as before.  The caller completes the segment after this returns (posted, or answered).
- */
-/*
- * plan AM (b): the peer side of a bank is a PCIe bus address. Bank A (write engine) has it as the destination,
- * bank B (read engine) as the source (pciedma direction decode, E9215 section 5). Besides the 0xB_/0x8_ forms of
- * the DW rule, a bus address below 4 GiB is CP local at the same address [I]. The kernel assigns the EP's 64-bit
- * BAR2 at bus 0x0..0xF_FFFFFFFF (real dmesg `BAR 2: assigned [mem 0x0-0xfffffffff 64bit]`). The kernel's bank-B
- * pulls carry plain CP addresses (run am-b2: src 0x01E1FFC0), and the old link decoder read them as CP pool
- * addresses. The inbound translation from BAR2 to the CP address is [U].
- * A peer address with high word 4 is the AP's view of the CP DRAM (E9240 2.1: the AP side's bit 34 is the bus's
- * bit 35, so 0x4_xxxxxxxx is bus 0x8_xxxxxxxx, CP local xxxxxxxx) [I]. The AP's acks write its page words to
- * 0x4_03F8xxxx with bank A (run am-b3). The CP does the same with 0x8_ toward the AP.
- */
-static bool a6700_pciedma_peer_bus(uint64_t a, uint32_t len)
-{
-    uint64_t hi = a >> 32;
-
-    return a6700_pciedma_mem_bus(a, len) ||
-           (a6700_pcie_mem_link && a6700_spi0_dev && (hi == 0 || hi == 4) &&
-            (a & 0xFFFFFFFFULL) + len <= 0x100000000ULL);
-}
-
-static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned bank, unsigned q, uint32_t kind,
-                                  uint32_t len, uint64_t src, uint64_t dst)
-{
-    bool src_mem, dst_mem;
-    uint8_t buf[512];
-    uint32_t done = 0;
-
-    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
-        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
-        return false;
-    }
-    /*
-     * Route by bank, not by address (E9215 3.4, section 5). When the link is up, the bank's peer side is always the
-     * CP: bank A's destination and bank B's source. Its local side is AP DRAM. A peer address that the rule does not
-     * map fails closed below. Without the link, both sides stay AP DRAM as before plan AM.
-     */
-    if (a6700_pcie_mem_link && a6700_spi0_dev) {
-        dst_mem = bank == 0 && a6700_pciedma_peer_bus(dst, len);
-        src_mem = bank == 1 && a6700_pciedma_peer_bus(src, len);
-        if ((bank == 0 && !dst_mem) || (bank == 1 && !src_mem)) {
-            a6700_pciedma_bad(s, bank ? "bank B source is not a mapped peer bus address"
-                                      : "bank A destination is not a mapped peer bus address", src, dst, len);
-            return false;
-        }
-    } else {
-        dst_mem = src_mem = false;
-    }
-    /*
-     * The pcie-if ring bound of 0x100000 bytes applies to ring payloads only. A link segment can be longer: the Icdt
-     * driver issues 0x1D2300 bytes in one slot (run am-b5) [O]. On the link the bound is the posted-store queue,
-     * which stops with a named overflow.
-     */
-    if ((len > A6700_PCIEDMA_MAX_COPY && !dst_mem && !src_mem) || (dst_mem && src_mem) ||
-        (!dst_mem && !a6700_pciedma_in_ram(s, dst, len)) ||
-        (!src_mem && !a6700_pciedma_in_ram(s, src, len))) {
-        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
-        return false;
-    }
-    if (dst_mem) {
-        /* posted stores of the AP-DRAM source, in order (the DW eDMA store) */
-        while (done < len) {
-            uint32_t n = MIN(len - done, (uint32_t)sizeof(buf));
-
-            address_space_rw(&address_space_memory, src + done, MEMTXATTRS_UNSPECIFIED, buf, n, false);
-            if (!a6700_dw_store((uint32_t)(dst & 0xFFFFFFFFULL) + done, buf, n)) {
-                return false;
-            }
-            done += n;
-        }
-    } else if (src_mem) {
-        /* loads of the paused CP, 8/4/2/1 bytes each, into AP DRAM */
-        uint64_t pa = src & 0xFFFFFFFFULL;
-
-        while (done < len) {
-            uint32_t n = MIN(len - done, (uint32_t)sizeof(buf)), i = 0;
-
-            while (i < n) {
-                uint32_t r = n - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
-                uint64_t v;
-
-                if (!a6700_spi0_mem_read(a6700_spi0_dev, pa + done + i, m, &v)) {
-                    return false;
-                }
-                stn_le_p(buf + i, m, v);
-                i += m;
-            }
-            address_space_rw(&address_space_memory, dst + done, MEMTXATTRS_UNSPECIFIED, buf, n, true);
-            done += n;
-        }
-    } else {
-        a6700_pciedma_copy(src, dst, len);
-    }
-    if (dst_mem || src_mem) {
-        if (!a6700_pciedma_mem_logged) {
-            a6700_pciedma_mem_logged = true;
-            error_printf("a6700-pciedma: plan AM route q=%u len=%u src=%" PRIx64 " dst=%" PRIx64 " (%s over "
-                         "the MEM link)\n", q, len, src, dst, dst_mem ? "posted stores" : "loads");
-        }
-    }
-    /*
-     * [O] Positive gate marker: the first segment the transport really moved
-     * says the ring DMA path is live, which the refusal lines cannot show.
-     */
     if (!s->copy_logged) {
         s->copy_logged = true;
         error_printf("a6700-pciedma: first copy q=%u len=%u src=%" PRIx64
                      " dst=%" PRIx64 "\n", q, len, src, dst);
     }
+}
+
+/*
+ * One GPL slot segment between two AP DRAM ranges, the default branch without the link (as before plan AM).  With the
+ * link up (pcie-mem-link) the slot goes to a6700_pciedma_walk instead, which routes by bank.  Returns true when the
+ * segment was copied, false when it was rejected.
+ */
+static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind, uint32_t len, uint64_t src,
+                                  uint64_t dst)
+{
+    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
+        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
+        return false;
+    }
+    if (len > A6700_PCIEDMA_MAX_COPY || !a6700_pciedma_in_ram(s, dst, len) ||
+        !a6700_pciedma_in_ram(s, src, len)) {
+        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
+        return false;
+    }
+    a6700_pciedma_copy(src, dst, len);
+    a6700_pciedma_first_copy(s, q, len, src, dst);
     return true;
 }
 
@@ -18636,13 +18632,13 @@ static uint64_t a6700_dw_reg64(A6700Pciedma *s, hwaddr off)
 
 /*
  * Routing of one data element, checked at the doorbell so nothing is refused half-way.  AP DRAM is
- * local.  A bus address 0xB_xxxxxxxx, or 0x8_xxxxxxxx with pcie-mem-cp-map, is CP local xxxxxxxx (F1,
- * the low 32 bits) on the MEM route.
+ * local.  A bus address 0xB_xxxxxxxx, or 0x8_xxxxxxxx with pcie-mem-cp-map (F1), is CP local xxxxxxxx, and plan AO
+ * adds 0x5_xxxxxxxx = CP 0x80000000 + xxxxxxxx (G4), on the MEM route (a6700_bus_to_cp, class DW, the whole element).
  */
-static bool a6700_dw_route(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t len,
+static bool a6700_dw_route(A6700Pciedma *s, unsigned bank, uint64_t src, uint64_t dst, uint32_t len,
                            unsigned *why)
 {
-    uint64_t hi = dst >> 32, pa = dst & 0xFFFFFFFFULL;
+    uint32_t cp;
 
     if (!a6700_pciedma_in_ram(s, src, len)) {
         *why = A6700_DW_WHY_SRC;
@@ -18651,8 +18647,7 @@ static bool a6700_dw_route(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t
     if (a6700_pciedma_in_ram(s, dst, len)) {
         return true;
     }
-    if (!((hi == 0xB || (a6700_pcie_mem_cp_map && hi == 0x8)) && a6700_pcie_mem_link &&
-          a6700_spi0_dev && pa + len <= 0x100000000ULL)) {
+    if (!a6700_bus_to_cp(A6700_BUS_DW, false, bank, dst, len, &cp)) {
         *why = A6700_DW_WHY_DST;
         return false;
     }
@@ -18689,11 +18684,12 @@ static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, uint32_t *n_out)
     uint32_t n = MIN(e->size - r->off, (uint32_t)A6700_DW_CHUNK);
     uint64_t src = e->src + r->off, dst = e->dst + r->off;
     uint8_t buf[A6700_DW_CHUNK];
+    uint32_t cp;
 
     address_space_rw(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED, buf, n, false);
     if (a6700_pciedma_in_ram(s, dst, n)) {
         address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
-    } else if (!a6700_dw_store((uint32_t)dst, buf, n)) {
+    } else if (!a6700_bus_form(A6700_BUS_DW, dst, n, &cp) || !a6700_dw_store(cp, buf, n)) {
         return false;
     }
     r->off += n;
@@ -18714,7 +18710,7 @@ static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, uint32_t *n_out)
  * the channel's LLP register (upstream reads its current element from llp.lsb), so the next doorbell
  * resumes there.
  */
-static bool a6700_dw_collect(A6700Pciedma *s, A6700DwRun *r, hwaddr base, uint32_t *ccs_out,
+static bool a6700_dw_collect(A6700Pciedma *s, A6700DwRun *r, unsigned bank, hwaddr base, uint32_t *ccs_out,
                              uint64_t *stop, bool *lie_out, unsigned *why)
 {
     uint64_t p = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
@@ -18748,7 +18744,7 @@ static bool a6700_dw_collect(A6700Pciedma *s, A6700DwRun *r, hwaddr base, uint32
         size = a6700_pciedma_ld32(p + 4);
         src = a6700_pciedma_ld64(p + 8);
         dst = a6700_pciedma_ld64(p + 0x10);
-        if (!size || !a6700_dw_route(s, src, dst, size, why)) {
+        if (!size || !a6700_dw_route(s, bank, src, dst, size, why)) {
             if (!size) {
                 *why = A6700_DW_WHY_LIST;
             }
@@ -18895,7 +18891,7 @@ static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr ba
             a6700_dw_refuse(s, bank, q, base, A6700_DW_WHY_ZERO);
             return;
         }
-        if (!a6700_dw_route(s, src, dst, size, &why)) {
+        if (!a6700_dw_route(s, bank, src, dst, size, &why)) {
             a6700_dw_refuse(s, bank, q, base, why);
             return;
         }
@@ -18910,7 +18906,7 @@ static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr ba
         uint32_t ccs;
         uint64_t stop;
 
-        if (!a6700_dw_collect(s, r, base, &ccs, &stop, &lie, &why)) {
+        if (!a6700_dw_collect(s, r, bank, base, &ccs, &stop, &lie, &why)) {
             a6700_dw_refuse(s, bank, q, base, why);
             return;
         }
@@ -18957,11 +18953,148 @@ static const MemoryRegionOps a6700_dw_hi_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/*
+ * plan AO (G1, G3, G8): one GPL slot of the link-up default branch (no cp-peer, no cp-link), parse, validate, execute.
+ * LL is decided by ctrl1 & 0x200 (LLE): a list (0x300, LIE masked) of up to A6700_PCIEDMA_WALK_MAX entries, or else a
+ * single block when the slot's size is not 0 (the plain copy 0x008 that backup, ulogio, upm and /dev/pcidma issue).
+ * The bank decides the peer side: bank A's destination and bank B's source are CP bus addresses (a6700_bus_to_cp,
+ * class GPL), the other side is AP DRAM.  Every entry is validated (kind, peer form, ranges) and the list must end
+ * in a kind-6 terminator before any byte moves; otherwise the error bit is set and nothing is copied.  The slot words
+ * are read through a6700_dw_ptr, which also serves the queue-7 slots above the 0x1000 register window [O E9249 2.5].
+ * Bank A leaves as posted stores (the DW eDMA store); bank B loads A6700_SPI0_MEM_RD_MAX bytes per frame, and a UR
+ * answer sets the error bit.
+ */
+#define A6700_PCIEDMA_WALK_MAX ((0x1000 - 0x70) / A6700_PCIEDMA_LIST_ENTRY)   /* Icdt node page, list at +0x70 [O E9249 2.6] */
+
+typedef struct A6700PciedmaSeg {
+    uint64_t local;         /* the AP DRAM side */
+    uint64_t src, dst;      /* as the slot wrote them (logs) */
+    uint32_t cp;            /* the peer side as a CP PA */
+    uint32_t len;
+} A6700PciedmaSeg;
+static A6700PciedmaSeg a6700_pciedma_seg[A6700_PCIEDMA_WALK_MAX];
+static bool a6700_pciedma_mem_logged;   /* the first walked slot is logged once */
+
+static bool a6700_pciedma_seg_check(A6700Pciedma *s, unsigned bank, uint32_t kind, uint32_t len, uint64_t src,
+                                    uint64_t dst, A6700PciedmaSeg *g)
+{
+    uint64_t peer = bank ? src : dst;
+
+    g->local = bank ? dst : src;
+    g->src = src;
+    g->dst = dst;
+    g->len = len;
+    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
+        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
+        return false;
+    }
+    if (!a6700_bus_to_cp(A6700_BUS_GPL, bank == 1, bank, peer, len, &g->cp)) {
+        a6700_pciedma_bad(s, bank ? "bank B source is not a mapped peer bus address"
+                                  : "bank A destination is not a mapped peer bus address", src, dst, len);
+        return false;
+    }
+    if (!a6700_pciedma_in_ram(s, g->local, len)) {
+        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
+        return false;
+    }
+    return true;
+}
+
+static bool a6700_pciedma_walk(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
+{
+    uint32_t cmd = *a6700_dw_ptr(s, base) & ~BIT(3);    /* [O] the completion handler owns and clears bit 3 */
+    A6700PciedmaSeg *seg = a6700_pciedma_seg;
+    unsigned n = 0, i;
+
+    if (cmd & A6700_DW_LLE) {
+        uint64_t list = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
+        bool end = false;
+
+        if (cmd != A6700_PCIEDMA_CMD_LIST) {
+            a6700_pciedma_bad(s, "unknown slot command", 0, 0, cmd);
+            return false;
+        }
+        for (i = 0; i < A6700_PCIEDMA_WALK_MAX; i++) {
+            uint64_t e = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+
+            if (!a6700_pciedma_in_ram(s, e, A6700_PCIEDMA_LIST_ENTRY)) {
+                a6700_pciedma_bad(s, "command list outside guest DRAM", list, 0, 0);
+                return false;
+            }
+            if (a6700_pciedma_ld32(e) == A6700_PCIEDMA_KIND_END) {
+                end = true;
+                break;
+            }
+            if (!a6700_pciedma_seg_check(s, bank, a6700_pciedma_ld32(e), a6700_pciedma_ld32(e + 0x04),
+                                         a6700_pciedma_ld64(e + 0x08), a6700_pciedma_ld64(e + 0x10), &seg[n])) {
+                return false;
+            }
+            n++;
+        }
+        if (!end) {
+            a6700_pciedma_bad(s, "command list has no kind-6 terminator within the node page", list, 0, 0);
+            return false;
+        }
+    } else {
+        uint32_t len = *a6700_dw_ptr(s, base + A6700_DW_CH_SIZE);
+
+        if (cmd != 0 || !len) {
+            a6700_pciedma_bad(s, cmd ? "unknown slot command" : "zero-length copy", 0, 0, cmd ? cmd : len);
+            return false;
+        }
+        if (!a6700_pciedma_seg_check(s, bank, A6700_PCIEDMA_KIND_COPY, len, a6700_dw_reg64(s, base + A6700_DW_CH_SAR),
+                                     a6700_dw_reg64(s, base + A6700_DW_CH_DAR), &seg[0])) {
+            return false;
+        }
+        n = 1;
+    }
+    for (i = 0; i < n; i++) {
+        const A6700PciedmaSeg *g = &seg[i];
+        uint32_t done = 0;
+
+        while (done < g->len) {
+            uint8_t buf[A6700_SPI0_MEM_RD_MAX];
+            uint32_t m = MIN(g->len - done, (uint32_t)sizeof(buf));
+
+            if (bank == 0) {
+                /* posted stores of the AP DRAM source, in order (the DW eDMA store) */
+                address_space_rw(&address_space_memory, g->local + done, MEMTXATTRS_UNSPECIFIED, buf, m, false);
+                if (!a6700_dw_store(g->cp + done, buf, m)) {
+                    return false;
+                }
+            } else {
+                int rc = a6700_spi0_mem_read_buf(a6700_spi0_dev, (uint64_t)g->cp + done, m, buf);
+
+                if (rc != A6700_SPI0_RD_OK) {
+                    if (rc == A6700_SPI0_RD_UR) {
+                        a6700_pciedma_bad(s, "bank B source load was answered UR (the CP address is not RAM)",
+                                          g->src, g->dst, g->len);
+                    }
+                    return false;
+                }
+                address_space_rw(&address_space_memory, g->local + done, MEMTXATTRS_UNSPECIFIED, buf, m, true);
+            }
+            done += m;
+        }
+    }
+    if (!a6700_pciedma_mem_logged) {
+        a6700_pciedma_mem_logged = true;
+        error_printf("a6700-pciedma: plan AM route q=%u %u segment(s), first len=%u src=%" PRIx64 " dst=%" PRIx64
+                     " (%s over the MEM link)\n", q, n, seg[0].len, seg[0].src, seg[0].dst,
+                     bank ? "loads" : "posted stores");
+    }
+    if (n) {
+        a6700_pciedma_first_copy(s, q, seg[0].len, seg[0].src, seg[0].dst);
+    }
+    return true;
+}
+
 static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
 {
     hwaddr base;
     uint32_t cmd;
     bool ok = true;
+    bool walk = !s->peer && !s->link && a6700_pcie_mem_link && a6700_spi0_dev;   /* plan AO: the link-up walker */
 
     if (q > 7) {
         /* [O] contract §4: the issue value is the queue index 0..7. */
@@ -18992,8 +19125,8 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
             return;
         }
     }
-    if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE) {
-        /* Slot RAM beyond the modelled 0x1000 window is not decoded. */
+    if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE && !(walk && a6700_pciedma_dw)) {
+        /* Slot RAM beyond the modelled 0x1000 window is not decoded (the queue-7 slots only for the walker, G8). */
         a6700_pciedma_bad(s, "slot outside the modelled register window",
                           base, 0, 0);
         a6700_pciedma_complete(s, bank, BIT(16 + q));
@@ -19005,12 +19138,14 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
         ok = a6700_pciedma_peer_issue(s, bank, q, base, cmd);
     } else if (s->link) {
         ok = a6700_pciedma_link_issue(s, bank, q, base, cmd);
+    } else if (walk) {
+        ok = a6700_pciedma_walk(s, bank, q, base);
     } else if (cmd == A6700_PCIEDMA_CMD_COPY) {
         uint32_t len = a6700_pciedma_word(s, base + 0x08);
         uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);
         uint64_t dst = a6700_pciedma_reg64(s, base + 0x14);
 
-        ok = a6700_pciedma_segment(s, bank, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
+        ok = a6700_pciedma_segment(s, q, A6700_PCIEDMA_KIND_COPY, len, src, dst);
     } else if (cmd == A6700_PCIEDMA_CMD_LIST) {
         uint64_t list = a6700_pciedma_reg64(s, base + 0x1C);
         unsigned i;
@@ -19060,7 +19195,7 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
                 if (kind == A6700_PCIEDMA_KIND_END) {
                     break;
                 }
-                if (!a6700_pciedma_segment(s, bank, q, kind, len, src, dst)) {
+                if (!a6700_pciedma_segment(s, q, kind, len, src, dst)) {
                     ok = false;
                     break;
                 }
@@ -25107,9 +25242,10 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_set_pcie_mem_cp_map);
     object_class_property_set_description(oc, "pcie-mem-cp-map",
                                           "[model] AA.2 (F1) the CP physical map on the MEM route: bus address "
-                                          "0x8_xxxxxxxx and 0xB_xxxxxxxx are CP local xxxxxxxx (CPU stores through "
-                                          "the iATU and eDMA data alike); needs pcie-mem-link (a defaulted option "
-                                          "is dropped with one line otherwise); default: on; =off: 0xB_ only");
+                                          "0x8_xxxxxxxx (below 2 GiB) and 0xB_xxxxxxxx are CP local xxxxxxxx, and "
+                                          "0x5_xxxxxxxx (below 0x7E000000) is CP 0x80000000 + xxxxxxxx (CPU stores "
+                                          "through the iATU and eDMA data alike); needs pcie-mem-link (a defaulted "
+                                          "option is dropped with one line otherwise); default: on; =off: 0xB_ only");
     object_class_property_add_bool(oc, "sio-boundary-apply",
                                    sony_a6700_get_sio_boundary_apply,
                                    sony_a6700_set_sio_boundary_apply);

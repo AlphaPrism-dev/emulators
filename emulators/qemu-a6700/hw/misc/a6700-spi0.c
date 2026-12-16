@@ -187,8 +187,7 @@ static bool spi0_cut_stop;      /* plan U.1: the current stop is an SIO cut (a67
 #define SPI0_MEM_QUEUE_MAX   65536                  /* records per queue (plan Q.3 bound) */
 #define SPI0_MEM_WAIT_US     (10 * G_USEC_PER_SEC)  /* host budget of one load answer [A] */
 #define SPI0_MEM_HDR         12                     /* plan AM: MEM_WR/MEM_RD body {u64 addr, u32 n} */
-#define SPI0_MEM_RD_FWD_MAX  8                      /* forward (AP -> CP) load size, as before plan AM */
-#define SPI0_MEM_RD_REV_MAX  A6700_SPI0_MEM_RD_REV_MAX  /* reverse (CP -> AP) load size per frame */
+#define SPI0_MEM_RD_MAX      A6700_SPI0_MEM_RD_MAX  /* load size per frame, both directions (plan AO: forward DMA reads too) */
 
 /* plan AM: the kinds of a posted-store record: a store, or one doorbell pulse (addr = the line id). */
 enum { SPI0_REC_STORE, SPI0_REC_LINE };
@@ -216,7 +215,7 @@ static GQueue spi0_mrq = G_QUEUE_INIT;  /* received posted stores and pulses not
 static QEMUTimer *spi0_mem_timer;
 static bool spi0_rd_waiting, spi0_rd_got;
 static uint32_t spi0_rd_status, spi0_rd_len;
-static uint8_t spi0_rd_buf[SPI0_MEM_RD_REV_MAX];
+static uint8_t spi0_rd_buf[SPI0_MEM_RD_MAX];
 /* plan AM doorbell pulses: out[id - 3] (3 AP->CP 290, 4 AP->CP 289 on the CP; 5 and 6 on the AP: P17.4, P17.3) */
 static qemu_irq spi0_bell_out[4];
 static int spi0_bell_last[4];           /* the last level of each sender pin (reset: low, not a toggle) */
@@ -988,7 +987,7 @@ static void spi0_mem_rx(A6700Spi0State *s, int64_t stamp, uint8_t kind, uint64_t
  */
 static void spi0_mem_answer(A6700Spi0State *s, uint64_t addr, uint32_t n)
 {
-    uint8_t out[4 + SPI0_MEM_RD_FWD_MAX];
+    uint8_t out[4 + SPI0_MEM_RD_MAX];
     uint32_t status = A6700_SPI0_MEM_OK;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -1092,7 +1091,7 @@ static void spi0_mem_frame(A6700Spi0State *s, uint8_t type, const uint8_t *p, ui
         return;
     case A6700_SPI0_LINK_MEM_RD:
         if (n != SPI0_MEM_HDR || ldl_le_p(b + 8) == 0 ||
-            ldl_le_p(b + 8) > (master ? A6700_SPI0_MEM_RD_REV_MAX : SPI0_MEM_RD_FWD_MAX)) {
+            ldl_le_p(b + 8) > SPI0_MEM_RD_MAX) {
             spi0_fail(s, "MEM_RD length or size");
             return;
         }
@@ -1727,40 +1726,67 @@ static bool spi0_rd_request(A6700Spi0State *s, uint64_t addr, uint32_t n, const 
     return true;
 }
 
-bool a6700_spi0_mem_read(DeviceState *dev, uint64_t addr, unsigned size, uint64_t *data)
+/*
+ * plan AO (G2): one DMA load of n bytes (at most A6700_SPI0_MEM_RD_MAX) in one frame, the AP's queued stores
+ * overlaying the answer.  A UR answer (the CP address is not RAM) is reported to the caller, which sets its error
+ * bit: a DMA never takes all ones as data.  Every other refusal is a named stop of the VM.
+ */
+int a6700_spi0_mem_read_buf(DeviceState *dev, uint64_t addr, uint32_t n, uint8_t *buf)
 {
     A6700Spi0State *s = A6700_SPI0(dev);
-    uint8_t buf[8];
 
     if (spi0_mem_dead) {
-        return false;
+        return A6700_SPI0_RD_STOP;
     }
     if (!spi0_mem_ready(s) || s->role != A6700_SPI0_ROLE_MASTER) {
         spi0_mem_stop(s, "pcie-mem-nopeer", "a load with no SPI0 peer or pcie-mem-link off (plan Q.3)");
-        return false;
+        return A6700_SPI0_RD_STOP;
+    }
+    if (n == 0 || n > SPI0_MEM_RD_MAX) {
+        spi0_mem_stop(s, "pcie-mem-refuse", "a load outside 1..4096 bytes per frame (plan AO)");
+        return A6700_SPI0_RD_STOP;
     }
     spi0_mem_rd++;
-    if (!spi0_rd_request(s, addr, size, "CP")) {
-        return false;
+    if (!spi0_rd_request(s, addr, n, "CP")) {
+        return A6700_SPI0_RD_STOP;
     }
     switch (spi0_rd_status) {
     case A6700_SPI0_MEM_OK:
-        if (spi0_rd_len != size) {
+        if (spi0_rd_len != n) {
             spi0_mem_stop(s, "pcie-mem-refuse", "MEM_RD_RESP length differs from the load");
-            return false;
+            return A6700_SPI0_RD_STOP;
         }
-        memcpy(buf, spi0_rd_buf, size);
-        spi0_mem_overlay(&spi0_mwq, addr, buf, size);
-        *data = ldn_le_p(buf, size);
-        return true;
+        memcpy(buf, spi0_rd_buf, n);
+        spi0_mem_overlay(&spi0_mwq, addr, buf, n);
+        return A6700_SPI0_RD_OK;
     case A6700_SPI0_MEM_UR:
-        *data = MAKE_64BIT_MASK(0, size * 8);
-        return true;
+        return A6700_SPI0_RD_UR;
     case A6700_SPI0_MEM_UNSTAGGERED:
         spi0_mem_stop(s, "pcie-mem-unstaggered", "a load while the CP runs: the epochs are not staggered (plan Q.4)");
-        return false;
+        return A6700_SPI0_RD_STOP;
     default:
         spi0_mem_stop(s, "pcie-mem-refuse", "MEM_RD_RESP with an unknown status");
+        return A6700_SPI0_RD_STOP;
+    }
+}
+
+/* A CPU load (at most 8 bytes, the outbound aperture): an unsupported request reads all ones [I]. */
+bool a6700_spi0_mem_read(DeviceState *dev, uint64_t addr, unsigned size, uint64_t *data)
+{
+    uint8_t buf[8];
+
+    if (size == 0 || size > sizeof(buf)) {
+        spi0_mem_stop(A6700_SPI0(dev), "pcie-mem-refuse", "a CPU load outside 1..8 bytes");
+        return false;
+    }
+    switch (a6700_spi0_mem_read_buf(dev, addr, size, buf)) {
+    case A6700_SPI0_RD_OK:
+        *data = ldn_le_p(buf, size);
+        return true;
+    case A6700_SPI0_RD_UR:
+        *data = MAKE_64BIT_MASK(0, size * 8);
+        return true;
+    default:
         return false;
     }
 }
@@ -1819,6 +1845,12 @@ bool a6700_spi0_mem_read_rev(DeviceState *dev, uint64_t bus, uint32_t n, uint8_t
         spi0_mem_stop(s, "pcie-mem-refuse", "reverse MEM_RD_RESP with an unexpected status (plan AM)");
         return false;
     }
+}
+
+/* plan AO: a named fail-stop raised by the machine (the CP's DMAC pull abort), as the stops of the link itself. */
+void a6700_spi0_mem_fail(DeviceState *dev, const char *why, const char *what)
+{
+    spi0_mem_stop(A6700_SPI0(dev), why, what);
 }
 
 /* plan AM: the AP machine's reverse check (a6700_spi0_set_rev_check); a process has one SPI0 endpoint. */

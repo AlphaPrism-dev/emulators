@@ -4,7 +4,7 @@ Date: Mon, 14 Dec 2026 00:00:00 +0000
 Subject: [PATCH 23/23] a6700 build integration
 
 ---
- hw/arm/Kconfig                      | 12 ++++++++++++
+ hw/arm/Kconfig                      | 13 +++++++++++++
  hw/arm/meson.build                  | 10 ++++++++++
  include/exec/address-spaces.h       |  2 ++
  include/exec/memory.h               |  2 ++
@@ -14,7 +14,7 @@ Subject: [PATCH 23/23] a6700 build integration
  include/hw/qdev-properties-system.h |  2 ++
  include/hw/qdev-properties.h        |  2 ++
  include/hw/sysbus.h                 |  2 ++
- 10 files changed, 38 insertions(+)
+ 10 files changed, 39 insertions(+)
  create mode 100644 include/exec/address-spaces.h
  create mode 100644 include/exec/memory.h
  create mode 100644 include/hw/boards.h
@@ -25,10 +25,10 @@ Subject: [PATCH 23/23] a6700 build integration
  create mode 100644 include/hw/sysbus.h
 
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index 6f5b2ad..e2cb80e 100644
+index 6f5b2ad..db2b3f0 100644
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -727,3 +727,15 @@ config ARMSSE
+@@ -727,3 +727,16 @@ config ARMSSE
      select UNIMP
      select SSE_COUNTER
      select SSE_TIMER
@@ -39,6 +39,7 @@ index 6f5b2ad..e2cb80e 100644
 +    depends on TCG && AARCH64
 +    select ARM_GIC
 +    select PL011
++    select PL022
 +    select PL330
 +    select SDHCI
 +    select SD

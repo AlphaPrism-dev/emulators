@@ -98,6 +98,14 @@ int a6700_spi0_prsnt_level(DeviceState *dev);
  */
 bool a6700_spi0_mem_write(DeviceState *dev, uint64_t addr, uint64_t data, unsigned size);
 bool a6700_spi0_mem_read(DeviceState *dev, uint64_t addr, unsigned size, uint64_t *data);
+/*
+ * plan AO (G2): a DMA load of n bytes (1..A6700_SPI0_MEM_RD_MAX) at the CP local address into buf, one round trip.
+ * The AP's own queued stores overlay the answer.  A6700_SPI0_RD_OK: buf holds the bytes.  A6700_SPI0_RD_UR: the CP answered
+ * an unsupported request (not RAM); buf is not written and the caller sets its error bit, never all ones.
+ * A6700_SPI0_RD_STOP: the VM is stopped (named), no value.  CPU loads keep a6700_spi0_mem_read (all ones on UR).
+ */
+enum { A6700_SPI0_RD_OK, A6700_SPI0_RD_UR, A6700_SPI0_RD_STOP };
+int a6700_spi0_mem_read_buf(DeviceState *dev, uint64_t addr, uint32_t n, uint8_t *buf);
 /* plan AC.1: data bytes per posted-store record, and the free records left in the AP posted-store queue. */
 #define A6700_SPI0_MEM_REC_BYTES 256
 uint32_t a6700_spi0_mem_free(void);
@@ -107,13 +115,16 @@ char *a6700_spi0_mem_json(DeviceState *dev);
 /*
  * plan AM reverse link (file scope, one SPI0 endpoint per process).  The CP side (slave) issues reverse stores
  * and loads at CP bus addresses 0x8_xxxxxxxx; src and pc name the caller in a refusal (fail closed: the VM stops).
- * A load returns at most A6700_SPI0_MEM_RD_REV_MAX bytes per frame.
+ * A load returns at most A6700_SPI0_MEM_RD_MAX bytes per frame, in both directions (plan AO: forward DMA reads too).
  */
-#define A6700_SPI0_MEM_RD_REV_MAX 4096
+#define A6700_SPI0_MEM_RD_MAX     4096
+#define A6700_SPI0_MEM_RD_REV_MAX A6700_SPI0_MEM_RD_MAX
 bool a6700_spi0_mem_write_rev(DeviceState *dev, uint64_t bus, uint64_t data, unsigned size, const char *src,
                               uint64_t pc);
 bool a6700_spi0_mem_read_rev(DeviceState *dev, uint64_t bus, uint32_t n, uint8_t *buf, const char *src,
                              uint64_t pc);
+/* plan AO: a named fail-stop of the memory link raised by the machine (the VM is stopped, why and what are logged). */
+void a6700_spi0_mem_fail(DeviceState *dev, const char *why, const char *what);
 /*
  * plan AM: the AP machine's check of one reverse access at bus address bus (len bytes; write: a store).
  * Returns NULL with the AP physical address in *pa, or the refusal (the link stops with it).
