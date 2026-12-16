@@ -24,6 +24,10 @@
     "group": "param",
     "type": "str"
    },
+   "ap-ccg-hpi": {
+    "group": "model",
+    "type": "bool"
+   },
    "ap-dram-lo-alias": {
     "group": "model",
     "type": "bool"
