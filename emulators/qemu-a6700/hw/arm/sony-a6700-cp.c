@@ -4602,12 +4602,13 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
 }
 
 /*
- * E9870 cp-tpu (default on, =off restores the unmapped pages): PBL TPU counter units 0xF100F000
- * and 0xF1010000, 4 KiB each.  Source: PORT of the store rules of qemu-a6400/qemu-overlay/hw/
- * misc/cxd90045_tpu.c (independent same-family reference for the jog-dial counter at 0xF2404000,
- * not vendor truth).
- * [O] cpapp-b.bin accessors (base 0xF100B000 + (unit << 12); the two mapped units are 4 and 5, the
- *   pages the firmware reached): 0xBDE9F2 reads the 16-bit counter +0x14 (`pbl_tpu_get_data`,
+ * E9870 cp-tpu (default on, =off restores the unmapped pages): PBL TPU counter units 3..6
+ * (0xF100E000, 0xF100F000, 0xF1010000, 0xF1011000), 4 KiB each.  Source: PORT of the store rules of
+ * qemu-a6400/qemu-overlay/hw/misc/cxd90045_tpu.c (independent same-family reference for the jog-dial
+ * counter at 0xF2404000, not vendor truth).
+ * [O] cpapp-b.bin accessors (base 0xF100B000 + (unit << 12)): units 4 and 5 are the pages the firmware
+ *   reached; units 3 and 6 (plan AH) only on conditional paths [I-low]; units 7 and up collide with
+ *   cp-i2c (F1012000) and SPI0 (F1017000), so they are not mapped.  0xBDE9F2 reads the 16-bit counter +0x14 (`pbl_tpu_get_data`,
  *   pc 0xBDE9FC, R4600 per unit), 0xBDEA00 reads +0x2C bit 0 (run), 0xBDE9D0 writes the 32-bit
  *   value as two halves to +0x30/+0x34 and reads both back; the sibling's START/STOP RMW of +0x2C
  *   and its 16-bit register family (+0x00/04/08/0C, compares +0x18..+0x24, +0x28) apply.
@@ -4621,7 +4622,7 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
  * a6700-specific [A]: one channel per 0x1000 page (the sibling has three at stride 0x100).
  * [I] everything beyond the confirmed +0x14/+0x2C/+0x30/+0x34 accesses is the sibling's layout.
  * No dial pulse source and no setter is provided (no data is fabricated).  State: the register
- * words of the two new windows only (snapshot sections cp-regs 0xF100F / 0xF1010).
+ * words of the four unit windows only (snapshot sections cp-regs 0xF100E / 0xF100F / 0xF1010 / 0xF1011).
  */
 static bool cp_tpu_on;
 
@@ -4629,7 +4630,8 @@ static uint32_t cp_tpu_read(const CpRegs *r, hwaddr word, uint32_t v)
 {
     uint32_t out = 0;
 
-    if (!cp_tpu_on || (r->base != 0xF100F000ULL && r->base != 0xF1010000ULL)) {
+    /* units 3..6 only: the four windows 0xF100E000..0xF1011FFF, page-aligned bases (plan AH) */
+    if (!cp_tpu_on || r->base < 0xF100E000ULL || r->base > 0xF1011000ULL) {
         return v;
     }
     for (unsigned h = 0; h < 2; h++) {
@@ -8876,6 +8878,19 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
             { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
             { 0xF3003000, "cp-store-f3003" },
+            /*
+             * plan AH: the PBL AIC port arbiter 0xF3000000..0xF3003FFF [O]: three 253-entry word
+             * tables (A/B/C) written by the setters FUN_00B44BE8.. as read-modify-write, read back
+             * into a debug word, nothing branched on; the boot stop is 0xF30024A4 (Init_Detect
+             * 0xB45860, port 182). F3010000 and F3015000 are PBL port pages written by task
+             * 0x54F828 via 0xBA9332 [I]; F500E000 has no known owner, one constant store [A].
+             */
+            { 0xF3000000, "cp-store-f3000" },
+            { 0xF3001000, "cp-store-f3001" },
+            { 0xF3002000, "cp-store-f3002" },
+            { 0xF3010000, "cp-store-f3010" },
+            { 0xF3015000, "cp-store-f3015" },
+            { 0xF500E000, "cp-store-f500e" },
             /* FB0000 records 0-5 of Ld Config REG: +0x000=0x10, +0x100=0x05040100, same shape in all
              * three; semantics [U] */
             { 0xF138E000, "cp-store-f138e" },
@@ -8890,12 +8905,19 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             /* +0x30/+0x38 (PL011 offsets, [I] then, [O] by upstream since E6700002): the cp-uart=off control */
             cp_create_regs(sysmem, "cp-store-f1001", 0xF1001000, 0x1000, false);
         }
-        error_printf("sony-a6700-cp: cp-reg-store=on (E9870): %zu pages as plain storage "
+        if (!s->cp_idt_sa) {
+            /* plan AH: IDT SA block and APB RAM as storage; cp-idt-sa=on maps them with its model below */
+            cp_create_regs(sysmem, "cp-store-f3590", CP_SA_BASE, 0x1000, false);
+            cp_create_regs(sysmem, "cp-store-f3591", CP_SA_BASE + 0x1000, 0x1000, false);
+        }
+        error_printf("sony-a6700-cp: cp-reg-store=on (E9870, plan AH): %zu pages as plain storage "
                      "(0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-                     "0xF128C000, 0xF3003000, 0xF138E000, 0xF1393000, 0xF1394000%s); "
+                     "0xF128C000, 0xF3000000/1000/2000, 0xF3003000, 0xF3010000, 0xF3015000, 0xF500E000, "
+                     "0xF138E000, 0xF1393000, 0xF1394000%s%s); "
                      "semantics [U], no status/interrupt\n",
-                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1),
-                     cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)");
+                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1) + (s->cp_idt_sa ? 0 : 2),
+                     cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)",
+                     s->cp_idt_sa ? "" : ", 0xF3590000/0xF3591000 (cp-idt-sa=off)");
     }
     if (s->cp_idt_sa) {
         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
@@ -8922,9 +8944,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (s->cp_tpu) {
         cp_tpu_on = true;
+        cp_create_regs(sysmem, "cp-tpu3", 0xF100E000, 0x1000, false);
         cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
         cp_create_regs(sysmem, "cp-tpu5", 0xF1010000, 0x1000, false);
-        error_printf("sony-a6700-cp: cp-tpu=on (E9870): PBL TPU counters 0xF100F000 / 0xF1010000 "
+        cp_create_regs(sysmem, "cp-tpu6", 0xF1011000, 0x1000, false);
+        error_printf("sony-a6700-cp: cp-tpu=on (E9870, plan AH): PBL TPU counters units 3..6 "
+                     "0xF100E000 / 0xF100F000 / 0xF1010000 / 0xF1011000 "
                      "as store-and-read-back registers (sibling cxd90045_tpu.c rules), counter "
                      "+0x14 reads 0 until written, status +0x10 reads 0, no interrupt, no pulse "
                      "source\n");
@@ -11390,10 +11415,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 14 pages the firmware touches with no model and no sibling "
+        "interrupt or side effect) for 20 pages the firmware touches with no model and no sibling "
         "contract: 0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-        "0xF128C000, 0xF3003000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; 0xF1001000 "
-        "only with cp-uart=off, it is a PL011 otherwise); register semantics [U], a "
+        "0xF128C000, 0xF3000000/1000/2000 (PBL arbiter, plan AH), 0xF3003000, 0xF3010000, 0xF3015000, "
+        "0xF500E000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; 0xF1001000 "
+        "only with cp-uart=off, it is a PL011 otherwise; 0xF3590000/0xF3591000 with cp-idt-sa=off); "
+        "register semantics [U], a "
         "polled register on these pages still needs a real model (default: on, =off restores "
         "the unmapped pages)");
     object_class_property_add_bool(oc, "cp-gpioint", cp_get_cp_gpioint, cp_set_cp_gpioint);
@@ -11404,14 +11431,15 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "no interrupt output (pin sources and INTID [U]) (default: on, =off leaves 0xF1030000 unmapped)");
     object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
     object_class_property_set_description(oc, "cp-idt-sa",
-        "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000 as storage), INTIDs "
+        "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000) job model, INTIDs "
         "0x6C..0x72, a port of the null-SA skeleton of the sibling qemu-a6400 cxd90014_sa.c (same "
         "family, not vendor truth): seven banks X = 0x100/0x140/0x200/0x300/0x400/0x500/0x600, "
         "factor X+0x04 write-1-to-clear, mask X+0x08, level IRQ = factor & mask, X+0x00 and "
         "X+0x20..0x2C and +0x080/+0x084 read 0 [A]; +0x00C bit 0 / bit 16 starts job A / B "
         "(needs +0x000 bit 0) and completes after 100 us [A] with factor bit 0 and no result "
         "data (fabricates a completion without a DSP, interrupt behaviour unconfirmed); a6700 "
-        "differences: seven banks, +0x00C command, no core id at +0x0F0 (default: off)");
+        "differences: seven banks, +0x00C command, no core id at +0x0F0 (default: off; off keeps both pages "
+        "as plain storage from cp-reg-store, so no job completes)");
     object_class_property_add_bool(oc, "cp-disp-latch", cp_get_cp_disp_latch, cp_set_cp_disp_latch);
     object_class_property_set_description(oc, "cp-disp-latch",
         "[model] E9882: display output block 0xF1250000 status +0x0B0: ready bits {0x14,0x94,0xA94} chosen "
@@ -11426,7 +11454,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "(DDS channel 2) at state (1, 1) [O]; no interrupt (default: on, =off restores the catch-all)");
     object_class_property_add_bool(oc, "cp-tpu", cp_get_cp_tpu, cp_set_cp_tpu);
     object_class_property_set_description(oc, "cp-tpu",
-        "[model] E9870: PBL TPU counter units 0xF100F000/0xF1010000 (pbl_tpu_get_data reads +0x14, "
+        "[model] E9870: PBL TPU counter units 3..6 0xF100E000/0xF100F000/0xF1010000/0xF1011000 (plan AH; "
+        "pbl_tpu_get_data reads +0x14, "
         "pc 0xBDE9FC), a port of the store rules of the sibling qemu-a6400 cxd90045_tpu.c (same "
         "family, not vendor truth): writes to the 16-bit slots +0x00/04/08/0C/14/18/1C/20/24/28/2C/"
         "30/34 read back (counter +0x14 reads 0 until written, run bit +0x2C), status +0x10 reads 0 "
