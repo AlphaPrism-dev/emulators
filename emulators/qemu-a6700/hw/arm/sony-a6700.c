@@ -24,6 +24,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qemu/error-report.h"
+#include "qemu/crc32.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
@@ -15413,6 +15414,7 @@ static bool a6700_dw_stop_logged;       /* doorbell bits above [2:0] are stored,
 static MemoryRegion a6700_dw_hi_mr;
 static A6700Pciedma *a6700_dw_dev;
 static unsigned a6700_dw_inflight;      /* transfers in flight (blocks pair snapshots, F3c) */
+static unsigned a6700_dw_evidence_n;    /* evidence lines logged (log only, first 4 transfers) */
 typedef struct A6700DwXfer {
     bool active, lie;
     unsigned bank, q;
@@ -15420,6 +15422,19 @@ typedef struct A6700DwXfer {
     QEMUTimer *timer;
 } A6700DwXfer;
 static A6700DwXfer a6700_dw_xfer[2][8];
+/* the elements the engine owned at the doorbell, and the chunk cursor (new structs: layout-neutral) */
+typedef struct A6700DwElem {
+    uint64_t src, dst;
+    uint32_t size;
+} A6700DwElem;
+typedef struct A6700DwRun {
+    unsigned n, idx;                    /* data elements, current element */
+    uint32_t off;                       /* bytes of elem[idx] already handed out */
+    uint64_t bytes;                     /* bytes handed out (evidence) */
+    uint32_t crc;                       /* CRC-32 of the source bytes handed out (evidence) */
+    A6700DwElem elem[A6700_DW_LL_MAX];
+} A6700DwRun;
+static A6700DwRun a6700_dw_run[2][8];
 
 static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
 {
@@ -18471,26 +18486,20 @@ static uint64_t a6700_dw_reg64(A6700Pciedma *s, hwaddr off)
 }
 
 /*
- * One contiguous span.  AP DRAM is copied locally.  A bus address 0xB_xxxxxxxx, or 0x8_xxxxxxxx with
- * pcie-mem-cp-map, is CP local xxxxxxxx (F1, the low 32 bits) and goes out as 8-byte posted stores of
- * the MEM route, in the same queue and order as the iATU CPU stores (F3b).  move == false only checks
- * that the span routes, so a list is validated before any byte moves.
+ * Routing of one data element, checked at the doorbell so nothing is refused half-way.  AP DRAM is
+ * local.  A bus address 0xB_xxxxxxxx, or 0x8_xxxxxxxx with pcie-mem-cp-map, is CP local xxxxxxxx (F1,
+ * the low 32 bits) on the MEM route.
  */
-static bool a6700_dw_span(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t len,
-                          bool move, unsigned *why)
+static bool a6700_dw_route(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t len,
+                           unsigned *why)
 {
     uint64_t hi = dst >> 32, pa = dst & 0xFFFFFFFFULL;
-    uint8_t buf[A6700_DW_CHUNK];
-    uint32_t done = 0;
 
     if (!a6700_pciedma_in_ram(s, src, len)) {
         *why = A6700_DW_WHY_SRC;
         return false;
     }
     if (a6700_pciedma_in_ram(s, dst, len)) {
-        if (move) {
-            a6700_pciedma_copy(src, dst, len);
-        }
         return true;
     }
     if (!((hi == 0xB || (a6700_pcie_mem_cp_map && hi == 0x8)) && a6700_pcie_mem_link &&
@@ -18498,28 +18507,63 @@ static bool a6700_dw_span(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t 
         *why = A6700_DW_WHY_DST;
         return false;
     }
-    if (!move) {
-        return true;
+    return true;
+}
+
+/* CRC-32 (reflected, polynomial 0xEDB88320), continued over n bytes; evidence only */
+static uint32_t a6700_dw_crc32(uint32_t crc, const uint8_t *p, uint32_t n)
+{
+    while (n--) {
+        crc = crc32_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
     }
-    while (done < len) {
-        uint32_t n = MIN(len - done, (uint32_t)sizeof(buf));
-        uint32_t i;
+    return crc;
+}
 
-        address_space_rw(&address_space_memory, src + done, MEMTXATTRS_UNSPECIFIED,
-                         buf, n, false);
-        for (i = 0; i < n; ) {
-            /* posted stores of 8/4/2/1 bytes (ldn_le_p takes only those sizes; a tail of 3, 5, 6 or 7 is split) */
-            uint32_t r = n - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+/*
+ * Posted stores of one chunk into CP local memory at pa, in the same queue and order as the iATU CPU
+ * stores (F3b).  The 8/4/2/1 split is needed because ldn_le_p takes only those sizes.
+ */
+static bool a6700_dw_store(uint32_t pa, const uint8_t *buf, uint32_t n)
+{
+    uint32_t i = 0;
 
-            if (!a6700_spi0_mem_write(a6700_spi0_dev, (uint32_t)(pa + done + i),
-                                      ldn_le_p(buf + i, m), m)) {
-                *why = A6700_DW_WHY_DST;
-                return false;
-            }
-            i += m;
+    while (i < n) {
+        uint32_t r = n - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+
+        if (!a6700_spi0_mem_write(a6700_spi0_dev, pa + i, ldn_le_p(buf + i, m), m)) {
+            return false;
         }
-        done += n;
+        i += m;
     }
+    return true;
+}
+
+/*
+ * Hands out the next chunk (at most A6700_DW_CHUNK bytes) of the transfer: AP DRAM is copied locally,
+ * a MEM-route destination is queued as posted stores.  Called at the doorbell and then by the timer,
+ * one chunk per tick at A6700_DW_RATE_BPS, so the MEM queue sees a bounded amount at a time.
+ */
+static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, uint32_t *n_out)
+{
+    A6700DwElem *e = &r->elem[r->idx];
+    uint32_t n = MIN(e->size - r->off, (uint32_t)A6700_DW_CHUNK);
+    uint64_t src = e->src + r->off, dst = e->dst + r->off;
+    uint8_t buf[A6700_DW_CHUNK];
+
+    address_space_rw(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED, buf, n, false);
+    r->crc = a6700_dw_crc32(r->crc, buf, n);
+    if (a6700_pciedma_in_ram(s, dst, n)) {
+        address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
+    } else if (!a6700_dw_store((uint32_t)dst, buf, n)) {
+        return false;
+    }
+    r->off += n;
+    r->bytes += n;
+    if (r->off == e->size) {
+        r->idx++;
+        r->off = 0;
+    }
+    *n_out = n;
     return true;
 }
 
@@ -18527,19 +18571,22 @@ static bool a6700_dw_span(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t 
  * Upstream linked list (register facts, dw-edma v0): an element is owned while its CB bit equals the
  * channel's CCS; a link element (LLP) with TCB toggles CCS and continues at its LLP address; a data
  * element (control, size, SAR, DAR) is one transfer and the walk goes on to the next 0x18 bytes.  The
- * first element that is not owned ends the list.  move == false validates the whole list first.
+ * first element that is not owned ends the list.  The walk runs once, at the doorbell: the owned data
+ * elements are recorded in the transfer, and the position where the walk stopped is written back to
+ * the channel's LLP register (upstream reads its current element from llp.lsb), so the next doorbell
+ * resumes there.
  */
-static bool a6700_dw_walk(A6700Pciedma *s, hwaddr base, bool move, uint64_t *total,
-                          bool *lie, uint32_t *ccs_out, unsigned *why)
+static bool a6700_dw_collect(A6700Pciedma *s, A6700DwRun *r, hwaddr base, uint32_t *ccs_out,
+                             uint64_t *stop, bool *lie_out, unsigned *why)
 {
     uint64_t p = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
     uint32_t ccs = *a6700_dw_ptr(s, base) & A6700_DW_CCS;
     unsigned n = 0, elems = 0;
+    bool lie = false;
 
-    *total = 0;
-    *lie = false;
     for (;;) {
-        uint32_t c;
+        uint32_t c, size;
+        uint64_t src, dst;
 
         if (++elems > A6700_DW_LL_MAX || !a6700_pciedma_in_ram(s, p, A6700_DW_LINK)) {
             *why = A6700_DW_WHY_LIST;
@@ -18556,22 +18603,24 @@ static bool a6700_dw_walk(A6700Pciedma *s, hwaddr base, bool move, uint64_t *tot
             p = a6700_pciedma_ld64(p + 8);
             continue;
         }
-        if (!a6700_pciedma_in_ram(s, p, A6700_DW_ELEM) ||
-            !a6700_pciedma_ld32(p + 4)) {
+        if (!a6700_pciedma_in_ram(s, p, A6700_DW_ELEM)) {
             *why = A6700_DW_WHY_LIST;
             return false;
         }
-        {
-            uint32_t size = a6700_pciedma_ld32(p + 4);
-            uint64_t src = a6700_pciedma_ld64(p + 8), dst = a6700_pciedma_ld64(p + 0x10);
-
-            if (!a6700_dw_span(s, src, dst, size, move, why)) {
-                return false;
+        size = a6700_pciedma_ld32(p + 4);
+        src = a6700_pciedma_ld64(p + 8);
+        dst = a6700_pciedma_ld64(p + 0x10);
+        if (!size || !a6700_dw_route(s, src, dst, size, why)) {
+            if (!size) {
+                *why = A6700_DW_WHY_LIST;
             }
-            if (c & A6700_DW_LIE) {
-                *lie = true;
-            }
-            *total += size;
+            return false;
+        }
+        r->elem[n].src = src;
+        r->elem[n].dst = dst;
+        r->elem[n].size = size;
+        if (c & A6700_DW_LIE) {
+            lie = true;
         }
         n++;
         p += A6700_DW_ELEM;
@@ -18580,7 +18629,12 @@ static bool a6700_dw_walk(A6700Pciedma *s, hwaddr base, bool move, uint64_t *tot
         *why = A6700_DW_WHY_LIST;
         return false;
     }
+    r->n = n;
+    r->idx = 0;
+    r->off = 0;
     *ccs_out = ccs;
+    *stop = p;
+    *lie_out = lie;
     return true;
 }
 
@@ -18623,23 +18677,60 @@ static void a6700_dw_refuse(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr b
     a6700_dw_finish(s, bank, q, base, false, false);
 }
 
-/* [A] the transfer time: the done bit comes at the modelled time, in QEMU_CLOCK_VIRTUAL */
+/* Evidence (log only, the first 4 transfers): the source bytes handed out, by CRC-32, with the extent */
+static void a6700_dw_evidence(A6700DwXfer *x, A6700DwRun *r)
+{
+    if (a6700_dw_evidence_n >= 4) {
+        return;
+    }
+    a6700_dw_evidence_n++;
+    error_printf("a6700-pciedma-dw: evidence bank %c ch %u done: src=0x%" PRIx64
+                 " dst=0x%" PRIx64 " len=0x%" PRIx64 " (%u element%s) crc32=0x%08x\n",
+                 x->bank ? 'B' : 'A', x->q, r->elem[0].src, r->elem[0].dst, r->bytes,
+                 r->n, r->n == 1 ? "" : "s", ~r->crc);
+}
+
+/*
+ * [A] The modelled time, in QEMU_CLOCK_VIRTUAL, is the payload at A6700_DW_RATE_BPS.  Each chunk is
+ * handed out at its tick and the next tick comes after that chunk's own time; the done bit is set
+ * only after the last chunk has been handed out and its time has passed.
+ */
+static void a6700_dw_step(A6700Pciedma *s, A6700DwXfer *x)
+{
+    A6700DwRun *r = &a6700_dw_run[x->bank][x->q];
+    uint32_t n = 0;
+
+    if (r->idx == r->n) {
+        x->active = false;
+        a6700_dw_inflight--;
+        a6700_dw_evidence(x, r);
+        a6700_dw_finish(s, x->bank, x->q, x->base, x->lie, true);
+        return;
+    }
+    if (!a6700_dw_chunk(s, r, &n)) {
+        x->active = false;
+        a6700_dw_inflight--;
+        a6700_dw_refuse(s, x->bank, x->q, x->base, A6700_DW_WHY_DST);
+        return;
+    }
+    timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (int64_t)(n * 1000000000ULL / A6700_DW_RATE_BPS));
+}
+
 static void a6700_dw_fire(void *opaque)
 {
     A6700DwXfer *x = opaque;
 
-    x->active = false;
-    a6700_dw_inflight--;
-    a6700_dw_finish(a6700_dw_dev, x->bank, x->q, x->base, x->lie, true);
+    a6700_dw_step(a6700_dw_dev, x);
 }
 
 /* AA.1: a doorbell on a non-GPL control word. LLE 0 is one block, LLE 1 walks the linked list. */
 static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
 {
     A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+    A6700DwRun *r = &a6700_dw_run[bank][q];
     uint32_t *ctl = a6700_dw_ptr(s, base);
     uint32_t c = *ctl;
-    uint64_t total = 0;
     unsigned why = A6700_DW_WHY_ZERO;
     bool lie = false;
 
@@ -18650,14 +18741,15 @@ static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr ba
                      bank ? 'B' : 'A', q);
     }
     if (x->active) {
-        /* a second doorbell on a busy channel: refused, the running transfer keeps its state */
+        /*
+         * [I] A doorbell on a busy channel is logged once and ignored: no status bit and no error
+         * latch, so the running transfer keeps its outstanding flag and its done bit.
+         */
         if (!(a6700_dw_why_logged & BIT(A6700_DW_WHY_BUSY))) {
             a6700_dw_why_logged |= BIT(A6700_DW_WHY_BUSY);
-            error_printf("a6700-pciedma-dw: bank %c ch %u refused: %s (error bit %u)\n",
-                         bank ? 'B' : 'A', q, a6700_dw_why_name[A6700_DW_WHY_BUSY], 16 + q);
+            error_printf("a6700-pciedma-dw: bank %c ch %u doorbell ignored: %s (logged once)\n",
+                         bank ? 'B' : 'A', q, a6700_dw_why_name[A6700_DW_WHY_BUSY]);
         }
-        a6700_dw_err[bank] |= BIT(q);
-        a6700_pciedma_complete(s, bank, BIT(16 + q));
         return;
     }
     *ctl = (c & ~A6700_DW_CS_MASK) | A6700_DW_CS_RUN;
@@ -18667,37 +18759,46 @@ static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr ba
         uint64_t dst = a6700_dw_reg64(s, base + A6700_DW_CH_DAR);
 
         if (!size) {
+            /* [I] a zero-length single block is refused, not completed: nothing to move, no done bit */
             a6700_dw_refuse(s, bank, q, base, A6700_DW_WHY_ZERO);
             return;
         }
-        if (!a6700_dw_span(s, src, dst, size, false, &why) ||
-            !a6700_dw_span(s, src, dst, size, true, &why)) {
+        if (!a6700_dw_route(s, src, dst, size, &why)) {
             a6700_dw_refuse(s, bank, q, base, why);
             return;
         }
-        total = size;
+        r->n = 1;
+        r->idx = 0;
+        r->off = 0;
+        r->elem[0].src = src;
+        r->elem[0].dst = dst;
+        r->elem[0].size = size;
         lie = c & A6700_DW_LIE;
     } else {
         uint32_t ccs;
+        uint64_t stop;
 
-        if (!a6700_dw_walk(s, base, false, &total, &lie, &ccs, &why) ||
-            !a6700_dw_walk(s, base, true, &total, &lie, &ccs, &why)) {
+        if (!a6700_dw_collect(s, r, base, &ccs, &stop, &lie, &why)) {
             a6700_dw_refuse(s, bank, q, base, why);
             return;
         }
+        /* the stop position: the next doorbell resumes at this element (upstream llp.lsb) */
         *ctl = (*ctl & ~A6700_DW_CCS) | ccs;
+        *a6700_dw_ptr(s, base + A6700_DW_CH_LLP) = (uint32_t)stop;
+        *a6700_dw_ptr(s, base + A6700_DW_CH_LLP + 4) = (uint32_t)(stop >> 32);
     }
     x->active = true;
     x->lie = lie;
     x->bank = bank;
     x->q = q;
     x->base = base;
+    r->bytes = 0;
+    r->crc = 0xFFFFFFFFu;
     a6700_dw_inflight++;
     if (!x->timer) {
         x->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_dw_fire, x);
     }
-    timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              (int64_t)(total * 1000000000ULL / A6700_DW_RATE_BPS));
+    a6700_dw_step(s, x);
 }
 
 static uint64_t a6700_dw_hi_read(void *opaque, hwaddr off, unsigned size)
