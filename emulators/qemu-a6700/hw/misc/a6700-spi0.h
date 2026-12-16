@@ -80,6 +80,9 @@ int a6700_spi0_prsnt_level(DeviceState *dev);
 /* plan Q.3 AP side: a posted store (queued, sent at the stop) and a load (sync, paused CP). */
 bool a6700_spi0_mem_write(DeviceState *dev, uint32_t addr, uint64_t data, unsigned size);
 bool a6700_spi0_mem_read(DeviceState *dev, uint32_t addr, unsigned size, uint64_t *data);
+/* plan AC.1: data bytes per posted-store record, and the free records left in the AP posted-store queue. */
+#define A6700_SPI0_MEM_REC_BYTES 256
+uint32_t a6700_spi0_mem_free(void);
 /* plan Q.3 counters: the "pcie_mem" object of the boundary JSON for this device's role. */
 char *a6700_spi0_mem_json(DeviceState *dev);
 

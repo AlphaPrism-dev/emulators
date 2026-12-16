@@ -178,7 +178,7 @@ static bool spi0_cut_stop;      /* plan U.1: the current stop is an SIO cut (a67
  * (bounded) and applies each at its stamp on QEMU_CLOCK_VIRTUAL; a stamp at or before the clock fires
  * at resume.  A load served by the CP overlays spi0_mrq in order.  The AP overlays its own spi0_mwq last.
  */
-#define SPI0_MEM_MAX         256                    /* data bytes per record */
+#define SPI0_MEM_MAX         A6700_SPI0_MEM_REC_BYTES /* data bytes per record */
 #define SPI0_MEM_QUEUE_MAX   65536                  /* records per queue (plan Q.3 bound) */
 #define SPI0_MEM_WAIT_US     (10 * G_USEC_PER_SEC)  /* host budget of one load answer [A] */
 
@@ -1413,6 +1413,14 @@ void a6700_spi0_set_mem_link(bool on)
 int a6700_spi0_prsnt_level(DeviceState *dev)
 {
     return A6700_SPI0(dev)->local_prsnt;
+}
+
+/*
+ * plan AC.1: free records in the AP posted-store queue.  The DW eDMA asks before it hands out a MEM chunk.
+ */
+uint32_t a6700_spi0_mem_free(void)
+{
+    return SPI0_MEM_QUEUE_MAX - g_queue_get_length(&spi0_mwq);
 }
 
 /*

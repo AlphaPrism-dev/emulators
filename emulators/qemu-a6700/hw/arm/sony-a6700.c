@@ -18678,6 +18678,14 @@ static void a6700_dw_step(A6700Pciedma *s, A6700DwXfer *x)
         a6700_dw_finish(s, x->bank, x->q, x->base, x->lie, true);
         return;
     }
+    n = MIN(r->elem[r->idx].size - r->off, (uint32_t)A6700_DW_CHUNK);
+    if (!a6700_pciedma_in_ram(s, r->elem[r->idx].dst + r->off, n) &&
+        a6700_spi0_mem_free() < DIV_ROUND_UP(n, A6700_SPI0_MEM_REC_BYTES)) {
+        /* back-pressure: a PCIe credit stall; posted writes never fail [O PCIe flow control] */
+        timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)(n * 1000000000ULL / A6700_DW_RATE_BPS));
+        return;
+    }
     if (!a6700_dw_chunk(s, r, &n)) {
         x->active = false;
         a6700_dw_inflight--;
