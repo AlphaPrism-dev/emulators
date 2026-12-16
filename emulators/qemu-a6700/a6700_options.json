@@ -456,6 +456,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "pcie-mem-cp-map": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-mem-link": {
     "group": "model",
     "type": "bool"
@@ -485,6 +489,10 @@
     "type": "bool"
    },
    "pciedma": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pciedma-dw": {
     "group": "model",
     "type": "bool"
    },

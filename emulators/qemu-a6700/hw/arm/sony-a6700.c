@@ -1581,6 +1581,8 @@ static bool a6700_pcie_rc_caps_live; /* AP-07: live RC cap chain + link preloads
 static struct A6700Regs *a6700_pcie_iatu;
 static bool a6700_pcie_ob_aperture; /* plan I: outbound aperture, needs pcie-ep and pcie-iatu-unrolled */
 static bool a6700_pcie_mem_link;    /* plan Q.3 (file scope, layout-neutral): MEM regions go to the CP */
+static bool a6700_pcie_mem_cp_map;  /* AA.3 pcie-mem-cp-map (file scope): bus 0x8_ is CP PA too, like 0xB_ */
+static bool a6700_pciedma_dw;       /* AA.3 pciedma-dw (file scope): DW eDMA v0 register model */
 static bool a6700_pcie_mem_window_seen; /* plan Q.3 mem_window: an enabled MEM outbound region was seen */
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
@@ -6601,6 +6603,8 @@ typedef struct SonyA6700MachineState {
     bool cp_link_bell_ch1_pin;  /* E9580: a BELL for channel 1 pulses P17.3 (INTID 91) */
     bool cp_link_bell_line;     /* E9864: a post-handshake channel-0 BELL is one P17.4 edge */
     bool cp_link_icdt_dma;      /* E9594: AP bank-A q=5 list data is written into CP DRAM over the link */
+    bool pciedma_dw;            /* AA.3: DW eDMA v0 register model (default on; =off is the GPL-only model) */
+    bool pcie_mem_cp_map;       /* AA.3: bus 0x8_ and 0xB_ are CP PA on the MEM route (default on; =off: 0xB_ only) */
     bool cp_link_serve_pull;    /* M6a: answer CP READ_REQ AP_DRAM of own request slots (E9422 4) */
     bool cp_link_serve_pull_split; /* E9465: also 0xFF9..0x1000 slots, served in 0xFF8 chunks */
     bool cp_link_pull_slots;    /* E9877: slot-keyed fallback table for the pull validator */
@@ -14710,8 +14714,10 @@ static int a6700_pcie_ob_route(hwaddr a, hwaddr *reg)
         t = (a - base) + (a6700_regs_word(itu, slot + 0x14) |
                           (uint64_t)a6700_regs_word(itu, slot + 0x18) << 32);
         type = a6700_regs_word(itu, slot) & 0x1F;
-        if (type == 0 && a6700_pcie_mem_link && (t >> 32) == 0xB) {
-            *reg = t & 0xFFFFFFFFULL;           /* plan Q.3: bus 0xB_xxxxxxxx = CP local xxxxxxxx */
+        if (type == 0 && a6700_pcie_mem_link &&
+            ((t >> 32) == 0xB || (a6700_pcie_mem_cp_map && (t >> 32) == 0x8))) {
+            /* plan Q.3: bus 0xB_xxxxxxxx = CP local xxxxxxxx; AA.2 (F1): bus 0x8_xxxxxxxx the same way */
+            *reg = t & 0xFFFFFFFFULL;
             return A6700_OB_MEM;
         }
         if (type != 4 && type != 5) {
@@ -15347,6 +15353,74 @@ static struct {
     QEMUTimer *timer;
 } a6700_icdt;
 
+/*
+ * AA.1 pciedma-dw (default on; =off keeps the GPL-only model above).  The Synopsys DesignWare eDMA v0
+ * register file in its unrolled layout, as the AP loader drives it (init 0xFE05E7EC, submit
+ * 0xFE05E768).  DMA_CTRL 0x008 = 0x00080008: 8 write and 8 read channels [O: GPL PCIDMA_CH_MAX = 8,
+ * I: silicon count].  Channel block: write ch q at 0x200 + 0x200 q, read ch q at +0x100 (GPL regs.h).
+ * CH_CONTROL1 bits: CB 0, TCB 1, LLP 2, LIE 3, RIE 4, CS [6:5] (1 running, 3 stopped [O GPL regs.h]),
+ * CCS 8, LLE 9.  LLE 0 is one SAR -> DAR transfer of TRANSFER_SIZE bytes; LLE 1 walks the upstream
+ * linked list at LLP.  The GPL slot encodings (0x008, and 0x300/0x308 list) keep the code above.
+ * Channel blocks above the 0x1000 snapshot window live in a file-scope subregion (layout-neutral).
+ * Timing [A]: the payload rate of a 2.5 GT/s x1 link after 8b/10b is 250 MB/s; one constant.
+ */
+#define A6700_DW_CTRL            0x008
+#define A6700_DW_CTRL_VALUE      0x00080008u
+#define A6700_DW_ERR_A           0x05C   /* write-engine error latch, bit q [I] */
+#define A6700_DW_ERR_B           0x0B4   /* read-engine error latch, bit q [I] */
+#define A6700_DW_CH_SIZE         0x08
+#define A6700_DW_CH_SAR          0x0C    /* lo, hi at +0x10 */
+#define A6700_DW_CH_DAR          0x14    /* lo, hi at +0x18 */
+#define A6700_DW_CH_LLP          0x1C    /* lo, hi at +0x20 */
+#define A6700_DW_CB              BIT(0)
+#define A6700_DW_TCB             BIT(1)
+#define A6700_DW_LLP             BIT(2)
+#define A6700_DW_LIE             BIT(3)
+#define A6700_DW_RIE             BIT(4)
+#define A6700_DW_CS_MASK        (3u << 5)
+#define A6700_DW_CS_RUN         (1u << 5)
+#define A6700_DW_CS_STOP        (3u << 5)
+#define A6700_DW_CCS             BIT(8)
+#define A6700_DW_LLE             BIT(9)
+#define A6700_DW_HI_BASE         0x1000  /* wr ch 7 at 0x1000, rd ch 7 at 0x1100 */
+#define A6700_DW_HI_SIZE         0x200
+#define A6700_DW_RATE_BPS        250000000ULL   /* [A] 250 MB/s payload, one constant */
+#define A6700_DW_CHUNK           0x1000
+#define A6700_DW_LL_MAX          256            /* elements per doorbell (bounded walk) */
+#define A6700_DW_ELEM            0x18           /* data element: control, size, SAR, DAR [I upstream] */
+#define A6700_DW_LINK            0x10           /* link element: control, reserved, LLP [I upstream] */
+enum {
+    A6700_DW_WHY_ZERO,
+    A6700_DW_WHY_BUSY,
+    A6700_DW_WHY_SRC,
+    A6700_DW_WHY_DST,
+    A6700_DW_WHY_LIST,
+    A6700_DW_WHY_COUNT
+};
+static const char *const a6700_dw_why_name[A6700_DW_WHY_COUNT] = {
+    "zero-length single block",
+    "doorbell while the channel is in flight",
+    "source outside AP DRAM",
+    "destination neither AP DRAM nor a CP address on the MEM route",
+    "linked list outside AP DRAM, too long or without an owned data element",
+};
+static uint32_t a6700_dw_hi[A6700_DW_HI_SIZE / 4];   /* channel blocks at 0x1000.. (file scope) */
+static uint32_t a6700_dw_noirq[2];      /* done bits latched without LIE: status only, no INTID 198 */
+static uint32_t a6700_dw_err[2];        /* per-channel error latch (0x05C / 0x0B4), cleared by its ack */
+static uint32_t a6700_dw_why_logged;    /* log once per refusal class */
+static bool a6700_dw_rie_logged;        /* RIE is stored, not modelled: logged once */
+static bool a6700_dw_stop_logged;       /* doorbell bits above [2:0] are stored, not modelled: once */
+static MemoryRegion a6700_dw_hi_mr;
+static A6700Pciedma *a6700_dw_dev;
+static unsigned a6700_dw_inflight;      /* transfers in flight (blocks pair snapshots, F3c) */
+typedef struct A6700DwXfer {
+    bool active, lie;
+    unsigned bank, q;
+    hwaddr base;                        /* CH_CONTROL1 of the channel */
+    QEMUTimer *timer;
+} A6700DwXfer;
+static A6700DwXfer a6700_dw_xfer[2][8];
+
 static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
 {
     return pa >= s->ram_base && len <= s->ram_size &&
@@ -15569,7 +15643,8 @@ static void a6700_pciedma_update_irq(A6700Pciedma *s)
 
     if (s->irq_mask_on) {
         /* E9417 #2 [O GPL pcie_dma.c]: line = status & ~INTMASK, per bank */
-        pend = (s->status[0] & ~s->mask[0]) | (s->status[1] & ~s->mask[1]);
+        pend = (s->status[0] & ~s->mask[0] & ~a6700_dw_noirq[0]) |
+               (s->status[1] & ~s->mask[1] & ~a6700_dw_noirq[1]);
         if (pend && s->irq_raise_logged < 16) {
             s->irq_raise_logged++;
             error_printf("a6700-pciedma: INTID 198 asserted (irq-mask: status "
@@ -17518,6 +17593,9 @@ static const char *a6700_link_quiescent(A6700LinkChardev *l)
     if (a6700_icdt.active) {
         return "an icdt-dma list is still leaving over the link";
     }
+    if (a6700_dw_inflight) {
+        return "a DW eDMA transfer is still in flight (AA.1, F3c)";
+    }
     return NULL;
 }
 
@@ -18378,6 +18456,274 @@ refuse:
     a6700_pciedma_complete(s, 1, BIT(16 + q));
 }
 
+/* AA.1: a word of the register file, or of the file-scope subregion above the snapshot window */
+static uint32_t *a6700_dw_ptr(A6700Pciedma *s, hwaddr off)
+{
+    if (off < A6700_PCIEDMA_SIZE) {
+        return &s->r[off >> 2];
+    }
+    return &a6700_dw_hi[(off - A6700_DW_HI_BASE) >> 2];
+}
+
+static uint64_t a6700_dw_reg64(A6700Pciedma *s, hwaddr off)
+{
+    return ((uint64_t)*a6700_dw_ptr(s, off + 4) << 32) | *a6700_dw_ptr(s, off);
+}
+
+/*
+ * One contiguous span.  AP DRAM is copied locally.  A bus address 0xB_xxxxxxxx, or 0x8_xxxxxxxx with
+ * pcie-mem-cp-map, is CP local xxxxxxxx (F1, the low 32 bits) and goes out as 8-byte posted stores of
+ * the MEM route, in the same queue and order as the iATU CPU stores (F3b).  move == false only checks
+ * that the span routes, so a list is validated before any byte moves.
+ */
+static bool a6700_dw_span(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t len,
+                          bool move, unsigned *why)
+{
+    uint64_t hi = dst >> 32, pa = dst & 0xFFFFFFFFULL;
+    uint8_t buf[A6700_DW_CHUNK];
+    uint32_t done = 0;
+
+    if (!a6700_pciedma_in_ram(s, src, len)) {
+        *why = A6700_DW_WHY_SRC;
+        return false;
+    }
+    if (a6700_pciedma_in_ram(s, dst, len)) {
+        if (move) {
+            a6700_pciedma_copy(src, dst, len);
+        }
+        return true;
+    }
+    if (!((hi == 0xB || (a6700_pcie_mem_cp_map && hi == 0x8)) && a6700_pcie_mem_link &&
+          a6700_spi0_dev && pa + len <= 0x100000000ULL)) {
+        *why = A6700_DW_WHY_DST;
+        return false;
+    }
+    if (!move) {
+        return true;
+    }
+    while (done < len) {
+        uint32_t n = MIN(len - done, (uint32_t)sizeof(buf));
+        uint32_t i;
+
+        address_space_rw(&address_space_memory, src + done, MEMTXATTRS_UNSPECIFIED,
+                         buf, n, false);
+        for (i = 0; i < n; i += 8) {
+            uint32_t m = MIN(n - i, 8u);
+
+            if (!a6700_spi0_mem_write(a6700_spi0_dev, (uint32_t)(pa + done + i),
+                                      ldn_le_p(buf + i, m), m)) {
+                *why = A6700_DW_WHY_DST;
+                return false;
+            }
+        }
+        done += n;
+    }
+    return true;
+}
+
+/*
+ * Upstream linked list (register facts, dw-edma v0): an element is owned while its CB bit equals the
+ * channel's CCS; a link element (LLP) with TCB toggles CCS and continues at its LLP address; a data
+ * element (control, size, SAR, DAR) is one transfer and the walk goes on to the next 0x18 bytes.  The
+ * first element that is not owned ends the list.  move == false validates the whole list first.
+ */
+static bool a6700_dw_walk(A6700Pciedma *s, hwaddr base, bool move, uint64_t *total,
+                          bool *lie, uint32_t *ccs_out, unsigned *why)
+{
+    uint64_t p = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
+    uint32_t ccs = *a6700_dw_ptr(s, base) & A6700_DW_CCS;
+    unsigned n = 0, elems = 0;
+
+    *total = 0;
+    *lie = false;
+    for (;;) {
+        uint32_t c;
+
+        if (++elems > A6700_DW_LL_MAX || !a6700_pciedma_in_ram(s, p, A6700_DW_LINK)) {
+            *why = A6700_DW_WHY_LIST;
+            return false;
+        }
+        c = a6700_pciedma_ld32(p);
+        if (!!(c & A6700_DW_CB) != !!ccs) {
+            break;
+        }
+        if (c & A6700_DW_LLP) {
+            if (c & A6700_DW_TCB) {
+                ccs ^= A6700_DW_CCS;
+            }
+            p = a6700_pciedma_ld64(p + 8);
+            continue;
+        }
+        if (!a6700_pciedma_in_ram(s, p, A6700_DW_ELEM) ||
+            !a6700_pciedma_ld32(p + 4)) {
+            *why = A6700_DW_WHY_LIST;
+            return false;
+        }
+        {
+            uint32_t size = a6700_pciedma_ld32(p + 4);
+            uint64_t src = a6700_pciedma_ld64(p + 8), dst = a6700_pciedma_ld64(p + 0x10);
+
+            if (!a6700_dw_span(s, src, dst, size, move, why)) {
+                return false;
+            }
+            if (c & A6700_DW_LIE) {
+                *lie = true;
+            }
+            *total += size;
+        }
+        n++;
+        p += A6700_DW_ELEM;
+    }
+    if (!n) {
+        *why = A6700_DW_WHY_LIST;
+        return false;
+    }
+    *ccs_out = ccs;
+    return true;
+}
+
+/*
+ * Completion (F2b, F3b): CS becomes 3 (stopped) after done or abort.  An abort raises the line at once.
+ * A done bit raises INTID 198 only with LIE; without it the status bit is latched but not the line.
+ */
+static void a6700_dw_finish(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base,
+                            bool lie, bool ok)
+{
+    uint32_t *ctl = a6700_dw_ptr(s, base);
+    uint32_t bits = ok ? BIT(q) : BIT(16 + q);
+
+    *ctl = (*ctl & ~A6700_DW_CS_MASK) | A6700_DW_CS_STOP;
+    if (!ok) {
+        a6700_dw_err[bank] |= BIT(q);
+    }
+    if (lie || !ok) {
+        a6700_dw_noirq[bank] &= ~BIT(q);
+        a6700_pciedma_complete(s, bank, bits);
+        return;
+    }
+    bits = a6700_pciedma_strict_filter(s, bank, bits);
+    if (bits) {
+        s->status[bank] |= bits;
+        a6700_dw_noirq[bank] |= bits;
+        a6700_pciedma_update_irq(s);
+    }
+}
+
+static void a6700_dw_refuse(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base,
+                            unsigned why)
+{
+    if (!(a6700_dw_why_logged & BIT(why))) {
+        a6700_dw_why_logged |= BIT(why);
+        error_printf("a6700-pciedma-dw: bank %c ch %u refused: %s (error bit %u, "
+                     "logged once per class)\n", bank ? 'B' : 'A', q,
+                     a6700_dw_why_name[why], 16 + q);
+    }
+    a6700_dw_finish(s, bank, q, base, false, false);
+}
+
+/* [A] the transfer time: the done bit comes at the modelled time, in QEMU_CLOCK_VIRTUAL */
+static void a6700_dw_fire(void *opaque)
+{
+    A6700DwXfer *x = opaque;
+
+    x->active = false;
+    a6700_dw_inflight--;
+    a6700_dw_finish(a6700_dw_dev, x->bank, x->q, x->base, x->lie, true);
+}
+
+/* AA.1: a doorbell on a non-GPL control word. LLE 0 is one block, LLE 1 walks the linked list. */
+static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
+{
+    A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+    uint32_t *ctl = a6700_dw_ptr(s, base);
+    uint32_t c = *ctl;
+    uint64_t total = 0;
+    unsigned why = A6700_DW_WHY_ZERO;
+    bool lie = false;
+
+    if ((c & A6700_DW_RIE) && !a6700_dw_rie_logged) {
+        a6700_dw_rie_logged = true;
+        error_printf("a6700-pciedma-dw: RIE (remote interrupt) stored in CH_CONTROL1 "
+                     "bank %c ch %u; the remote target is not modelled (logged once)\n",
+                     bank ? 'B' : 'A', q);
+    }
+    if (x->active) {
+        /* a second doorbell on a busy channel: refused, the running transfer keeps its state */
+        if (!(a6700_dw_why_logged & BIT(A6700_DW_WHY_BUSY))) {
+            a6700_dw_why_logged |= BIT(A6700_DW_WHY_BUSY);
+            error_printf("a6700-pciedma-dw: bank %c ch %u refused: %s (error bit %u)\n",
+                         bank ? 'B' : 'A', q, a6700_dw_why_name[A6700_DW_WHY_BUSY], 16 + q);
+        }
+        a6700_dw_err[bank] |= BIT(q);
+        a6700_pciedma_complete(s, bank, BIT(16 + q));
+        return;
+    }
+    *ctl = (c & ~A6700_DW_CS_MASK) | A6700_DW_CS_RUN;
+    if (!(c & A6700_DW_LLE)) {
+        uint32_t size = *a6700_dw_ptr(s, base + A6700_DW_CH_SIZE);
+        uint64_t src = a6700_dw_reg64(s, base + A6700_DW_CH_SAR);
+        uint64_t dst = a6700_dw_reg64(s, base + A6700_DW_CH_DAR);
+
+        if (!size) {
+            a6700_dw_refuse(s, bank, q, base, A6700_DW_WHY_ZERO);
+            return;
+        }
+        if (!a6700_dw_span(s, src, dst, size, false, &why) ||
+            !a6700_dw_span(s, src, dst, size, true, &why)) {
+            a6700_dw_refuse(s, bank, q, base, why);
+            return;
+        }
+        total = size;
+        lie = c & A6700_DW_LIE;
+    } else {
+        uint32_t ccs;
+
+        if (!a6700_dw_walk(s, base, false, &total, &lie, &ccs, &why) ||
+            !a6700_dw_walk(s, base, true, &total, &lie, &ccs, &why)) {
+            a6700_dw_refuse(s, bank, q, base, why);
+            return;
+        }
+        *ctl = (*ctl & ~A6700_DW_CCS) | ccs;
+    }
+    x->active = true;
+    x->lie = lie;
+    x->bank = bank;
+    x->q = q;
+    x->base = base;
+    a6700_dw_inflight++;
+    if (!x->timer) {
+        x->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_dw_fire, x);
+    }
+    timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (int64_t)(total * 1000000000ULL / A6700_DW_RATE_BPS));
+}
+
+static uint64_t a6700_dw_hi_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v = off + 4 <= A6700_DW_HI_SIZE ? a6700_dw_hi[off >> 2] : 0;
+
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_dw_hi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+
+    if (off + 4 <= A6700_DW_HI_SIZE) {
+        a6700_dw_hi[off >> 2] = (a6700_dw_hi[off >> 2] & ~mask) |
+                                (((uint32_t)val << shift) & mask);
+    }
+}
+
+static const MemoryRegionOps a6700_dw_hi_ops = {
+    .read = a6700_dw_hi_read,
+    .write = a6700_dw_hi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
 {
     hwaddr base;
@@ -18403,6 +18749,16 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
         s->outstanding[bank] |= BIT(q);
     }
     base = bank ? A6700_PCIEDMA_SLOT_B(q) : A6700_PCIEDMA_SLOT_A(q);
+    if (a6700_pciedma_dw) {
+        /* AA.1: every control word that is not a GPL slot command is a DW eDMA channel doorbell */
+        uint32_t raw = *a6700_dw_ptr(s, base);
+
+        if (raw != A6700_PCIEDMA_CMD_COPY &&
+            (raw & ~BIT(3)) != A6700_PCIEDMA_CMD_LIST) {
+            a6700_dw_start(s, bank, q, base);
+            return;
+        }
+    }
     if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE) {
         /* Slot RAM beyond the modelled 0x1000 window is not decoded. */
         a6700_pciedma_bad(s, "slot outside the modelled register window",
@@ -18534,8 +18890,14 @@ static uint64_t a6700_pciedma_read(void *opaque, hwaddr off, unsigned size)
                word == A6700_PCIEDMA_ARM_A || word == A6700_PCIEDMA_ARM_B ||
                (word >= A6700_PCIEDMA_SLOT_A(0) && word < A6700_PCIEDMA_SIZE)) {
         v = a6700_pciedma_word(s, word);
+    } else if (a6700_pciedma_dw && word == A6700_DW_CTRL) {
+        v = A6700_DW_CTRL_VALUE;                /* AA.1: NUM_WR_CH [3:0], NUM_RD_CH [19:16] */
+    } else if (a6700_pciedma_dw && word == A6700_DW_ERR_A) {
+        v = a6700_dw_err[0];
+    } else if (a6700_pciedma_dw && word == A6700_DW_ERR_B) {
+        v = a6700_dw_err[1];
     }
-    /* Everything else, including the 0x05C/0x0B4/0x0B8 error detail, reads 0. */
+    /* Everything else, including the 0x0B8 error detail, reads 0. */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -18587,14 +18949,27 @@ static void a6700_pciedma_write(void *opaque, hwaddr off, uint64_t val,
                          word == A6700_PCIEDMA_ISSUE_B ? 'B' : 'A',
                          (unsigned)(v & 0xff), s->issue_count);
         }
-        a6700_pciedma_issue(s, word == A6700_PCIEDMA_ISSUE_B, v);
+        if (a6700_pciedma_dw && (v & ~7u)) {
+            /* AA.1 (F2c): only the channel in [2:0] is modelled; a stop or other high bit is logged once, nothing issued */
+            if (!a6700_dw_stop_logged) {
+                a6700_dw_stop_logged = true;
+                error_printf("a6700-pciedma-dw: doorbell 0x%x: bits above [2:0] are stored, "
+                             "not modelled, nothing issued (logged once)\n", v);
+            }
+        } else {
+            a6700_pciedma_issue(s, word == A6700_PCIEDMA_ISSUE_B, v);
+        }
     } else if (word == A6700_PCIEDMA_ACK_A) {
         s->status[0] &= ~v;
         s->irq_pending[0] &= ~v;
+        a6700_dw_noirq[0] &= ~v;
+        a6700_dw_err[0] &= ~(v >> 16);
         a6700_pciedma_update_irq(s);
     } else if (word == A6700_PCIEDMA_ACK_B) {
         s->status[1] &= ~v;
         s->irq_pending[1] &= ~v;
+        a6700_dw_noirq[1] &= ~v;
+        a6700_dw_err[1] &= ~(v >> 16);
         a6700_pciedma_update_irq(s);
     } else if (word == A6700_PCIEDMA_STATUS_A || word == A6700_PCIEDMA_STATUS_B) {
         /* status is read-only */
@@ -18662,6 +19037,14 @@ static A6700Pciedma *a6700_create_pciedma(MemoryRegion *sysmem, DeviceState *gic
     memory_region_init_io(&s->mr, NULL, &a6700_pciedma_ops, s,
                           "a6700-pciedma", A6700_PCIEDMA_SIZE);
     memory_region_add_subregion_overlap(sysmem, A6700_PCIEDMA_BASE, &s->mr, 2);
+    if (a6700_pciedma_dw) {
+        /* AA.1: channel blocks above the 0x1000 window (wr ch 7, rd ch 7); file scope, not in the snapshot */
+        memory_region_init_io(&a6700_dw_hi_mr, NULL, &a6700_dw_hi_ops, s,
+                              "a6700-pciedma-dw", A6700_DW_HI_SIZE);
+        memory_region_add_subregion_overlap(sysmem, A6700_PCIEDMA_BASE + A6700_DW_HI_BASE,
+                                            &a6700_dw_hi_mr, 2);
+        a6700_dw_dev = s;
+    }
     {
         /* P4 snapshot state (E9396): registers, slot RAM, latches, pull table */
         A6700SnapBlob *b = a6700_snap_register("a6700-pciedma", 0, s, sizeof(*s));
@@ -18754,6 +19137,8 @@ enum {
 #define A6700_DEFON2_PCIE_MEM_LINK (1ull << 48)
 #define A6700_DEFON2_SIO_BOUNDARY_APPLY (1ull << 49)
 #define A6700_DEFON2_SIO_XFER_TIME (1ull << 50)
+#define A6700_DEFON2_PCIEDMA_DW (1ull << 51)       /* AA.3 */
+#define A6700_DEFON2_PCIE_MEM_CP_MAP (1ull << 52)  /* AA.3 */
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -18865,6 +19250,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "pcie-prsnt-net");
     A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->spi0_boundary_apply || !ms->pcie_ob_aperture, pcie_mem_link, A6700_DEFON2_PCIE_MEM_LINK,
                      "pcie-mem-link");
+    A6700_DEFON2_DROP(!(ms->pcie_ep && ms->pciedma), pciedma_dw, A6700_DEFON2_PCIEDMA_DW, "pciedma-dw");
+    A6700_DEFON2_DROP(!ms->pcie_mem_link, pcie_mem_cp_map, A6700_DEFON2_PCIE_MEM_CP_MAP, "pcie-mem-cp-map");
     A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->tb.quantum_ns, sio_boundary_apply, A6700_DEFON2_SIO_BOUNDARY_APPLY,
                      "sio-boundary-apply");
     A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->sio_boundary_apply, sio_xfer_time, A6700_DEFON2_SIO_XFER_TIME,
@@ -19318,6 +19705,30 @@ static void sony_a6700_set_pcie_mem_link(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->pcie_mem_link = value;
     ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_LINK;
+}
+
+/* AA.3 pciedma-dw (default on) */
+static bool sony_a6700_get_pciedma_dw(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pciedma_dw;
+}
+
+static void sony_a6700_set_pciedma_dw(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pciedma_dw = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIEDMA_DW;
+}
+
+/* AA.3 pcie-mem-cp-map (default on) */
+static bool sony_a6700_get_pcie_mem_cp_map(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_mem_cp_map;
+}
+
+static void sony_a6700_set_pcie_mem_cp_map(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_mem_cp_map = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_CP_MAP;
 }
 
 /* plan U.1 sio-boundary-apply (default on, needs darwin-link and timebase-quantum-ns) */
@@ -21127,6 +21538,8 @@ static void sony_a6700_instance_init(Object *obj)
     s->spi0_boundary_apply = true; /* plan P.1; drops (one line) without spi0-link or timebase-quantum-ns */
     s->pcie_prsnt_net = true;      /* plan Q.1; drops (one line) without the link, boundary-apply or gpio-model */
     s->pcie_mem_link = true;       /* plan Q.3; drops (one line) without the link, boundary-apply or the aperture */
+    s->pciedma_dw = true;          /* AA.1; drops (one line) without pcie-ep and pciedma */
+    s->pcie_mem_cp_map = true;     /* AA.2; drops (one line) without pcie-mem-link */
     s->sio_boundary_apply = true;  /* plan U.1; drops (one line) without darwin-link or timebase-quantum-ns */
     s->sio_xfer_time = true;       /* plan Y.1; drops (one line) without darwin-link or sio-boundary-apply */
     s->ddrc_cmd = true;            /* plan R.2; no prerequisite (the DDRC block is always mapped); =off keeps the forced bits */
@@ -23157,6 +23570,8 @@ static void sony_a6700_init(MachineState *machine)
         a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
         a6700_pcie_ob_aperture = ms->pcie_ob_aperture;
         a6700_pcie_mem_link = ms->pcie_mem_link;          /* plan Q.3 */
+        a6700_pcie_mem_cp_map = ms->pcie_mem_cp_map;      /* AA.2 */
+        a6700_pciedma_dw = ms->pciedma_dw;                /* AA.1 */
         a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
                              ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live,
                              ms->pcie_phy_size_256k);
@@ -23401,6 +23816,16 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->pcie_mem_link && (ms->defon2_explicit & A6700_DEFON2_PCIE_MEM_LINK) &&
         !(ms->spi0_link && *ms->spi0_link && ms->spi0_boundary_apply && ms->pcie_ob_aperture)) {
         error_report("pcie-mem-link=on needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (plan Q.3)");
+        exit(1);
+    }
+    if (ms->pciedma_dw && (ms->defon2_explicit & A6700_DEFON2_PCIEDMA_DW) &&
+        !(ms->pcie_ep && ms->pciedma)) {
+        error_report("pciedma-dw=on needs pcie-ep and pciedma (AA.1)");
+        exit(1);
+    }
+    if (ms->pcie_mem_cp_map && (ms->defon2_explicit & A6700_DEFON2_PCIE_MEM_CP_MAP) &&
+        !ms->pcie_mem_link) {
+        error_report("pcie-mem-cp-map=on needs pcie-mem-link (AA.2)");
         exit(1);
     }
     if (ms->sio_boundary_apply && (ms->defon2_explicit & A6700_DEFON2_SIO_BOUNDARY_APPLY) &&
@@ -24148,6 +24573,23 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted "
                                           "option is dropped with one line otherwise); default: on; =off: MEM stays "
                                           "an unsupported request");
+    object_class_property_add_bool(oc, "pciedma-dw",
+                                   sony_a6700_get_pciedma_dw,
+                                   sony_a6700_set_pciedma_dw);
+    object_class_property_set_description(oc, "pciedma-dw",
+                                          "[model] AA.1 DesignWare eDMA v0 register model of the AP PCIe DMA "
+                                          "(DMA_CTRL 0x00080008, 8 write and 8 read channels, single-block and "
+                                          "linked-list channels, 250 MB/s completion time [A]); needs pcie-ep "
+                                          "and pciedma (a defaulted option is dropped with one line otherwise); "
+                                          "default: on; =off: the GPL slot commands only");
+    object_class_property_add_bool(oc, "pcie-mem-cp-map",
+                                   sony_a6700_get_pcie_mem_cp_map,
+                                   sony_a6700_set_pcie_mem_cp_map);
+    object_class_property_set_description(oc, "pcie-mem-cp-map",
+                                          "[model] AA.2 (F1) the CP physical map on the MEM route: bus address "
+                                          "0x8_xxxxxxxx and 0xB_xxxxxxxx are CP local xxxxxxxx (CPU stores through "
+                                          "the iATU and eDMA data alike); needs pcie-mem-link (a defaulted option "
+                                          "is dropped with one line otherwise); default: on; =off: 0xB_ only");
     object_class_property_add_bool(oc, "sio-boundary-apply",
                                    sony_a6700_get_sio_boundary_apply,
                                    sony_a6700_set_sio_boundary_apply);
