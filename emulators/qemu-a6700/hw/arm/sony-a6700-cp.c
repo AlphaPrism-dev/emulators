@@ -1257,7 +1257,8 @@ static void cp_ospi_flash_trace_request(void)
  * - Direct window CP 0xD4000000..0xDBFFFFFF [O translation 0x1600D8 / 0x161000]: Adam
  *   0x0..0x033FFFFF at +0, 0x0FE00000.. at 0xD7E00000, 0x10000000 + bank*0x04000000 at
  *   0xD8000000 with the bank register Adam 0x01010800 (0, 0x101, 0x202, 0x303). Writes only while
- *   the controller's write opcode (+0x08 bits 7:0, CSPI_SetConfig case 0xD [O 0x16047E]) is 0x12.
+ *   the controller's write opcode (+0x08 bits 7:0, CSPI_SetConfig case 0xD [O 0x16047E]) is 0x12;
+ *   plan AO: or 0x93 with extension 0x6C, the read request (cp_adam_read_request, not stored).
  *   Write regions: loader 0x0FEC0000 (0x1AB68 B, rounded to 16 [A]), app 0x0FE10000 (0x73BBC B,
  *   rounded to 16 [A]), parameter blocks 0x0FE0A300..0x0FE0A6FF and trace block
  *   0x0FE02080..0x0FE0217F (sizes undecoded: [A] bounds), NB 0x17800000 (0x2800000 B), the
@@ -1275,6 +1276,7 @@ static void cp_ospi_flash_trace_request(void)
 #define CP_ADAM_FE_SIZE    0x00200000u
 #define CP_ADAM_NB_BASE    0x17800000u
 #define CP_ADAM_NB_SIZE    0x02800000u
+#define CP_ADAM_DDR_BASE   0x10000000u   /* [I] DDR: 4 x 64 MiB banks (cp_adam_xlate, bank values 0..3 [O]) */
 #define CP_ADAM_BANK_REG   0x01010800u
 /*
  * E9428 cycle 2 [O]: OctalSPI_Adam_hw_init (0x15F854) writes its second argument once through the
@@ -1298,6 +1300,14 @@ static void cp_ospi_flash_trace_request(void)
 #define CP_ADAM_LOADER     0x0FEC0000u
 #define CP_ADAM_APP        0x0FE10000u
 #define CP_ADAM_WOP        0x12u      /* 4-byte page program, direct-window write opcode [O] */
+/*
+ * plan AO read request [O CP code: OctalSPI_Adam_dma_read 0x161694 calls 0x160AB4(0x93, 0x6C) at 0x161962, then the
+ * DMA job 0x572BFC]: write opcode 0x93 (+0x08 bits 7:0) with extension byte 0x6C (+0xE0 bits 23:16). The job writes
+ * the read length (4 bytes, at most 0x2000 = the constant at VA 0xCAE570) to the window address and reads it.
+ */
+#define CP_ADAM_ROP_REQ    0x93u
+#define CP_ADAM_ROP_EXT    0x6Cu
+#define CP_ADAM_REQ_MAX    0x2000u
 #define CP_ADAM_MAX_STATUS 32
 #define CP_ADAM_NREGION    6
 
@@ -1337,7 +1347,8 @@ typedef struct CpAdam {
 static bool cp_adam_on;
 static CpAdam cp_adam;
 static uint8_t *cp_adam_fe;          /* Adam 0x0FE00000..0x0FFFFFFF */
-static uint8_t *cp_adam_nb;          /* Adam 0x17800000..0x19FFFFFF */
+static uint8_t *cp_adam_nb;          /* Adam 0x17800000..0x19FFFFFF (adam-stub only) */
+static uint8_t *cp_adam_ddr;         /* plan AO: host pointer of adam.ddr (Adam 0x10000000..0x1FFFFFFF); the real path's NB archive */
 static QEMUTimer *cp_adam_rdy_timer;
 static qemu_irq cp_adam_p97;
 static uint32_t cp_adam_rdy_ns = 1000000;  /* [A] Adam INTROM time is [U] */
@@ -1407,7 +1418,9 @@ static void cp_adam_log_regions(const char *when)
             continue;
         }
         if (base >= CP_ADAM_NB_BASE) {
-            p = cp_adam_nb + (base - CP_ADAM_NB_BASE);
+            /* plan AO: the real unit keeps the NB archive in adam.ddr */
+            p = cp_adam_real ? cp_adam_ddr + (base - CP_ADAM_DDR_BASE)
+                             : cp_adam_nb + (base - CP_ADAM_NB_BASE);
         } else {
             p = cp_adam_fe + (base - CP_ADAM_FE_BASE);
         }
@@ -1594,6 +1607,53 @@ static MemTxResult cp_adam_reg_write(hwaddr cpaddr, uint32_t adam, uint32_t v)
     return cp_adam_refuse("register write", cpaddr, adam, v, true);
 }
 
+/* plan AO: what a window read can return, i.e. the range a read request may name (see cp_adam_read_request) */
+static bool cp_adam_readable(uint32_t adam, uint32_t len)
+{
+    uint64_t end = (uint64_t)adam + len;
+
+    if (adam >= CP_ADAM_REG_BASE && end <= CP_ADAM_REG_BASE + 8) {
+        return true;    /* the boot request and status words, the only register page reads */
+    }
+    return cp_adam_real && adam >= CP_ADAM_FE_BASE && end <= CP_ADAM_FE_BASE + CP_ADAM_FE_SIZE;
+}
+
+/*
+ * plan AO: window write while the write opcode is 0x93 with extension 0x6C, the CP's read request
+ * (CP_ADAM_ROP_REQ). Slave semantics [I]: the 4-byte word is the length of the read that follows, not data.
+ * Accepted: a multiple of 4 in 4..0x2000 whose range [adam, adam + len) is readable; it is logged once and
+ * not stored (register page, SRAM, region accounting and CRC stay untouched). There is no armed state, and
+ * a read is not required to follow it [U]. The NB archive written since the last log is accounted at the first
+ * request after it (the G17 poll): no boot request follows the NB write, so cp_adam_log_regions has no other trigger.
+ */
+static MemTxResult cp_adam_read_request(hwaddr cpaddr, uint32_t adam, uint64_t val, unsigned size)
+{
+    static bool logged;
+
+    if (((cp_ospi_words[0xE0 / 4] >> 16) & 0xFF) != CP_ADAM_ROP_EXT) {
+        return cp_adam_refuse("read request opcode 0x93 with extension byte != 0x6C", cpaddr, adam, val, true);
+    }
+    if (size != 4) {
+        return cp_adam_refuse("read request size", cpaddr, adam, val, true);
+    }
+    if (val < 4 || val > CP_ADAM_REQ_MAX || (val & 3)) {
+        return cp_adam_refuse("read request length", cpaddr, adam, val, true);
+    }
+    if (!cp_adam_readable(adam, val)) {
+        return cp_adam_refuse("read request range", cpaddr, adam, val, true);
+    }
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "%s: read request adam=0x%08x len=%u [O CP 0x161962, slave I] not stored, "
+                "later requests are not logged pc=0x%08x\n", cp_adam_tag(), adam, (unsigned)val,
+                cp_adam_pc());
+    }
+    if (cp_adam.region_hi[4]) {
+        cp_adam_log_regions("at the first read request after the NB write");
+    }
+    return MEMTX_OK;
+}
+
 static MemTxResult cp_adam_win_write(void *opaque, hwaddr off, uint64_t val, unsigned size,
                                      MemTxAttrs attrs)
 {
@@ -1604,6 +1664,9 @@ static MemTxResult cp_adam_win_write(void *opaque, hwaddr off, uint64_t val, uns
 
     if (!cp_adam_xlate(off, &adam)) {
         return cp_adam_refuse("window hole", cpaddr, 0, val, true);
+    }
+    if (wop == CP_ADAM_ROP_REQ) {
+        return cp_adam_read_request(cpaddr, adam, val, size);
     }
     if (wop != CP_ADAM_WOP) {
         return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
@@ -1776,7 +1839,10 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
  *     (a RAM region) and the CP window both reach. The register page 0x0101B000..7F is
  *     cp_adam_regpage. Everything else is the fail-closed catch-all (cp_adam_unmapped_ops), which
  *     prints "adam: UNMAPPED <read|write> addr=.. size=.. val=.. pc=.." and stops like the CP's.
- *     No DDR in phase 1: the window refuses 0x10000000.. and the NB archive [A] until the census.
+ *     DDR through the window (plan AO): only the NB archive region 0x17800000..+0x2800000 [O 0x1545BA, G16]
+ *     takes 0x12 writes, into adam.ddr through the file-scope host pointer cp_adam_ddr; the rest of DDR
+ *     refuses. The write opcode 0x93 with extension 0x6C is the CP's read request, accepted and not
+ *     stored (cp_adam_read_request); every other opcode refuses.
  *   - Boot [O E9423 G6a/G6b/G7/G13]: four security words (G6a, 0x15411C), the entry (G6b, 0x154132)
  *     and the boot request, CPU write 0x0101B000 = 0 (G7 at 0x15417A; boot 2 in G13,
  *     0x154408..0x154458). The value is 0: E9423 section 3 and the adam-r8 run (E9428) both
@@ -1820,11 +1886,31 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 #define CP_ADAM_DDRC_BASE 0x03200000u   /* [U] DDR controller (loader name ddrmemc) and pad IO */
 #define CP_ADAM_DFI_INIT_NS 1000        /* [A] plan AK: dfi_init_complete latency after dfi_init_start, virtual time */
 #define CP_ADAM_DDRC_SIZE 0x00008000u   /* [O] 0x03200000..0x03207FFF (0x03205xxx pad IO inside) */
-#define CP_ADAM_DDR_BASE  0x10000000u   /* [I] DDR: 4 x 64 MiB banks (cp_adam_xlate, bank values 0..3 [O]) */
 #define CP_ADAM_DDR_SIZE  0x10000000u
 #define CP_ADAM_CPRAM_BASE 0xF8000000ULL /* [I] CP RAM for the buffer objects (census 6, loader-independent) */
 #define CP_ADAM_CPRAM_SIZE 0x01000000u   /* 16 MiB: M6 pages 0xF8000000..0xF8FFFFFF */
-#define CP_ADAM_NSTORE    7
+#define CP_ADAM_NSTORE    8
+/*
+ * plan AO (adam=on, default on; file-scope state, layout-neutral except the added devices): the app devices on the
+ * path from its entry 0x0FE10000 to B004 = 3 (census adam-app-census.md sections 2 and 5; app fn = function of
+ * adam_app.bin). The app's own MMU maps MMIO only in 0x01000000..0x033FFFFF [O]. Labels as plan AI2.
+ *   - Cores: cortex-a7 with has_el3 (Security Extensions: the app's NSACR accesses at 0x0FE67DF4/0x0FE67DFC, fn
+ *     0xFE67DEC, are UNDEF without EL3) and CNTFRQ 12 MHz (TVAL 12000 = 1 ms tick [I]); cp_adam_cpus_create.
+ *   - Storage: 0x01019000 system-counter enable word (bit 0 by read-modify-write at 0x0FE10100 and in fn 0xFE18E0C;
+ *     the counter runs regardless, meaning [U]). GPIO ports 0x01005100..0x01005600 inside the 0x01005000 page.
+ *   - cp_adam_pl330, cp_adam_pl022: QEMU's pl330 and pl022 (devices_create).
+ *   - Left fail-closed (the catch-all stops on them, not on the boot path): the 4th SP804 0x01003000 (only the NPU
+ *     driver), VIPLite NPU 0x03000000 (IRQ 94), JNP/AIF 0x0300C000/0x0300D000, the DDR/PHY power library (0x01018000
+ *     key block, PHY alias 0x03100000).
+ *   - CPU1 stays held: the app kernel is single-processor (TSysPrNum 1) [O]; the INTROM release is [U].
+ */
+#define CP_ADAM_CNTFRQ    12000000u     /* [I] TVAL 12000 = 1 ms (TTimPeriod 1), log time = CNTPCT / 12 us [O fn 0xFE18400, 0xFE18E0C] */
+#define CP_ADAM_GPIO_LO   0x100u        /* [O] ports 0x01005100..0x010056FF = +0x100..+0x6FF of adam.pinmux, stride 0x100 */
+#define CP_ADAM_GPIO_HI   0x700u
+#define CP_ADAM_PL330A    0x01007000u   /* [O] PL330 #0 (fn 0xFE3E47C): events -> INTIDs 91, 92, abort 93 [A split] */
+#define CP_ADAM_PL330B    0x03004000u   /* [O] PL330 #1: events -> INTIDs 142, 143, abort 144 [A split] */
+#define CP_ADAM_SSP0      0x01009000u   /* [I identity] PL022 #0: its one IRQ -> INTID 65 [A], 66..70 unwired [U] */
+#define CP_ADAM_SSP1      0x0100A000u   /* [I identity] PL022 #1: its one IRQ -> INTID 71 [A], 72..76 unwired [U] */
 
 /* plain storage page (reset 0): the loader's clock, pad, GPIO and DDR sequencer blocks [O census 4] */
 typedef struct CpAdamPage {
@@ -1834,14 +1920,17 @@ typedef struct CpAdamPage {
     uint8_t *buf;
 } CpAdamPage;
 
+#define CP_ADAM_PAGE_GPIO 0     /* plan AO: index of the page whose +0x100..+0x6FF are the GPIO ports (the struct stays layout-neutral) */
+
 static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
-    { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4) */
+    { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4); GPIO ports (plan AO) */
     { "adam.crg", 0x01010000, 0x1000, false, NULL },       /* CRG; the CP's bank 0x800 and drive 0xC50 land here */
     { "adam.gpio", 0x01013000, 0x1000, false, NULL },      /* +0x50, +0x60 */
     { "adam.serial", 0x01032000, 0x1000, false, NULL },    /* +0x0C never busy (loader +0x0A98..+0x0B60 only if [r6+2]) */
     { "adam.ddr-seq", 0x01033000, 0x1000, true, NULL },    /* +0x80 request/ack (loader +0x1B14, +0x1B24) */
     { "adam.ddr-clk0", 0x03180000, 0x1000, false, NULL },  /* 0xFF stores (loader +0x25EC, +0x2600) */
     { "adam.ddr-clk", 0x031C0000, 0x1000, false, NULL },   /* +0x120 gate (loader +0x1990) */
+    { "adam.syscnt", 0x01019000, 0x1000, false, NULL },    /* plan AO: +0x00 system-counter enable, bit 0 [I], storage */
 };
 
 typedef struct CpAdamDev {
@@ -1925,7 +2014,7 @@ static const MemoryRegionOps cp_adam_rp_ops = {
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-/* Release of Adam CPU0 at the loader entry: cpu_reset is AArch32 SVC with the MMU off [A] */
+/* Release of Adam CPU0 at the loader entry: cpu_reset is AArch32 SVC (Secure with has_el3, plan AO) with the MMU off [A] */
 static void cp_adam_release_work(CPUState *cs, run_on_cpu_data data)
 {
     cpu_reset(cs);
@@ -2006,6 +2095,9 @@ static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val
     if (!cp_adam_xlate(off, &adam)) {
         return cp_adam_refuse("window hole", cpaddr, 0, val, true);
     }
+    if (wop == CP_ADAM_ROP_REQ) {
+        return cp_adam_read_request(cpaddr, adam, val, size);
+    }
     if (wop != CP_ADAM_WOP) {
         return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
     }
@@ -2038,12 +2130,19 @@ static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val
         }
         return cp_adam_real_reg_write(cpaddr, adam, val);
     }
-    /* phase 1: the SRAM regions only (loader, app, parameter and trace blocks); NB and DDR refuse */
+    /*
+     * The SRAM regions (loader, app, parameter and trace blocks) and, plan AO, the NB archive region
+     * 0x17800000..+0x2800000 [O 0x1545BA, G16] in adam.ddr, 0x12 window writes only. The rest of DDR refuses.
+     */
     r = cp_adam_region(adam, size);
-    if (r < 0 || r > 3) {
+    if (r < 0 || r > 4) {
         return cp_adam_refuse("write address", cpaddr, adam, val, true);
     }
-    stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
+    if (r == 4) {
+        stn_le_p(cp_adam_ddr + (adam - CP_ADAM_DDR_BASE), size, val);
+    } else {
+        stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
+    }
     if (cp_adam.crc_armed) {
         cp_adam_crc_bytes(val, size);
     }
@@ -6075,8 +6174,15 @@ static void cp_adam_cpus_create(MemoryRegion *space)
     qdev_prop_set_uint32(cluster, "cluster-id", 1);
     for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
         cpuobj[i] = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
-        object_property_set_bool(cpuobj[i], "has_el3", false, &error_abort);
+        /*
+         * plan AO: a Cortex-A7 always has the Security Extensions [O ARM TRM]; the app's NSACR accesses
+         * (0x0FE67DF4/0x0FE67DFC) are UNDEF without them. The reset state is Secure SVC, which matches an INTROM
+         * handoff [I]; the loader starts there with the MMU off [A].
+         */
+        object_property_set_bool(cpuobj[i], "has_el3", true, &error_abort);
         object_property_set_bool(cpuobj[i], "has_el2", false, &error_abort);
+        /* plan AO [I]: TVAL 12000 = 1 ms tick; QEMU's default for this core is 62.5 MHz. Before realize. */
+        object_property_set_int(cpuobj[i], "cntfrq", CP_ADAM_CNTFRQ, &error_abort);
         object_property_set_bool(cpuobj[i], "start-powered-off", true, &error_abort);
         object_property_set_uint(cpuobj[i], "mp-affinity", i, &error_abort);
         object_property_set_link(cpuobj[i], "memory", OBJECT(space), &error_abort);
@@ -6096,6 +6202,9 @@ static void cp_adam_cpus_create(MemoryRegion *space)
     for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
         cp_adam_cpu_all[i] = CPU(cpuobj[i]);   /* plan AI2: the GIC wiring reaches both cores */
     }
+    error_printf("sony-a6700-cp: adam cores (plan AO): has_el3 (Secure SVC at reset [I]), cntfrq %u Hz [I], QEMU "
+                 "tick %u ns (%.2f ns real) [A rounding]\n", CP_ADAM_CNTFRQ,
+                 (unsigned)(NANOSECONDS_PER_SECOND / CP_ADAM_CNTFRQ), 1e9 / CP_ADAM_CNTFRQ);
 }
 
 static void cp_adam_real_reset(void *opaque)
@@ -6117,16 +6226,75 @@ static void cp_adam_real_reset(void *opaque)
     memset(&cp_adam_dev, 0, sizeof(cp_adam_dev));
 }
 
+/*
+ * plan AO GPIO ports: six ports of 16 pins at 0x01005100..0x01005600 (stride 0x100) inside the one 0x01005000
+ * storage page [O census 4: table fn 0xFE1DDC4, data 0x0FE7A3F8; driver fn 0xFE3C460..0xFE3C57C, 0xFE3BE20,
+ * 0xFE3BD78/0xFE3BDCC]. Per port [O offsets, I semantics]:
+ *   - +0x04 / +0x08 write 1 << pin = set / clear the output latch, the storage word at +0x00;
+ *   - +0x24 / +0x28 set / clear the storage word at +0x20;
+ *   - +0x10 reads the latch +0x00 back (loopback of the outputs): no direction register is decoded and there is
+ *     no input source yet, so inputs read as the latch too (the wire to the CP, HIF pins 0..5, is [U]);
+ *   - the set / clear aliases read 0, as a6700-gpio and cp-gpioint [I];
+ *   - everything else stays storage [U], including the interrupt block of port 0x01005400 (INTID 0x20 + pin); no
+ *     GPIO interrupt is raised.
+ * The Adam loader's patch writes at 0x01005120..0x01005660 [O census 4] go through the same decode.
+ */
+static bool cp_adam_gpio_read(const uint8_t *buf, hwaddr off, unsigned size, uint64_t *v)
+{
+    hwaddr word = off & ~3ULL;
+    uint32_t latch;
+
+    if (off < CP_ADAM_GPIO_LO || off >= CP_ADAM_GPIO_HI) {
+        return false;
+    }
+    switch (word & 0xFF) {
+    case 0x04: case 0x08: case 0x24: case 0x28:
+        *v = 0;
+        return true;
+    case 0x10:
+        latch = ldl_le_p(buf + (off & ~0xFFULL));
+        *v = (latch >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+        return true;
+    }
+    return false;
+}
+
+static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    unsigned shift = (off & 3) * 8;
+    uint32_t lane = ((uint32_t)val << shift) & (MAKE_64BIT_MASK(0, size * 8) << shift);
+    uint32_t reg = word & 0xFF;
+    uint8_t *latch;
+    uint32_t cur;
+
+    if (off < CP_ADAM_GPIO_LO || off >= CP_ADAM_GPIO_HI) {
+        return false;
+    }
+    switch (reg) {
+    case 0x04: case 0x08: case 0x24: case 0x28:
+        latch = buf + word - (reg & 0xF);   /* +0x00 or +0x20 of the port */
+        cur = ldl_le_p(latch);
+        stl_le_p(latch, (reg & 8) ? cur & ~lane : cur | lane);
+        return true;
+    }
+    return false;
+}
+
 /* plan AI2: storage page access (plain bytes; the self-clearing request/ack word reads 0) */
 static uint64_t cp_adam_page_read(void *opaque, hwaddr off, unsigned size)
 {
     const CpAdamPage *p = opaque;
+    uint64_t v;
 
     if (off + size > p->size) {
         return 0;
     }
     if (p->self_clear && off == 0x80) {
         return 0;   /* [I self-clear, O poll] 0x01033080 reads 0 at once after the write (+0x1B24 etc.) */
+    }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_read(p->buf, off, size, &v)) {
+        return v;
     }
     return ldn_le_p(p->buf + off, size);
 }
@@ -6135,9 +6303,13 @@ static void cp_adam_page_write(void *opaque, hwaddr off, uint64_t val, unsigned 
 {
     const CpAdamPage *p = opaque;
 
-    if (off + size <= p->size) {
-        stn_le_p(p->buf + off, size, val);
+    if (off + size > p->size) {
+        return;
     }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_write(p->buf, off, val, size)) {
+        return;
+    }
+    stn_le_p(p->buf + off, size, val);
 }
 
 static const MemoryRegionOps cp_adam_page_ops = {
@@ -6406,6 +6578,54 @@ static DeviceState *cp_adam_sp804(MemoryRegion *space, uint32_t base)
 }
 
 /*
+ * plan AO PL330 (QEMU hw/dma/pl330.c) at 0x01007000 and 0x03004000 [O identity: the app driver fn 0xFE3E47C, "DMA330"
+ * tk_dma330_*], instantiated as cp_create_dma330 does, with the Adam space as the DMA master (a stray address hits
+ * the fail-closed catch-all). The boot path only issues DMAKILL through DBGINST0/1 and DBGCMD (fn 0xFE3FA08,
+ * 0xFE3F9B0) [O]; the whole device is modelled for the later transfers (SPIM, DMACPY, NPU buffer moves). The app only
+ * reads CR0..CR4/CRD (events bits 21:17, requests 16:12, channels 6:4), so there is nothing to decode: the
+ * configuration is the cp-dma330 one [A]: 8 channels, 32 peripheral requests, 8 events, 64-bit data, PNS/INS
+ * non-secure, manager non-secure at reset.
+ * IRQs [A]: events 0 and 1 -> INTIDs intid0 and intid0 + 1, abort -> intid0 + 2 (91/92/93 and 142/143/144 [O INTIDs
+ * 0x5B..0x5D and 0x8E..0x90 enabled in fn 0xFE3E47C]; 0x5D and 0x90 are the aborts [I], the rest of the split is [U]).
+ * Events 2..7 and the peripheral request lines stay unwired [U].
+ */
+static void cp_adam_pl330(MemoryRegion *space, DeviceState *gic, hwaddr base, unsigned intid0)
+{
+    DeviceState *dev = qdev_new("pl330");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    qdev_prop_set_uint32(dev, "num_chnls", 8);
+    qdev_prop_set_uint8(dev, "num_periph_req", 32);
+    qdev_prop_set_uint8(dev, "num_events", 8);
+    qdev_prop_set_uint8(dev, "data_width", 64);
+    qdev_prop_set_uint32(dev, "PNS", 0xFFFFFFFF);
+    qdev_prop_set_uint32(dev, "INS", 0xFFFFFFFF);
+    qdev_prop_set_uint8(dev, "mgr_ns_at_rst", 1);
+    object_property_set_link(OBJECT(dev), "memory", OBJECT(space), &error_abort);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    memory_region_add_subregion(space, base, sysbus_mmio_get_region(sbd, 0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, intid0 + 2 - 32));
+    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(gic, intid0 - 32));
+    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(gic, intid0 + 1 - 32));
+}
+
+/*
+ * plan AO PL022 SSP (QEMU hw/ssi/pl022.c) at 0x01009000 and 0x0100A000 [I identity from the access pattern: DR +0x08,
+ * SR +0x0C polled, RIS +0x18, ICR +0x20; "SPIM", fn 0xFE3CEA4, fn 0xFE3D68C..]. No slave is attached: the slaves and
+ * the CS GPIO wiring are [U], and the boot path only writes [O]. QEMU's single IRQ -> intid [A]: INTID 65 for the first
+ * and 71 for the second device (the census range 65..76, six per device); 66..70 and 72..76 stay unwired [U].
+ */
+static void cp_adam_pl022(MemoryRegion *space, DeviceState *gic, hwaddr base, unsigned intid)
+{
+    DeviceState *dev = qdev_new("pl022");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    memory_region_add_subregion(space, base, sysbus_mmio_get_region(sbd, 0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, intid - 32));
+}
+
+/*
  * plan AI2 (adam=on): the Adam devices and the CP 0xF8 RAM, after the Adam cores exist. The GIC has
  * num-cpu 2 and 192 INTIDs (QEMU arm_gic, revision 2); its IRQ/FIQ and the generic-timer PPIs of
  * each core are wired as the CP's (cp_adam_cpus_create order, PPI base as in the CP's wiring).
@@ -6456,6 +6676,12 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     memory_region_init_io(mr, NULL, &cp_adam_dma_ops, NULL, "adam.dma", 0x1000);
     memory_region_add_subregion(space, CP_ADAM_DMA_BASE, mr);
 
+    /* plan AO: the app's DMA controllers and SSP controllers (cp_adam_pl330, cp_adam_pl022) */
+    cp_adam_pl330(space, gic, CP_ADAM_PL330A, 91);
+    cp_adam_pl330(space, gic, CP_ADAM_PL330B, 142);
+    cp_adam_pl022(space, gic, CP_ADAM_SSP0, 65);
+    cp_adam_pl022(space, gic, CP_ADAM_SSP1, 71);
+
     for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
         CpAdamPage *p = &cp_adam_pages[i];
 
@@ -6479,6 +6705,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     ddr = g_new0(MemoryRegion, 1);
     memory_region_init_ram(ddr, NULL, "adam.ddr", CP_ADAM_DDR_SIZE, &error_fatal);
     memory_region_add_subregion(space, CP_ADAM_DDR_BASE, ddr);
+    cp_adam_ddr = memory_region_get_ram_ptr(ddr);   /* plan AO: the window's NB archive writes (cp_adam_real_win_write) */
 
     /* [I] CP RAM 0xF8000000..0xF8FFFFFF: the buffer object pages of the CP's log (census 6) */
     f8 = g_new0(MemoryRegion, 1);
@@ -6495,13 +6722,18 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
                  "PL011 0x%x (log), copy engine 0x%x, %u storage pages, PHY 8 MiB, DDRC 32 KiB, "
                  "DDR 256 MiB, CP RAM 0xF8000000 16 MiB\n", CP_ADAM_GICD, CP_ADAM_GICC,
                  CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
+    error_printf("sony-a6700-cp: adam app devices (plan AO): PL330 0x%x INTIDs 91/92 abort 93 and 0x%x 142/143 "
+                 "abort 144 [A], PL022 0x%x INTID 65 and 0x%x INTID 71 [A] (no slave), GPIO ports "
+                 "0x01005100..0x01005600 set/clear/loopback [I] (no interrupt), 0x01019000 storage [I]; "
+                 "fail-closed: SP804 #3 0x01003000, NPU 0x03000000, JNP/AIF 0x0300C000/0x0300D000, "
+                 "0x01018000, 0x03100000\n", CP_ADAM_PL330A, CP_ADAM_PL330B, CP_ADAM_SSP0, CP_ADAM_SSP1);
 }
 
 /*
  * plan AI adam=on: the Adam address space (SRAM buffer, register page, fail-closed catch-all), the
  * cluster above, the P8.4/P9.7 wiring of adam-stub (shared functions cp_adam_boot_req and
  * cp_adam_rdy_cb), and the CP window 0xD4000000..0xDBFFFFFF over the log-only memcfg4 device.
- * Phase 1: no DDR and no Adam peripherals, so the catch-all stops on them (see cp_adam_unmapped).
+ * The catch-all stops on every device the model has not decoded (see cp_adam_unmapped).
  */
 static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
 {
