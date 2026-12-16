@@ -15821,19 +15821,87 @@ static void a6700_pciedma_bad(A6700Pciedma *s, const char *what, uint64_t a,
 }
 
 /* Returns true when the segment was copied, false when it was rejected. */
+static bool a6700_dw_store(uint32_t pa, const uint8_t *buf, uint32_t n);
+static bool a6700_pciedma_mem_logged;   /* plan AM (b): the first segment routed over the MEM link is logged once */
+
+/*
+ * plan AM (b): a bus address the forward MEM route serves, with the same rule as the DW eDMA route
+ * (a6700_dw_route): bus 0xB_xxxxxxxx, or 0x8_xxxxxxxx with pcie-mem-cp-map, is CP local xxxxxxxx.
+ */
+static bool a6700_pciedma_mem_bus(uint64_t a, uint32_t len)
+{
+    uint64_t hi = a >> 32, pa = a & 0xFFFFFFFFULL;
+
+    return a6700_pcie_mem_link && a6700_spi0_dev &&
+           (hi == 0xB || (a6700_pcie_mem_cp_map && hi == 0x8)) && pa + len <= 0x100000000ULL;
+}
+
+/*
+ * plan AM (b): one GPL slot segment in the default branch (no cp-peer, no cp-link).  A destination outside AP DRAM
+ * on the MEM route is posted stores (in order, queued for the CP's stop); a source outside AP DRAM on the MEM route
+ * is loads of the paused CP (8, 4, 2 or 1 bytes per load: the forward read limit is unchanged).  Otherwise the
+ * AP-DRAM copy as before.  The caller completes the segment after this returns (posted, or answered).
+ */
 static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
                                   uint32_t len, uint64_t src, uint64_t dst)
 {
+    bool src_mem, dst_mem;
+    uint8_t buf[512];
+    uint32_t done = 0;
+
     if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
         a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
         return false;
     }
-    if (len > A6700_PCIEDMA_MAX_COPY || !a6700_pciedma_in_ram(s, src, len) ||
-        !a6700_pciedma_in_ram(s, dst, len)) {
+    dst_mem = !a6700_pciedma_in_ram(s, dst, len) && a6700_pciedma_mem_bus(dst, len);
+    src_mem = !a6700_pciedma_in_ram(s, src, len) && a6700_pciedma_mem_bus(src, len);
+    if (len > A6700_PCIEDMA_MAX_COPY || (dst_mem && src_mem) ||
+        (!dst_mem && !a6700_pciedma_in_ram(s, dst, len)) ||
+        (!src_mem && !a6700_pciedma_in_ram(s, src, len))) {
         a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
         return false;
     }
-    a6700_pciedma_copy(src, dst, len);
+    if (dst_mem) {
+        /* posted stores of the AP-DRAM source, in order (the DW eDMA store) */
+        while (done < len) {
+            uint32_t n = MIN(len - done, (uint32_t)sizeof(buf));
+
+            address_space_rw(&address_space_memory, src + done, MEMTXATTRS_UNSPECIFIED, buf, n, false);
+            if (!a6700_dw_store((uint32_t)(dst & 0xFFFFFFFFULL) + done, buf, n)) {
+                return false;
+            }
+            done += n;
+        }
+    } else if (src_mem) {
+        /* loads of the paused CP, 8/4/2/1 bytes each, into AP DRAM */
+        uint64_t pa = src & 0xFFFFFFFFULL;
+
+        while (done < len) {
+            uint32_t n = MIN(len - done, (uint32_t)sizeof(buf)), i = 0;
+
+            while (i < n) {
+                uint32_t r = n - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+                uint64_t v;
+
+                if (!a6700_spi0_mem_read(a6700_spi0_dev, pa + done + i, m, &v)) {
+                    return false;
+                }
+                stn_le_p(buf + i, m, v);
+                i += m;
+            }
+            address_space_rw(&address_space_memory, dst + done, MEMTXATTRS_UNSPECIFIED, buf, n, true);
+            done += n;
+        }
+    } else {
+        a6700_pciedma_copy(src, dst, len);
+    }
+    if (dst_mem || src_mem) {
+        if (!a6700_pciedma_mem_logged) {
+            a6700_pciedma_mem_logged = true;
+            error_printf("a6700-pciedma: plan AM route q=%u len=%u src=%" PRIx64 " dst=%" PRIx64 " (%s over "
+                         "the MEM link)\n", q, len, src, dst, dst_mem ? "posted stores" : "loads");
+        }
+    }
     /*
      * [O] Positive gate marker: the first segment the transport really moved
      * says the ring DMA path is live, which the refusal lines cannot show.

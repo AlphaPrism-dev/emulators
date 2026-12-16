@@ -6902,6 +6902,38 @@ static bool cp_dmac_peer_off(uint64_t addr, uint32_t len, uint32_t *off)
     return true;
 }
 
+/*
+ * plan AM (b): with pcie-mem-link on and no cp-link chardev, the DMAC's peer is the AP's DRAM over the AP-CP link.
+ * A peer bus address 0x8_xxxxxxxx (AP PA 0x4_xxxxxxxx [I]) is reached by reverse posted stores (bank A) and reverse
+ * loads (bank B); the 512 KiB loopback shadow is not used on this path.  The cp-link harness keeps its shadow path.
+ */
+static bool cp_dmac_reverse(CpDmac *s)
+{
+    return !s->link && cp_pcie_mem_link && cp_spi0_dev != NULL;
+}
+
+/* C15 (reverse): a bus address with high word 8 whose 32-bit low part and len stay below 4 GiB; no remap. */
+static bool cp_dmac_bus_low(uint64_t addr, uint32_t len, uint32_t *low)
+{
+    if ((addr >> 32) != 8 || (addr & 0xFFFFFFFFULL) + len > 0x100000000ULL) {
+        return false;
+    }
+    *low = (uint32_t)(addr & 0xFFFFFFFFULL);
+    return true;
+}
+
+/* The guest PC of the access in progress, for the named link errors (as cp_dmac_log prints it). */
+static uint64_t cp_dmac_guest_pc(void)
+{
+    ARMCPU *cpu = ARM_CPU(current_cpu);
+    CPUARMState *env = cpu ? &cpu->env : NULL;
+
+    if (!env) {
+        return 0;
+    }
+    return is_a64(env) ? env->pc : env->regs[15];
+}
+
 static void cp_dmac_update_irq(CpDmac *s)
 {
     qemu_set_irq(s->irq, s->status[0] != 0 || s->status[1] != 0);
@@ -6917,6 +6949,7 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
                                 CpDmacCopy *copies, unsigned *ncopies)
 {
     unsigned i, n = 0, k;
+    bool reverse = cp_dmac_reverse(s);     /* plan AM: the peer is the AP's DRAM over the link */
     static char reason[160];
 
     if (llp >= CP_DMAC_LOCAL_SIZE) {
@@ -6974,7 +7007,15 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
                          i, (unsigned long long)src);
                 return reason;
             }
-            if (!cp_dmac_peer_off(dst, len, &off)) {
+            if (reverse) {
+                if (!cp_dmac_bus_low(dst, len, &off)) {
+                    snprintf(reason, sizeof(reason),
+                             "entry %u dst 0x%llx: high word is not 0x8 "
+                             "(reverse rule 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
+                             "no remap)", i, (unsigned long long)dst);
+                    return reason;
+                }
+            } else if (!cp_dmac_peer_off(dst, len, &off)) {
                 snprintf(reason, sizeof(reason),
                          "entry %u dst 0x%llx is not the peer page set "
                          "0x8_03f80000..0x8_03ffffff",
@@ -6982,10 +7023,18 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
                 return reason;
             }
             copies[n].local = src;
-            copies[n].shadow = off;
+            copies[n].shadow = off;     /* reverse mode: the low 32 bits of the peer bus address */
         } else {
             /* C10: bank B is peer -> local, dst never guest-owned. */
-            if (!cp_dmac_peer_off(src, len, &off)) {
+            if (reverse) {
+                if (!cp_dmac_bus_low(src, len, &off)) {
+                    snprintf(reason, sizeof(reason),
+                             "entry %u src 0x%llx: high word is not 0x8 "
+                             "(reverse rule 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
+                             "no remap)", i, (unsigned long long)src);
+                    return reason;
+                }
+            } else if (!cp_dmac_peer_off(src, len, &off)) {
                 snprintf(reason, sizeof(reason),
                          "entry %u src 0x%llx is not the peer page set "
                          "0x8_03f80000..0x8_03ffffff",
@@ -7019,6 +7068,63 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             return NULL;                /* last data element: copy then break */
         }
     }
+}
+
+/*
+ * plan AM (b): the copy of the reverse mode (no shadow).  Bank A: each entry's local bytes leave as posted stores
+ * to the peer bus address, in order (8/4/2/1-byte records, the split of the DW eDMA store); they are queued and
+ * leave at the CP's stop, so the done bit that follows is posted behind them.  Bank B: each entry is loaded from the
+ * AP's DRAM, A6700_SPI0_MEM_RD_REV_MAX bytes per frame, and written into CP DRAM once the AP has answered (the
+ * completion follows the data).  A refused access is named by the link and stops the VM; the copy stops there.
+ */
+static uint64_t cp_dmac_do_reverse(CpDmac *s, unsigned bank, const CpDmacCopy *copies, unsigned n)
+{
+    uint64_t total = 0, pc = cp_dmac_guest_pc();
+    unsigned k;
+
+    for (k = 0; k < n; k++) {
+        uint64_t local = copies[k].local;
+        uint64_t bus = 0x800000000ULL | copies[k].shadow;   /* the planner keeps the low 32 bits */
+        uint32_t len = copies[k].len, off = 0;
+
+        if (bank == 0) {
+            uint8_t buf[0x100];
+
+            while (off < len) {
+                uint32_t chunk = MIN(len - off, (uint32_t)sizeof(buf)), i = 0;
+
+                address_space_rw(&address_space_memory, local + off, MEMTXATTRS_UNSPECIFIED, buf, chunk, false);
+                while (i < chunk) {
+                    uint32_t r = chunk - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+
+                    if (!a6700_spi0_mem_write_rev(cp_spi0_dev, bus + off + i, ldn_le_p(buf + i, m), m,
+                                                  "dmac bank A", pc)) {
+                        return total;
+                    }
+                    i += m;
+                }
+                off += chunk;
+            }
+            cp_dmac_log("copy bank A entry %u: local 0x%08llx -> peer bus 0x%llx len 0x%x (posted, reverse link)",
+                        k, (unsigned long long)local, (unsigned long long)bus, len);
+        } else {
+            uint8_t rbuf[A6700_SPI0_MEM_RD_REV_MAX];
+
+            while (off < len) {
+                uint32_t chunk = MIN(len - off, (uint32_t)sizeof(rbuf));
+
+                if (!a6700_spi0_mem_read_rev(cp_spi0_dev, bus + off, chunk, rbuf, "dmac bank B", pc)) {
+                    return total;
+                }
+                address_space_rw(&address_space_memory, local + off, MEMTXATTRS_UNSPECIFIED, rbuf, chunk, true);
+                off += chunk;
+            }
+            cp_dmac_log("copy bank B entry %u: peer bus 0x%llx -> local 0x%08llx len 0x%x (answered by the AP)",
+                        k, (unsigned long long)bus, (unsigned long long)local, len);
+        }
+        total += len;
+    }
+    return total;
 }
 
 static uint64_t cp_dmac_do_copies(CpDmac *s, unsigned bank,
@@ -7214,7 +7320,8 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
                     s->status[0] != 0 || s->status[1] != 0);
         return;
     }
-    total = cp_dmac_do_copies(s, bank, copies, ncopies);
+    total = cp_dmac_reverse(s) ? cp_dmac_do_reverse(s, bank, copies, ncopies)
+                               : cp_dmac_do_copies(s, bank, copies, ncopies);
     if (bank == 0 && s->link && !cp_link_publish_flush(s->link)) {
         cp_dmac_log("bank A q %u: the peer link refused the WRITE frame; the "
                     "copy stays in the model shadow and nothing was published",
