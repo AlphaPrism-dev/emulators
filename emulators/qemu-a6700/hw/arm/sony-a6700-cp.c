@@ -6912,10 +6912,20 @@ static bool cp_dmac_reverse(CpDmac *s)
     return !s->link && cp_pcie_mem_link && cp_spi0_dev != NULL;
 }
 
-/* C15 (reverse): a bus address with high word 8 whose 32-bit low part and len stay below 4 GiB; no remap. */
+/*
+ * C15 (reverse): a peer address whose 32-bit low part and len stay below 4 GiB. The CP uses two forms for the same
+ * AP DRAM word:
+ *  - high word 8: its ring peer words (0x8_03F8xxxx), the bus's bit 35, which is the AP's bit 34 (E9240 2.1);
+ *  - high word 4: the AP PA itself, which the AP puts into its request descriptors. Bank-B pulls use it, for example
+ *    src 0x4_08A15A00 in run am-b4 [O]. It goes upstream to the root complex unchanged [I].
+ * Both mean AP PA 0x4_ + low, and the link carries them in the 0x8_ form. Any other high word is refused, with no
+ * remap.
+ */
 static bool cp_dmac_bus_low(uint64_t addr, uint32_t len, uint32_t *low)
 {
-    if ((addr >> 32) != 8 || (addr & 0xFFFFFFFFULL) + len > 0x100000000ULL) {
+    uint64_t hi = addr >> 32;
+
+    if ((hi != 8 && hi != 4) || (addr & 0xFFFFFFFFULL) + len > 0x100000000ULL) {
         return false;
     }
     *low = (uint32_t)(addr & 0xFFFFFFFFULL);
@@ -7010,8 +7020,8 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             if (reverse) {
                 if (!cp_dmac_bus_low(dst, len, &off)) {
                     snprintf(reason, sizeof(reason),
-                             "entry %u dst 0x%llx: high word is not 0x8 "
-                             "(reverse rule 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
+                             "entry %u dst 0x%llx: high word is not 0x8 or 0x4 "
+                             "(reverse rule 0x8_/0x4_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
                              "no remap)", i, (unsigned long long)dst);
                     return reason;
                 }
@@ -7029,8 +7039,8 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             if (reverse) {
                 if (!cp_dmac_bus_low(src, len, &off)) {
                     snprintf(reason, sizeof(reason),
-                             "entry %u src 0x%llx: high word is not 0x8 "
-                             "(reverse rule 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
+                             "entry %u src 0x%llx: high word is not 0x8 or 0x4 "
+                             "(reverse rule 0x8_/0x4_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
                              "no remap)", i, (unsigned long long)src);
                     return reason;
                 }
