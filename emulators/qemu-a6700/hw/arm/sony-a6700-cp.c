@@ -10170,6 +10170,7 @@ static void cp_set_log_level(Object *obj, const char *value, Error **errp)
     if (!a6700_logrl_parse(value, &a6700_logrl_full)) {
         error_setg(errp, "log-level must be full or summary, got '%s'", value);
     }
+    a6700_pl330_log_full = a6700_logrl_full;    /* the DMA330 exec lines (patch_pl330_exec_limit.py) */
 }
 
 static bool cp_get_mmio_trace(Object *obj, Error **errp)
@@ -11584,8 +11585,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "log-level",
                                           "[diagnostic] summary (default): high-frequency diagnostic lines "
                                           "(MMIO-TRACE) are written for the first 64 per "
-                                          "(op, addr, pc), later ones are counted and summarised "
-                                          "at exit; full: every line, as before");
+                                          "(op, addr, pc), the DMA330 pl330-reg exec lines for "
+                                          "the first 64 per (pc, op), later ones are counted and "
+                                          "summarised at exit; full: every line, as before");
     object_class_property_add_bool(oc, "mmio-trace", cp_get_mmio_trace,
                                    cp_set_mmio_trace);
     object_class_property_set_description(oc, "mmio-trace",

@@ -21552,6 +21552,7 @@ static void sony_a6700_set_log_level(Object *obj, const char *value, Error **err
     if (!a6700_logrl_parse(value, &a6700_logrl_full)) {
         error_setg(errp, "log-level must be full or summary, got '%s'", value);
     }
+    a6700_pl330_log_full = a6700_logrl_full;    /* the DMA330 exec lines (patch_pl330_exec_limit.py) */
 }
 
 static void sony_a6700_instance_init(Object *obj)
@@ -25265,8 +25266,9 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_set_description(oc, "log-level",
                                           "[diagnostic] summary (default): high-frequency -d unimp lines "
                                           "(crypt-emmc, pbl-adc, gpe read/write) are written "
-                                          "for the first 64 per site, later ones counted and "
-                                          "summarised at exit; full: every line, as before");
+                                          "for the first 64 per site, the DMA330 pl330-reg exec "
+                                          "lines for the first 64 per (pc, op), later ones counted "
+                                          "and summarised at exit; full: every line, as before");
     object_class_property_add_str(oc, "cp-link",
                                   sony_a6700_get_cp_link,
                                   sony_a6700_set_cp_link);
