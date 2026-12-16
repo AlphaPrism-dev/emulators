@@ -617,6 +617,23 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
 #define CP_STP_READY_OFF 0x1000
 static bool cp_stp = true;
 /*
+ * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
+ * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
+ * Extent [O]: the window descriptor {0xF1280000, 2, 0xF1280000, 0x20000} is written to RAM 0x1ACDC00
+ * by the CP module init 0x58823C, so the device is 0xF1280000..0xF129FFFF as one plain 32-bit
+ * storage window with byte, halfword and word access (reset 0, writes read back). Identity [I]:
+ * HDMI TX, from the strings "hdmitx r_phy_reg", "HDMI PHY ADDR Read" and "PHY i2c error" (the
+ * F128C080 byte PHY I2C block). Storage semantics [I]: no boot-path consumer branches on a value
+ * read from the window, and no poll on it is known on the boot path [O].
+ * 0xF12C0000 (4 bytes mapped by the probe) and 0xF1348000 (0x308 bytes) are one 0x1000 storage page
+ * each. Owner [U]: mapped by the hdmitx probe 0xBEC7A0..0xBEC7C6, possibly shared; not known to be
+ * HDMI registers.
+ *
+ * NOT modelled: the HDMI interrupt (INTID [U]), the +0x420 completion status (bits 1:0 = 2 is only
+ * expected on the shell command path [O]) and the PHY I2C engine; a stop that needs one names it.
+ */
+static bool cp_hdmitx = true;
+/*
  * [O] The AIC port page family of the TDL groups, in the measured first-touch
  * order of E9265 cp-run-212 (E9268 §2-§3 and §6, E9266 for the first page):
  *
@@ -9888,7 +9905,6 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             { 0xF48AC000, "cp-store-f48ac" },
             { 0xF5412000, "cp-store-f5412" },   /* cp-pipe upper page, INTID 0x21 has no source */
             { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
-            { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
             { 0xF3003000, "cp-store-f3003" },
             /*
              * plan AH: the PBL AIC port arbiter 0xF3000000..0xF3003FFF [O]: three 253-entry word
@@ -9922,20 +9938,31 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_create_regs(sysmem, "cp-store-f3590", CP_SA_BASE, 0x1000, false);
             cp_create_regs(sysmem, "cp-store-f3591", CP_SA_BASE + 0x1000, 0x1000, false);
         }
+        if (!cp_hdmitx) {
+            /* plan AL: 0xF128C000 is inside the cp-hdmitx window 0xF1280000..0xF129FFFF when cp-hdmitx=on */
+            cp_create_regs(sysmem, "cp-store-f128c", 0xF128C000, 0x1000, false);
+        }
         error_printf("sony-a6700-cp: cp-reg-store=on (E9870, plan AH): %zu pages as plain storage "
                      "(0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
-                     "0xF128C000, 0xF3000000/1000/2000, 0xF3003000, 0xF3010000, 0xF3015000, 0xF500E000, "
-                     "0xF138E000, 0xF1393000, 0xF1394000%s%s); "
+                     "0xF3000000/1000/2000, 0xF3003000, 0xF3010000, 0xF3015000, 0xF500E000, "
+                     "0xF138E000, 0xF1393000, 0xF1394000%s%s%s); "
                      "semantics [U], no status/interrupt\n",
-                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1) + (s->cp_idt_sa ? 0 : 2),
+                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1) + (s->cp_idt_sa ? 0 : 2) + (cp_hdmitx ? 0 : 1),
                      cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)",
-                     s->cp_idt_sa ? "" : ", 0xF3590000/0xF3591000 (cp-idt-sa=off)");
+                     s->cp_idt_sa ? "" : ", 0xF3590000/0xF3591000 (cp-idt-sa=off)",
+                     cp_hdmitx ? "" : ", 0xF128C000 (cp-hdmitx=off)");
     }
     if (s->cp_idt_sa) {
         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
 
         cp_create_regs(sysmem, "cp-idt-sa-apb", CP_SA_BASE + 0x1000, 0x1000, false);
         cp_sa_create(sa_mr, gic);
+    }
+    if (cp_hdmitx) {
+        /* plan AL [I/O/U], see cp_hdmitx above: 0xF128C000 is then mapped by this window, not cp-reg-store */
+        cp_create_regs(sysmem, "cp-hdmitx", 0xF1280000, 0x20000, false);
+        cp_create_regs(sysmem, "cp-hdmitx-f12c0", 0xF12C0000, 0x1000, false);
+        cp_create_regs(sysmem, "cp-hdmitx-f1348", 0xF1348000, 0x1000, false);
     }
     if (s->cp_disp_latch) {
         cp_disp_latch_on = true;
@@ -11435,6 +11462,17 @@ static void cp_set_cp_stp(Object *obj, bool value, Error **errp)
     cp_stp = value;
 }
 
+/* cp-hdmitx (default on; file-scope cp_hdmitx, plan AL) */
+static bool cp_get_cp_hdmitx(Object *obj, Error **errp)
+{
+    return cp_hdmitx;
+}
+
+static void cp_set_cp_hdmitx(Object *obj, bool value, Error **errp)
+{
+    cp_hdmitx = value;
+}
+
 /* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
 static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
 {
@@ -12478,14 +12516,23 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 23 pages the firmware touches with no model and no sibling "
+        "interrupt or side effect) for 22 pages (23 with cp-hdmitx=off) the firmware touches with no model and no sibling "
         "contract: 0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
-        "0xF128C000, 0xF3000000/1000/2000 (PBL arbiter, plan AH), 0xF3003000, 0xF3010000, 0xF3015000, "
-        "0xF500E000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; 0xF1001000 "
-        "only with cp-uart=off, it is a PL011 otherwise; 0xF3590000/0xF3591000 with cp-idt-sa=off); "
+        "(0xF128C000 only when cp-hdmitx=off), 0xF3000000/1000/2000 (PBL arbiter, plan AH), 0xF3003000, "
+        "0xF3010000, 0xF3015000, 0xF500E000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; "
+        "0xF1001000 only with cp-uart=off, it is a PL011 otherwise; 0xF3590000/0xF3591000 with cp-idt-sa=off); "
         "register semantics [U], a "
         "polled register on these pages still needs a real model (default: on, =off restores "
         "the unmapped pages)");
+    object_class_property_add_bool(oc, "cp-hdmitx", cp_get_cp_hdmitx, cp_set_cp_hdmitx);
+    object_class_property_set_description(oc, "cp-hdmitx",
+        "[model] plan AL HDMI TX device 0xF1280000..0xF129FFFF (E6700047): one 0x20000 plain 32-bit storage "
+        "window with byte, halfword and word access (reset 0, writes read back); identity [I] from the "
+        "hdmitx strings, extent [O] from the window descriptor. It replaces 0xF128C000 of cp-reg-store "
+        "(that page is mapped there only with cp-hdmitx=off). 0xF12C0000 and 0xF1348000 are 0x1000 storage "
+        "pages with owner [U] (mapped by the hdmitx probe 0xBEC7A0..0xBEC7C6, possibly shared). No "
+        "interrupt, +0x420 completion status or PHY I2C engine is modelled (default: on, =off leaves "
+        "these windows unmapped, fail-closed)");
     object_class_property_add_bool(oc, "cp-gpioint", cp_get_cp_gpioint, cp_set_cp_gpioint);
     object_class_property_set_description(oc, "cp-gpioint",
         "[model] FUSB GPIO-interrupt block 0xF1030000 (GPL udif_usb_otg_gpioint.c:27-50): INV +0x00, "

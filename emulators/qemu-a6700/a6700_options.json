@@ -774,6 +774,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-hdmitx": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-hs-latch": {
     "group": "model",
     "type": "bool"
