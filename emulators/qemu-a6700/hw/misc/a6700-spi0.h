@@ -109,6 +109,12 @@ int a6700_spi0_mem_read_buf(DeviceState *dev, uint64_t addr, uint32_t n, uint8_t
 /* plan AC.1: data bytes per posted-store record, and the free records left in the AP posted-store queue. */
 #define A6700_SPI0_MEM_REC_BYTES 256
 uint32_t a6700_spi0_mem_free(void);
+/*
+ * [A] The payload rate of the AP-CP link that the timed DMA engines use (the AP's DW eDMA and GPL slots, the CP DMAC's
+ * retry spacing): 250 MB/s, one constant.  Context [O E6700013]: the real link is LnkSta 0x1041, x4 at 2.5 GT/s (about
+ * 1 GB/s after 8b/10b); the model keeps the x1 figure of the first DW model (AA.1), no other number is derived.
+ */
+#define A6700_PCIE_RATE_BPS 250000000ULL
 /* plan Q.3 counters: the "pcie_mem" object of the boundary JSON for this device's role. */
 char *a6700_spi0_mem_json(DeviceState *dev);
 

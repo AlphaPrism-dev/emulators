@@ -15524,7 +15524,7 @@ static struct {
 #define A6700_DW_LLE             BIT(9)
 #define A6700_DW_HI_BASE         0x1000  /* wr ch 7 at 0x1000, rd ch 7 at 0x1100 */
 #define A6700_DW_HI_SIZE         0x200
-#define A6700_DW_RATE_BPS        250000000ULL   /* [A] 250 MB/s payload, one constant */
+#define A6700_DW_RATE_BPS        A6700_PCIE_RATE_BPS   /* [A] 250 MB/s payload, one constant (a6700-spi0.h; the CP DMAC retry shares it) */
 #define A6700_DW_CHUNK           0x1000
 #define A6700_DW_LL_MAX          256            /* elements per doorbell (bounded walk) */
 #define A6700_DW_ELEM            0x18           /* data element: control, size, SAR, DAR [I upstream] */
@@ -15560,6 +15560,12 @@ typedef struct A6700DwXfer {
     QEMUTimer *timer;
 } A6700DwXfer;
 static A6700DwXfer a6700_dw_xfer[2][8];
+/*
+ * plan AO (G6): the transfer in flight on (bank, q) is a GPL slot (a6700_pciedma_walk), not a DW channel doorbell.  The
+ * GPL slot and the DW channel are the same register block, so both share xfer, run, timer and the busy rule; only the
+ * peer side (by bank, not by address) and the completion (a6700_pciedma_complete, no CH_CONTROL1 write) differ.
+ */
+static bool a6700_dw_gpl[2][8];
 /* the elements the engine owned at the doorbell, and the chunk cursor (new structs: layout-neutral) */
 typedef struct A6700DwElem {
     uint64_t src, dst;
@@ -18677,8 +18683,11 @@ static bool a6700_dw_store(uint32_t pa, const uint8_t *buf, uint32_t n)
  * Hands out the next chunk (at most A6700_DW_CHUNK bytes) of the transfer: AP DRAM is copied locally,
  * a MEM-route destination is queued as posted stores.  Called at the doorbell and then by the timer,
  * one chunk per tick at A6700_DW_RATE_BPS, so the MEM queue sees a bounded amount at a time.
+ * plan AO (G6): a GPL slot (gpl) takes its peer side from the bank, as the walker validated it: bank A posts the AP DRAM
+ * source to the CP destination (class GPL), bank B loads the CP source into AP DRAM in one A6700_SPI0_MEM_RD_MAX frame
+ * (A6700_DW_CHUNK is that size).  A UR answer or a refused store ends the transfer with the error bit.
  */
-static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, uint32_t *n_out)
+static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, unsigned bank, bool gpl, uint32_t *n_out)
 {
     A6700DwElem *e = &r->elem[r->idx];
     uint32_t n = MIN(e->size - r->off, (uint32_t)A6700_DW_CHUNK);
@@ -18686,11 +18695,27 @@ static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, uint32_t *n_out)
     uint8_t buf[A6700_DW_CHUNK];
     uint32_t cp;
 
-    address_space_rw(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED, buf, n, false);
-    if (a6700_pciedma_in_ram(s, dst, n)) {
+    if (gpl && bank == 1) {
+        int rc;
+
+        if (!a6700_bus_form(A6700_BUS_GPL, src, n, &cp)) {
+            return false;
+        }
+        rc = a6700_spi0_mem_read_buf(a6700_spi0_dev, cp, n, buf);
+        if (rc != A6700_SPI0_RD_OK) {
+            if (rc == A6700_SPI0_RD_UR) {
+                a6700_pciedma_bad(s, "bank B source load was answered UR (the CP address is not RAM)", src, dst, n);
+            }
+            return false;
+        }
         address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
-    } else if (!a6700_bus_form(A6700_BUS_DW, dst, n, &cp) || !a6700_dw_store(cp, buf, n)) {
-        return false;
+    } else {
+        address_space_rw(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED, buf, n, false);
+        if (!gpl && a6700_pciedma_in_ram(s, dst, n)) {
+            address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
+        } else if (!a6700_bus_form(gpl ? A6700_BUS_GPL : A6700_BUS_DW, dst, n, &cp) || !a6700_dw_store(cp, buf, n)) {
+            return false;
+        }
     }
     r->off += n;
     if (r->off == e->size) {
@@ -18819,26 +18844,36 @@ static void a6700_dw_refuse(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr b
 static void a6700_dw_step(A6700Pciedma *s, A6700DwXfer *x)
 {
     A6700DwRun *r = &a6700_dw_run[x->bank][x->q];
+    bool gpl = a6700_dw_gpl[x->bank][x->q];
     uint32_t n = 0;
 
     if (r->idx == r->n) {
         x->active = false;
         a6700_dw_inflight--;
-        a6700_dw_finish(s, x->bank, x->q, x->base, x->lie, true);
+        if (gpl) {
+            a6700_pciedma_complete(s, x->bank, BIT(x->q));      /* after the last chunk, as before */
+        } else {
+            a6700_dw_finish(s, x->bank, x->q, x->base, x->lie, true);
+        }
         return;
     }
     n = MIN(r->elem[r->idx].size - r->off, (uint32_t)A6700_DW_CHUNK);
-    if (!a6700_pciedma_in_ram(s, r->elem[r->idx].dst + r->off, n) &&
+    /* a chunk that becomes posted stores needs queue room: a GPL bank A always, a DW element unless AP DRAM */
+    if ((gpl ? x->bank == 0 : !a6700_pciedma_in_ram(s, r->elem[r->idx].dst + r->off, n)) &&
         a6700_spi0_mem_free() < DIV_ROUND_UP(n, A6700_SPI0_MEM_REC_BYTES)) {
         /* back-pressure: a PCIe credit stall; posted writes never fail [O PCIe flow control] */
         timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   (int64_t)(n * 1000000000ULL / A6700_DW_RATE_BPS));
         return;
     }
-    if (!a6700_dw_chunk(s, r, &n)) {
+    if (!a6700_dw_chunk(s, r, x->bank, gpl, &n)) {
         x->active = false;
         a6700_dw_inflight--;
-        a6700_dw_refuse(s, x->bank, x->q, x->base, A6700_DW_WHY_DST);
+        if (gpl) {
+            a6700_pciedma_complete(s, x->bank, BIT(16 + x->q));
+        } else {
+            a6700_dw_refuse(s, x->bank, x->q, x->base, A6700_DW_WHY_DST);
+        }
         return;
     }
     timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -18850,6 +18885,24 @@ static void a6700_dw_fire(void *opaque)
     A6700DwXfer *x = opaque;
 
     a6700_dw_step(a6700_dw_dev, x);
+}
+
+/* Starts the validated run of (bank, q): the first chunk now, the rest from the timer (DW channel or GPL slot). */
+static void a6700_dw_go(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base, bool lie, bool gpl)
+{
+    A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+
+    a6700_dw_gpl[bank][q] = gpl;
+    x->active = true;
+    x->lie = lie;
+    x->bank = bank;
+    x->q = q;
+    x->base = base;
+    a6700_dw_inflight++;
+    if (!x->timer) {
+        x->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_dw_fire, x);
+    }
+    a6700_dw_step(s, x);
 }
 
 /* AA.1: a doorbell on a non-GPL control word. LLE 0 is one block, LLE 1 walks the linked list. */
@@ -18915,16 +18968,7 @@ static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr ba
         *a6700_dw_ptr(s, base + A6700_DW_CH_LLP) = (uint32_t)stop;
         *a6700_dw_ptr(s, base + A6700_DW_CH_LLP + 4) = (uint32_t)(stop >> 32);
     }
-    x->active = true;
-    x->lie = lie;
-    x->bank = bank;
-    x->q = q;
-    x->base = base;
-    a6700_dw_inflight++;
-    if (!x->timer) {
-        x->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_dw_fire, x);
-    }
-    a6700_dw_step(s, x);
+    a6700_dw_go(s, bank, q, base, lie, false);
 }
 
 static uint64_t a6700_dw_hi_read(void *opaque, hwaddr off, unsigned size)
@@ -18954,139 +18998,132 @@ static const MemoryRegionOps a6700_dw_hi_ops = {
 };
 
 /*
- * plan AO (G1, G3, G8): one GPL slot of the link-up default branch (no cp-peer, no cp-link), parse, validate, execute.
- * LL is decided by ctrl1 & 0x200 (LLE): a list (0x300, LIE masked) of up to A6700_PCIEDMA_WALK_MAX entries, or else a
- * single block when the slot's size is not 0 (the plain copy 0x008 that backup, ulogio, upm and /dev/pcidma issue).
- * The bank decides the peer side: bank A's destination and bank B's source are CP bus addresses (a6700_bus_to_cp,
- * class GPL), the other side is AP DRAM.  Every entry is validated (kind, peer form, ranges) and the list must end
- * in a kind-6 terminator before any byte moves; otherwise the error bit is set and nothing is copied.  The slot words
- * are read through a6700_dw_ptr, which also serves the queue-7 slots above the 0x1000 register window [O E9249 2.5].
- * Bank A leaves as posted stores (the DW eDMA store); bank B loads A6700_SPI0_MEM_RD_MAX bytes per frame, and a UR
- * answer sets the error bit.
+ * plan AO (G1, G3, G8, G6): one GPL slot of the link-up default branch (no cp-peer, no cp-link), parse, validate, then
+ * run.  LL is decided by ctrl1 & 0x200 (LLE): a list (0x300, LIE masked) of up to A6700_PCIEDMA_WALK_MAX entries, or
+ * else a single block when the slot's size is not 0 (the plain copy 0x008 that backup, ulogio, upm and /dev/pcidma
+ * issue).  The bank decides the peer side: bank A's destination and bank B's source are CP bus addresses
+ * (a6700_bus_to_cp, class GPL), the other side is AP DRAM.  Every entry is validated (kind, peer form, ranges) and the
+ * list must end in a kind-6 terminator before any byte moves; otherwise the error bit is set and nothing is copied.
+ * The slot words are read through a6700_dw_ptr, which also serves the queue-7 slots above the 0x1000 register window
+ * [O E9249 2.5].
+ * The validated entries run through the DW eDMA's timed chunk engine (a6700_dw_go): A6700_DW_CHUNK bytes per tick at
+ * A6700_DW_RATE_BPS [A], bank A as posted stores (retried a tick later while the queue lacks room, so the queue is
+ * never overrun), bank B as one A6700_SPI0_MEM_RD_MAX load per chunk.  The done bit and INTID 198 come after the last
+ * chunk; a UR answer or a refused store ends the run with the error bit.
+ * A doorbell on a (bank, q) whose previous transfer still runs is refused: same channel registers as the DW eDMA, so
+ * the DW rule [I] holds (logged, no work, no status bit, the running transfer untouched).  The GPL driver's own
+ * behaviour for it is [U]: it serialises submits per queue.
  */
 #define A6700_PCIEDMA_WALK_MAX ((0x1000 - 0x70) / A6700_PCIEDMA_LIST_ENTRY)   /* Icdt node page, list at +0x70 [O E9249 2.6] */
 
-typedef struct A6700PciedmaSeg {
-    uint64_t local;         /* the AP DRAM side */
-    uint64_t src, dst;      /* as the slot wrote them (logs) */
-    uint32_t cp;            /* the peer side as a CP PA */
-    uint32_t len;
-} A6700PciedmaSeg;
-static A6700PciedmaSeg a6700_pciedma_seg[A6700_PCIEDMA_WALK_MAX];
+enum { A6700_WALK_REFUSED, A6700_WALK_STARTED, A6700_WALK_BUSY };
 static bool a6700_pciedma_mem_logged;   /* the first walked slot is logged once */
 
 static bool a6700_pciedma_seg_check(A6700Pciedma *s, unsigned bank, uint32_t kind, uint32_t len, uint64_t src,
-                                    uint64_t dst, A6700PciedmaSeg *g)
+                                    uint64_t dst)
 {
-    uint64_t peer = bank ? src : dst;
+    uint64_t peer = bank ? src : dst, local = bank ? dst : src;
+    uint32_t cp;
 
-    g->local = bank ? dst : src;
-    g->src = src;
-    g->dst = dst;
-    g->len = len;
     if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
         a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
         return false;
     }
-    if (!a6700_bus_to_cp(A6700_BUS_GPL, bank == 1, bank, peer, len, &g->cp)) {
+    if (!a6700_bus_to_cp(A6700_BUS_GPL, bank == 1, bank, peer, len, &cp)) {
         a6700_pciedma_bad(s, bank ? "bank B source is not a mapped peer bus address"
                                   : "bank A destination is not a mapped peer bus address", src, dst, len);
         return false;
     }
-    if (!a6700_pciedma_in_ram(s, g->local, len)) {
+    if (!a6700_pciedma_in_ram(s, local, len)) {
         a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
         return false;
     }
     return true;
 }
 
-static bool a6700_pciedma_walk(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
+static int a6700_pciedma_walk(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
 {
     uint32_t cmd = *a6700_dw_ptr(s, base) & ~BIT(3);    /* [O] the completion handler owns and clears bit 3 */
-    A6700PciedmaSeg *seg = a6700_pciedma_seg;
+    A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+    A6700DwRun *r = &a6700_dw_run[bank][q];
     unsigned n = 0, i;
 
+    QEMU_BUILD_BUG_ON(A6700_PCIEDMA_WALK_MAX > A6700_DW_LL_MAX);
+    if (x->active) {
+        if (!(a6700_dw_why_logged & BIT(A6700_DW_WHY_BUSY))) {
+            a6700_dw_why_logged |= BIT(A6700_DW_WHY_BUSY);
+            error_printf("a6700-pciedma: GPL doorbell bank %c q=%u refused: %s (no work, no status bit, the running "
+                         "transfer is untouched; logged once)\n", bank ? 'B' : 'A', q,
+                         a6700_dw_why_name[A6700_DW_WHY_BUSY]);
+        }
+        return A6700_WALK_BUSY;
+    }
     if (cmd & A6700_DW_LLE) {
         uint64_t list = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
         bool end = false;
 
         if (cmd != A6700_PCIEDMA_CMD_LIST) {
             a6700_pciedma_bad(s, "unknown slot command", 0, 0, cmd);
-            return false;
+            return A6700_WALK_REFUSED;
         }
         for (i = 0; i < A6700_PCIEDMA_WALK_MAX; i++) {
             uint64_t e = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+            uint32_t len;
 
             if (!a6700_pciedma_in_ram(s, e, A6700_PCIEDMA_LIST_ENTRY)) {
                 a6700_pciedma_bad(s, "command list outside guest DRAM", list, 0, 0);
-                return false;
+                return A6700_WALK_REFUSED;
             }
             if (a6700_pciedma_ld32(e) == A6700_PCIEDMA_KIND_END) {
                 end = true;
                 break;
             }
-            if (!a6700_pciedma_seg_check(s, bank, a6700_pciedma_ld32(e), a6700_pciedma_ld32(e + 0x04),
-                                         a6700_pciedma_ld64(e + 0x08), a6700_pciedma_ld64(e + 0x10), &seg[n])) {
-                return false;
+            len = a6700_pciedma_ld32(e + 0x04);
+            if (!a6700_pciedma_seg_check(s, bank, a6700_pciedma_ld32(e), len, a6700_pciedma_ld64(e + 0x08),
+                                         a6700_pciedma_ld64(e + 0x10))) {
+                return A6700_WALK_REFUSED;
             }
-            n++;
+            if (len) {                                  /* a zero-length entry moves nothing */
+                r->elem[n].src = a6700_pciedma_ld64(e + 0x08);
+                r->elem[n].dst = a6700_pciedma_ld64(e + 0x10);
+                r->elem[n].size = len;
+                n++;
+            }
         }
         if (!end) {
             a6700_pciedma_bad(s, "command list has no kind-6 terminator within the node page", list, 0, 0);
-            return false;
+            return A6700_WALK_REFUSED;
         }
     } else {
         uint32_t len = *a6700_dw_ptr(s, base + A6700_DW_CH_SIZE);
+        uint64_t src = a6700_dw_reg64(s, base + A6700_DW_CH_SAR), dst = a6700_dw_reg64(s, base + A6700_DW_CH_DAR);
 
         if (cmd != 0 || !len) {
             a6700_pciedma_bad(s, cmd ? "unknown slot command" : "zero-length copy", 0, 0, cmd ? cmd : len);
-            return false;
+            return A6700_WALK_REFUSED;
         }
-        if (!a6700_pciedma_seg_check(s, bank, A6700_PCIEDMA_KIND_COPY, len, a6700_dw_reg64(s, base + A6700_DW_CH_SAR),
-                                     a6700_dw_reg64(s, base + A6700_DW_CH_DAR), &seg[0])) {
-            return false;
+        if (!a6700_pciedma_seg_check(s, bank, A6700_PCIEDMA_KIND_COPY, len, src, dst)) {
+            return A6700_WALK_REFUSED;
         }
+        r->elem[0].src = src;
+        r->elem[0].dst = dst;
+        r->elem[0].size = len;
         n = 1;
     }
-    for (i = 0; i < n; i++) {
-        const A6700PciedmaSeg *g = &seg[i];
-        uint32_t done = 0;
-
-        while (done < g->len) {
-            uint8_t buf[A6700_SPI0_MEM_RD_MAX];
-            uint32_t m = MIN(g->len - done, (uint32_t)sizeof(buf));
-
-            if (bank == 0) {
-                /* posted stores of the AP DRAM source, in order (the DW eDMA store) */
-                address_space_rw(&address_space_memory, g->local + done, MEMTXATTRS_UNSPECIFIED, buf, m, false);
-                if (!a6700_dw_store(g->cp + done, buf, m)) {
-                    return false;
-                }
-            } else {
-                int rc = a6700_spi0_mem_read_buf(a6700_spi0_dev, (uint64_t)g->cp + done, m, buf);
-
-                if (rc != A6700_SPI0_RD_OK) {
-                    if (rc == A6700_SPI0_RD_UR) {
-                        a6700_pciedma_bad(s, "bank B source load was answered UR (the CP address is not RAM)",
-                                          g->src, g->dst, g->len);
-                    }
-                    return false;
-                }
-                address_space_rw(&address_space_memory, g->local + done, MEMTXATTRS_UNSPECIFIED, buf, m, true);
-            }
-            done += m;
+    r->n = n;
+    r->idx = 0;
+    r->off = 0;
+    a6700_dw_go(s, bank, q, base, false, true);         /* the first chunk moves now */
+    if (r->idx || r->off) {                             /* bytes moved */
+        if (!a6700_pciedma_mem_logged) {
+            a6700_pciedma_mem_logged = true;
+            error_printf("a6700-pciedma: plan AM route q=%u %u segment(s), first len=%u src=%" PRIx64 " dst=%" PRIx64
+                         " (%s over the MEM link, timed)\n", q, n, r->elem[0].size, r->elem[0].src, r->elem[0].dst,
+                         bank ? "loads" : "posted stores");
         }
+        a6700_pciedma_first_copy(s, q, r->elem[0].size, r->elem[0].src, r->elem[0].dst);
     }
-    if (!a6700_pciedma_mem_logged) {
-        a6700_pciedma_mem_logged = true;
-        error_printf("a6700-pciedma: plan AM route q=%u %u segment(s), first len=%u src=%" PRIx64 " dst=%" PRIx64
-                     " (%s over the MEM link)\n", q, n, seg[0].len, seg[0].src, seg[0].dst,
-                     bank ? "loads" : "posted stores");
-    }
-    if (n) {
-        a6700_pciedma_first_copy(s, q, seg[0].len, seg[0].src, seg[0].dst);
-    }
-    return true;
+    return A6700_WALK_STARTED;
 }
 
 static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
@@ -19107,7 +19144,7 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
     }
     if (s->strict) {
         /* E9417 #3: accepted doorbell (q <= 7): one completion is now owed */
-        if ((s->outstanding[0] | s->outstanding[1]) & BIT(q)) {
+        if (s->outstanding[bank] & BIT(q)) {
             error_printf("a6700-pciedma: doorbell bank %c q=%u while q "
                          "outstanding (A 0x%02x B 0x%02x)\n", bank ? 'B' : 'A',
                          q, s->outstanding[0], s->outstanding[1]);
@@ -19139,7 +19176,11 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
     } else if (s->link) {
         ok = a6700_pciedma_link_issue(s, bank, q, base, cmd);
     } else if (walk) {
-        ok = a6700_pciedma_walk(s, bank, q, base);
+        /* plan AO (G6): a started slot completes from the engine after its last chunk, a busy one has no status */
+        if (a6700_pciedma_walk(s, bank, q, base) != A6700_WALK_REFUSED) {
+            return;
+        }
+        ok = false;
     } else if (cmd == A6700_PCIEDMA_CMD_COPY) {
         uint32_t len = a6700_pciedma_word(s, base + 0x08);
         uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);

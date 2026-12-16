@@ -7334,13 +7334,78 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
 }
 
 /*
- * plan AM (b): the copy of the reverse mode (no shadow).  Bank A: each entry's local bytes leave as posted stores
- * to the peer bus address, in order (8/4/2/1-byte records, the split of the DW eDMA store); they are queued and
- * leave at the CP's stop, so the done bit that follows is posted behind them.  Bank B: each entry is loaded from the
- * AP's DRAM, A6700_SPI0_MEM_RD_REV_MAX bytes per frame, and written into CP DRAM once the AP has answered (the
- * completion follows the data).  A refused access is named by the link and stops the VM; the copy stops there.
+ * plan AO (G6): bank A of the reverse mode (no shadow).  Each entry's local bytes leave as posted stores to the peer
+ * bus address, in order (8/4/2/1-byte records, the split of the DW eDMA store); they are queued and leave at the CP's
+ * stop, so the done bit that follows is posted behind them.  The queue is bounded (spi0_mem_free): while a chunk does
+ * not fit, the rest of the list stays in cp_dmac_post and continues from a timer tick, one CP_DMAC_TICK of bytes per
+ * tick at A6700_PCIE_RATE_BPS [A], instead of failing.  The done bit and INTID 403 come after the last entry.  With room
+ * (the usual case) the whole list is posted at the doorbell, as before.  A refused store is named by the link and
+ * stops the VM; the list ends there.  File-scope state (layout-neutral); one list at a time, a second bank-A issue
+ * while it runs is refused.
  */
-static uint64_t cp_dmac_do_reverse(CpDmac *s, unsigned bank, const CpDmacCopy *copies, unsigned n)
+#define CP_DMAC_TICK  0x1000        /* bytes posted per timer tick: the AP engine's A6700_DW_CHUNK */
+enum { CP_POST_DONE, CP_POST_WAIT, CP_POST_STOP };
+static struct {
+    bool active, short_logged;
+    CpDmac *s;
+    unsigned q, n, k;               /* queue, entries, current entry */
+    uint32_t off;                   /* bytes of entry k already posted */
+    uint64_t total, pc;             /* bytes posted, the issuing guest pc (names a refusal) */
+    CpDmacCopy copies[CP_DMAC_LIST_CAP];
+    QEMUTimer *timer;
+} cp_dmac_post;
+
+/* Posts from the cursor: at most `budget` bytes, and only while the queue has room for the next 256-byte chunk. */
+static int cp_dmac_post_run(uint64_t budget)
+{
+    uint8_t buf[0x100];
+
+    while (cp_dmac_post.k < cp_dmac_post.n) {
+        const CpDmacCopy *c = &cp_dmac_post.copies[cp_dmac_post.k];
+        uint64_t bus = 0x800000000ULL | c->shadow;      /* the planner keeps the low 32 bits */
+
+        while (cp_dmac_post.off < c->len) {
+            uint32_t off = cp_dmac_post.off, chunk = MIN(c->len - off, (uint32_t)sizeof(buf)), i = 0;
+
+            if (!budget) {
+                return CP_POST_WAIT;
+            }
+            if (a6700_spi0_mem_free() < DIV_ROUND_UP(chunk, A6700_SPI0_MEM_REC_BYTES)) {
+                if (!cp_dmac_post.short_logged) {
+                    cp_dmac_post.short_logged = true;
+                    cp_dmac_log("bank A q %u: the posted-store queue is short at entry %u offset 0x%x; the rest of the "
+                                "list continues from a timer tick (plan AO)", cp_dmac_post.q, cp_dmac_post.k, off);
+                }
+                return CP_POST_WAIT;
+            }
+            address_space_rw(&address_space_memory, c->local + off, MEMTXATTRS_UNSPECIFIED, buf, chunk, false);
+            while (i < chunk) {
+                uint32_t r = chunk - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+
+                if (!a6700_spi0_mem_write_rev(cp_spi0_dev, bus + off + i, ldn_le_p(buf + i, m), m,
+                                              "dmac bank A", cp_dmac_post.pc)) {
+                    return CP_POST_STOP;
+                }
+                i += m;
+            }
+            cp_dmac_post.off += chunk;
+            budget -= MIN(budget, chunk);
+        }
+        cp_dmac_log("copy bank A entry %u: local 0x%08llx -> peer bus 0x%llx len 0x%x (posted, reverse link)",
+                    cp_dmac_post.k, (unsigned long long)c->local, (unsigned long long)bus, c->len);
+        cp_dmac_post.total += c->len;
+        cp_dmac_post.k++;
+        cp_dmac_post.off = 0;
+    }
+    return CP_POST_DONE;
+}
+
+/*
+ * plan AM (b): bank B of the reverse mode: each entry is loaded from the AP's DRAM, A6700_SPI0_MEM_RD_REV_MAX bytes per
+ * frame, and written into CP DRAM once the AP has answered (the completion follows the data).  A refused access is
+ * named by the link and stops the VM; the copy stops there.
+ */
+static uint64_t cp_dmac_do_reverse(CpDmac *s, const CpDmacCopy *copies, unsigned n)
 {
     uint64_t total = 0, pc = cp_dmac_guest_pc();
     unsigned k;
@@ -7349,42 +7414,19 @@ static uint64_t cp_dmac_do_reverse(CpDmac *s, unsigned bank, const CpDmacCopy *c
         uint64_t local = copies[k].local;
         uint64_t bus = 0x800000000ULL | copies[k].shadow;   /* the planner keeps the low 32 bits */
         uint32_t len = copies[k].len, off = 0;
+        uint8_t rbuf[A6700_SPI0_MEM_RD_REV_MAX];
 
-        if (bank == 0) {
-            uint8_t buf[0x100];
+        while (off < len) {
+            uint32_t chunk = MIN(len - off, (uint32_t)sizeof(rbuf));
 
-            while (off < len) {
-                uint32_t chunk = MIN(len - off, (uint32_t)sizeof(buf)), i = 0;
-
-                address_space_rw(&address_space_memory, local + off, MEMTXATTRS_UNSPECIFIED, buf, chunk, false);
-                while (i < chunk) {
-                    uint32_t r = chunk - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
-
-                    if (!a6700_spi0_mem_write_rev(cp_spi0_dev, bus + off + i, ldn_le_p(buf + i, m), m,
-                                                  "dmac bank A", pc)) {
-                        return total;
-                    }
-                    i += m;
-                }
-                off += chunk;
+            if (!a6700_spi0_mem_read_rev(cp_spi0_dev, bus + off, chunk, rbuf, "dmac bank B", pc)) {
+                return total;
             }
-            cp_dmac_log("copy bank A entry %u: local 0x%08llx -> peer bus 0x%llx len 0x%x (posted, reverse link)",
-                        k, (unsigned long long)local, (unsigned long long)bus, len);
-        } else {
-            uint8_t rbuf[A6700_SPI0_MEM_RD_REV_MAX];
-
-            while (off < len) {
-                uint32_t chunk = MIN(len - off, (uint32_t)sizeof(rbuf));
-
-                if (!a6700_spi0_mem_read_rev(cp_spi0_dev, bus + off, chunk, rbuf, "dmac bank B", pc)) {
-                    return total;
-                }
-                address_space_rw(&address_space_memory, local + off, MEMTXATTRS_UNSPECIFIED, rbuf, chunk, true);
-                off += chunk;
-            }
-            cp_dmac_log("copy bank B entry %u: peer bus 0x%llx -> local 0x%08llx len 0x%x (answered by the AP)",
-                        k, (unsigned long long)bus, (unsigned long long)local, len);
+            address_space_rw(&address_space_memory, local + off, MEMTXATTRS_UNSPECIFIED, rbuf, chunk, true);
+            off += chunk;
         }
+        cp_dmac_log("copy bank B entry %u: peer bus 0x%llx -> local 0x%08llx len 0x%x (answered by the AP)",
+                    k, (unsigned long long)bus, (unsigned long long)local, len);
         total += len;
     }
     return total;
@@ -7530,6 +7572,31 @@ static void cp_peer_pull_note(uint64_t pa, const uint8_t *slot,
 static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
                              const char *plan_reason);
 
+/* The list is done: the done bit and the INTID 403 line, after the data (completion follows the data). */
+static void cp_dmac_finish(CpDmac *s, unsigned bank, unsigned q, unsigned ncopies, uint64_t total)
+{
+    s->status[bank] |= 1u << q;
+    cp_dmac_update_irq(s);
+    cp_dmac_log("done bank %c q %u: %u entries, %llu bytes; status 0x%08x, "
+                "INTID %d line %d", bank ? 'B' : 'A', q, ncopies,
+                (unsigned long long)total, s->status[bank], CP_DMAC_INTID,
+                s->status[0] != 0 || s->status[1] != 0);
+}
+
+/* plan AO (G6): one tick of a bank-A list that did not fit the posted-store queue. */
+static void cp_dmac_post_fire(void *opaque)
+{
+    int rc = cp_dmac_post_run(CP_DMAC_TICK);
+
+    if (rc == CP_POST_WAIT) {
+        timer_mod(cp_dmac_post.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)(CP_DMAC_TICK * 1000000000ULL / A6700_PCIE_RATE_BPS));
+        return;
+    }
+    cp_dmac_post.active = false;
+    cp_dmac_finish(cp_dmac_post.s, 0, cp_dmac_post.q, cp_dmac_post.n, cp_dmac_post.total);
+}
+
 static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
 {
     CpDmacCopy copies[CP_DMAC_LIST_CAP];
@@ -7558,6 +7625,11 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
     if (!s->armed[bank][q]) {
         cp_dmac_log("refused issue bank %c q %u: the queue was never kicked "
                     "(no state change)", bank ? 'B' : 'A', q);
+        return;
+    }
+    if (bank == 0 && cp_dmac_post.active) {
+        cp_dmac_log("refused issue bank A q %u: the list of q %u is still being posted (no queueing)",
+                    q, cp_dmac_post.q);
         return;
     }
     /* C7: list mode only; the inline form (control 8) is never half-executed. */
@@ -7594,19 +7666,36 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
         }
         return;
     }
-    total = cp_dmac_reverse(s) ? cp_dmac_do_reverse(s, bank, copies, ncopies)
-                               : cp_dmac_do_copies(s, bank, copies, ncopies);
+    if (bank == 0 && cp_dmac_reverse(s)) {
+        /* plan AO (G6): posted with room at once, else the rest from a timer tick (cp_dmac_post_run) */
+        memcpy(cp_dmac_post.copies, copies, ncopies * sizeof(copies[0]));
+        cp_dmac_post.s = s;
+        cp_dmac_post.q = q;
+        cp_dmac_post.n = ncopies;
+        cp_dmac_post.k = cp_dmac_post.off = 0;
+        cp_dmac_post.total = 0;
+        cp_dmac_post.pc = cp_dmac_guest_pc();
+        cp_dmac_post.short_logged = false;
+        if (cp_dmac_post_run(UINT64_MAX) == CP_POST_WAIT) {
+            cp_dmac_post.active = true;
+            if (!cp_dmac_post.timer) {
+                cp_dmac_post.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_dmac_post_fire, NULL);
+            }
+            timer_mod(cp_dmac_post.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)(CP_DMAC_TICK * 1000000000ULL / A6700_PCIE_RATE_BPS));
+            return;                     /* the done bit and INTID 403 follow the last entry */
+        }
+        total = cp_dmac_post.total;
+    } else {
+        total = cp_dmac_reverse(s) ? cp_dmac_do_reverse(s, copies, ncopies)
+                                   : cp_dmac_do_copies(s, bank, copies, ncopies);
+    }
     if (bank == 0 && s->link && !cp_link_publish_flush(s->link)) {
         cp_dmac_log("bank A q %u: the peer link refused the WRITE frame; the "
                     "copy stays in the model shadow and nothing was published",
                     q);
     }
-    s->status[bank] |= 1u << q;
-    cp_dmac_update_irq(s);
-    cp_dmac_log("done bank %c q %u: %u entries, %llu bytes; status 0x%08x, "
-                "INTID %d line %d", bank ? 'B' : 'A', q, ncopies,
-                (unsigned long long)total, s->status[bank], CP_DMAC_INTID,
-                s->status[0] != 0 || s->status[1] != 0);
+    cp_dmac_finish(s, bank, q, ncopies, total);
 }
 
 static uint32_t cp_dmac_word_read(CpDmac *s, hwaddr w)
