@@ -18507,14 +18507,16 @@ static bool a6700_dw_span(A6700Pciedma *s, uint64_t src, uint64_t dst, uint32_t 
 
         address_space_rw(&address_space_memory, src + done, MEMTXATTRS_UNSPECIFIED,
                          buf, n, false);
-        for (i = 0; i < n; i += 8) {
-            uint32_t m = MIN(n - i, 8u);
+        for (i = 0; i < n; ) {
+            /* posted stores of 8/4/2/1 bytes (ldn_le_p takes only those sizes; a tail of 3, 5, 6 or 7 is split) */
+            uint32_t r = n - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
 
             if (!a6700_spi0_mem_write(a6700_spi0_dev, (uint32_t)(pa + done + i),
                                       ldn_le_p(buf + i, m), m)) {
                 *why = A6700_DW_WHY_DST;
                 return false;
             }
+            i += m;
         }
         done += n;
     }
