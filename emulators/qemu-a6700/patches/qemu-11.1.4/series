@@ -20,4 +20,5 @@
 0020-a6700-patch-sdhci_sdma_resume.patch
 0021-a6700-patch-rr_parallel_time.patch
 0022-a6700-patch-pl330_exec_limit.patch
-0023-a6700-build-integration.patch
+0023-a6700-patch-sp804_timer_irq.patch
+0024-a6700-build-integration.patch

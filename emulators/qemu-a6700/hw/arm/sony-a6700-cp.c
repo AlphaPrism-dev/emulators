@@ -1872,9 +1872,10 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 #define CP_ADAM_GICD      0x01021000u   /* [O] GICv2 distributor */
 #define CP_ADAM_GICC      0x01022000u   /* [O] GICv2 CPU interface (PERIPHBASE 0x01020000 [I]) */
 #define CP_ADAM_NIRQ      192           /* [O] INTIDs 0..191: ICFGR stores at +0xC08..+0xC2C */
-#define CP_ADAM_TICK_INTID 53           /* [O] INTID 53 enabled (ISENABLER1 bit 21), target CPU0 */
+#define CP_ADAM_TIM_INTID 51            /* [O] app table 0xFE7AD04: INTIDs 0x33..0x3A; timer t of module m = 51 + 2m + t (plan AP) */
 #define CP_ADAM_TIM_HZ    48000000u     /* [I] SP804 clock: LOAD 48000 = 1 ms tick (census 4, 0x01001000) */
-#define CP_ADAM_TIM_BASE  0x01000000u   /* [O] SP804 #0 (+0x0000, error delay), #1 (0x01001000), #2 (0x01002000) */
+#define CP_ADAM_TIM_BASE  0x01000000u   /* [O] SP804 #0 (+0x0000, error delay), #1 (0x01001000, the loader tick: timer 0 = INTID 53 [O]), #2 (0x01002000), #3 (0x01003000, plan AP) */
+#define CP_ADAM_NTIM      4
 #define CP_ADAM_DMA_BASE  0x0100B000u   /* [I identity, O registers] memory-to-memory copy engine */
 #define CP_ADAM_UART_BASE 0x0100D000u   /* [O] PL011: IBRD 0x34, FBRD 5, LCR_H 0x60, CR 0x301 */
 #define CP_ADAM_PHY_BASE  0x02000000u   /* [O strings] Synopsys DWC DDR PHY APB, 16-bit registers at 2 x regaddr */
@@ -1890,7 +1891,7 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 #define CP_ADAM_DDR_SIZE  0x10000000u
 #define CP_ADAM_CPRAM_BASE 0xF8000000ULL /* [I] CP RAM for the buffer objects (census 6, loader-independent) */
 #define CP_ADAM_CPRAM_SIZE 0x01000000u   /* 16 MiB: M6 pages 0xF8000000..0xF8FFFFFF */
-#define CP_ADAM_NSTORE    8
+#define CP_ADAM_NSTORE    12
 /*
  * plan AO (adam=on, default on; file-scope state, layout-neutral except the added devices): the app devices on the
  * path from its entry 0x0FE10000 to B004 = 3 (census adam-app-census.md sections 2 and 5; app fn = function of
@@ -1900,10 +1901,34 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
  *   - Storage: 0x01019000 system-counter enable word (bit 0 by read-modify-write at 0x0FE10100 and in fn 0xFE18E0C;
  *     the counter runs regardless, meaning [U]). GPIO ports 0x01005100..0x01005600 inside the 0x01005000 page.
  *   - cp_adam_pl330, cp_adam_pl022: QEMU's pl330 and pl022 (devices_create).
- *   - Left fail-closed (the catch-all stops on them, not on the boot path): the 4th SP804 0x01003000 (only the NPU
- *     driver), VIPLite NPU 0x03000000 (IRQ 94), JNP/AIF 0x0300C000/0x0300D000, the DDR/PHY power library (0x01018000
- *     key block, PHY alias 0x03100000).
+ *   - Left fail-closed (the catch-all stops on them): the NPU front-end 0x03002000/0x03003000 (INTID 95) and the PHY
+ *     alias 0x03100000; neither is touched before B004 = 3 [O decode, plan AP]. The census rows for the SP804 #3, the
+ *     NPU, JNP/AIF and the 0x01018000 key block were wrong: plan AP models them.
  *   - CPU1 stays held: the app kernel is single-processor (TSysPrNum 1) [O]; the INTROM release is [U].
+ */
+/*
+ * plan AP (adam=on, default on; file-scope state, no new option): the devices the user main's Initialize loops reach
+ * through virtual dispatch (obj->vtbl[2], fn 0xFE1F274 -> fn 0xFE20C98, fn 0xFE21264 ...), all before B004 = 3
+ * (fn 0xFE1DF90). Evidence: adam-npu-jnp.md (static decode, run ao-look: 32 unmapped accesses), adam-ddrpower.md.
+ * Labels as plan AI2.
+ *   - SP804 x4 with one interrupt per timer (the sp804 patch's "timer-irq" outputs): the VIP driver's 1-unit delay
+ *     (fn 0xFE3ABC8 -> 0xFE3AC84 -> fn 0xFE37734) arms module 0 timer 1 and waits on an event flag with an infinite
+ *     timeout; the flag is set by the INTID 52 handler [O]. Module m timer t -> INTID 51 + 2m + t [O table 0xFE7AD04].
+ *   - VIPLite NPU 0x03000000 (Vivante GC register layout [I], INTID 94 not raised): storage, except 0x004 idle reads
+ *     0xFFFFFFFF [I], 0x000 clock control reads written | 0x30000 (the reset loop tests (v & 0x30000) == 0x30000 [O]),
+ *     0x010 interrupt acknowledge is read-to-clear with no source (reads 0), 0x388 reads 0 (reset loop, bit 0 clear is
+ *     good [O]). A silent NPU costs one 100 ms timeout of the init-states command, whose result is ignored [O]. The chip
+ *     ID words 0x020/0x024/0x028/0x030 are storage, reset 0 [U values; the boot path compares none, network create
+ *     later compares 0x030 with the network's target [U]].
+ *   - JNP 0x0300C000 (INTID 140) and AIF 0x0300D000 (INTID 141), neither interrupt raised: storage, the busy
+ *     registers read 0 (JNP +0x08 bit 0, AIF +0x04; the boot path only tests them [O]). The AIF LUT window (+0xE0..+0xFC)
+ *     is write-only storage on the boot path [O]. JNP/AIF Initialize runs twice (loop 1 and loop 2); storage covers it.
+ *   - Key block 0x01018000 (fn 0xFE436BC, after the DDR reprogram fn 0xFE439C4): one storage page, reset 0. +0x18
+ *     bit 3 reads 0 [U: the real value], which takes the no-write path; with bit 3 set the app writes +0x08, +0x40,
+ *     +0x00 = 0xAA02, polls +0x0C bit 5 = 1 and writes +0x10 = 0x20, which is not modelled.
+ *   - DDRC 0x03207680 bit 31 reads 0 (cp_adam_ddrc_read): the app's own write -> poll pairs 0xFE43BB2 -> 0xFE43BB4 and
+ *     0xFE43BC2 -> 0xFE43BC6 (helper fn 0xFE439A8) wait for the request bit 31 [I] to clear, so the command completes
+ *     at once. The loader's 0x7780 bit 0 rule is unchanged.
  */
 #define CP_ADAM_CNTFRQ    12000000u     /* [I] TVAL 12000 = 1 ms (TTimPeriod 1), log time = CNTPCT / 12 us [O fn 0xFE18400, 0xFE18E0C] */
 #define CP_ADAM_GPIO_LO   0x100u        /* [O] ports 0x01005100..0x010056FF = +0x100..+0x6FF of adam.pinmux, stride 0x100 */
@@ -1922,6 +1947,9 @@ typedef struct CpAdamPage {
 } CpAdamPage;
 
 #define CP_ADAM_PAGE_GPIO 0     /* plan AO: index of the page whose +0x100..+0x6FF are the GPIO ports (the struct stays layout-neutral) */
+#define CP_ADAM_PAGE_NPU  8     /* plan AP: indices of the NPU, JNP and AIF pages (derived registers in cp_adam_npu_read) */
+#define CP_ADAM_PAGE_JNP  9
+#define CP_ADAM_PAGE_AIF  10
 
 static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
     { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4); GPIO ports (plan AO) */
@@ -1932,6 +1960,10 @@ static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
     { "adam.ddr-clk0", 0x03180000, 0x1000, false, NULL },  /* 0xFF stores (loader +0x25EC, +0x2600) */
     { "adam.ddr-clk", 0x031C0000, 0x1000, false, NULL },   /* +0x120 gate (loader +0x1990) */
     { "adam.syscnt", 0x01019000, 0x1000, false, NULL },    /* plan AO: +0x00 system-counter enable, bit 0 [I], storage */
+    { "adam.npu", 0x03000000, 0x1000, false, NULL },       /* plan AP: VIPLite NPU, register size 0x1000 [O platform struct +0x20] */
+    { "adam.jnp", 0x0300C000, 0x1000, false, NULL },       /* plan AP: JNP engine, +0x08 bit 0 busy */
+    { "adam.aif", 0x0300D000, 0x1000, false, NULL },       /* plan AP: AIF block, +0x04 busy */
+    { "adam.key", 0x01018000, 0x1000, false, NULL },       /* plan AP: key block of the DDR power library, +0x18 bit 3 = 0 */
 };
 
 typedef struct CpAdamDev {
@@ -6282,6 +6314,47 @@ static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned 
     return false;
 }
 
+/*
+ * plan AP: the derived registers of the NPU, JNP and AIF pages (the rest of each page is storage). No command is
+ * executed and no interrupt is raised, so every status the boot path polls reads "idle" [O decode adam-npu-jnp.md]:
+ *   - NPU +0x004 idle: all 20 bits set (wait-idle tests (v & 0xFFFFF) == 0xFFFFF; the reset loop tests bit 0 set) [O];
+ *   - NPU +0x000 clock control: the written value with bits 17:16 (IDLE_3D / IDLE_2D) set [I], as the reset loop
+ *     requires (v & 0x30000) == 0x30000 [O];
+ *   - NPU +0x010 interrupt acknowledge: read-to-clear, no source, so 0 [I]; +0x388 reads 0 (reset loop: bit 0 clear is
+ *     good [O]);
+ *   - JNP +0x08 bit 0 and AIF +0x04 busy read 0 [O: init refuses on bit 0 set; AIF loops while non-zero].
+ */
+static bool cp_adam_npu_read(const CpAdamPage *p, hwaddr off, unsigned size, uint64_t *v)
+{
+    hwaddr word = off & ~3ULL;
+    uint32_t w;
+
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_NPU]) {
+        switch (word) {
+        case 0x000:
+            w = ldl_le_p(p->buf) | 0x30000;
+            break;
+        case 0x004:
+            w = 0xFFFFFFFF;
+            break;
+        case 0x010:
+        case 0x388:
+            w = 0;
+            break;
+        default:
+            return false;
+        }
+    } else if (p == &cp_adam_pages[CP_ADAM_PAGE_JNP] && word == 0x08) {
+        w = ldl_le_p(p->buf + word) & ~1u;
+    } else if (p == &cp_adam_pages[CP_ADAM_PAGE_AIF] && word == 0x04) {
+        w = 0;
+    } else {
+        return false;
+    }
+    *v = (w >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+    return true;
+}
+
 /* plan AI2: storage page access (plain bytes; the self-clearing request/ack word reads 0) */
 static uint64_t cp_adam_page_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -6295,6 +6368,9 @@ static uint64_t cp_adam_page_read(void *opaque, hwaddr off, unsigned size)
         return 0;   /* [I self-clear, O poll] 0x01033080 reads 0 at once after the write (+0x1B24 etc.) */
     }
     if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_read(p->buf, off, size, &v)) {
+        return v;
+    }
+    if (cp_adam_npu_read(p, off, size, &v)) {
         return v;
     }
     return ldn_le_p(p->buf + off, size);
@@ -6463,6 +6539,13 @@ static uint64_t cp_adam_ddrc_read(void *opaque, hwaddr off, unsigned size)
         uint32_t w710 = ldl_le_p(cp_adam_ddrc + 0x7710);
 
         v = (v & ~0xFF0u) | ((((w710 >> 8) & 1) && !((w710 >> 9) & 1)) ? 0x10u : 0);
+    } else if (off == 0x7680) {
+        /*
+         * plan AP [O app pairs, I request bit]: bit 31 reads 0, the command completes at once. The app writes
+         * 0x87xxxxxx and polls (v & 0x80000000) == 0 through fn 0xFE439A8: 0xFE43BB2 -> 0xFE43BB4 and
+         * 0xFE43BC2 -> 0xFE43BC6. The loader's pairs poll 0x7780 bit 0 instead (the write rule below).
+         */
+        v &= ~0x80000000u;
     }
     return v;
 }
@@ -6566,7 +6649,10 @@ static Chardev *cp_adam_uart_chardev(void)
     return qemu_chardev_new(NULL, TYPE_CHARDEV_CP_ADAM_UART, NULL, NULL, &error_fatal);
 }
 
-/* plan AI2 SP804 (qdev "sp804"): both clocks 48 MHz [I]; the sysbus IRQ merges both timers */
+/*
+ * plan AI2 SP804 (qdev "sp804"): both clocks 48 MHz [I]; the sysbus IRQ merges both timers. Plan AP: each timer's own
+ * interrupt is the named GPIO output "timer-irq" (the sp804_timer_irq patch, series 0023).
+ */
 static DeviceState *cp_adam_sp804(MemoryRegion *space, uint32_t base)
 {
     DeviceState *dev = qdev_new("sp804");
@@ -6636,7 +6722,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
 {
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *gicbus = SYS_BUS_DEVICE(gic);
-    DeviceState *tick, *uart;
+    DeviceState *uart;
     MemoryRegion *mr, *ddr, *f8;
     A6700SnapBlob *b;
 
@@ -6666,11 +6752,19 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
         qdev_connect_gpio_out(cpudev, GTIMER_SEC, qdev_get_gpio_in(gic, ppibase + 13));
     }
 
-    /* [O] SP804 #0 error delay (output unconnected, polled), #1 the 1 ms tick (INTID 53), #2 timebase */
-    cp_adam_sp804(space, CP_ADAM_TIM_BASE);
-    tick = cp_adam_sp804(space, CP_ADAM_TIM_BASE + 0x1000);
-    cp_adam_sp804(space, CP_ADAM_TIM_BASE + 0x2000);
-    sysbus_connect_irq(SYS_BUS_DEVICE(tick), 0, qdev_get_gpio_in(gic, CP_ADAM_TICK_INTID - 32));
+    /*
+     * [O] SP804 #0 error delay (+0x20 timer 1 = INTID 52 is the VIP driver's 1-unit delay, plan AP), #1 the 1 ms tick
+     * (timer 0 = INTID 53), #2 timebase, #3 (plan AP, only the NPU driver). Each timer has its own interrupt:
+     * timer t of module m -> INTID 51 + 2m + t [O table 0xFE7AD04]; the combined IRQ of a module stays unwired.
+     */
+    for (unsigned m = 0; m < CP_ADAM_NTIM; m++) {
+        DeviceState *tim = cp_adam_sp804(space, CP_ADAM_TIM_BASE + m * 0x1000);
+
+        for (unsigned t = 0; t < 2; t++) {
+            qdev_connect_gpio_out_named(tim, "timer-irq", t,
+                                        qdev_get_gpio_in(gic, CP_ADAM_TIM_INTID + 2 * m + t - 32));
+        }
+    }
 
     /* [O] PL011 at 0x0100D000, output to the log (cp_adam_uart_chardev) */
     uart = qdev_new("pl011");
@@ -6726,15 +6820,18 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     }
     a6700_snap_buf(b, cp_adam_ddrc, CP_ADAM_DDRC_SIZE);
     a6700_snap_buf(b, cp_adam_phy, CP_ADAM_PHY_SIZE);
-    error_printf("sony-a6700-cp: adam devices (plan AI2): GIC 0x%x/0x%x 192 INTIDs, SP804 x3 48 MHz, "
+    error_printf("sony-a6700-cp: adam devices (plan AI2): GIC 0x%x/0x%x 192 INTIDs, SP804 x4 48 MHz, "
                  "PL011 0x%x (log), copy engine 0x%x, %u storage pages, PHY 8 MiB, DDRC 32 KiB, "
                  "DDR 256 MiB, CP RAM 0xF8000000 16 MiB\n", CP_ADAM_GICD, CP_ADAM_GICC,
                  CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
     error_printf("sony-a6700-cp: adam app devices (plan AO): PL330 0x%x INTIDs 91/92 abort 93 and 0x%x 142/143 "
                  "abort 144 [A], PL022 0x%x INTID 65 and 0x%x INTID 71 [A] (no slave), GPIO ports "
                  "0x01005100..0x01005600 set/clear/loopback [I] (no interrupt), 0x01019000 storage [I]; "
-                 "fail-closed: SP804 #3 0x01003000, NPU 0x03000000, JNP/AIF 0x0300C000/0x0300D000, "
-                 "0x01018000, 0x03100000\n", CP_ADAM_PL330A, CP_ADAM_PL330B, CP_ADAM_SSP0, CP_ADAM_SSP1);
+                 "fail-closed: NPU front-end 0x03002000/0x03003000, 0x03100000\n",
+                 CP_ADAM_PL330A, CP_ADAM_PL330B, CP_ADAM_SSP0, CP_ADAM_SSP1);
+    error_printf("sony-a6700-cp: adam app devices (plan AP): SP804 x4 per-timer INTID 51 + 2m + t [O], NPU 0x03000000 "
+                 "(INTID 94 not raised), JNP 0x0300C000 (140), AIF 0x0300D000 (141), key block 0x01018000 storage, "
+                 "DDRC 0x03207680 bit 31 reads 0\n");
 }
 
 /*
