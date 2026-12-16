@@ -17,4 +17,5 @@
 0017-a6700-patch-gic_dbg.patch
 0018-a6700-patch-sdhci_tuning.patch
 0019-a6700-patch-cp_tlb_retention.patch
-0020-a6700-build-integration.patch
+0020-a6700-patch-sdhci_sdma_resume.patch
+0021-a6700-build-integration.patch
