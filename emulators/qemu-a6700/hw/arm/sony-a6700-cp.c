@@ -1793,14 +1793,15 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 #define CP_ADAM_TIM_BASE  0x01000000u   /* [O] SP804 #0 (+0x0000, error delay), #1 (0x01001000), #2 (0x01002000) */
 #define CP_ADAM_DMA_BASE  0x0100B000u   /* [I identity, O registers] memory-to-memory copy engine */
 #define CP_ADAM_UART_BASE 0x0100D000u   /* [O] PL011: IBRD 0x34, FBRD 5, LCR_H 0x60, CR 0x301 */
-#define CP_ADAM_PHY_BASE  0x02000000u   /* [I DWC] PHY APB, 16-bit registers at 2 x regaddr */
-#define CP_ADAM_PHY_SIZE  0x00200000u   /* [O] registers 0x021A0008..0x021A0134 used; 2 MiB span (census 7) */
+#define CP_ADAM_PHY_BASE  0x02000000u   /* [O strings] Synopsys DWC DDR PHY APB, 16-bit registers at 2 x regaddr */
+#define CP_ADAM_PHY_SIZE  0x00800000u   /* [O] 4 instances x 2 MiB (id bits 21:20); PMU and mailbox at instance 0 */
 #define CP_ADAM_PHY_D0004 0x001A0008u   /* UctWriteProtShadow, mailbox status: PHY reg 0xD0004 x2 */
 #define CP_ADAM_PHY_D0031 0x001A0062u   /* mailbox ack (write 0) */
 #define CP_ADAM_PHY_D0032 0x001A0064u   /* mailbox message */
 #define CP_ADAM_PHY_D0034 0x001A0068u   /* mailbox message, second word */
 #define CP_ADAM_PHY_D0099 0x001A0132u   /* MicroReset: write 0 releases the PHY uC and posts a message */
-#define CP_ADAM_DDRC_BASE 0x03200000u   /* [I] uMCTL2-class DDR controller and pad IO */
+#define CP_ADAM_DDRC_BASE 0x03200000u   /* [U] DDR controller (loader name ddrmemc) and pad IO */
+#define CP_ADAM_DFI_INIT_NS 1000        /* [A] plan AK: dfi_init_complete latency after dfi_init_start, virtual time */
 #define CP_ADAM_DDRC_SIZE 0x00008000u   /* [O] 0x03200000..0x03207FFF (0x03205xxx pad IO inside) */
 #define CP_ADAM_DDR_BASE  0x10000000u   /* [I] DDR: 4 x 64 MiB banks (cp_adam_xlate, bank values 0..3 [O]) */
 #define CP_ADAM_DDR_SIZE  0x10000000u
@@ -1829,10 +1830,11 @@ static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
 typedef struct CpAdamDev {
     uint32_t phy_msg;           /* a training message is present: set by MicroReset 0, cleared by the ack */
     uint32_t dma[0x40 / 4];     /* copy engine +0x00..+0x3C (loader +0x1680) */
+    int64_t dfi_complete_deadline;  /* plan AK: 0x03207800 bit 0 reads 0 before this QEMU_CLOCK_VIRTUAL time */
 } CpAdamDev;
 
 static CpAdamDev cp_adam_dev;
-static uint8_t *cp_adam_phy;        /* PHY APB, 2 MiB */
+static uint8_t *cp_adam_phy;        /* PHY APB, 8 MiB (4 instances) */
 static uint8_t *cp_adam_ddrc;       /* DDR controller, 32 KiB */
 static AddressSpace cp_adam_as;     /* the Adam space, for the copy engine */
 static CPUState *cp_adam_cpu_all[CP_ADAM_NCPU];
@@ -6178,8 +6180,10 @@ static const MemoryRegionOps cp_adam_dma_ops = {
 
 /*
  * plan AI2 PHY APB (loader +0x1798 image writes, +0x15E8..+0x1674 mailbox). The firmware images are
- * stored as written. Mailbox [O]: MicroReset D0099 written 0 (loader +0x3760, sequence +0x3748..+0x3770
- * and +0x3800) posts message 0x07 (D0032) and sets D0004 bit 0 to 0; the loader reads it (+0x1614,
+ * stored as written; instances 1..3 (offsets 0x200000 and up) are plain storage, and the mailbox
+ * compares below use exact instance-0 offsets, so they never match there. Mailbox [O]: MicroReset
+ * D0099 written 0 (loader +0x3760, sequence +0x3748..+0x3770 and +0x3800) posts message 0x07 (D0032)
+ * and sets D0004 bit 0 to 0; the loader reads it (+0x1614,
  * +0x1630), writes 0 to D0031 (+0x1648) and polls bit 0 = 1 (+0x1660). Message 0x07 is a labelled
  * stand-in for the PHY uC result [A]; D0034 is zero [U].
  */
@@ -6226,8 +6230,8 @@ static const MemoryRegionOps cp_adam_phy_ops = {
 };
 
 /*
- * plan AI2 DDR controller. Plain storage (reset 0) with the three derived bits below; each names its
- * loader write->poll pairs (revision 2 rules in the plan). Meaning of every rule [U].
+ * plan AI2 DDR controller. Plain storage (reset 0) with the derived bits below; each names its
+ * loader write->poll pairs. Meaning of every rule [U].
  */
 static uint64_t cp_adam_ddrc_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -6239,13 +6243,14 @@ static uint64_t cp_adam_ddrc_read(void *opaque, hwaddr off, unsigned size)
     v = ldl_le_p(cp_adam_ddrc + off);
     if (off == 0x7800) {
         /*
-         * [I, fitted; meaning U] bit 0 = bit 16 of the last 0x03207548 write XOR bit 31 of 0x03207504.
-         * Pairs: 0x1AC4 (0x80010000, 0x7504 set at 0x1A3C) -> 0 at 0x1AD8; 0x1C8C (0x80000000) -> 1 at
-         * 0x1CC4; 0x2638 (0x80010000, 0x7504 cleared at 0x1D0C) -> 1 at 0x2654 (helper 0x1404 expects 1).
+         * plan AK [I, T A]: bit 0 = dfi_init_complete. Reset 1; it reads 0 from a write to 0x03207548
+         * that takes bit 16 (dfi_init_start) from 0 to 1 until CP_ADAM_DFI_INIT_NS later. Pairs: (a)
+         * 0x1AC4 -> 0x1AD8 expects 0; (b) 0x1C8C -> 0x1CC4 expects 1; (c) 0x2638 -> 0x2654 expects 1
+         * (live, helper 0x1404). (a) and (c) write the same 0x7548 value with the same 0x7504, 0x7508,
+         * 0x7710 and 0x7310 state, so no stateless rule exists [O]. The 0x7504 set at 0x27A4 comes
+         * before 0x2638, so the old "cleared before the poll" premise was wrong [O].
          */
-        uint32_t w548 = ldl_le_p(cp_adam_ddrc + 0x7548), w504 = ldl_le_p(cp_adam_ddrc + 0x7504);
-
-        v = (v & ~1u) | (((w548 >> 16) ^ (w504 >> 31)) & 1);
+        v = (v & ~1u) | (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= cp_adam_dev.dfi_complete_deadline);
     } else if (off == 0x7760) {
         /*
          * [O] bits 11:8 read 0 (poll 0x1A14, &0xF00 == 0); bits 7:4 = 1 when the last 0x03207710 write
@@ -6263,6 +6268,10 @@ static void cp_adam_ddrc_write(void *opaque, hwaddr off, uint64_t val, unsigned 
 {
     if (off >= CP_ADAM_DDRC_SIZE) {
         return;
+    }
+    if (off == 0x7548 && ((val >> 16) & 1) && !((ldl_le_p(cp_adam_ddrc + 0x7548) >> 16) & 1)) {
+        /* plan AK: dfi_init_start 0 -> 1 arms the handshake (the 0x7548 word itself stays storage) */
+        cp_adam_dev.dfi_complete_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADAM_DFI_INIT_NS;
     }
     stl_le_p(cp_adam_ddrc + off, val);
     if (off == 0x7680) {
@@ -6453,7 +6462,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     a6700_snap_buf(b, cp_adam_ddrc, CP_ADAM_DDRC_SIZE);
     a6700_snap_buf(b, cp_adam_phy, CP_ADAM_PHY_SIZE);
     error_printf("sony-a6700-cp: adam devices (plan AI2): GIC 0x%x/0x%x 192 INTIDs, SP804 x3 48 MHz, "
-                 "PL011 0x%x (log), copy engine 0x%x, %u storage pages, PHY 2 MiB, DDRC 32 KiB, "
+                 "PL011 0x%x (log), copy engine 0x%x, %u storage pages, PHY 8 MiB, DDRC 32 KiB, "
                  "DDR 256 MiB, CP RAM 0xF8000000 16 MiB\n", CP_ADAM_GICD, CP_ADAM_GICC,
                  CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
 }
@@ -9871,9 +9880,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             { 0xF48A0000, "cp-store-f48a0" },   /* F48A block, contracts/f48a-block.md */
             { 0xF48A1000, "cp-store-f48a1" },
             { 0xF48A2000, "cp-store-f48a2" },
+            { 0xF48A3000, "cp-store-f48a3" },   /* F48A block, contracts/f48a-block.md */
+            { 0xF48A4000, "cp-store-f48a4" },
             { 0xF48A8000, "cp-store-f48a8" },
             { 0xF48AA000, "cp-store-f48aa" },
             { 0xF48AB000, "cp-store-f48ab" },
+            { 0xF48AC000, "cp-store-f48ac" },
             { 0xF5412000, "cp-store-f5412" },   /* cp-pipe upper page, INTID 0x21 has no source */
             { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
             { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
@@ -9911,7 +9923,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_create_regs(sysmem, "cp-store-f3591", CP_SA_BASE + 0x1000, 0x1000, false);
         }
         error_printf("sony-a6700-cp: cp-reg-store=on (E9870, plan AH): %zu pages as plain storage "
-                     "(0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
+                     "(0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
                      "0xF128C000, 0xF3000000/1000/2000, 0xF3003000, 0xF3010000, 0xF3015000, 0xF500E000, "
                      "0xF138E000, 0xF1393000, 0xF1394000%s%s); "
                      "semantics [U], no status/interrupt\n",
@@ -12466,8 +12478,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 20 pages the firmware touches with no model and no sibling "
-        "contract: 0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
+        "interrupt or side effect) for 23 pages the firmware touches with no model and no sibling "
+        "contract: 0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
         "0xF128C000, 0xF3000000/1000/2000 (PBL arbiter, plan AH), 0xF3003000, 0xF3010000, 0xF3015000, "
         "0xF500E000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; 0xF1001000 "
         "only with cp-uart=off, it is a PL011 otherwise; 0xF3590000/0xF3591000 with cp-idt-sa=off); "
