@@ -650,6 +650,10 @@
    }
   },
   "sony-a6700-cp": {
+   "adam": {
+    "group": "model",
+    "type": "bool"
+   },
    "adam-stub": {
     "group": "stand-in",
     "type": "bool"
@@ -731,7 +735,7 @@
     "type": "bool"
    },
    "cp-dma330": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "cp-dmac-model": {

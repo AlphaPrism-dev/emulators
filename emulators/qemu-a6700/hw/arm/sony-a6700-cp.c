@@ -49,6 +49,8 @@
 #include "qemu/rcu.h"
 #include "hw/char/pl011.h"
 #include "hw/intc/arm_gic.h"
+#include "hw/cpu/cluster.h"
+#include "exec/icount.h"
 #include "hw/sysbus.h"
 #include "hw/misc/unimp.h"
 #include "target/arm/cpu.h"
@@ -1086,6 +1088,11 @@ static uint32_t cp_ospi_words[CP_OSPI_SIZE / 4];
 #define CP_OSPI_FLASH_ID_LO 0x003A80C2u
 
 static bool cp_ospi_flash_on;
+/*
+ * plan AI (cp-ospi-model, default on): the STIG engine at +0x90 and its result words +0xA0/+0xA4
+ * exist with the model, without the image. Dispatch by chip select is in cp_ospi_flash_start.
+ */
+static bool cp_ospi_stig_on;
 static uint32_t cp_ospi_cmd;        /* +0x90 as last written, bit 0 cleared */
 static uint32_t cp_ospi_rd_lo;      /* +0xA0 */
 static uint32_t cp_ospi_rd_hi;      /* +0xA4 */
@@ -1093,6 +1100,16 @@ static uint8_t *cp_ospi_flash_buf;  /* constructed NOR image; read only with cp-
 static size_t cp_ospi_flash_len;
 static bool cp_ospi_nor_on;         /* E6700002, see cp_ospi_nor_stig below */
 static void cp_ospi_nor_stig(uint32_t cmd, uint64_t val);
+
+/*
+ * plan AI: the words with a producer that this model does not decode, or with a read path of
+ * their own (handled before cp_ospi_stored): refused without cp-ospi-nor [O-neg, cp-ospi-adam.md 5].
+ */
+static bool cp_ospi_producer(hwaddr word)
+{
+    return word == 0x2C || word == 0x40 || word == 0x60 || word == 0x68 || word == 0x6C ||
+           word == 0x90 || word == 0xA0 || word == 0xA4 || word == 0xBC;
+}
 
 static bool cp_ospi_stored(hwaddr word)
 {
@@ -1107,10 +1124,13 @@ static bool cp_ospi_stored(hwaddr word)
          * (CSPI_SetConfig case 0x0B, 0x15FDE8). No status meaning is decoded, so they are plain
          * read-back storage with reset value 0 [A]. They are not treated as device status.
          */
-        return cp_ospi_flash_on;
+        return cp_ospi_stig_on;
     default:
-        /* E6700002 cp-ospi-nor: the other Cadence configuration words are read/write [W]. */
-        return cp_ospi_nor_on && word < 0x100;
+        /*
+         * plan AI: the other Cadence words below 0x100 are read/write [W] with the model (the
+         * A7IV driver's register layout, cp-ospi-adam.md section 5). cp-ospi-nor keeps the same rule.
+         */
+        return word < 0x100 && (cp_ospi_nor_on || !cp_ospi_producer(word));
     }
 }
 
@@ -1260,6 +1280,18 @@ static uint32_t cp_adam_rdy_ns = 1000000;  /* [A] Adam INTROM time is [U] */
 static char *cp_adam_status_path;
 static unsigned cp_adam_nstatus;
 static struct { uint32_t boot; int64_t polls; uint32_t value; } cp_adam_status[CP_ADAM_MAX_STATUS];
+/*
+ * plan AI adam (default on, file-scope, layout-neutral; resolved at init, see cp_adam_real_create):
+ * the real Adam unit. cp_adam_real selects the real slave and window (adam-stub is then off);
+ * cp_adam_regpage is the register page 0x0101B000..7F as Adam sees it, cp_adam_status_seen is set
+ * once Adam's own code has written its status word 0x0101B004.
+ */
+static bool cp_adam_model = true;
+static bool cp_adam_model_explicit;
+static bool cp_adam_real;
+static uint8_t cp_adam_regpage[CP_ADAM_REG_SIZE];
+static bool cp_adam_status_seen;
+static CPUState *cp_adam_cpu0;
 
 static uint32_t cp_adam_pc(void)
 {
@@ -1271,12 +1303,18 @@ static uint32_t cp_adam_pc(void)
     return is_a64(&cpu->env) ? (uint32_t)cpu->env.pc : cpu->env.regs[15];
 }
 
+/* log prefix of the Adam slave: the real unit (adam=on) or the declared-script stand-in */
+static const char *cp_adam_tag(void)
+{
+    return cp_adam_real ? "adam" : "adam-stub";
+}
+
 /* Fail-closed stop; returns MEMTX_ERROR for an exact stop (runctl) after the log line. */
 static MemTxResult cp_adam_refuse(const char *what, hwaddr cpaddr, uint32_t adam,
                                   uint64_t val, bool is_write)
 {
-    fprintf(stderr, "adam-stub: REFUSE %s pc=0x%08x adam=0x%08x val=0x%08" PRIx64 "\n",
-            what, cp_adam_pc(), adam, val);
+    fprintf(stderr, "%s: REFUSE %s pc=0x%08x adam=0x%08x val=0x%08" PRIx64 "\n",
+            cp_adam_tag(), what, cp_adam_pc(), adam, val);
     cp_mmio.stop = true;
     cp_refuse_name = "adam-refuse";
     cp_unmapped(cpaddr, 4, is_write ? "write" : "read", val);  /* exits 2 without runctl */
@@ -1349,7 +1387,8 @@ static bool cp_adam_xlate(hwaddr off, uint32_t *adam)
 static void cp_adam_rdy_cb(void *opaque)
 {
     qemu_set_irq(cp_adam_p97, 1);
-    fprintf(stderr, "adam-stub: P9.7 <- 1 (BOOT_RDY [A], %u ns after P8.4)\n", cp_adam_rdy_ns);
+    fprintf(stderr, "%s: P9.7 <- 1 (BOOT_RDY [A], %u ns after P8.4)\n", cp_adam_tag(),
+            cp_adam_rdy_ns);
 }
 
 static void cp_adam_boot_req(void *opaque, int n, int level)
@@ -1359,14 +1398,14 @@ static void cp_adam_boot_req(void *opaque, int n, int level)
         return;
     }
     cp_adam.p84 = level;
-    fprintf(stderr, "adam-stub: P8.4 %d -> boot_req pc=0x%08x\n", level, cp_adam_pc());
+    fprintf(stderr, "%s: P8.4 %d -> boot_req pc=0x%08x\n", cp_adam_tag(), level, cp_adam_pc());
     if (level) {
         timer_mod(cp_adam_rdy_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + cp_adam_rdy_ns);
     } else {
         timer_del(cp_adam_rdy_timer);
         qemu_set_irq(cp_adam_p97, 0);
-        fprintf(stderr, "adam-stub: P9.7 <- 0 (P8.4 low, reset [A])\n");
+        fprintf(stderr, "%s: P9.7 <- 0 (P8.4 low, reset [A])\n", cp_adam_tag());
     }
 }
 
@@ -1605,7 +1644,7 @@ static const MemoryRegionOps cp_adam_win_ops = {
 
 static void cp_adam_stig_refuse(const char *why, uint32_t cmd, uint64_t val)
 {
-    fprintf(stderr, "adam-stub: REFUSE stig %s pc=0x%08x adam=0x%08x val=0x%08x\n", why,
+    fprintf(stderr, "%s: REFUSE stig %s pc=0x%08x adam=0x%08x val=0x%08x\n", cp_adam_tag(), why,
             cp_adam_pc(), cp_ospi_words[0x94 / 4], cmd);
     cp_mmio.stop = true;
     cp_refuse_name = "adam-refuse";
@@ -1647,7 +1686,7 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
         *rd_lo = 0;
         if (cp_adam.stig_logged < 64) {
             cp_adam.stig_logged++;
-            fprintf(stderr, "adam-stub: STIG op=0x72 addr=0x100 <- 0x%x (crc %s)\n", v,
+            fprintf(stderr, "%s: STIG op=0x72 addr=0x100 <- 0x%x (crc %s)\n", cp_adam_tag(), v,
                     v ? "armed" : "disarmed");
         }
         return CP_ADAM_STIG_DONE;
@@ -1659,8 +1698,314 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
     *rd_lo = ~cp_adam.crc;
     if (cp_adam.stig_logged < 64) {
         cp_adam.stig_logged++;
-        fprintf(stderr, "adam-stub: STIG op=0x65 addr=0x200 -> 0x%08x (crc read, %s)\n",
-                *rd_lo, cp_adam.crc_armed ? "armed" : "not armed");
+        fprintf(stderr, "%s: STIG op=0x65 addr=0x200 -> 0x%08x (crc read, %s)\n",
+                cp_adam_tag(), *rd_lo, cp_adam.crc_armed ? "armed" : "not armed");
+    }
+    return CP_ADAM_STIG_DONE;
+}
+
+/*
+ * plan AI adam=on (default on; resolved at init, cp_adam_real_create): the real Adam unit.
+ * Labels: [O] CP code or evidence, [I] inference, [A] assumption, [U] unknown.
+ *   - Adam cores: two cortex-a7 in their own cpu-cluster (cp_adam_cpus_create, cluster-id 1) and
+ *     address space cp_adam_space: SRAM 0x0FE00000, 2 MiB [I], is one buffer that the Adam cores
+ *     (a RAM region) and the CP window both reach. The register page 0x0101B000..7F is
+ *     cp_adam_regpage. Everything else is the fail-closed catch-all (cp_adam_unmapped_ops), which
+ *     prints "adam: UNMAPPED <read|write> addr=.. size=.. val=.. pc=.." and stops like the CP's.
+ *     No DDR in phase 1: the window refuses 0x10000000.. and the NB archive [A] until the census.
+ *   - Boot [O E9423 G6a/G6b/G7/G13]: four security words (G6a, 0x15411C), the entry (G6b, 0x154132)
+ *     and the boot request, CPU write 0x0101B000 = 0 (G7 at 0x15417A; boot 2 in G13,
+ *     0x154408..0x154458). The value is 0: E9423 section 3 and the adam-r8 run (E9428) both
+ *     accept only 0. The first request releases Adam CPU0 at 0x0FEC0000 in AArch32 SVC with the
+ *     MMU off [A] (cp_adam_release_work: the reset state). Later requests store the word for Adam's
+ *     code. CPU1 stays held until Adam's own code releases it (phase 2, mechanism [U]).
+ *     arm_set_cpu_on is not used: its CPU lookup matches the MPIDR over all CPUs, and the Adam
+ *     MPIDR (Aff0 0/1) equals the CP cores' 0/1.
+ *   - Status [O E9423 G11]: a CP read of 0x0101B004 before Adam's code wrote it refuses, because 0
+ *     is the G11 success value.
+ */
+#define CP_ADAM_NCPU 2
+#define CP_ADAM_PT_MAX_CPUS 8   /* PT_MAX_CPUS of patch_rr_parallel_time.py: 4 CP cores + 2 Adam */
+#define CP_ADAM_RDY_NS 1000000  /* [A] P8.4 -> P9.7, as the adam-stub default */
+#define CP_ADAM_SR 0x00u        /* [A] RDSR byte: bits 7:2 clear [O 0x1608A2]; WIP and WEL clear */
+
+static void cp_adam_unmapped(const char *what, hwaddr addr, unsigned size, uint64_t val)
+{
+    fprintf(stderr, "adam: UNMAPPED %s addr=0x%08" HWADDR_PRIx " size=%u val=0x%" PRIx64
+            " pc=0x%08x\n", what, addr, size, val, cp_adam_pc());
+    fflush(stderr);
+    if (cp_mmio.stop) {
+        cp_refuse_name = "adam-unmapped";
+        if (a6700_runctl_on()) {
+            /* runctl: a recorded refusal and an exact stop replace _exit(2), as cp_unmapped */
+            a6700_runctl_event_g(cp_refuse_name, A6700_RC_REFUSED);
+            cp_refuse_pending = current_cpu != NULL;
+            return;
+        }
+        a6700_logrl_flush();
+        _exit(2);
+    }
+}
+
+static MemTxResult cp_adam_unmapped_read(void *opaque, hwaddr addr, uint64_t *data,
+                                         unsigned size, MemTxAttrs attrs)
+{
+    *data = 0;
+    cp_adam_unmapped("read", addr, size, 0);
+    return cp_take_refusal();
+}
+
+static MemTxResult cp_adam_unmapped_write(void *opaque, hwaddr addr, uint64_t val,
+                                          unsigned size, MemTxAttrs attrs)
+{
+    cp_adam_unmapped("write", addr, size, val);
+    return cp_take_refusal();
+}
+
+static const MemoryRegionOps cp_adam_unmapped_ops = {
+    .read_with_attrs = cp_adam_unmapped_read,
+    .write_with_attrs = cp_adam_unmapped_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+/* Adam's own view of the register page (its accesses; the CP side is cp_adam_real_win_*) */
+static uint64_t cp_adam_rp_read(void *opaque, hwaddr off, unsigned size)
+{
+    return off + size <= CP_ADAM_REG_SIZE ? ldn_le_p(cp_adam_regpage + off, size) : 0;
+}
+
+static void cp_adam_rp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off + size > CP_ADAM_REG_SIZE) {
+        return;
+    }
+    stn_le_p(cp_adam_regpage + off, size, val);
+    if (off <= 4 && off + size > 4) {
+        cp_adam_status_seen = true;   /* Adam's code wrote its status word 0x0101B004 */
+    }
+}
+
+static const MemoryRegionOps cp_adam_rp_ops = {
+    .read = cp_adam_rp_read,
+    .write = cp_adam_rp_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* Release of Adam CPU0 at the loader entry: cpu_reset is AArch32 SVC with the MMU off [A] */
+static void cp_adam_release_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+    cs->halted = 0;
+    ARM_CPU(cs)->power_state = PSCI_ON;   /* as cp_core_release_work: the reset powers it off */
+    cpu_set_pc(cs, CP_ADAM_LOADER);
+}
+
+/* CP writes to the register page (E9423 section 3): security words, entry, boot request */
+static MemTxResult cp_adam_real_reg_write(hwaddr cpaddr, uint32_t adam, uint32_t v)
+{
+    uint32_t off = adam - CP_ADAM_REG_BASE;
+    uint32_t want = cp_adam.boots == 0 ? CP_ADAM_LOADER : CP_ADAM_APP;
+
+    if (off == 0x00) {
+        if (v != 0) {
+            return cp_adam_refuse("boot request value", cpaddr, adam, v, true);
+        }
+        if (cp_adam.boots == 2) {
+            return cp_adam_refuse("third boot request", cpaddr, adam, v, true);
+        }
+        if (cp_adam.entry != want) {
+            return cp_adam_refuse("entry does not match the image", cpaddr, adam,
+                                  cp_adam.entry, true);
+        }
+        if (cp_adam.boots == 0 && cp_adam.sec_ok != 0xF) {
+            return cp_adam_refuse("boot request without the security words", cpaddr, adam,
+                                  cp_adam.sec_ok, true);
+        }
+        stl_le_p(cp_adam_regpage, v);
+        cp_adam.bootreq = v;
+        cp_adam.boots++;
+        fprintf(stderr, "adam: boot %u request entry=0x%08x pc=0x%08x\n", cp_adam.boots,
+                cp_adam.entry, cp_adam_pc());
+        if (cp_adam.boots == 1) {
+            async_run_on_cpu(cp_adam_cpu0, cp_adam_release_work, RUN_ON_CPU_NULL);
+        }
+        cp_adam_log_regions(cp_adam.boots == 1 ? "at boot 1" : "at boot 2");
+        return MEMTX_OK;
+    }
+    if (off == 0x10) {
+        if (v != want) {
+            return cp_adam_refuse("entry", cpaddr, adam, v, true);
+        }
+        cp_adam.entry = v;
+        stl_le_p(cp_adam_regpage + off, v);
+        fprintf(stderr, "adam: entry <- 0x%08x\n", v);
+        return MEMTX_OK;
+    }
+    if (off >= 0x70 && off < 0x80 && !(off & 3)) {
+        unsigned i = (off - 0x70) / 4;
+
+        if (v != cp_adam_security[i]) {
+            return cp_adam_refuse("security word", cpaddr, adam, v, true);
+        }
+        cp_adam.sec_ok |= 1u << i;
+        stl_le_p(cp_adam_regpage + off, v);
+        fprintf(stderr, "adam: security[%u] = 0x%08x ok\n", i, v);
+        return MEMTX_OK;
+    }
+    return cp_adam_refuse("register write", cpaddr, adam, v, true);
+}
+
+/* CP window write, real Adam: the stub's decode (write opcode 12/ED, bank, drive) and Adam SRAM */
+static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val, unsigned size,
+                                          MemTxAttrs attrs)
+{
+    hwaddr cpaddr = CP_ADAM_WIN_BASE + off;
+    uint32_t wop = cp_ospi_words[0x08 / 4] & 0xFF;
+    uint32_t adam;
+    int r;
+
+    if (!cp_adam_xlate(off, &adam)) {
+        return cp_adam_refuse("window hole", cpaddr, 0, val, true);
+    }
+    if (wop != CP_ADAM_WOP) {
+        return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
+    }
+    if (adam == CP_ADAM_BANK_REG) {
+        static const uint32_t banks[4] = { 0, 0x101, 0x202, 0x303 };
+        unsigned b;
+
+        for (b = 0; b < 4 && (size != 4 || banks[b] != val); b++) {
+        }
+        if (b == 4) {
+            return cp_adam_refuse("bank value", cpaddr, adam, val, true);
+        }
+        cp_adam.bank = b;
+        return MEMTX_OK;
+    }
+    if (adam == CP_ADAM_DRIVE_REG) {
+        if (size != 4 || val >= (1u << 22)) {
+            return cp_adam_refuse("drive register value", cpaddr, adam, val, true);
+        }
+        cp_adam.drive = val;
+        fprintf(stderr, "adam: drive 0x01010C50 <- 0x%06" PRIx64 " pc=0x%08x\n", val,
+                cp_adam_pc());
+        return MEMTX_OK;
+    }
+    if (adam >= CP_ADAM_REG_BASE && adam < CP_ADAM_REG_BASE + CP_ADAM_REG_SIZE) {
+        if (size != 4) {
+            return cp_adam_refuse("register write size", cpaddr, adam, val, true);
+        }
+        return cp_adam_real_reg_write(cpaddr, adam, val);
+    }
+    /* phase 1: the SRAM regions only (loader, app, parameter and trace blocks); NB and DDR refuse */
+    r = cp_adam_region(adam, size);
+    if (r < 0 || r > 3) {
+        return cp_adam_refuse("write address", cpaddr, adam, val, true);
+    }
+    stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
+    if (cp_adam.crc_armed) {
+        cp_adam_crc_bytes(val, size);
+    }
+    if (!cp_adam.region_hi[r] || adam < cp_adam.region_lo[r]) {
+        cp_adam.region_lo[r] = adam;
+    }
+    if (adam + size > cp_adam.region_hi[r]) {
+        cp_adam.region_hi[r] = adam + size;
+    }
+    if (cp_adam.win_logged < 16) {
+        cp_adam.win_logged++;
+        fprintf(stderr, "adam: write %s adam=0x%08x size=%u val=0x%" PRIx64 " pc=0x%08x\n",
+                cp_adam_regions[r].name, adam, size, val, cp_adam_pc());
+    }
+    return MEMTX_OK;
+}
+
+/* CP window read, real Adam: SRAM, the boot request word, and the status word once Adam wrote it */
+static MemTxResult cp_adam_real_win_read(void *opaque, hwaddr off, uint64_t *data, unsigned size,
+                                         MemTxAttrs attrs)
+{
+    hwaddr cpaddr = CP_ADAM_WIN_BASE + off;
+    uint32_t adam;
+
+    *data = 0;
+    if (!cp_adam_xlate(off, &adam)) {
+        return cp_adam_refuse("window hole", cpaddr, 0, 0, false);
+    }
+    if (adam >= CP_ADAM_REG_BASE && adam < CP_ADAM_REG_BASE + CP_ADAM_REG_SIZE) {
+        if (size != 4 || (adam != CP_ADAM_REG_BASE && adam != CP_ADAM_REG_BASE + 4)) {
+            return cp_adam_refuse("read address", cpaddr, adam, size, false);
+        }
+        if (adam == CP_ADAM_REG_BASE + 4 && !cp_adam_status_seen) {
+            return cp_adam_refuse("status read before Adam wrote it", cpaddr, adam, 0, false);
+        }
+        *data = ldl_le_p(cp_adam_regpage + (adam - CP_ADAM_REG_BASE));
+        return MEMTX_OK;
+    }
+    if (adam < CP_ADAM_FE_BASE || adam - CP_ADAM_FE_BASE + size > CP_ADAM_FE_SIZE) {
+        return cp_adam_refuse("read address", cpaddr, adam, size, false);
+    }
+    *data = ldn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps cp_adam_real_win_ops = {
+    .read_with_attrs = cp_adam_real_win_read,
+    .write_with_attrs = cp_adam_real_win_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * The Adam slave on CS1 (plan AI; CONFIG 0x6C1 [O]: chip select 1, decode bit 9). Two-byte
+ * opcodes (opcode, inverse) [O]: 05/FA RDSR, 9F/60 RDID, and the 72/8D and 65/9A config
+ * registers of cp_adam_stig [O E9428]. Any other opcode or shape refuses.
+ */
+static int cp_adam_real_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
+{
+    uint32_t op = cmd >> 24;
+    bool rden = (cmd >> 23) & 1;
+    uint32_t rdbytes = ((cmd >> 20) & 7) + 1;
+    uint32_t ext = cp_ospi_words[0xE0 / 4] & 0xFF;
+    uint32_t delay = cp_ospi_words[0xB4 / 4] & 0x7F;
+    int r = cp_adam_stig(cmd, val, rd_lo);
+
+    if (r != CP_ADAM_STIG_NONE) {
+        return r;
+    }
+    if (ext != (~op & 0xFF)) {
+        cp_adam_stig_refuse("extension byte is not the inverse opcode", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (!rden) {
+        cp_adam_stig_refuse("no read phase", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (op == 0x05) {
+        /* RDSR: 1 or 2 bytes [O 0x160870, 0x160882] */
+        if (rdbytes > 2) {
+            cp_adam_stig_refuse("rdsr bytes", cmd, val);
+            return CP_ADAM_STIG_REFUSED;
+        }
+        *rd_lo = CP_ADAM_SR;
+    } else if (op == 0x9F) {
+        /* RDID: 4 bytes [O 0x15FDF4]; the ID only inside the capture window [A, E9428 cycle 6] */
+        if (rdbytes != 4) {
+            cp_adam_stig_refuse("rdid bytes", cmd, val);
+            return CP_ADAM_STIG_REFUSED;
+        }
+        *rd_lo = (delay >= CP_ADAM_RDID_WIN_LO && delay <= CP_ADAM_RDID_WIN_HI) ?
+                 CP_OSPI_FLASH_ID_LO : 0;
+    } else {
+        cp_adam_stig_refuse("opcode", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (cp_adam.stig_logged < 64 && (op != 0x9F || (delay % 0x20) == 0)) {
+        cp_adam.stig_logged++;   /* RDID sweep: only every 0x20th delay is logged */
+        fprintf(stderr, "adam: STIG op=0x%02x -> 0x%08x (ext 0x%02x, delay 0x%02x)\n", op,
+                *rd_lo, ext, delay);
     }
     return CP_ADAM_STIG_DONE;
 }
@@ -1680,6 +2025,17 @@ static void cp_ospi_flash_start(uint32_t cmd, uint64_t val)
         cp_ospi_flash_trace_request();
     }
     cmd &= ~1u;  /* bit 0 is the start trigger, not stored */
+    if (cp_adam_real) {
+        /* plan AI: dispatch by chip select (CONFIG bits 13:10) and decode bit 9; CS1 decode 1 is Adam */
+        if (((cp_ospi_config >> 10) & 0xF) != 1 || !((cp_ospi_config >> 9) & 1)) {
+            cp_ospi_flash_refuse("no slave on this chip select", cmd, val);
+            return;
+        }
+        if (cp_adam_real_stig(cmd, val, &rd_lo) == CP_ADAM_STIG_REFUSED) {
+            return;
+        }
+        goto done;
+    }
     if (cp_adam_on) {  /* E9428: config registers 0x100/0x200 of the Adam slave */
         int r = cp_adam_stig(cmd, val, &rd_lo);
 
@@ -1689,6 +2045,11 @@ static void cp_ospi_flash_start(uint32_t cmd, uint64_t val)
         if (r == CP_ADAM_STIG_DONE) {
             goto done;
         }
+    }
+    if (!cp_ospi_flash_on) {
+        /* plan AI: without cp-ospi-flash (and adam) no slave is modelled, so nothing answers */
+        cp_ospi_flash_refuse("no slave modelled (cp-ospi-flash off)", cmd, val);
+        return;
     }
     if (!rden) {
         cp_ospi_flash_refuse("no read phase", cmd, val);
@@ -2294,13 +2655,13 @@ static uint64_t cp_ospi_read(void *opaque, hwaddr off, unsigned size)
 
     if (word == 0) {
         v = cp_ospi_config | CP_OSPI_CONFIG_IDLE;
-    } else if (cp_ospi_flash_on && word == 0x90) {
+    } else if (cp_ospi_stig_on && word == 0x90) {
         v = cp_ospi_cmd & ~2u;  /* completed: bit 1 (in progress) clear */
-    } else if (cp_ospi_flash_on && word == 0xA0) {
+    } else if (cp_ospi_stig_on && word == 0xA0) {
         v = cp_ospi_rd_lo;
-    } else if (cp_ospi_flash_on && word == 0xA4) {
+    } else if (cp_ospi_stig_on && word == 0xA4) {
         v = cp_ospi_rd_hi;
-    } else if (cp_ospi_flash_on && word == 0xBC) {
+    } else if (cp_ospi_stig_on && word == 0xBC) {
         v = (cp_ospi_words[0xB4 / 4] & BIT(30)) ? 0x8000 : 0;  /* PHY ready [A] */
     } else if (cp_ospi_nor_on && (word == 0x2C || word == 0x40 || word == 0x60)) {
         v = cp_ospi_nor_reg_read(word);
@@ -2328,13 +2689,15 @@ static void cp_ospi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (word == 0) {
         v = (cp_ospi_config & ~mask) | (((uint32_t)val << shift) & mask);
         cp_ospi_config = v & ~CP_OSPI_CONFIG_IDLE;
-    } else if (cp_ospi_flash_on && word == 0x90) {
+    } else if (cp_ospi_stig_on && word == 0x90) {
         v = (cp_ospi_cmd & ~mask) | (((uint32_t)val << shift) & mask);
         if (v & 1) {
             cp_ospi_flash_start(v, val);  /* start trigger: executes at the write */
         } else {
             cp_ospi_cmd = v;  /* argument stage, no start */
         }
+    } else if (cp_ospi_stig_on && (word == 0xA0 || word == 0xA4 || word == 0xBC)) {
+        /* plan AI: result words are filled by the slave and the PHY status is read-only: writes ignored */
     } else if (cp_ospi_nor_on &&
                (word == 0x1C || word == 0x2C || word == 0x40 || word == 0x60)) {
         uint32_t old = word == 0x60 ? cp_ospi_words[0x60 / 4] : (word == 0x1C ? cp_ospi_words[0x1C / 4] : 0);
@@ -5229,6 +5592,9 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
                 CPUState *cs;
 
                 CPU_FOREACH(cs) {
+                    if (cs->cluster_index != UNASSIGNED_CLUSTER_INDEX) {
+                        continue;   /* plan AI: the Adam cluster is not held by CP_RESET */
+                    }
                     async_run_on_cpu(cs, cp_core_hold_work, RUN_ON_CPU_NULL);
                 }
                 error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP cores held in reset (PSCI "
@@ -5250,6 +5616,9 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
         CPUState *cs;
 
         CPU_FOREACH(cs) {
+            if (cs->cluster_index != UNASSIGNED_CLUSTER_INDEX) {
+                continue;   /* plan AI: the Adam cluster is not released by CP_RESET */
+            }
             async_run_on_cpu(cs, cp_core_release_work, RUN_ON_CPU_NULL);
         }
         a6700_spi0_redrive(cp_spi0_dev);
@@ -5536,6 +5905,97 @@ static void cp_adam_create(SonyA6700CpState *s, MemoryRegion *sysmem, DeviceStat
                  "P9.4 = 1 [A]; STIG 0x65/0x72 config registers + CRC-32; window "
                  "0xD4000000..0xDBFFFFFF over cp.memcfg4; status %s\n", cp_adam_rdy_ns,
                  cp_adam_status_path ? cp_adam_status_path : "none (status reads refuse)");
+}
+
+/*
+ * plan AI: two cortex-a7 cores in their own cpu-cluster (cluster-id 1: gdbstub pid 2, the loose CP
+ * cores have the default pid). Both start powered off, so they hold until the boot release. MPIDR
+ * Aff0 = 0/1 (MPIDR & 3 is the core id the app reads [I]). Realized after the CPU children.
+ */
+static void cp_adam_cpus_create(MemoryRegion *space)
+{
+    static const char *const names[CP_ADAM_NCPU] = { "adam-cpu0", "adam-cpu1" };
+    DeviceState *cluster = qdev_new(TYPE_CPU_CLUSTER);
+
+    qdev_prop_set_uint32(cluster, "cluster-id", 1);
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        Object *cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
+
+        object_property_set_bool(cpuobj, "has_el3", false, &error_abort);
+        object_property_set_bool(cpuobj, "has_el2", false, &error_abort);
+        object_property_set_bool(cpuobj, "start-powered-off", true, &error_abort);
+        object_property_set_uint(cpuobj, "mp-affinity", i, &error_abort);
+        object_property_set_link(cpuobj, "memory", OBJECT(space), &error_abort);
+        object_property_add_child(OBJECT(cluster), names[i], cpuobj);
+        qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        if (i == 0) {
+            cp_adam_cpu0 = CPU(cpuobj);
+        }
+    }
+    qdev_realize(cluster, NULL, &error_fatal);
+}
+
+static void cp_adam_real_reset(void *opaque)
+{
+    /* a machine reset starts the Adam boot again: the next first request releases CPU0 */
+    timer_del(cp_adam_rdy_timer);
+    cp_adam.boots = 0;
+    cp_adam.entry = 0;
+    cp_adam.sec_ok = 0;
+    cp_adam.bootreq = 0;
+    memset(cp_adam_regpage, 0, sizeof(cp_adam_regpage));
+    cp_adam_status_seen = false;
+}
+
+/*
+ * plan AI adam=on: the Adam address space (SRAM buffer, register page, fail-closed catch-all), the
+ * cluster above, the P8.4/P9.7 wiring of adam-stub (shared functions cp_adam_boot_req and
+ * cp_adam_rdy_cb), and the CP window 0xD4000000..0xDBFFFFFF over the log-only memcfg4 device.
+ * Phase 1: no DDR and no Adam peripherals, so the catch-all stops on them (see cp_adam_unmapped).
+ */
+static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
+{
+    MemoryRegion *space = g_new0(MemoryRegion, 1);
+    MemoryRegion *catchall = g_new0(MemoryRegion, 1);
+    MemoryRegion *sram = g_new0(MemoryRegion, 1);
+    MemoryRegion *regs = g_new0(MemoryRegion, 1);
+    MemoryRegion *win = g_new0(MemoryRegion, 1);
+    A6700SnapBlob *b;
+
+    memset(&cp_adam, 0, sizeof(cp_adam));
+    memset(cp_adam_regpage, 0, sizeof(cp_adam_regpage));
+    cp_adam_status_seen = false;
+    cp_adam_real = true;
+    cp_adam_rdy_ns = CP_ADAM_RDY_NS;
+    cp_adam_fe = g_malloc0(CP_ADAM_FE_SIZE);
+    cp_adam_rdy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_adam_rdy_cb, NULL);
+    cp_adam_p97 = qdev_get_gpio_in(gpio, 9 * 32 + 7);
+    qdev_connect_gpio_out_named(gpio, "out", 8 * 32 + 4,
+                                qemu_allocate_irq(cp_adam_boot_req, NULL, 0));
+
+    memory_region_init(space, NULL, "adam-sysmem", 4 * GiB);
+    memory_region_init_io(catchall, NULL, &cp_adam_unmapped_ops, NULL, "adam.unmapped",
+                          4 * GiB);
+    memory_region_add_subregion_overlap(space, 0, catchall, -1000);
+    memory_region_init_ram_ptr(sram, NULL, "adam.sram", CP_ADAM_FE_SIZE, cp_adam_fe);
+    memory_region_add_subregion(space, CP_ADAM_FE_BASE, sram);
+    memory_region_init_io(regs, NULL, &cp_adam_rp_ops, NULL, "adam.regpage", CP_ADAM_REG_SIZE);
+    memory_region_add_subregion(space, CP_ADAM_REG_BASE, regs);
+    cp_adam_cpus_create(space);
+
+    memory_region_init_io(win, NULL, &cp_adam_real_win_ops, NULL, "cp-adam-window",
+                          CP_ADAM_WIN_SIZE);
+    memory_region_add_subregion_overlap(sysmem, CP_ADAM_WIN_BASE, win, 1);
+    qemu_register_reset(cp_adam_real_reset, NULL);
+    b = a6700_snap_register("cp-adam", 0, &cp_adam, sizeof(cp_adam));
+    a6700_snap_buf(b, cp_adam_fe, CP_ADAM_FE_SIZE);
+    a6700_snap_timer(b, cp_adam_rdy_timer);
+    a6700_snap_register("cp-adam", 1, cp_adam_regpage, sizeof(cp_adam_regpage));
+    a6700_snap_register("cp-adam", 2, &cp_adam_status_seen, sizeof(cp_adam_status_seen));
+    error_printf("sony-a6700-cp: adam=on (plan AI): 2 x cortex-a7 (cluster 1, held until the boot "
+                 "request), SRAM 0x%x..0x%x [I], P8.4 -> P9.7 after %u ns [A], P9.4 = 1 [A], "
+                 "window 0xD4000000..0xDBFFFFFF over the Adam bridge\n", CP_ADAM_FE_BASE,
+                 CP_ADAM_FE_BASE + CP_ADAM_FE_SIZE - 1, cp_adam_rdy_ns);
 }
 
 /*
@@ -8293,6 +8753,33 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         exit(1);
     }
 
+    /*
+     * plan AI adam (default on): the Adam cores need the OSPI slave (cp-ospi-model) and icount.
+     * MTTCG claims one TCG context per vCPU, sized from -smp (= cp-cores), so the two Adam vCPUs
+     * fit only in the single-thread round-robin of -icount. A defaulted option whose prerequisite
+     * is absent stays inert (one line); an explicit one refuses. With adam on, adam-stub and
+     * cp-ospi-nor (other Adam or CS0 slaves) refuse: set adam=off to use them.
+     */
+    if (cp_adam_model && !(s->ospi_model && icount_enabled())) {
+        if (cp_adam_model_explicit) {
+            error_report("sony-a6700-cp: adam=on needs cp-ospi-model=on and -icount (plan AI)");
+            exit(1);
+        }
+        error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                     "explicitly): adam\n");
+        cp_adam_model = false;
+    }
+    if (cp_adam_model && s->cp_cores + 2 > CP_ADAM_PT_MAX_CPUS) {
+        error_report("sony-a6700-cp: adam=on needs cp-cores + 2 <= %d (PT_MAX_CPUS, plan AI)",
+                     CP_ADAM_PT_MAX_CPUS);
+        exit(1);
+    }
+    if (cp_adam_model && (s->adam_stub || s->ospi_nor)) {
+        error_report("sony-a6700-cp: adam=on excludes adam-stub and cp-ospi-nor (one Adam slave "
+                     "per run; set adam=off)");
+        exit(1);
+    }
+
     /* TCG sizes its per-thread contexts from -smp, so it must equal cp-cores. */
     if (machine->smp.cpus != s->cp_cores) {
         error_report("sony-a6700-cp: -smp %u must equal cp-cores %u",
@@ -8654,6 +9141,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         memset(&cp_ospi_nor, 0, sizeof(cp_ospi_nor));
         cp_ospi_nor_on = s->ospi_nor;
         cp_ospi_flash_on = s->ospi_flash;
+        cp_ospi_stig_on = true;   /* plan AI: the STIG engine is part of cp-ospi-model */
         cp_ospi_cmd = 0;
         cp_ospi_rd_lo = 0;
         cp_ospi_rd_hi = 0;
@@ -9307,8 +9795,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          * reset-high list: E9428 [A] Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset (no
          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
          */
-        g_autofree char *high = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
-                                                s->adam_stub && cp_lens_detect_open ? "," : "",
+        bool adam_boot = s->adam_stub || cp_adam_model;   /* plan AI: P9.4 = 1 for either Adam */
+        g_autofree char *high = g_strdup_printf("%s%s%s", adam_boot ? "9.4" : "",
+                                                adam_boot && cp_lens_detect_open ? "," : "",
                                                 cp_lens_detect_open ?
                                                 CP_LENS_DETECT_RESET_HIGH : "");
         if (s->spi0_slave) {
@@ -9341,6 +9830,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     } else if (s->adam_stub_status) {
         error_report("sony-a6700-cp: adam-stub-status needs adam-stub=on");
         exit(1);
+    }
+    if (cp_adam_model) {
+        cp_adam_real_create(sysmem, gpio);
     }
     if (s->cp_link_bell_out) {
         unsigned ch;
@@ -10720,6 +11212,18 @@ static void cp_set_adam_rdy_ns(Object *obj, Visitor *v, const char *name, void *
     SONY_A6700_CP_MACHINE(obj)->adam_stub_rdy_ns = n;
 }
 
+/* plan AI adam (file-scope cp_adam_model; the explicit flag keeps an inert default silent) */
+static bool cp_get_adam(Object *obj, Error **errp)
+{
+    return cp_adam_model;
+}
+
+static void cp_set_adam(Object *obj, bool value, Error **errp)
+{
+    cp_adam_model = value;
+    cp_adam_model_explicit = true;
+}
+
 /* E9598 cp-vph-sync */
 static bool cp_get_vph_sync(Object *obj, Error **errp)
 {
@@ -10967,10 +11471,12 @@ static void sony_a6700_cp_instance_init(Object *obj)
      * E9605 owner decision 2026-12-08: pure hardware models default ON (=off for
      * flag-off controls).  Kept off: cp-loader, cp-loader-exec (boot-mode
      * alternative needing the loader preloads), cp-pcie-ep (host-made JUMP answer),
-     * cp-dma330 (alternative to cp-dma-window), adam-stub*, cp-ospi-flash (needs
+     * adam-stub* (declared-script stand-in, excluded by adam), cp-ospi-flash (needs
      * an image), cp-rdcl0-groups, cp-mtg-recv-period-ns (PROBE), cp-rr-slice-ns,
      * cp-link-snap (harness-managed), mmio-stop (fail-closed guard), debug/trace.
+     * plan AI: cp-dma330 is default on (cp-dma-window is its =off fallback), adam is default on.
      */
+    SONY_A6700_CP_MACHINE(obj)->dma330 = true;
     SONY_A6700_CP_MACHINE(obj)->cp_jpeg = true;
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
@@ -11229,14 +11735,15 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                    cp_set_ospi_model);
     object_class_property_set_description(oc, "cp-ospi-model",
                                           "[model] Model the OctalSPI controller at 0xF1054000: "
-                                          "CONFIG bit 31 idle reads 1, the read-back "
-                                          "verified words are plain storage, other offsets "
-                                          "stay fail-closed; default: on (E9605), =off for a control)");
+                                          "CONFIG bit 31 idle reads 1, registers are plain storage "
+                                          "except the producers 0x2C/0x40/0x60/0x68/0x6C (fail-closed), "
+                                          "STIG engine at 0x90 dispatched by chip select (CS1: adam, "
+                                          "CS0: cp-ospi-nor); default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-dma330", cp_get_dma330, cp_set_dma330);
     object_class_property_set_description(oc, "cp-dma330",
-                                          "[stand-in] E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
-                                          "with the image's INTIDs (replaces cp-dma-window); "
-                                          "default: off");
+                                          "[model] E9428/plan AI: QEMU pl330 pair at 0xF1056000/0xF1057000 "
+                                          "with the image's INTIDs (replaces cp-dma-window; "
+                                          "cp-dma-window is the =off fallback); default: on");
     object_class_property_add_bool(oc, "cp-vph-ext-window", cp_get_vph_ext_window,
                                    cp_set_vph_ext_window);
     object_class_property_set_description(oc, "cp-vph-ext-window",
@@ -11484,6 +11991,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "= fifo + PE-unit/SP sync completion, status "
                                           "+0x14/+0x108, W1C +0x10/+0x104, INTID 0x7B..0x7E; "
                                           "default: sync (E9605); cp-gpe=off for a control");
+    object_class_property_add_bool(oc, "adam", cp_get_adam, cp_set_adam);
+    object_class_property_set_description(oc, "adam",
+                                          "[model] plan AI: the Adam unit as a real processor: "
+                                          "two cortex-a7 cores (own cluster and SRAM 0x0FE00000) "
+                                          "behind the OSPI slave on CS1 and the CP window 0xD4000000; "
+                                          "needs cp-ospi-model and -icount; excludes adam-stub and "
+                                          "cp-ospi-nor; default: on");
     object_class_property_add_bool(oc, "adam-stub", cp_get_adam_stub, cp_set_adam_stub);
     object_class_property_set_description(oc, "adam-stub",
                                           "[stand-in] E9428/E9423 s5: fail-closed Adam contract (GPIO "
