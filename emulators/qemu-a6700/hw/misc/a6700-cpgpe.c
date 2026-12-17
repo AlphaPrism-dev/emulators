@@ -67,6 +67,14 @@
  *     sees one rising edge per completion.  Active-high [A].
  *   - Completion time = the drain time (1000 ns after the first queued word) [A]: the library's
  *     own wait (FUN_00BD7EC6) first waits for the C-FIFO to drain, then for the flag.
+ *   - CMF command ring (`sync=on`): +0x70 ring base PA, +0x74 ring entry count minus 1 (clamped
+ *     to 4096), +0x78 doorbell write (number of descriptors queued; read returns pending count),
+ *     +0x80 bit 0 enable (resets tail/pending when set).  Each 8-byte descriptor holds
+ *     `n = (d0 & 0x3FFFFFFF) + 1` words at `pa = (d1 & 0x3FFFFFFF) << 2`.  The sprite stream is
+ *     walked for type-0xE PE[0] <- 1 (sets status bank 0 |= CPGPE_PE_SYNC) and type-0xD 0xD000
+ *     (sets status bank 0 |= CPGPE_SP_SYNC); other sprite opcodes are counted as not executed.
+ *     CMF state lives in a `.needed`-guarded vmstate subsection (`a6700-cpgpe-unit/cmf`) so
+ *     snapshots from runs that do not enable CMF are unchanged.
  *   NOT modelled in `sync` either: no PE or SP register value is applied, no pixel is written,
  *   no other status bit (0x800, 0x1000, 0x10000, 0x100000, 0x40000000) is produced.
  *
@@ -88,6 +96,7 @@
 #include "qemu/timer.h"
 #include "qom/object.h"
 #include "exec/memory.h"
+#include "exec/address-spaces.h"
 
 #define TYPE_A6700_CPGPE "a6700-cpgpe"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700CpGpeState, A6700_CPGPE)
@@ -125,6 +134,9 @@ typedef struct A6700CpGpeUnit {
     uint32_t status[2];             /* bank 0 = +0x14, bank 1 = +0x108 */
     bool line[2];
     uint64_t pe_syncs[2], sp_syncs, not_executed, unknown;
+    uint32_t cmf_base, cmf_entries, cmf_tail, cmf_pending;
+    bool cmf_enabled;
+    uint64_t cmf_cmds;
     qemu_irq irq[2];                /* INTID 0x7B + 2n + bank */
 } A6700CpGpeUnit;
 
@@ -319,6 +331,150 @@ static void cpgpe_push(A6700CpGpeUnit *u, const char *port, uint32_t *fill, uint
     }
 }
 
+static void cpgpe_cmf_run_cmd(A6700CpGpeUnit *u, const uint32_t *words, uint32_t n)
+{
+    uint32_t i = 0;
+    bool pe_sync = false, sp_sync = false;
+
+    while (i < n) {
+        uint32_t w0 = words[i];
+        unsigned type = (w0 >> 12) & 0xF;
+        uint32_t len;
+
+        if (w0 == CPGPE_TERM) {
+            i++;
+            continue;
+        }
+        switch (type) {
+        case 0x0:
+        case 0xC:
+        case 0xD:
+            len = 1;
+            break;
+        case 0x1:
+        case 0x9:
+            len = 4;
+            break;
+        case 0x2:
+            len = 11;
+            break;
+        case 0x4:
+            len = 9;
+            break;
+        case 0x6:
+            len = (w0 & 7) + 3;
+            break;
+        case 0x7:
+            len = (w0 & 7) + 4;
+            break;
+        case 0x8:
+            len = 6;
+            break;
+        case 0xB:
+        case 0xE:
+            len = 2 * ((w0 & 7) + 1);
+            break;
+        case 0xF:
+            len = (w0 & 15) + 2;
+            break;
+        default:
+            u->unknown++;
+            cpgpe_log(u->s, "unit %u cmf unknown sprite type 0x%x at word %u/%u\n",
+                      u->n, type, i, n);
+            return;
+        }
+        if (i + len > n) {
+            u->unknown++;
+            cpgpe_log(u->s, "unit %u cmf sprite type 0x%x len %u overruns %u words\n",
+                      u->n, type, len, n);
+            return;
+        }
+        if (type == 0xE) {
+            for (uint32_t k = 0; k < len / 2; k++) {
+                uint32_t reg = (words[i + 2 * k] >> 16) & 0xFFFF;
+                uint32_t val = words[i + 2 * k + 1];
+
+                if (reg == 0 && (val & 1)) {
+                    pe_sync = true;
+                }
+            }
+        } else if (type == 0xD && w0 == CPGPE_SP_SYNCW) {
+            sp_sync = true;
+        } else {
+            u->not_executed++;
+        }
+        i += len;
+    }
+    if (pe_sync) {
+        u->status[0] |= CPGPE_PE_SYNC;
+        u->pe_syncs[0]++;
+        cpgpe_log(u->s, "unit %u cmf PE-unit sync (PE[0] <- 1) complete: status +0x14 "
+                  "|= 0x%08x -> 0x%08x (cmd %" PRIu64 ")\n", u->n, CPGPE_PE_SYNC,
+                  u->status[0], u->cmf_cmds);
+    }
+    if (sp_sync) {
+        u->status[0] |= CPGPE_SP_SYNC;
+        u->sp_syncs++;
+        cpgpe_log(u->s, "unit %u cmf SP sync (0xD000) complete: status +0x14 "
+                  "|= 0x%08x -> 0x%08x (cmd %" PRIu64 ")\n", u->n, CPGPE_SP_SYNC,
+                  u->status[0], u->cmf_cmds);
+    }
+    if (pe_sync || sp_sync) {
+        cpgpe_update(u);
+    }
+}
+
+static void cpgpe_cmf_doorbell(A6700CpGpeUnit *u, uint32_t count)
+{
+    if (!u->cmf_enabled || !u->cmf_base || !u->cmf_entries) {
+        cpgpe_log(u->s, "unit %u cmf doorbell ignored (base 0x%08x entries %u enabled %u)\n",
+                  u->n, u->cmf_base, u->cmf_entries, u->cmf_enabled);
+        return;
+    }
+    count = MIN(count, u->cmf_entries);
+    u->cmf_pending += count;
+    for (uint32_t step = 0; step < count; step++) {
+        uint8_t desc[8];
+        uint32_t d0, d1, n, pa;
+        uint32_t *words;
+        hwaddr desc_pa = (hwaddr)u->cmf_base + (hwaddr)u->cmf_tail * 8;
+
+        u->cmf_tail = (u->cmf_tail + 1) % u->cmf_entries;
+        if (u->cmf_pending) {
+            u->cmf_pending--;
+        }
+        if (address_space_read(&address_space_memory, desc_pa,
+                               MEMTXATTRS_UNSPECIFIED, desc, sizeof(desc)) != MEMTX_OK) {
+            cpgpe_log(u->s, "unit %u cmf ring read failed at 0x%" PRIx64 "\n",
+                      u->n, (uint64_t)desc_pa);
+            continue;
+        }
+        d0 = ldl_le_p(desc);
+        d1 = ldl_le_p(desc + 4);
+        n = (d0 & 0x3FFFFFFFu) + 1;
+        pa = (d1 & 0x3FFFFFFFu) << 2;
+        if (n > 4096) {
+            cpgpe_log(u->s, "unit %u cmf command %u words too large (d0=0x%08x d1=0x%08x)\n",
+                      u->n, n, d0, d1);
+            continue;
+        }
+        words = g_new(uint32_t, n);
+        if (address_space_read(&address_space_memory, pa,
+                               MEMTXATTRS_UNSPECIFIED, words, (size_t)n * 4) != MEMTX_OK) {
+            cpgpe_log(u->s, "unit %u cmf command read failed at 0x%08x (%u words)\n",
+                      u->n, pa, n);
+            g_free(words);
+            continue;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            words[i] = le32_to_cpu(words[i]);
+        }
+        u->cmf_cmds++;
+        cpgpe_cmf_run_cmd(u, words, n);
+        g_free(words);
+    }
+}
+
 static uint64_t cpgpe_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700CpGpeUnit *u = opaque;
@@ -328,6 +484,11 @@ static uint64_t cpgpe_read(void *opaque, hwaddr off, unsigned size)
         return cpgpe_cfree(u);
     case 0x60:
         return CPGPE_DEPTH - u->sfill;
+    case 0x78:
+        if (u->s->sync) {
+            return u->cmf_pending;
+        }
+        break;
     case 0x14:
     case 0x108:
         if (u->s->sync) {
@@ -380,6 +541,29 @@ static void cpgpe_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             u->r[off >> 2] = val;
             cpgpe_update(u);
             return;
+        case 0x70:
+            u->r[off >> 2] = val;
+            u->cmf_base = val;
+            cpgpe_log(u->s, "unit %u cmf ring base <- 0x%08x\n", u->n, u->cmf_base);
+            return;
+        case 0x74:
+            u->r[off >> 2] = val;
+            u->cmf_entries = MIN(((uint32_t)val & 0xFFFFu) + 1, 4096u);
+            cpgpe_log(u->s, "unit %u cmf ring entries <- %u\n", u->n, u->cmf_entries);
+            return;
+        case 0x78:
+            u->r[off >> 2] = val;
+            cpgpe_cmf_doorbell(u, (uint32_t)val);
+            return;
+        case 0x80:
+            u->r[off >> 2] = val;
+            u->cmf_enabled = !!(val & 1);
+            if (u->cmf_enabled) {
+                u->cmf_tail = 0;
+                u->cmf_pending = 0;
+            }
+            cpgpe_log(u->s, "unit %u cmf enable <- 0x%x\n", u->n, (uint32_t)val);
+            return;
         }
     }
     cpgpe_log(u->s, "unit %u write +0x%x <- 0x%08x (storage)\n", u->n, (unsigned)off,
@@ -423,12 +607,36 @@ static const VMStateDescription vmstate_a6700_cpgpe_unit_sync = {
     }
 };
 
+static bool cpgpe_unit_cmf_needed(void *opaque)
+{
+    A6700CpGpeUnit *u = opaque;
+
+    return u->cmf_enabled || u->cmf_base || u->cmf_entries || u->cmf_tail || u->cmf_pending;
+}
+
+static const VMStateDescription vmstate_a6700_cpgpe_unit_cmf = {
+    .name = "a6700-cpgpe-unit/cmf",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpgpe_unit_cmf_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(cmf_base, A6700CpGpeUnit),
+        VMSTATE_UINT32(cmf_entries, A6700CpGpeUnit),
+        VMSTATE_UINT32(cmf_tail, A6700CpGpeUnit),
+        VMSTATE_UINT32(cmf_pending, A6700CpGpeUnit),
+        VMSTATE_BOOL(cmf_enabled, A6700CpGpeUnit),
+        VMSTATE_UINT64(cmf_cmds, A6700CpGpeUnit),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_a6700_cpgpe_unit = {
     .name = "a6700-cpgpe-unit",
     .version_id = 1,
     .minimum_version_id = 1,
     .subsections = (const VMStateDescription * const []) {
         &vmstate_a6700_cpgpe_unit_sync,
+        &vmstate_a6700_cpgpe_unit_cmf,
         NULL
     },
     .fields = (const VMStateField[]) {
@@ -480,6 +688,9 @@ static void cpgpe_reset(DeviceState *dev)
         }
         u->srem = 0;
         u->sp_syncs = u->not_executed = u->unknown = 0;
+        u->cmf_base = u->cmf_entries = u->cmf_tail = u->cmf_pending = 0;
+        u->cmf_enabled = false;
+        u->cmf_cmds = 0;
     }
 }
 
