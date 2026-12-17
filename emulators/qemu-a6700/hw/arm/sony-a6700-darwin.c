@@ -1896,12 +1896,400 @@ static void mfs_char_end(DwMfs *m, unsigned ch, uint8_t sin)
         break;
     }
 }
+
+/*
+ * plan AQ: the Base Timer block 0x40025000 as pure C (the glue is dw_bt_* below). 14 channels of the FM3 Base Timer, 0x40 bytes
+ * each: ch0..3 +0x000, ch4..7 +0x200, ch8..11 +0x400, ch12 +0x600, ch13 +0x640 [O table 0x394D4]. Register layout per channel
+ * [W Keil FM3 device header, BT_RT / BT_PPG / BT_PWM structs; O accesses 0x1A9A4, 0x1B092, 0x1B49C]: +0x00 PCSR (PRLL in PPG),
+ * +0x04 PDUT (PRLH in PPG), +0x08 TMR (read only), +0x0C TMCR (16 bit), +0x10 STC, +0x11 TMCR2; the rest of the window is stored by
+ * the glue. TMCR: STRG 0 (writing 1 triggers, reads 0), CTEN 1, MDSE 2 (one-shot), OSEL 3, FMD 6:4 (1 PWM, 2 PPG, 3 reload
+ * timer), T32 7, EGS 9:8, RTGEN 11, CKS 14:12. STC: UDIR 0, DTIR 1 (PWM only), TGIR 2 (flags, written 0 clears, written 1 keeps
+ * [O ISR 0x1A7EC: (STC & ~5) + 1 or + 4]), UDIE 4, DTIE 5, TGIE 6.
+ *
+ * The modes are exactly the ones the firmware's drivers select [O census of every TMCR value: 0x2034/0x2036/0x2037 and 0x0034,
+ * 0x5034 (reload one-shot), 0x2030, 0x1030 (reload periodic), 0x202C, 0x0024 (PPG one-shot), 0x0010/0x0013 (PWM)]. Anything else
+ * is refused with a code the glue names (fail-closed).
+ *
+ * Time model: TMR and the flags are computed from the trigger time, the clock and the reload values when they are read, never
+ * from per-period ticks. The trigger loads the counter from PCSR and counts down at the selected clock; the underflow comes
+ * (reload + 1) counts later and sets UDIR. One-shot (MDSE) ends there with TMR = 0 held until the next trigger [O the loop
+ * 0x16742 waits for ch6 TMR == 0]; periodic reloads. PPG counts PRLL + 1 low and PRLH + 1 high counts, UDIR at the end [W FM3
+ * PPG]. PWM counts PCSR + 1 per period, DTIR when the count equals PDUT, UDIR at the period end [W FM3 PWM]. The pin outputs
+ * are not modelled [A: no consumer]. A trigger sets TGIR [I]. The glue arms a QEMUTimer only where a flag edge can raise an
+ * interrupt (bt_next).
+ *
+ * Clock [I]: the counters run at 10 MHz divided by CKS [W: 0 /1, 1 /4, 2 /16, 3 /128, 4 /256, CKS3 (TMCR2 bit 0) 8 /512, 9 /1024,
+ * 10 /2048, 5..7 external edges]. The 10 MHz come from the firmware's own conversions: microseconds -> counts x5/8 at CKS 2
+ * (0x3541A, 1.6 us per count) and the ch9 reload 0x61A7 at CKS 1 = 10.000 ms [O arithmetic]. External edges (ch13 selects CKS 5)
+ * have no source: the counter does not advance [A].
+ */
+#define DW_BT_CH        14
+#define DW_BT_NS        100             /* ns per 10 MHz count [I] */
+#define BT_STRG         0x0001
+#define BT_CTEN         0x0002
+#define BT_MDSE         0x0004
+#define BT_EXT          0x0B80          /* T32 7, EGS 9:8, RTGEN 11: 32 bit mode and the external trigger */
+#define BT_FMD(t)       (((t) >> 4) & 7)
+#define BT_FMD_PWM      1
+#define BT_FMD_PPG      2
+#define BT_FMD_RT       3
+#define BT_UDIR         0x01
+#define BT_DTIR         0x02
+#define BT_TGIR         0x04
+#define BT_UDIE         0x10
+#define BT_DTIE         0x20
+#define BT_TGIE         0x40
+
+enum { BTR_PCSR, BTR_PDUT, BTR_TMR, BTR_TMCR, BTR_STC, BTR_TMCR2 };
+enum { BT_STORE = -1, BT_OK = 0, BT_R_SPAN, BT_R_RO, BT_R_RUNNING, BT_R_FMD, BT_R_EXT, BT_R_CKS };
+
+static const char *const bt_reg_name[] = { "PCSR", "PDUT", "TMR", "TMCR", "STC", "TMCR2" };
+
+/* NVIC line of each channel [O code 0x1A862..0x1A898]: ch0..7 share IRQ 31 */
+static const uint8_t dw_bt_irq[DW_BT_CH] = { 31, 31, 31, 31, 31, 31, 31, 31, 28, 29, 30, 39, 40, 46 };
+
+typedef struct DwBt {
+    uint16_t pcsr, pdut, tmcr;      /* +0x00, +0x04, +0x0C (STRG reads 0) */
+    uint8_t stc, tmcr2;             /* +0x10 (flags 2:0, enables 6:4), +0x11 (bit 0 = CKS3) */
+    bool run;                       /* counting since t0 */
+    bool oneshot;                   /* the trigger's MDSE, latched with the values below */
+    uint8_t fmd;
+    uint32_t tick_ns;               /* 0: external clock, the counter does not advance [A] */
+    uint16_t a, b;                  /* PCSR / PRLL and PDUT / PRLH at the trigger */
+    int64_t t0;                     /* trigger time, ns */
+    uint64_t u_seen, d_seen;        /* underflows and duty matches already in the flags */
+    uint16_t hold;                  /* TMR while not counting */
+} DwBt;
+
+/* channel of block offset o (0x1000-byte block); -1 outside the channel windows (IO select +0x101, +0x301, ... and the rest) */
+static int bt_chan(unsigned o)
+{
+    unsigned g = o >> 9, w = (o & 0x1FF) >> 6;
+
+    if (g > 3 || (o & 0x1FF) >= (g == 3 ? 0x80u : 0x100u)) {
+        return -1;
+    }
+    return g * 4 + w;
+}
+
+/* ns per count for the CKS3:CKS code; 0 = external edges; -1 = undefined (CKS3 with CKS 3..7) */
+static int bt_tick_ns(unsigned cks)
+{
+    static const uint16_t div[5] = { 1, 4, 16, 128, 256 };
+
+    if (cks <= 4) {
+        return div[cks] * DW_BT_NS;
+    }
+    if (cks <= 7) {
+        return 0;
+    }
+    return cks <= 10 ? (512 << (cks - 8)) * DW_BT_NS : -1;
+}
+
+static unsigned bt_cks(uint16_t tmcr, uint8_t tmcr2)
+{
+    return ((tmcr2 & 1u) << 3) | ((tmcr >> 12) & 7u);
+}
+
+/* counts from the trigger to the underflow */
+static uint32_t bt_period(const DwBt *t)
+{
+    return t->fmd == BT_FMD_PPG ? (uint32_t)t->a + t->b + 2 : (uint32_t)t->a + 1;
+}
+
+static uint64_t bt_counts(const DwBt *t, int64_t now)
+{
+    if (!t->tick_ns || now <= t->t0) {
+        return 0;
+    }
+    return (uint64_t)(now - t->t0) / t->tick_ns;
+}
+
+/* underflows and duty matches within the first n counts; a one-shot has at most one of each */
+static void bt_events(const DwBt *t, uint64_t n, uint64_t *u, uint64_t *d)
+{
+    uint32_t p = bt_period(t);
+
+    *u = n / p;
+    *d = 0;
+    if (t->fmd == BT_FMD_PWM && t->b <= t->a) {
+        uint32_t k = t->a - t->b;               /* the count equals PDUT after PCSR - PDUT counts */
+
+        *d = n >= k ? 1 + (n - k) / p : 0;
+    }
+    if (t->oneshot) {
+        *u = *u > 1 ? 1 : *u;
+        *d = *d > 1 ? 1 : *d;
+    }
+}
+
+/* flags of the events up to now; a one-shot that has underflowed stops with TMR = 0 */
+static void bt_sync(DwBt *t, int64_t now)
+{
+    uint64_t u, d;
+
+    if (!t->run) {
+        return;
+    }
+    bt_events(t, bt_counts(t, now), &u, &d);
+    if (u > t->u_seen) {
+        t->stc |= BT_UDIR;
+    }
+    if (d > t->d_seen) {
+        t->stc |= BT_DTIR;
+    }
+    t->u_seen = u;
+    t->d_seen = d;
+    if (t->oneshot && u) {
+        t->run = false;
+        t->hold = 0;
+    }
+}
+
+/* the current down count (the caller synced) */
+static uint16_t bt_tmr(const DwBt *t, int64_t now)
+{
+    uint64_t n, p;
+
+    if (!t->run) {
+        return t->hold;
+    }
+    p = bt_period(t);
+    n = bt_counts(t, now) % p;
+    if (t->fmd == BT_FMD_PPG) {
+        return n < (uint64_t)t->a + 1 ? t->a - n : t->b - (n - t->a - 1);
+    }
+    return t->a - n;
+}
+
+static void bt_trigger(DwBt *t, int64_t now)
+{
+    int ns = bt_tick_ns(bt_cks(t->tmcr, t->tmcr2));
+
+    t->run = true;
+    t->fmd = BT_FMD(t->tmcr);
+    t->oneshot = t->tmcr & BT_MDSE;
+    t->tick_ns = ns > 0 ? ns : 0;
+    t->a = t->pcsr;
+    t->b = t->pdut;
+    t->t0 = now;
+    t->u_seen = t->d_seen = 0;
+    t->stc |= BT_TGIR;                          /* [I] a start trigger is a trigger */
+}
+
+/*
+ * Interrupt requests of a channel [W MP 7-3 Table 4-1 p.367 (PDF 369)]: IRQ0 = underflow (UDIR and UDIE), in PWM mode also
+ * the duty match (DTIR and DTIE); IRQ1 = start trigger (TGIR and TGIE).
+ */
+static bool bt_irq0(const DwBt *t)
+{
+    return (t->stc & (BT_UDIR | BT_UDIE)) == (BT_UDIR | BT_UDIE) ||
+           (BT_FMD(t->tmcr) == BT_FMD_PWM && (t->stc & (BT_DTIR | BT_DTIE)) == (BT_DTIR | BT_DTIE));
+}
+
+static bool bt_irq1(const DwBt *t)
+{
+    return (t->stc & (BT_TGIR | BT_TGIE)) == (BT_TGIR | BT_TGIE);
+}
+
+/* level of NVIC line irq: the OR over the channels on it */
+static bool bt_line(const DwBt *bt, unsigned irq)
+{
+    for (unsigned ch = 0; ch < DW_BT_CH; ch++) {
+        if (dw_bt_irq[ch] == irq && (bt_irq0(&bt[ch]) || bt_irq1(&bt[ch]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * IRQ031MON (+0x90 of the IRQ batch block) [W MP 7-3 §4.19 p.366-367 (PDF 368-369)]: bit 2n = IRQ0 and bit 2n + 1 = IRQ1 of
+ * Base Timer channel n (0..7). [O handler 0x1ABD6]: it reads +0x90, takes bits 2n+1:2n of channel n (lsrs by 2n, lsls #30), and
+ * runs the channel's ISR when that pair is non-zero and the channel's mode byte is set. The ISRs of ch8..13 (0x1AC02..0x1AC5C)
+ * read no monitor word.
+ */
+static uint32_t bt_irq31mon(const DwBt *bt)
+{
+    uint32_t w = 0;
+
+    for (unsigned ch = 0; ch < 8; ch++) {
+        w |= (uint32_t)bt_irq0(&bt[ch]) << (2 * ch);
+        w |= (uint32_t)bt_irq1(&bt[ch]) << (2 * ch + 1);
+    }
+    return w;
+}
+
+/*
+ * Time of the next flag edge that can raise an interrupt: its enable is set and its flag is clear. -1 = none. A flag that is
+ * already set, or an edge without its enable, needs no timer: the flags are materialised when the registers are read (bt_sync).
+ */
+static int64_t bt_next(const DwBt *t)
+{
+    int64_t when = -1, w;
+    uint32_t p;
+
+    if (!t->run || !t->tick_ns) {
+        return -1;
+    }
+    p = bt_period(t);
+    if ((t->stc & BT_UDIE) && !(t->stc & BT_UDIR) && !(t->oneshot && t->u_seen)) {
+        when = t->t0 + (int64_t)((t->u_seen + 1) * p) * t->tick_ns;
+    }
+    if (t->fmd == BT_FMD_PWM && (t->stc & BT_DTIE) && !(t->stc & BT_DTIR) && t->b <= t->a &&
+        !(t->oneshot && t->d_seen)) {
+        w = t->t0 + (int64_t)((t->a - t->b) + t->d_seen * p) * t->tick_ns;
+        if (when < 0 || w < when) {
+            when = w;
+        }
+    }
+    return when;
+}
+
+/* the register (BTR_*) an access of size bytes at channel offset o lies in, with the byte offset in it; -1 = in no register, -2 = across registers */
+static int bt_locate(unsigned o, unsigned size, unsigned *lo)
+{
+    static const uint8_t off[6] = { 0x00, 0x04, 0x08, 0x0C, 0x10, 0x11 }, len[6] = { 2, 2, 2, 2, 1, 1 };
+
+    for (unsigned r = 0; r < 6; r++) {
+        if (o + size > off[r] && o < off[r] + len[r]) {
+            if (o >= off[r] && o + size <= off[r] + len[r]) {
+                *lo = o - off[r];
+                return r;
+            }
+            return -2;
+        }
+    }
+    return -1;
+}
+
+static uint32_t bt_reg(const DwBt *t, int r, int64_t now)
+{
+    switch (r) {
+    case BTR_PCSR:  return t->pcsr;
+    case BTR_PDUT:  return t->pdut;
+    case BTR_TMR:   return bt_tmr(t, now);
+    case BTR_TMCR:  return t->tmcr;
+    case BTR_STC:   return t->stc;
+    default:        return t->tmcr2;
+    }
+}
+
+/*
+ * Read size bytes at channel offset o. BT_STORE: the glue reads its stored bytes; BT_R_SPAN: refused (an access across
+ * registers is not a firmware pattern [O: strh/ldrh on the 16 bit registers, strb/ldrb on STC and TMCR2]).
+ */
+static int bt_rd(DwBt *t, unsigned o, unsigned size, int64_t now, uint32_t *v)
+{
+    unsigned lo = 0;
+    int r = bt_locate(o, size, &lo);
+
+    if (r < 0) {
+        return r == -2 ? BT_R_SPAN : BT_STORE;
+    }
+    bt_sync(t, now);
+    *v = (bt_reg(t, r, now) >> (8 * lo)) & ((1u << (8 * size)) - 1);
+    return BT_OK;
+}
+
+/*
+ * Write size bytes at channel offset o (the register is merged with the bytes written). Returns BT_OK, BT_STORE (the glue stores
+ * the bytes: not a register) or a refusal code the glue names (nothing changes then): across registers, TMR, PCSR or PDUT while
+ * the channel counts (the FM3 loads them at the next reload; no driver does this [O: every writer clears TMCR first, 0x1A9A4,
+ * 0x1B092, 0x1B49C; the PWM duty write 0xB1CE is the exception, it is kept for the next trigger [A: nothing reads DTIR or TMR of a
+ * PWM channel]]), a start (CTEN or STRG) with FMD 0, 4..7, T32, EGS or RTGEN, an undefined clock code. TMCR with FMD 0 and no CTEN
+ * or STRG is the FM3 reset: it stops the counter and keeps the flags. CTEN 0 stops it too.
+ */
+static int bt_wr(DwBt *t, unsigned o, unsigned size, uint32_t val, int64_t now)
+{
+    unsigned lo = 0;
+    int r = bt_locate(o, size, &lo);
+    uint32_t mask, v;
+
+    if (r < 0) {
+        return r == -2 ? BT_R_SPAN : BT_STORE;
+    }
+    bt_sync(t, now);
+    mask = ((1u << (8 * size)) - 1) << (8 * lo);
+    v = (bt_reg(t, r, now) & ~mask) | ((val << (8 * lo)) & mask);
+    switch (r) {
+    case BTR_TMR:
+        return BT_R_RO;
+    case BTR_PCSR:
+    case BTR_PDUT:
+        if (t->run && (r == BTR_PCSR || t->fmd != BT_FMD_PWM)) {
+            return BT_R_RUNNING;
+        }
+        if (r == BTR_PCSR) {
+            t->pcsr = v;
+        } else {
+            t->pdut = v;
+        }
+        return BT_OK;
+    case BTR_TMCR:
+        if (v & BT_EXT) {
+            return BT_R_EXT;
+        }
+        if (bt_tick_ns(bt_cks(v, t->tmcr2)) < 0) {
+            return BT_R_CKS;
+        }
+        if ((v & (BT_CTEN | BT_STRG)) && (BT_FMD(v) < BT_FMD_PWM || BT_FMD(v) > BT_FMD_RT)) {
+            return BT_R_FMD;
+        }
+        t->tmcr = v & ~BT_STRG;
+        if (!(v & BT_CTEN) || !BT_FMD(v)) {
+            t->hold = bt_tmr(t, now);
+            t->run = false;
+        } else if (v & BT_STRG) {
+            bt_trigger(t, now);
+        }
+        return BT_OK;
+    case BTR_STC:
+        t->stc = (t->stc & v & 0x07) | (v & 0x70);      /* flags: written 0 clears; enables */
+        return BT_OK;
+    default:
+        if (bt_tick_ns(bt_cks(t->tmcr, v)) < 0) {
+            return BT_R_CKS;
+        }
+        t->tmcr2 = v & 1;
+        return BT_OK;
+    }
+}
+
+static const char *bt_why(int code)
+{
+    switch (code) {
+    case BT_R_SPAN:     return "an access across registers is not a firmware pattern";
+    case BT_R_RO:       return "TMR is read only";
+    case BT_R_RUNNING:  return "PCSR/PDUT written while the channel counts (not modelled)";
+    case BT_R_FMD:      return "start (CTEN or STRG) with an FMD other than PWM 1, PPG 2, reload timer 3 (reset and PWC are not modelled)";
+    case BT_R_EXT:      return "T32, EGS or RTGEN set (32 bit mode and the external trigger are not modelled)";
+    default:            return "undefined clock select (CKS3 with CKS 3..7)";
+    }
+}
+
+/*
+ * IO select bytes +0x101, +0x301, +0x501, +0x701 [O 0x1AA84; the only writer 0xACBA stores 0 at boot]: 0 = every channel on its
+ * own. A non-zero byte pairs channels [W FM3 BTIOSEL], which no driver selects: refused.
+ */
+static bool bt_iosel_nonzero(unsigned o, unsigned size, uint32_t val)
+{
+    for (unsigned i = 0; i < size; i++) {
+        unsigned a = o + i;
+
+        if ((a == 0x101 || a == 0x301 || a == 0x501 || a == 0x701) && ((val >> (8 * i)) & 0xFF)) {
+            return true;
+        }
+    }
+    return false;
+}
 /* test-block-end: darwin-fm3-core */
 
 /* ------------------------------------------------------------------ file-scope state */
 
 enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
-       BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI, BK_MFS };     /* BK_MFS: MFS ch.1, 2, 4, 6, 7 (plan Z.1) */
+       BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI, BK_MFS,       /* BK_MFS: MFS ch.1, 2, 4, 6, 7 (plan Z.1) */
+       BK_BT };                                         /* BK_BT: Base Timer (plan AQ); base-timer=off: BK_STORE */
 
 typedef struct DwBlock {
     uint32_t base, size;
@@ -1916,7 +2304,7 @@ static DwBlock dw_blocks[] = {
     { 0x40010000, 0x1000, BK_CRG,    "crg" },
     { 0x40011000, 0x1000, BK_STORE,  "hw-wdt" },
     { 0x40023000, 0x1000, BK_STORE,  "blk-23000" },
-    { 0x40025000, 0x1000, BK_STORE,  "base-timer" },
+    { 0x40025000, 0x1000, BK_BT,     "base-timer" },
     { 0x40027000, 0x0200, BK_ADC,    "adc" },
     { 0x4002E000, 0x1000, BK_STORE,  "cr-trim" },
     { 0x4002F000, 0x1000, BK_RAZ,    "blk-2f000" },
@@ -2056,8 +2444,123 @@ static uint32_t dw_power_state(void)
 }
 
 /*
+ * Base Timer 0x40025000 (plan AQ; the register rules and the time model are the pure block bt_* above). Replaces the stored
+ * block: the power sequencer's step 0x0A arms ch11 (0x2B1FC -> 0x3541A, one-shot reload 0x14C0 = 8.5 ms) and waits for its
+ * IRQ 39 [O]. Each channel's timer (QEMU_CLOCK_VIRTUAL) is armed only for a flag edge that can raise an interrupt; every STC or
+ * TMCR write, timer expiry and register read recomputes the NVIC lines from the flags. base-timer=off restores the stored block.
+ */
+static bool dw_base_timer = true;       /* base-timer */
+static DwBt dw_bt[DW_BT_CH];
+static QEMUTimer *dw_bt_timer[DW_BT_CH];
+
+/* the NVIC lines: the OR over the channels of each IRQ (31 is shared by ch0..7), set where the level changed */
+static void dw_bt_lines(void)
+{
+    static const uint8_t irqs[] = { 28, 29, 30, 31, 39, 40, 46 };
+    static bool level[ARRAY_SIZE(irqs)];
+
+    for (unsigned i = 0; i < ARRAY_SIZE(irqs); i++) {
+        bool l = bt_line(dw_bt, irqs[i]);
+
+        if (l != level[i]) {
+            level[i] = l;
+            qemu_set_irq(dw.nvic[irqs[i]], l);
+        }
+    }
+}
+
+static void dw_bt_arm(unsigned ch)
+{
+    int64_t when = bt_next(&dw_bt[ch]);
+
+    if (when < 0) {
+        timer_del(dw_bt_timer[ch]);
+    } else {
+        timer_mod(dw_bt_timer[ch], when);
+    }
+}
+
+static void dw_bt_fire(void *opaque)
+{
+    unsigned ch = (unsigned)(uintptr_t)opaque;
+
+    bt_sync(&dw_bt[ch], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    dw_bt_arm(ch);
+    dw_bt_lines();
+}
+
+/* IRQ031MON for irqmon_read: the flags of ch0..7 up to now */
+static uint32_t dw_bt_irq31mon(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned ch = 0; ch < 8; ch++) {
+        bt_sync(&dw_bt[ch], now);
+    }
+    dw_bt_lines();
+    return bt_irq31mon(dw_bt);
+}
+
+static bool dw_bt_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    int ch = bt_chan(o), r;
+
+    if (ch < 0) {
+        *v = st_get(off, size);                     /* IO select and the unused rest of the block */
+        return true;
+    }
+    r = bt_rd(&dw_bt[ch], o & 0x3F, size, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), v);
+    if (r == BT_STORE) {
+        *v = st_get(off, size);
+        return true;
+    }
+    dw_bt_lines();                                  /* the read may have materialised a flag */
+    return r == BT_OK;
+}
+
+static bool dw_bt_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    static bool ext_logged;
+    int ch = bt_chan(o), r;
+
+    if (ch < 0) {
+        if (bt_iosel_nonzero(o, size, val)) {
+            dw_refuse("base-timer: IO select +0x%x <- 0x%x pairs channels (not modelled; no driver selects it)", o, val);
+        } else {
+            st_put(off, size, val);
+        }
+        return true;
+    }
+    r = bt_wr(&dw_bt[ch], o & 0x3F, size, val, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    if (r == BT_STORE) {
+        st_put(off, size, val);
+        return true;
+    }
+    if (r == BT_R_SPAN) {
+        return false;                               /* named by the dispatcher: +0x%x size %u is not modelled */
+    }
+    if (r != BT_OK) {
+        unsigned lo;
+        int reg = bt_locate(o & 0x3F, size, &lo);       /* a refusal other than BT_R_SPAN comes from a register */
+
+        dw_refuse("base-timer ch%d %s <- 0x%x (+0x%x size %u): %s", ch, bt_reg_name[reg], val, o, size, bt_why(r));
+        return true;
+    }
+    if (dw_bt[ch].run && !dw_bt[ch].tick_ns && !ext_logged) {
+        ext_logged = true;
+        error_printf("sony-a6700-darwin: base-timer ch%d selects an external clock (TMCR 0x%04x): no source is modelled, "
+                     "the counter does not advance [A] (logged once)\n", ch, dw_bt[ch].tmcr);
+    }
+    dw_bt_arm(ch);
+    dw_bt_lines();
+    return true;
+}
+
+/*
  * IRQ batch-read block 0x40031000 [W MP ch.1-20 p.711-716]: DRQSEL +0x00 (read, written 0 by SioStart [O]) is stored;
  * IRQ14MON +0x4C bit 0 = dual timer 1, bit 1 = dual timer 2 interrupt [O handler 0x1AE97 reads it, I FM3 layout].
+ * plan AQ: IRQ031MON +0x90 = the Base Timer ch0..7 requests, live from the timer state (dw_bt_irq31mon; base-timer=off: not
+ * modelled); the single-channel IRQs 28..30, 39, 40, 46 have no monitor read [O 0x1AC02..0x1AC5C].
  * plan X.2: IRQCMODE +0x0C (bit 0, reset 0 [W MP p.382]; the firmware never writes it [O]); RCINTSEL0 +0x210 and
  * RCINTSEL1 +0x214 (stored; non-zero is refused, the single-channel selection is not modelled [W MP §4.32-4.33
  * p.383-386]); IRQ04MON +0x24, IRQ05MON +0x28 (the EXTI lines of IRQCMODE 0) and IRQ12MON +0x44, IRQ13MON +0x48
@@ -2093,6 +2596,10 @@ static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 
     if (o >= 0x4C && o + size <= 0x50) {
         *v = word_part(dtim_mis(0) | (dtim_mis(1) << 1), 0x4C, o, size);
+        return true;
+    }
+    if (dw_base_timer && o >= 0x90 && o + size <= 0x94) {      /* plan AQ: IRQ031MON, Base Timer ch0..7 */
+        *v = word_part(dw_bt_irq31mon(), 0x90, o, size);
         return true;
     }
     if (o + size <= 4) {
@@ -3501,6 +4008,7 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_CRG:    v = crg_read(off, o, size); break;
     case BK_IRQMON: ok = irqmon_read(off, o, size, &v); break;
     case BK_EXTI:   ok = exti_read(off, o, size, &v); break;
+    case BK_BT:     ok = dw_bt_read(off, o, size, &v); break;
     case BK_GPIO:   ok = gpio_read(off, o, size, &v); break;
     case BK_ADC:    ok = adc_read(off, o, size, &v); break;
     case BK_CRC:    ok = crc_read(off, o, size, &v); break;
@@ -3537,6 +4045,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_CRG:    ok = !(o < 8 && o + size > 4); if (ok) { st_put(off, size, val); } break;
     case BK_IRQMON: ok = irqmon_write(off, o, size, val); break;
     case BK_EXTI:   ok = exti_write(off, o, size, val); break;
+    case BK_BT:     ok = dw_bt_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
                     if (ok && o + size > 0x61C && o < 0x620) {
                         dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
@@ -3887,6 +4396,18 @@ static void sony_a6700_darwin_init(MachineState *machine)
         dw.nvic[i] = qdev_get_gpio_in(armv7m, i);
     }
 
+    if (dw_base_timer) {                                     /* plan AQ: a timer per Base Timer channel */
+        for (unsigned ch = 0; ch < DW_BT_CH; ch++) {
+            dw_bt_timer[ch] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_bt_fire, (void *)(uintptr_t)ch);
+        }
+    } else {                                                 /* =off: the block is stored again */
+        for (size_t i = 0; i < ARRAY_SIZE(dw_blocks); i++) {
+            if (dw_blocks[i].kind == BK_BT) {
+                dw_blocks[i].kind = BK_STORE;
+            }
+        }
+    }
+
     /* dual timer 0x40015000: SP804 layout [I], 5 MHz [I], one interrupt NVIC 14 [O] */
     dtim = qdev_new("sp804");
     qdev_prop_set_uint32(dtim, "freq0", DW_TIMER_HZ);
@@ -4169,6 +4690,16 @@ static void dw_set_exti_fm3(Object *obj, bool value, Error **errp)
     dw_exti_fm3 = value;
 }
 
+static bool dw_get_base_timer(Object *obj, Error **errp)
+{
+    return dw_base_timer;
+}
+
+static void dw_set_base_timer(Object *obj, bool value, Error **errp)
+{
+    dw_base_timer = value;
+}
+
 static bool dw_get_mfs2_wire(Object *obj, Error **errp)
 {
     return dw_mfs2_wire;
@@ -4304,6 +4835,12 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[model] E6700011 X.2: EXTI per FM3 MP ch.8 with the EPFR pin "
                                           "routing and the IRQ batch block (IRQCMODE, RCINTSEL, IRQ04/05/12/13MON; "
                                           "default: on, =off: EXTI stored only)");
+    object_class_property_add_bool(oc, "base-timer", dw_get_base_timer, dw_set_base_timer);
+    object_class_property_set_description(oc, "base-timer",
+                                          "[model] plan AQ: Base Timer block 0x40025000 per FM3 (the reload timer, "
+                                          "PPG and PWM modes the firmware selects, UDIR/STC flags, NVIC IRQ 28..31, "
+                                          "39, 40, 46, IRQ031MON; the power sequencer's ch11 timer); default: on, "
+                                          "=off: the block is stored only, as before");
     object_class_property_add_bool(oc, "darwin-mfs2-wire", dw_get_mfs2_wire, dw_set_mfs2_wire);
     object_class_property_set_description(oc, "darwin-mfs2-wire",
                                           "[stand-in] E6700011 Z.3: MFS2 (ch.2) on the board pins P48 (SIN2) and P49 "

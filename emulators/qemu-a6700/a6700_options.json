@@ -1088,6 +1088,10 @@
    }
   },
   "sony-a6700-darwin": {
+   "base-timer": {
+    "group": "model",
+    "type": "bool"
+   },
    "board-pin": {
     "group": "harness",
     "type": "str"

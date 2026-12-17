@@ -6737,6 +6737,13 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
      * waiting for boot 2 (+0x5F14) then never woke (run ao-acc3).
      */
     qdev_prop_set_uint32(gic, "first-cpu-index", CPU(cp_adam_cpu_all[0])->cpu_index);
+    /*
+     * plan AQ: the app's tick init (0xFE45F10..0xFE45F8C) sets INTID 27's Active bit through GICD_ISACTIVER, clears its
+     * pending state, enables it and then writes GICC_EOIR = 27 with nothing in service [O]. A GIC-400 with EOImode 0
+     * deactivates the ID on that write [I], so the tick runs; QEMU ignored the write and the tick (handler 0xFE65C48)
+     * never ran (patch 0024 a6700-patch-gic_eoir_idle). Only this GIC; the CP and AP GICs keep QEMU's behaviour.
+     */
+    qdev_prop_set_bit(gic, "a6700-eoir-idle-deactivates", true);
     sysbus_realize_and_unref(gicbus, &error_fatal);
     memory_region_add_subregion(space, CP_ADAM_GICD, sysbus_mmio_get_region(gicbus, 0));
     memory_region_add_subregion(space, CP_ADAM_GICC, sysbus_mmio_get_region(gicbus, 1));
