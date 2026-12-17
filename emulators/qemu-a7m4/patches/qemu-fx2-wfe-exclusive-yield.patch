@@ -1,0 +1,32 @@
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index 56d7983..c8d2a14 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -18,6 +18,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
++#include "system/tcg.h"
+ #include "cpu.h"
+ #include "exec/target_page.h"
+ #include "helper.h"
+@@ -624,7 +625,18 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
+      * an exclusive region as such and return directly.
+      */
+     if (env->exclusive_addr != -1) {
+-        return;
++        /*
++         * Yield under round-robin TCG only: a waiter spinning here holds the
++         * single host thread for its whole slice while the lock holder cannot
++         * run. Under MTTCG every vCPU has its own thread, and EXCP_YIELD would
++         * exit tcg_cpu_exec() and bounce the BQL on every spin iteration, so
++         * return directly instead.
++         */
++        if (!qemu_tcg_mttcg_enabled()) {
++            cs->exception_index = EXCP_YIELD;
++            cpu_loop_exit(cs);
++        }
++        return;
+     }
+ 
+     /* For A-profile we also can be woken by the event stream */

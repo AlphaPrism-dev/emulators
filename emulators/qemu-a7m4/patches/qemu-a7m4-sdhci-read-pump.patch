@@ -1,0 +1,32 @@
+Export sdhci_pump_read_dma() so the CXD90057 crypt-eMMC read-side FIFO can
+synchronously drain pending SDHCI ADMA read descriptors when PL330 reads ahead
+of the 100 ns transfer timer, eliminating the global adma-one-shot workaround.
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -130,6 +130,7 @@
+ typedef struct SDHCIState SDHCIState;
+ 
+ void sdhci_kick_dma_ready(SDHCIState *s);
++bool sdhci_pump_read_dma(SDHCIState *s);
+ 
+ /*
+  * Controller does not provide transfer-complete interrupt when not
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -394,6 +394,16 @@
+     }
+ }
+ 
++bool sdhci_pump_read_dma(SDHCIState *s)
++{
++    if (!s || !(s->trnmod & SDHC_TRNS_READ) || !timer_pending(s->transfer_timer)) {
++        return false;
++    }
++    timer_del(s->transfer_timer);
++    sdhci_data_transfer(s);
++    return true;
++}
++
+ static void sdhci_send_command(SDHCIState *s)
+ {
+     SDRequest request;

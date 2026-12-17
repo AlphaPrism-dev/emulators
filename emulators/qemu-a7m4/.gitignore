@@ -1,0 +1,12 @@
+# Build & runtime outputs
+third_party/
+inputs/
+runs/
+build.log
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+*.tmp
+*.swp

@@ -1,0 +1,32 @@
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -278,10 +278,28 @@
+         VMSTATE_END_OF_LIST()
+     }
+ };
++
++/*
++ * a7m4: A7M4_RR_KICK_NS sets the round-robin timeslice (default 100 ms of
++ * virtual time).  A camera's cores run in parallel; a 100 ms slice starves a
++ * runnable thread on another vCPU far longer than the silicon ever would.
++ */
++static int64_t rr_kick_period(void)
++{
++    static int64_t period;
++    if (!period) {
++        const char *e = getenv("A7M4_RR_KICK_NS");
++        period = e ? strtoll(e, NULL, 0) : 0;
++        if (period <= 0) {
++            period = TCG_KICK_PERIOD;
++        }
++    }
++    return period;
++}
+ 
+ static inline int64_t rr_next_kick_time(void)
+ {
+-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TCG_KICK_PERIOD;
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + rr_kick_period();
+ }
+ 
+ /* Kick the currently round-robin scheduled vCPU to next */
