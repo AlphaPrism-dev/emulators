@@ -2721,7 +2721,16 @@ static bool a6700_gpe_draw_execute(A6700Gpe *s, bool complete)
         ok = a6700_gpe_span_ok(s, dst, w, h, dstride, 1) &&
              a6700_gpe_fill(s, 1, color & 0xFF, w, h, dstride, dst);
         break;
-    case 0x01:
+    case 0x01: {
+        unsigned bpp = s->pe[0xB01] ? 4 : 2;
+
+        kind = bpp == 4 ? "blit32" : "blit16";
+        dbpp = bpp;
+        ok = a6700_gpe_span_ok(s, dst, w, h, dstride, bpp) &&
+             a6700_gpe_span_ok(s, src, w, h, sstride, bpp) &&
+             a6700_gpe_blit(s, bpp, bpp, w, h, src, sstride, dst, dstride);
+        break;
+    }
     case 0x00:
         kind = "blit32";
         dbpp = 4;
