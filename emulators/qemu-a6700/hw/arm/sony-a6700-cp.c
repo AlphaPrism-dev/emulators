@@ -3719,29 +3719,64 @@ static const char *cp_aic_check(const CpAicPort *p)
     return NULL;
 }
 
-/* Whole plane of a port, line by line, to or from CP physical memory; NULL when it worked, else why. */
+/* CP physical address of line i of a port, or -1 when the line is outside the port's address space. */
+static int64_t cp_aic_line_pa(const CpAicPort *p, uint32_t i)
+{
+    int64_t pa = (int64_t)p->lo + (int64_t)i * ((int64_t)p->lb + p->gap);
+
+    if (((p->hi >> 8) & 3) == 3) {
+        /*
+         * [I] space 3 is the on-chip eSRAM and decodes only address bits 23:0: the mixer W0 port holds
+         * 0xFE8F2000 (window table 0xCD07E0) and the VPH port that scans the same buffer holds 0x008F2000
+         * (bt-display run: both ports, same picture); the memory is the loader window at 0xFE000000.
+         * A line must stay inside that 16 MB window.
+         */
+        if (pa < 0 || (pa & 0x00FFFFFF) + p->lb > 0x01000000) {
+            return -1;
+        }
+        pa = 0xFE000000LL | (pa & 0x00FFFFFF);
+    }
+    return (pa < 0 || pa + p->lb > 0x100000000LL) ? -1 : pa;
+}
+
+/* True when [pa, pa + len) is RAM (a RAM alias resolves to its RAM target) in the CP address space. */
+static bool cp_aic_is_ram(int64_t pa, uint32_t len, bool write)
+{
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr xlat, l = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, (hwaddr)pa, &xlat, &l, write,
+                                                   MEMTXATTRS_UNSPECIFIED);
+
+        if (!memory_region_is_ram(mr) || (write && memory_region_is_rom(mr)) || !l) {
+            return false;
+        }
+        pa += l;
+        len -= l;
+    }
+    return true;
+}
+
+/*
+ * Whole plane of a port, line by line, to or from CP physical memory; NULL when it worked, else why.
+ * Guest-programmed addresses reach RAM only; the whole plane is validated before the first access.
+ */
 static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
 {
     const char *why = cp_aic_check(p);
-    int64_t step = (int64_t)p->lb + p->gap;
-    unsigned space = (p->hi >> 8) & 3;
 
     if (why) {
         return why;
     }
     for (uint32_t i = 0; i < p->lines; i++) {
-        int64_t pa = (int64_t)p->lo + (int64_t)i * step;
+        int64_t pa = cp_aic_line_pa(p, i);
 
-        if (space == 3) {
-            /*
-             * [I] space 3 is the on-chip eSRAM and decodes only address bits 23:0: the mixer W0 port holds
-             * 0xFE8F2000 (window table 0xCD07E0) and the VPH port that scans the same buffer holds 0x008F2000
-             * (bt-display run: both ports, same picture); the memory is the loader window at 0xFE000000.
-             */
-            pa = 0xFE000000LL | (pa & 0x00FFFFFF);
+        if (pa < 0 || !cp_aic_is_ram(pa, p->lb, write)) {
+            return "address is not backed by memory";
         }
-        if (pa < 0 || pa + p->lb > 0x100000000LL ||
-            address_space_rw(&address_space_memory, (hwaddr)pa, MEMTXATTRS_UNSPECIFIED,
+    }
+    for (uint32_t i = 0; i < p->lines; i++) {
+        if (address_space_rw(&address_space_memory, (hwaddr)cp_aic_line_pa(p, i), MEMTXATTRS_UNSPECIFIED,
                              buf + (size_t)i * p->lb, p->lb, write) != MEMTX_OK) {
             return "address is not backed by memory";
         }
@@ -5537,18 +5572,7 @@ static void cp_vfx_line(CpVfx *m, unsigned n)
 #define CP_VFX_FMT_WORD         (0x1080 >> 2)
 #define CP_VFX_MODE_BLEND       0x1020016BU     /* [I] observed +0x1100 of the panel/EVF units */
 
-/* Plane cache of the last computed transfer per unit (file scope: not part of the saved blob). */
-static struct {
-    uint8_t *in[2];
-    uint8_t *prev[2];
-    uint8_t *out;
-    size_t cap;
-    CpAicPort key[3];
-    unsigned goes;
-    bool have;
-} cp_vfxm[CP_VFX_N];
-
-static uint64_t cp_vfx_px_done, cp_vfx_px_skipped;
+static uint64_t cp_vfx_px_done;
 
 /* Straight-alpha "over" of two 16 bit R4G4B4A4 pixels. */
 static uint16_t cp_vfx_over(uint16_t top, uint16_t bot)
@@ -5591,7 +5615,7 @@ static void cp_vfx_refuse(unsigned n, const char *what, uint32_t value)
                  "W0 error bit set)\n", n, what, value);
 }
 
-/* The mixer's work for unit n with the ports in goes (bit p = port p in GO). NULL = W0 written or unchanged. */
+/* The mixer's work for unit n with the ports in goes (bit p = port p in GO). NULL = W0 written. */
 static const char *cp_vfx_run(CpVfx *m, unsigned n, unsigned goes, uint32_t *value)
 {
     CpRegs *u = m->unit[n];
@@ -5599,6 +5623,7 @@ static const char *cp_vfx_run(CpVfx *m, unsigned n, unsigned goes, uint32_t *val
     CpAicPort p[3];
     unsigned readers[2], nr = 0;
     size_t bytes;
+    uint8_t *in[2], *out;
     const char *why;
 
     for (unsigned i = 0; i < 3; i++) {
@@ -5635,55 +5660,34 @@ static const char *cp_vfx_run(CpVfx *m, unsigned n, unsigned goes, uint32_t *val
     if (cp_aic_check(&p[2])) {
         return cp_aic_check(&p[2]);
     }
-    if (bytes > cp_vfxm[n].cap) {
-        cp_vfxm[n].in[0] = g_realloc(cp_vfxm[n].in[0], bytes);
-        cp_vfxm[n].in[1] = g_realloc(cp_vfxm[n].in[1], bytes);
-        cp_vfxm[n].prev[0] = g_realloc(cp_vfxm[n].prev[0], bytes);
-        cp_vfxm[n].prev[1] = g_realloc(cp_vfxm[n].prev[1], bytes);
-        cp_vfxm[n].out = g_realloc(cp_vfxm[n].out, bytes);
-        cp_vfxm[n].cap = bytes;
-        cp_vfxm[n].have = false;
-    }
+    in[0] = g_malloc(bytes);
+    in[1] = g_malloc(bytes);
+    out = g_malloc(bytes);
     for (unsigned k = 0; k < nr; k++) {
-        why = cp_aic_plane_rw(&p[readers[k]], cp_vfxm[n].in[k], false);
+        why = cp_aic_plane_rw(&p[readers[k]], in[k], false);
         if (why) {
             *value = p[readers[k]].lo;
-            return why;
-        }
-    }
-    /* unchanged inputs and geometry: W0 already holds the result, no recompute and no write */
-    if (cp_vfxm[n].have && cp_vfxm[n].goes == goes && !memcmp(cp_vfxm[n].key, p, sizeof(p))) {
-        bool same = true;
-
-        for (unsigned k = 0; k < nr && same; k++) {
-            same = !memcmp(cp_vfxm[n].in[k], cp_vfxm[n].prev[k], bytes);
-        }
-        if (same) {
-            cp_vfx_px_skipped++;
-            return NULL;
+            goto out;
         }
     }
     if (nr == 1) {
-        memcpy(cp_vfxm[n].out, cp_vfxm[n].in[0], bytes);
+        memcpy(out, in[0], bytes);
     } else {
         for (size_t i = 0; i < bytes; i += 2) {
-            stw_le_p(cp_vfxm[n].out + i, cp_vfx_over(lduw_le_p(cp_vfxm[n].in[1] + i),
-                                                   lduw_le_p(cp_vfxm[n].in[0] + i)));
+            stw_le_p(out + i, cp_vfx_over(lduw_le_p(in[1] + i), lduw_le_p(in[0] + i)));
         }
     }
-    why = cp_aic_plane_rw(&p[2], cp_vfxm[n].out, true);
+    why = cp_aic_plane_rw(&p[2], out, true);
     if (why) {
         *value = p[2].lo;
-        return why;
+    } else {
+        cp_vfx_px_done++;
     }
-    for (unsigned k = 0; k < nr; k++) {
-        memcpy(cp_vfxm[n].prev[k], cp_vfxm[n].in[k], bytes);
-    }
-    memcpy(cp_vfxm[n].key, p, sizeof(p));
-    cp_vfxm[n].goes = goes;
-    cp_vfxm[n].have = true;
-    cp_vfx_px_done++;
-    return NULL;
+out:
+    g_free(in[0]);
+    g_free(in[1]);
+    g_free(out);
+    return why;
 }
 
 static void cp_vfx_done(void *opaque)
@@ -5730,8 +5734,8 @@ static void cp_vfx_done(void *opaque)
             m->dones[n]++;
             if (m->dones[n] <= 8 || m->dones[n] % 100 == 0) {
                 error_printf("a6700-cp-vfxmix: unit %u transfer #%u done (%u ports, W0 written %" PRIu64
-                             ", unchanged %" PRIu64 ") status 0x%08x -> INTID %d\n", n, m->dones[n], done,
-                             cp_vfx_px_done, cp_vfx_px_skipped, u->r[0], CP_VFX_DONE_INTID + n);
+                             ") status 0x%08x -> INTID %d\n", n, m->dones[n], done,
+                             cp_vfx_px_done, u->r[0], CP_VFX_DONE_INTID + n);
             }
             cp_vfx_line(m, n);
         }
@@ -6167,6 +6171,7 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
     a6700_snap_keep(b, A6700_SNAP_FIELD(CpAdc, timer));
     a6700_snap_timer(b, m->timer[0]);
     a6700_snap_timer(b, m->timer[1]);
+    a6700_snap_register("cp-adc-level", 0, cp_adc_level, sizeof(cp_adc_level));    /* the cp-adc-port levels */
     cp_adc = m;
     exit_notifier.notify = cp_adc_exit;
     qemu_add_exit_notifier(&exit_notifier);

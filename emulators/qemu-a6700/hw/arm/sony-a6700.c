@@ -23133,20 +23133,23 @@ static uint32_t a6700_emmc_vendor_f8 = 0x4;
 
 static uint64_t a6700_emmc_vendor_read(void *opaque, hwaddr off, unsigned size)
 {
-    return a6700_emmc_vendor_f8;
+    return (a6700_emmc_vendor_f8 >> (8 * off)) & MAKE_64BIT_MASK(0, 8 * size);
 }
 
 static void a6700_emmc_vendor_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
-    a6700_emmc_vendor_f8 = (uint32_t)val;
+    uint32_t mask = (uint32_t)(MAKE_64BIT_MASK(0, 8 * size) << (8 * off));
+
+    a6700_emmc_vendor_f8 = (a6700_emmc_vendor_f8 & ~mask) | (((uint32_t)val << (8 * off)) & mask);
 }
 
+/* Byte and halfword accesses work as they did in the SDHCI region this word sits in. */
 static const MemoryRegionOps a6700_emmc_vendor_ops = {
     .read = a6700_emmc_vendor_read,
     .write = a6700_emmc_vendor_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 /*
@@ -23244,6 +23247,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700CcgHpiState, A6700_CCG_HPI)
  */
 static qemu_irq a6700_ccg_hpi_int_out;
 static QEMUTimer *a6700_ccg_hpi_boot_timer;
+static uint8_t a6700_ccg_hpi_boot_blob;
 
 static void a6700_ccg_hpi_int_update(A6700CcgHpiState *s)
 {
@@ -23291,6 +23295,9 @@ static void a6700_ccg_hpi_instance_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(obj), a6700_ccg_hpi_xres, "xres", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &a6700_ccg_hpi_int_out, "int", 1);
     a6700_ccg_hpi_boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_ccg_hpi_boot_done, s);
+    /* the blob carries only the pending boot timer (no struct bytes of its own) */
+    a6700_snap_timer(a6700_snap_register("a6700-ccg-hpi-boot", 0, &a6700_ccg_hpi_boot_blob,
+                                         sizeof(a6700_ccg_hpi_boot_blob)), a6700_ccg_hpi_boot_timer);
 }
 
 static int a6700_ccg_hpi_event(I2CSlave *i2c, enum i2c_event event)

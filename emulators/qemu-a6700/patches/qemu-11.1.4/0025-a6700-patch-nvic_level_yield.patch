@@ -18,9 +18,9 @@ state, like vectpending).
 Patch 0025 is applied after 0024 and before the build integration (0026).
 ---
  hw/arm/armv7m.c                | 2 ++
- hw/intc/armv7m_nvic.c          | 22 ++++++++++++++++++++++
+ hw/intc/armv7m_nvic.c          | 23 +++++++++++++++++++++++
  include/hw/intc/armv7m_nvic.h  | 2 ++
- 3 files changed, 26 insertions(+)
+ 3 files changed, 27 insertions(+)
 
 diff --git a/hw/arm/armv7m.c b/hw/arm/armv7m.c
 index 68a1cbd..94b6bad 100644
@@ -89,6 +89,14 @@ index a7651f8..e4f37ab 100644
  };
 
  static void armv7m_nvic_reset(DeviceState *dev)
+@@ -2632,6 +2654,7 @@ static void armv7m_nvic_reset(DeviceState *dev)
+     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
+     s->prigroup[M_REG_NS] = 0;
+     s->prigroup[M_REG_S] = 0;
++    s->a6700_yield_irq = 0;
+
+     s->vectors[ARMV7M_EXCP_NMI].enabled = 1;
+     /* MEM, BUS, and USAGE are enabled through
 diff --git a/include/hw/intc/armv7m_nvic.h b/include/hw/intc/armv7m_nvic.h
 index e699546..b400e43 100644
 --- a/include/hw/intc/armv7m_nvic.h

@@ -48,6 +48,7 @@
 #include "exec/address-spaces.h"
 #include "../misc/a6700-sio.h"
 #include "a6700-timebase.h"
+#include "a6700-snap.h"
 
 #define TYPE_SONY_A6700_DARWIN_MACHINE MACHINE_TYPE_NAME("sony-a6700-darwin")
 
@@ -5378,7 +5379,9 @@ static void sony_a6700_darwin_init(MachineState *machine)
     dw_parse_adc(ms->adc);
     dw_parse_pins(ms->pins);
     dw_rtc_reset(&dw_rtc, dw_clock_ns());                      /* set, running clock on the backup supply */
+    a6700_snap_register("darwin-rtc", 0, &dw_rtc, sizeof(dw_rtc));  /* base_sec/base_ns pair: time right after a restore */
     dw_p0d_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_p0d_fire, NULL);
+    a6700_snap_timer(a6700_snap_register("darwin-p0d", 0, &dw_p0d_fall, sizeof(dw_p0d_fall)), dw_p0d_timer);
     if (dw_board_power_on && dw_p0d_fall) {
         timer_mod(dw_p0d_timer, dw_clock_ns() + DW_P0D_FALL_NS);
     }
