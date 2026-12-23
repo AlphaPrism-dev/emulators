@@ -19603,8 +19603,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
     A6700_DEFON2_DROP(ms->ap_rom_boot, cp_stub, A6700_DEFON2_CP_STUB, "cp-stub");
     A6700_DEFON2_DROP(link || ms->ap_rom_boot || !(ms->cp_stub && ms->pciedma && ms->pcie_ep), cp_peer, A6700_DEFON2_CP_PEER, "cp-peer");
     A6700_DEFON2_DROP(!(ms->scanout_dir && *ms->scanout_dir), display_scanout, A6700_DEFON2_DISPLAY_SCANOUT, "display-scanout");
-    A6700_DEFON2_DROP(link || ms->ap_rom_boot, pcie_rtsta_w1c, A6700_DEFON2_PCIE_RTSTA_W1C, "pcie-rtsta-w1c");
-    A6700_DEFON2_DROP(link || ms->ap_rom_boot, pcie_link_gen3, A6700_DEFON2_PCIE_LINK_GEN3, "pcie-link-gen3");
+    A6700_DEFON2_DROP(link, pcie_rtsta_w1c, A6700_DEFON2_PCIE_RTSTA_W1C, "pcie-rtsta-w1c");
+    A6700_DEFON2_DROP(link, pcie_link_gen3, A6700_DEFON2_PCIE_LINK_GEN3, "pcie-link-gen3");
     A6700_DEFON2_DROP(!ms->cp_peer, cp_opt_reply, A6700_DEFON2_CP_OPT_REPLY, "cp-opt-reply");
     A6700_DEFON2_DROP(!ms->cp_peer, cp_capid_reply, A6700_DEFON2_CP_CAPID_REPLY, "cp-capid-reply");
     A6700_DEFON2_DROP(!ms->cp_peer, cp_capidtbl_reply, A6700_DEFON2_CP_CAPIDTBL_REPLY, "cp-capidtbl-reply");
