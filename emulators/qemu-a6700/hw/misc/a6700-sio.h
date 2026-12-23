@@ -17,18 +17,23 @@
 /*
  * plan U.1 sio-boundary-apply on: HELLO version 2 and stamped XFER frames (a version-1 peer fails the link).
  * plan Y.1: version 3 adds the frame duration T to the stamped XFER (a version-2 peer fails the link).
+ * plan AV: version 4 adds the LINE frame (Darwin -> CP, a version-3 peer fails the link).
  */
-#define DW_LINK_VERSION_STAMPED 3
+#define DW_LINK_VERSION_STAMPED 4
 #define DW_LINK_HDR        4
 #define DW_LINK_HELLO      0x01   /* {u8 version, u8 role (1 AP master, 2 Darwin slave), u8 0, u8 0} */
 #define DW_LINK_XFER       0x10   /* AP -> Darwin: {u32 seq, n bytes clocked with XCS low}, 1 <= n <= 256;
                                      stamped (plan U.1, Y.1): {u32 seq, u64 stamp, u32 T, n bytes}, stamp = AP guest
                                      ns, T = the frame's duration in ns (0: applied at the stamp as one frame) */
 #define DW_LINK_XFER_RESP  0x11   /* Darwin -> AP: {u32 seq, the n bytes Darwin shifted out} */
+#define DW_LINK_LINE       0x12   /* plan AV, Darwin -> CP: {u8 id, u8 level, u64 stamp}, one per level change of the net (id 1 =
+                                     Darwin P09 -> CP port 0x11 pin 0x10), stamp = CP guest ns; the level after the HELLO */
 #define DW_LINK_ERROR      0x7F   /* text; the receiver applies no further frame */
 #define DW_LINK_MAX_DATA   256
 #define DW_LINK_STAMP      12     /* stamped XFER: u64 stamp and u32 T, after the seq */
 #define DW_LINK_MAX_PAYLOAD (4 + DW_LINK_STAMP + DW_LINK_MAX_DATA)
+#define DW_LINE_LEN        10
+#define DW_LINE_P09        1
 #define DW_ROLE_AP         1
 #define DW_ROLE_DARWIN     2
 
@@ -60,6 +65,15 @@ bool a6700_sio_queue_counts(uint64_t *queued, uint64_t *applied);
 typedef uint64_t (*A6700SioDueFn)(void);
 void a6700_sio_set_due(A6700SioDueFn fn);
 uint64_t a6700_sio_queue_due(void);
+
+/*
+ * plan AV: the CP end of the line frames.  The sink sets the CP's input pin of the net (id, level); the lines are queued as
+ * they arrive and applied in stamp order when the CP resumes at a boundary (a6700-sio.c).  The redrive re-applies the
+ * last applied level after a CP GPIO reset.
+ */
+typedef void (*A6700SioLineFn)(unsigned id, bool level);
+void a6700_sio_set_line_sink(A6700SioLineFn fn);
+void a6700_sio_redrive_line(void);
 
 /*
  * Frames that crossed the SIO link in this process, for the lockstep drift guard (a6700-timebase.h,

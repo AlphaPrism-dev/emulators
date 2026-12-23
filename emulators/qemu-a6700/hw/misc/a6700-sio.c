@@ -61,6 +61,9 @@
  * reads the XFER_RESP; the launcher has run Darwin to that point by then (the CP's cut stop is at stamp + T).
  * The CP's stop at stamp + T (the end of the frame, with Darwin's at stamp + T + A6700_SIO_SETTLE_NS) is new: the AP's cut is
  * stamp + A6700_SIO_CUT_NS.  A frame in flight across a boundary asks for its stop again when the machine resumes.
+ * plan AV (role cp, HELLO version 4): Darwin's P09 level changes arrive as LINE frames {id, level, stamp} between the answers; they
+ * are queued in stamp order and applied to the CP's input port 0x11 pin 0x10 when the CP resumes at a boundary (sio_line_apply);
+ * one applied more than a tick (33.3 ms) after its frame is the stop "link-line-late".
  * Snapshots are blocked while the device exists.
  */
 #include "qemu/osdep.h"
@@ -248,11 +251,124 @@ static void sio_rx_fail(A6700SioState *s, int rc, uint8_t want)
     sio_stop(s);
 }
 
-/* Read one frame of the expected type and exact payload length (bounded wait, J.2). */
-static bool sio_recv(A6700SioState *s, uint8_t want, uint8_t *body, uint32_t len, int64_t deadline)
+/*
+ * plan AV: LINE frames (Darwin -> CP, the net P09 -> port 17 pin 16) arrive on the same socket, between the answers.  They are
+ * queued as they are read (here, or by sio_pull when the CP resumes) and applied in stamp order once the CP's clock has
+ * reached the stamp (sio_line_apply).  Other frames read ahead by sio_pull wait in the stash for sio_recv.
+ */
+#define SIO_LINE_MAX     64
+#define SIO_LINE_TICK_NS 33333333   /* [I] the CP's link tick (33.3 ms): a line applied later than a tick after its frame is late */
+
+/* test-block-begin: sio-line */
+typedef struct SioLine {
+    int64_t stamp;
+    uint8_t id, level;
+} SioLine;
+
+/* Stable insert in stamp order (equal stamps keep their arrival order); false when the queue is full. */
+static bool sio_line_insert(SioLine *q, unsigned *n, SioLine l)
+{
+    unsigned i;
+
+    if (*n >= SIO_LINE_MAX) {
+        return false;
+    }
+    for (i = *n; i > 0 && q[i - 1].stamp > l.stamp; i--) {
+        q[i] = q[i - 1];
+    }
+    q[i] = l;
+    (*n)++;
+    return true;
+}
+
+/*
+ * A line is late when it is applied more than one CP tick after the end of the frame it follows.  cp_end is the end of the
+ * CP's last frame; a line that does not follow it within a tick is measured from its own stamp.
+ */
+static bool sio_line_late(int64_t now, int64_t stamp, int64_t cp_end)
+{
+    int64_t ref = (cp_end > 0 && stamp >= cp_end && stamp - cp_end <= SIO_LINE_TICK_NS) ? cp_end : stamp;
+
+    return now - ref > SIO_LINE_TICK_NS;
+}
+/* test-block-end: sio-line */
+
+typedef struct SioStash {
+    uint8_t type;
+    uint32_t len;
+    uint8_t body[DW_LINK_MAX_PAYLOAD];
+} SioStash;
+
+static SioLine sio_lineq[SIO_LINE_MAX];
+static unsigned sio_lineq_n;
+static SioStash sio_stash[4];
+static unsigned sio_stash_n;
+static A6700SioLineFn sio_line_fn;
+static bool sio_line_level[2];      /* the last applied level per id (index DW_LINE_P09) */
+static uint64_t sio_line_applied;
+
+void a6700_sio_set_line_sink(A6700SioLineFn fn)
+{
+    sio_line_fn = fn;
+}
+
+void a6700_sio_redrive_line(void)
+{
+    if (sio_line_fn) {
+        sio_line_fn(DW_LINE_P09, sio_line_level[DW_LINE_P09]);
+    }
+}
+
+static bool sio_line_take(A6700SioState *s, const uint8_t *body, uint32_t len)
+{
+    SioLine l;
+
+    if (len != DW_LINE_LEN || body[0] != DW_LINE_P09 || body[1] > 1 || !sio_line_fn) {
+        sio_fail(s, "LINE frame length, id or level");
+        return false;
+    }
+    l.id = body[0];
+    l.level = body[1];
+    l.stamp = (int64_t)ldq_le_p(body + 2);
+    if (!sio_line_insert(sio_lineq, &sio_lineq_n, l)) {
+        sio_fail(s, "LINE queue full");
+        return false;
+    }
+    return true;
+}
+
+/* Applies the queued lines whose stamp the CP's clock has reached, in stamp order; a late line is the stop link-line-late. */
+static void sio_line_apply(A6700SioState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    while (sio_lineq_n && sio_lineq[0].stamp <= now && !s->failed) {
+        SioLine l = sio_lineq[0];
+
+        if (sio_line_late(now, l.stamp, s->cp_end)) {
+            error_printf("a6700-sio ch%u: link-line-late: line %u -> %u (stamp %" PRId64 " ns) applied at %" PRId64
+                         " ns, more than one tick (%d ns) after the frame end %" PRId64 " ns\n", s->ch, l.id, l.level,
+                         l.stamp, now, SIO_LINE_TICK_NS, s->cp_end);
+            sio_fail(s, "link-line-late");
+            return;
+        }
+        memmove(sio_lineq, sio_lineq + 1, (sio_lineq_n - 1) * sizeof(SioLine));
+        sio_lineq_n--;
+        sio_line_level[l.id] = l.level;
+        sio_line_fn(l.id, l.level);
+        sio_line_applied++;
+        if (sio_line_applied <= SIO_LOG_MAX || sio_line_applied % 100 == 0) {
+            error_printf("a6700-sio ch%u: LINE #%" PRIu64 " id %u level %u stamp %" PRId64 " applied at %" PRId64 " ns\n",
+                         s->ch, sio_line_applied, l.id, l.level, l.stamp, now);
+        }
+    }
+}
+
+/* The next frame from the socket (bounded wait, J.2): type, payload and its length. */
+static bool sio_frame_read(A6700SioState *s, uint8_t want, uint8_t *type, uint8_t *body, uint32_t *len,
+                           int64_t deadline)
 {
     uint8_t hdr[DW_LINK_HDR];
-    uint32_t got;
     int rc;
 
     rc = sio_read_exact(s, hdr, DW_LINK_HDR, deadline);
@@ -260,32 +376,92 @@ static bool sio_recv(A6700SioState *s, uint8_t want, uint8_t *body, uint32_t len
         sio_rx_fail(s, rc, want);
         return false;
     }
-    got = lduw_le_p(hdr + 2);
-    if (hdr[0] != DW_LINK_MAGIC || got > DW_LINK_MAX_PAYLOAD) {
+    *len = lduw_le_p(hdr + 2);
+    if (hdr[0] != DW_LINK_MAGIC || *len > DW_LINK_MAX_PAYLOAD) {
         sio_fail(s, "bad frame magic or length from the Darwin side");
         return false;
     }
-    if (hdr[1] == DW_LINK_ERROR) {
-        char text[DW_LINK_MAX_PAYLOAD + 1];
-
-        if (sio_read_exact(s, (uint8_t *)text, got, deadline) != SIO_RX_OK) {
-            got = 0;
-        }
-        text[got] = 0;
-        error_printf("a6700-sio ch%u: Darwin side reported: %s\n", s->ch, text);
-        sio_fail(s, "peer ERROR frame");
-        return false;
-    }
-    if (hdr[1] != want || got != len) {
-        sio_fail(s, "unexpected frame type or payload length from the Darwin side");
-        return false;
-    }
-    rc = sio_read_exact(s, body, len, deadline);
+    rc = sio_read_exact(s, body, *len, deadline);
     if (rc != SIO_RX_OK) {
         sio_rx_fail(s, rc, want);
         return false;
     }
+    *type = hdr[1];
     return true;
+}
+
+/* Read one frame of the expected type and exact payload length (bounded wait, J.2); LINE frames on the way are queued. */
+static bool sio_recv(A6700SioState *s, uint8_t want, uint8_t *body, uint32_t len, int64_t deadline)
+{
+    uint8_t type, buf[DW_LINK_MAX_PAYLOAD + 1];
+    uint32_t got;
+
+    for (;;) {
+        if (sio_stash_n) {
+            type = sio_stash[0].type;
+            got = sio_stash[0].len;
+            memcpy(buf, sio_stash[0].body, got);
+            memmove(sio_stash, sio_stash + 1, --sio_stash_n * sizeof(SioStash));
+        } else if (!sio_frame_read(s, want, &type, buf, &got, deadline)) {
+            return false;
+        }
+        if (type != DW_LINK_LINE) {
+            break;
+        }
+        if (!sio_line_take(s, buf, got)) {
+            return false;
+        }
+    }
+    if (type == DW_LINK_ERROR) {
+        buf[got] = 0;
+        error_printf("a6700-sio ch%u: Darwin side reported: %s\n", s->ch, (char *)buf);
+        sio_fail(s, "peer ERROR frame");
+        return false;
+    }
+    if (type != want || got != len) {
+        sio_fail(s, "unexpected frame type or payload length from the Darwin side");
+        return false;
+    }
+    memcpy(body, buf, len);
+    return true;
+}
+
+/*
+ * plan AV: at a resume (the lockstep boundary) the CP reads what Darwin has sent meanwhile: LINE frames are queued, any other
+ * frame waits in the stash for sio_recv.  Nothing is read when the socket holds no data.
+ */
+static void sio_pull(A6700SioState *s)
+{
+    while (s->connected && !s->failed) {
+        SocketChardev *sc = SOCKET_CHARDEV(qemu_chr_fe_get_driver(&s->chr));
+        GPollFD pfd;
+        SioStash *st;
+
+        if (!sc->ioc) {
+            return;
+        }
+        pfd.fd = QIO_CHANNEL_SOCKET(sc->ioc)->fd;
+        pfd.events = G_IO_IN;
+        if (qemu_poll_ns(&pfd, 1, 0) <= 0) {
+            return;
+        }
+        if (sio_stash_n == G_N_ELEMENTS(sio_stash)) {
+            sio_fail(s, "too many frames read ahead");
+            return;
+        }
+        st = &sio_stash[sio_stash_n];
+        if (!sio_frame_read(s, DW_LINK_XFER_RESP, &st->type, st->body, &st->len,
+                            g_get_monotonic_time() + SIO_WAIT_US)) {
+            return;
+        }
+        if (st->type == DW_LINK_LINE) {
+            if (!sio_line_take(s, st->body, st->len)) {
+                return;
+            }
+        } else {
+            sio_stash_n++;
+        }
+    }
 }
 
 static uint8_t sio_version(void)
@@ -453,6 +629,10 @@ static void sio_vm_change(void *opaque, bool running, RunState state)
 {
     A6700SioState *s = opaque;
 
+    if (running) {
+        sio_pull(s);            /* plan AV: the lines Darwin sent while the CP was paused, applied at this boundary */
+        sio_line_apply(s);
+    }
     if (running && s->inflight && sio_cut_fn) {
         sio_cut_fn(s->cp_end);
     }

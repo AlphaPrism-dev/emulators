@@ -44,6 +44,7 @@
 #include "qemu/notify.h"
 #include "system/system.h"
 #include "system/runstate.h"
+#include "system/reset.h"
 #include "exec/address-spaces.h"
 #include "../misc/a6700-sio.h"
 #include "a6700-timebase.h"
@@ -3065,6 +3066,52 @@ static uint8_t dw_link_version(void)
     return dw_sio_bapply ? DW_LINK_VERSION_STAMPED : DW_LINK_VERSION;
 }
 
+/*
+ * plan AV: Darwin P09 (port 0 pin 9) is the net to the CP's input port 0x11 pin 0x10 [I].  The pad level is PDOR when the pin is a
+ * GPIO output (PFR bit clear, DDR bit set) and 0 otherwise (output only; an undriven pad is not reported).  Every change goes to
+ * the CP as a LINE frame stamped in the CP's clock (Darwin's minus the phase-1 offset), edges unmerged; the level after the
+ * HELLO and after a reset goes too.
+ */
+/* test-block-begin: darwin-line */
+static bool dw_p09_level(uint32_t pfr0, uint32_t ddr0, uint32_t pdor0)
+{
+    return !(pfr0 & BIT(9)) && (ddr0 & BIT(9)) && (pdor0 & BIT(9));
+}
+/* test-block-end: darwin-line */
+
+static bool dw_line_level;              /* the level last sent (file scope, layout-neutral) */
+
+static void dw_line_send(void)
+{
+    uint8_t b[DW_LINE_LEN];
+
+    b[0] = DW_LINE_P09;
+    b[1] = dw_line_level;
+    stq_le_p(b + 2, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - dw_sio_offset);
+    dw_link_send(1, DW_LINK_LINE, b, sizeof(b));
+}
+
+/* A write to PFR0, DDR0 or PDOR0: sends the new level when P09 changed (the CP link must have greeted). */
+static void dw_line_update(void)
+{
+    bool now = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
+
+    if (now != dw_line_level) {
+        dw_line_level = now;
+        if (dw_lk[1].hello_ok) {
+            dw_line_send();
+        }
+    }
+}
+
+static void dw_line_reset(void *opaque)
+{
+    dw_line_level = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
+    if (dw_lk[1].hello_ok) {
+        dw_line_send();
+    }
+}
+
 static char *dw_sio_hex(const uint8_t *b, uint32_t n)
 {
     GString *g = g_string_sized_new(2 * n + 1);
@@ -4291,6 +4338,9 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
         dw_link_send(who, DW_LINK_HELLO, b, sizeof(b));
         l->hello_ok = true;
         error_printf("sony-a6700-darwin: %s link open (peer role %u, version %u)\n", dw_master[who], p[1], p[0]);
+        if (who) {
+            dw_line_send();             /* plan AV: the level after the connect */
+        }
         return;
     }
     if (type == DW_LINK_XFER && dw_sio_bapply) {
@@ -4486,6 +4536,9 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_EXTI:   ok = exti_write(off, o, size, val); break;
     case BK_BT:     ok = dw_bt_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
+                    if (ok && ((o < 4) || (o >= 0x200 && o < 0x204) || (o >= 0x400 && o < 0x404))) {
+                        dw_line_update();       /* plan AV: PFR0, DDR0 or PDOR0 */
+                    }
                     if (ok && o + size > 0x61C && o < 0x620) {
                         dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
                     }
@@ -4911,6 +4964,7 @@ static void sony_a6700_darwin_init(MachineState *machine)
     a6700_sio_set_due(dw_sio_due);                 /* plan Y follow-up: "due" in the boundary JSON */
     if (dw_sio_bapply) {
         qemu_add_vm_change_state_handler(dw_sio_vm_change, NULL);
+        qemu_register_reset(dw_line_reset, NULL);       /* plan AV: the P09 level goes again after a reset */
     }
     if (ms->link && *ms->link) {
         Chardev *chr = qemu_chr_find(ms->link);

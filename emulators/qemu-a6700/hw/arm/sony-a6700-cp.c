@@ -4261,6 +4261,14 @@ static void cp_siox_written(const CpRegs *r, hwaddr word)
     }
 }
 
+/* plan AV: the LINE sink: the external input of port 17 pin 16, which RDATA and the GPIOINT stage both see */
+static qemu_irq cp_link_line_irq;
+
+static void cp_link_line(unsigned id, bool level)
+{
+    qemu_set_irq(cp_link_line_irq, level);
+}
+
 /* plan AR: the CP's SIO frame asks for a stop at the end of its time T (a min against the epoch's boundary) */
 static void cp_sio_cut_stop(int64_t ns)
 {
@@ -5933,12 +5941,14 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
             async_run_on_cpu(cs, cp_core_release_work, RUN_ON_CPU_NULL);
         }
         a6700_spi0_redrive(cp_spi0_dev);
+        a6700_sio_redrive_line();
         error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP cores released at 0x%llx "
                      "(cp-reset-hold, E6700003)\n", val, (unsigned long long)cp_core_reset_pc);
         return;
     }
     qemu_system_reset(SHUTDOWN_CAUSE_GUEST_RESET);
     a6700_spi0_redrive(cp_spi0_dev);
+    a6700_sio_redrive_line();
     error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP released from reset (machine reset, "
                  "BOOTMODE 0x%x) (E6700003)\n", val, cp_scu_bootmode);
     vm_start();
@@ -7088,10 +7098,71 @@ static void cp_create_pcie_ep(MemoryRegion *sysmem)
  * udif_usb_otg_gpioint.c:27-50]. Five 32-bit words: INV +0x00, TTS +0x10 (0 edge, 1 level),
  * HE +0x20, LE +0x30 and OEMASK +0x50. Each has a SET alias at +4 (OR) and a CLR alias at +8
  * (AND-NOT); the aliases read 0, as in a6700-gpio and the SCU. The OEMASK aliases +0x54/+0x58
- * are [I]. Reset 0 [A]. Other offsets read 0 and ignore writes (one log line). No interrupt
- * output: the pin sources and the INTID are unknown [U]. File-scope state (layout-neutral).
+ * are [I]. Reset 0 [A]. Other offsets read 0 and ignore writes (one log line). File-scope state (layout-neutral).
+ *
+ * plan AV: the block is a condition stage (there is no status or clear register, the GIC latches [O GPL driver, CP dump
+ * 0x626AE4]).  Input bit n is port 17 pin n as a6700-gpio reports it (its irq outputs 0..23), raw = pin ^ INV.  TTS 0 (edge):
+ * a rising raw edge with HE set or a falling one with LE set gives one pulse (high, then low) on output n; TTS 1 (level) [I]:
+ * output = (raw & HE) | (!raw & LE).  OEMASK 0 holds output n low [A].  Output n is CP GIC INTID 0x120 + n [I: pins 15, 16, 17 =
+ * INTIDs 0x12F, 0x130, 0x131, which the firmware enables at the link start 0x730250].  A change of a register or the first level
+ * of a bit re-samples without a pulse [A].  The pulse is latched by the GIC when its ICFGR field says edge (the loader's
+ * Backup records set it for these INTIDs).  Bits 24 and 25 are not wired [U].
  */
-static uint32_t cp_gpioint_reg[5];
+#define CP_GPIOINT_NPIN   24
+#define CP_GPIOINT_INTID0 0x120
+
+/* test-block-begin: cp-gpioint-stage */
+static uint32_t cp_gpioint_reg[5];      /* INV, TTS, HE, LE, OEMASK */
+static uint32_t cp_gpioint_pin;         /* port 17 levels as reported */
+static uint32_t cp_gpioint_seen;        /* bits reported at least once */
+static uint32_t cp_gpioint_prev;        /* raw level each bit was last evaluated at */
+static qemu_irq cp_gpioint_out[CP_GPIOINT_NPIN];
+
+/* One bit: resample = the level is taken as the new reference (no pulse). */
+static void cp_gpioint_bit(unsigned n, bool resample)
+{
+    uint32_t m = 1u << n;
+    bool raw = ((cp_gpioint_pin ^ cp_gpioint_reg[0]) & m) != 0;
+    bool was = (cp_gpioint_prev & m) != 0;
+    bool want = raw ? (cp_gpioint_reg[2] & m) : (cp_gpioint_reg[3] & m);
+    bool oe = (cp_gpioint_reg[4] & m) != 0;
+
+    cp_gpioint_prev = (cp_gpioint_prev & ~m) | (raw ? m : 0);
+    if (cp_gpioint_reg[1] & m) {
+        qemu_set_irq(cp_gpioint_out[n], oe && want);
+    } else if (!resample && oe && want && raw != was) {
+        qemu_set_irq(cp_gpioint_out[n], 1);
+        qemu_set_irq(cp_gpioint_out[n], 0);
+    } else {
+        qemu_set_irq(cp_gpioint_out[n], 0);
+    }
+}
+
+static void cp_gpioint_resample(void)
+{
+    for (unsigned n = 0; n < CP_GPIOINT_NPIN; n++) {
+        cp_gpioint_bit(n, true);
+    }
+}
+
+static void cp_gpioint_in(void *opaque, int n, int level)
+{
+    uint32_t m = 1u << n;
+
+    cp_gpioint_pin = (cp_gpioint_pin & ~m) | (level ? m : 0);
+    cp_gpioint_bit(n, !(cp_gpioint_seen & m));
+    cp_gpioint_seen |= m;
+}
+
+static void cp_gpioint_reset(void *opaque)
+{
+    memset(cp_gpioint_reg, 0, sizeof(cp_gpioint_reg));
+    cp_gpioint_seen = cp_gpioint_prev = 0;
+    for (unsigned n = 0; n < CP_GPIOINT_NPIN; n++) {
+        qemu_set_irq(cp_gpioint_out[n], 0);
+    }
+}
+/* test-block-end: cp-gpioint-stage */
 
 /* index of the register whose 16-byte group starts at grp, -1 when the block has none there */
 static int cp_gpioint_group(hwaddr grp)
@@ -7148,6 +7219,7 @@ static void cp_gpioint_write(void *opaque, hwaddr off, uint64_t val, unsigned si
     case 0x4: cp_gpioint_reg[i] |= lane; break;
     case 0x8: cp_gpioint_reg[i] &= ~lane; break;
     }
+    cp_gpioint_resample();
 }
 
 static const MemoryRegionOps cp_gpioint_ops = {
@@ -7158,9 +7230,15 @@ static const MemoryRegionOps cp_gpioint_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static void cp_create_gpioint(MemoryRegion *sysmem)
+static void cp_create_gpioint(MemoryRegion *sysmem, DeviceState *gpio, DeviceState *gic)
 {
     MemoryRegion *mr = g_new0(MemoryRegion, 1);
+
+    for (unsigned n = 0; n < CP_GPIOINT_NPIN; n++) {      /* plan AV: pin n -> the stage -> INTID 0x120 + n */
+        cp_gpioint_out[n] = qdev_get_gpio_in(gic, CP_GPIOINT_INTID0 + n - 32);
+        sysbus_connect_irq(SYS_BUS_DEVICE(gpio), n, qemu_allocate_irq(cp_gpioint_in, NULL, n));
+    }
+    qemu_register_reset(cp_gpioint_reset, NULL);
 
     memory_region_init_io(mr, NULL, &cp_gpioint_ops, NULL, "cp-gpioint", 0x1000);
     memory_region_add_subregion_overlap(sysmem, 0xF1030000ULL, mr, 1);
@@ -11054,7 +11132,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
     if (s->cp_gpioint) {
-        cp_create_gpioint(sysmem);
+        cp_create_gpioint(sysmem, gpio, gic);
+    }
+    if (cp_sio_link) {      /* plan AV: Darwin P09 is the input port 0x11 pin 0x10 (G2) */
+        cp_link_line_irq = qdev_get_gpio_in(gpio, 17 * 32 + 16);
+        a6700_sio_set_line_sink(cp_link_line);
     }
     if (s->spi0_slave) {
         cp_create_spi0(s, gpio, gic);
@@ -13248,7 +13330,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "[model] FUSB GPIO-interrupt block 0xF1030000 (GPL udif_usb_otg_gpioint.c:27-50): INV +0x00, "
         "TTS +0x10, HE +0x20, LE +0x30, OEMASK +0x50 as 32-bit words with SET (+4) and CLR (+8) aliases "
         "reading 0, OEMASK aliases +0x54/+0x58 [I], reset 0 [A]; other offsets read 0 and ignore writes; "
-        "no interrupt output (pin sources and INTID [U]) (default: on, =off leaves 0xF1030000 unmapped)");
+        "plan AV: a condition stage on port 17 pins 0..23 driving CP GIC INTID 0x120 + pin [I] (default: on, "
+        "=off leaves 0xF1030000 unmapped and no pin interrupt)");
     object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
     object_class_property_set_description(oc, "cp-idt-sa",
         "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000) job model, INTIDs "
