@@ -4090,6 +4090,22 @@ static uint64_t dw_bg_read(void *opaque, hwaddr addr, unsigned size)
 
 static void dw_bg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
+    if (addr < DW_FLASH_BASE && (dw.io[0x00000] & 3) != 1) {
+        /*
+         * Code flash below the image, 0x0..0x3FFF: FM3 main flash starts at 0 [W]; its content is
+         * not in the image, so a read stays a REFUSE.  A store in read mode is dropped as in
+         * dw_flash_write [I].  The firmware does it: 0x24A64 cancels the two timers at 0x20003D30,
+         * which only 0x24A08 / 0x24A20 initialise (another path); the list unlink 0xB3C4 of the
+         * zeroed node stores 0 to 0x0 and 0x4 [O].
+         */
+        static unsigned logged;
+
+        if (logged++ < DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: store 0x%" PRIx64 " to flash 0x%08" HWADDR_PRIx
+                         " in read mode dropped [I] (icount %" PRId64 ")\n", val, addr, dw_icount());
+        }
+        return;
+    }
     dw_refuse("write 0x%" PRIx64 " to unmapped 0x%08" HWADDR_PRIx " size %u", val, addr, size);
 }
 
