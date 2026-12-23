@@ -4677,6 +4677,16 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
 
 /* E9772 cp-lens-detect-open: defined with its contract next to the property accessors. */
 #define CP_LENS_DETECT_RESET_HIGH "17.21"
+/*
+ * User-control idle levels (bv-controls.md; Backup map B GPIO records, act 1 = pressed when the line reads 0, the
+ * same field as map A's C1 record whose live RDATA idles at 1): P17.9/10/12/18 MOVIE, C2, Fn, C3 [O polarity];
+ * P17.6 AF-ON, 17.13 S1, 17.14 S2, 17.23 eye sensor (1 = no eye, real RAM) [I pins]; P7.18/P7.20 hinge contacts
+ * open [I]. The hinge lines P7.19 and P11.20 and every other pin keep the reset level 0 (stowed, 0x71BC = 5).
+ * Every pin is a P17 interrupt input of cp-gpioint or a plain port: the level is part of the reset state, so
+ * cp-gpioint takes it as its first reference (no edge, no level output until the firmware configures it).
+ */
+#define CP_CTL_IDLE_HIGH "17.6,17.9,17.10,17.12,17.13,17.14,17.18,17.23,7.18,7.20"
+static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
 
 /*
@@ -5452,6 +5462,46 @@ static uint32_t cp_mtg_status_derive(const CpRegs *r, hwaddr word, uint32_t v)
 #define CP_ADC_LATENCY_NS       1000
 #define CP_ADC_CONT_NS          (10 * 1000 * 1000)
 
+/*
+ * User-control inputs (bv-controls.md): the level each port returns at the next scan. File scope (layout-neutral);
+ * set at run time by the cp-adc-port property.  Idle = a normal start (still, Photo, dial S, monitor closed):
+ *   u0 p11 0x200 [O] lever Photo (band 0x100-0x2FF); u1 p5 0x164 [O] dial S (band 0x112-0x1B7), u1 p4 0x3FF [O]
+ *   dial other ladder (above 0x257 = not this port); u0 p2/p4/p6/p7/p8 [O one real sample, meaning U]
+ *   monitor channels A, B, C, D, F.  Every other port 0x3FF [A] released.
+ */
+/* test-block-begin: cp-ctl-input */
+static uint16_t cp_adc_level[2][CP_ADC_NPORT] = {
+    { 0x3FF, 0x3FF, 0x19A, 0x3FF, 0x21A, 0x3FF, 0x1FE, 0x328, 0x1BF, 0x3FF, 0x3FF, 0x200 },
+    { 0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x164, 0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x3FF, 0x3FF },
+};
+
+/* One "a.b=v" token: a < amax and b < bmax in decimal, v <= vmax (any C base). */
+static bool cp_ctl_token(const char *t, unsigned amax, unsigned bmax, unsigned vmax,
+                         unsigned *a, unsigned *b, unsigned *v)
+{
+    char *end;
+    unsigned long x = strtoul(t, &end, 10);
+
+    if (end == t || *end != '.' || x >= amax) {
+        return false;
+    }
+    *a = x;
+    t = end + 1;
+    x = strtoul(t, &end, 10);
+    if (end == t || *end != '=' || x >= bmax) {
+        return false;
+    }
+    *b = x;
+    t = end + 1;
+    x = strtoul(t, &end, 0);
+    if (end == t || *end || x > vmax) {
+        return false;
+    }
+    *v = x;
+    return true;
+}
+/* test-block-end: cp-ctl-input */
+
 typedef struct CpAdc {
     CpRegs *regs[2];            /* keep */
     qemu_irq irq[2];            /* keep */
@@ -5477,7 +5527,7 @@ static void cp_adc_latch(CpAdc *m, unsigned u)
 
     for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
         if (mask & BIT(p)) {
-            m->result[u][p] = CP_ADC_RELEASED;      /* [A] released, no key injected */
+            m->result[u][p] = cp_adc_level[u][p];   /* idle levels or the cp-adc-port setting */
         }
     }
 }
@@ -5547,8 +5597,8 @@ static void cp_adc_written(CpRegs *r, hwaddr word)
             timer_mod(m->timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADC_LATENCY_NS);
             if (m->starts[u] <= 8 || m->starts[u] % 1000 == 0) {
                 error_printf("a6700-cp-adc: unit %u start %u: mask 0x%x mode %u, results latched "
-                             "0x%x (released [A])\n", u, m->starts[u], r->r[0] & 0xFFF,
-                             r->r[0x08 >> 2] & 3, CP_ADC_RELEASED);
+                             "0x%x (idle control levels, cp-adc-port)\n", u, m->starts[u],
+                             r->r[0] & 0xFFF, r->r[0x08 >> 2] & 3, CP_ADC_RELEASED);
             }
         }
         break;
@@ -5587,7 +5637,7 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
         m->irq[u] = qdev_get_gpio_in(gic, CP_ADC_INTID0 + u - 32);
         m->timer[u] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_adc_fire, (void *)&cp_adc_unit_id[u]);
         for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
-            m->result[u][p] = CP_ADC_RELEASED;
+            m->result[u][p] = cp_adc_level[u][p];
         }
     }
     b = a6700_snap_register("cp-adc", 0, m, sizeof(*m));
@@ -11828,10 +11878,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
          */
         bool adam_boot = s->adam_stub || cp_adam_model;   /* plan AI: P9.4 = 1 for either Adam */
-        g_autofree char *high = g_strdup_printf("%s%s%s", adam_boot ? "9.4" : "",
+        g_autofree char *high = g_strdup_printf("%s%s%s%s%s", adam_boot ? "9.4" : "",
                                                 adam_boot && cp_lens_detect_open ? "," : "",
                                                 cp_lens_detect_open ?
-                                                CP_LENS_DETECT_RESET_HIGH : "");
+                                                CP_LENS_DETECT_RESET_HIGH : "",
+                                                adam_boot || cp_lens_detect_open ? "," : "",
+                                                CP_CTL_IDLE_HIGH);
         if (s->spi0_slave) {
             /* E6700003 [A]: the REQ input reads high (deasserted) until the AP drives it */
             char *with_req = g_strdup_printf("%s%s%s", high, *high ? "," : "",
@@ -11846,6 +11898,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
+    cp_ctl_gpio = gpio;
     if (s->cp_gpioint) {
         cp_create_gpioint(sysmem, gpio, gic);
     }
@@ -12834,6 +12887,75 @@ static bool cp_get_cp_adc(Object *obj, Error **errp)
 static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_adc = value;
+}
+
+/*
+ * cp-adc-port / cp-gpio-pin: runtime inputs of the user controls, tokens separated by '/'. File scope, no state.
+ * cp-adc-port=<unit>.<port>=<value>   10-bit code, read by the next scan of that unit (0.11=0x200)
+ * cp-gpio-pin=<port>.<pin>=<0|1>      pad level; goes through the a6700-gpio input line, so cp-gpioint sees the edge
+ */
+static char *cp_ctl_last[2];
+
+static char *cp_get_ctl(Object *obj, int i)
+{
+    return g_strdup(cp_ctl_last[i] ? cp_ctl_last[i] : "");
+}
+
+static void cp_set_ctl(const char *value, int i, Error **errp)
+{
+    g_auto(GStrv) tok = g_strsplit(value ? value : "", "/", -1);
+    const char *name = i ? "cp-gpio-pin" : "cp-adc-port";
+
+    if (i && !cp_ctl_gpio) {
+        error_setg(errp, "%s: the GPIO block does not exist yet", name);
+        return;
+    }
+    for (int k = 0; tok[k]; k++) {
+        unsigned a, b, v;
+
+        if (tok[k][0] && !(i ? cp_ctl_token(tok[k], 19, 32, 1, &a, &b, &v)
+                             : cp_ctl_token(tok[k], 2, CP_ADC_NPORT, 0x3FF, &a, &b, &v))) {
+            error_setg(errp, i ? "%s: '%s' is not <port>.<pin>=<0|1>"
+                               : "%s: '%s' is not <unit 0..1>.<port 0..11>=<0..0x3FF>", name, tok[k]);
+            return;
+        }
+    }
+    for (int k = 0; tok[k]; k++) {
+        unsigned a, b, v;
+
+        if (!tok[k][0]) {
+            continue;
+        }
+        if (i) {
+            cp_ctl_token(tok[k], 19, 32, 1, &a, &b, &v);
+            qemu_set_irq(qdev_get_gpio_in(cp_ctl_gpio, a * 32 + b), v);
+        } else {
+            cp_ctl_token(tok[k], 2, CP_ADC_NPORT, 0x3FF, &a, &b, &v);
+            cp_adc_level[a][b] = v;
+        }
+    }
+    g_free(cp_ctl_last[i]);
+    cp_ctl_last[i] = g_strdup(value);
+}
+
+static char *cp_get_adc_port(Object *obj, Error **errp)
+{
+    return cp_get_ctl(obj, 0);
+}
+
+static void cp_set_adc_port(Object *obj, const char *value, Error **errp)
+{
+    cp_set_ctl(value, 0, errp);
+}
+
+static char *cp_get_gpio_pin(Object *obj, Error **errp)
+{
+    return cp_get_ctl(obj, 1);
+}
+
+static void cp_set_gpio_pin(Object *obj, const char *value, Error **errp)
+{
+    cp_set_ctl(value, 1, errp);
 }
 
 /* E9870 cp-evsel-u1 */
@@ -13905,8 +14027,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "mask, busy +0x10 bit 0 for the latency, then done +0x0C bit 0 (read-only); +0x0C bit 4 "
         "ack strobe (not stored); level IRQ = done AND +0x0C bit 8; continuous mode +0x08 == 2 "
         "re-converts every 10 ms [I, sibling]; a6700-specific: 0x1000 stride, INTID 452+unit; "
-        "[A] 1 us latency, [A] results read 0x3FF (released) for every port, no key or dial level "
-        "injected; supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
+        "[A] 1 us latency, [A] results read 0x3FF (released) except the idle control levels "
+        "(bv-controls; cp-adc-port changes them); supersedes cp-adc-irq (default: on, =off restores cp-adc-irq)");
+    object_class_property_add_str(oc, "cp-adc-port", cp_get_adc_port, cp_set_adc_port);
+    object_class_property_set_description(oc, "cp-adc-port",
+        "[harness] bv-controls: CP PBL ADC level per port, <unit>.<port>=<value> (10-bit, e.g. "
+        "0.11=0x200) separated by '/'; read by the next scan of that unit (idle levels: lever "
+        "Photo, dial S, monitor channels at the real sample, others 0x3FF)");
+    object_class_property_add_str(oc, "cp-gpio-pin", cp_get_gpio_pin, cp_set_gpio_pin);
+    object_class_property_set_description(oc, "cp-gpio-pin",
+        "[harness] bv-controls: CP GPIO input level, <port>.<pin>=<0|1> separated by '/' (e.g. "
+        "17.9=0); goes through the a6700-gpio input line and the cp-gpioint interrupt stage");
     object_class_property_add_bool(oc, "cp-evsel-u1", cp_get_cp_evsel_u1, cp_set_cp_evsel_u1);
     object_class_property_set_description(oc, "cp-evsel-u1",
         "[model] E9870: event-router unit 1 at 0xF4840000, a mirror of the unit-2 model (same IP "

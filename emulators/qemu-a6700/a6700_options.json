@@ -678,6 +678,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-adc-port": {
+    "group": "harness",
+    "type": "str"
+   },
    "cp-aif-family": {
     "group": "param",
     "type": "uint32"
@@ -768,6 +772,10 @@
    },
    "cp-gpe": {
     "group": "param",
+    "type": "str"
+   },
+   "cp-gpio-pin": {
+    "group": "harness",
     "type": "str"
    },
    "cp-gpioint": {
