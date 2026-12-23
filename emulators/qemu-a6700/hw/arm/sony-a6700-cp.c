@@ -4878,10 +4878,10 @@ static void cp_siop_create(void)
  *       the SyncTask timing record (pointer at 0x16A3CF4, rung e9590) holds +0x2C = 33366,
  *       +0x30 = 8341, +0x34 = 4170, CamV 0x4CAB38 expects the int_HS count 7 at each event
  *       ("FW: HS jump" otherwise) and int_HS 0x4D0458 re-arms itself at +0x34 = 4170 counts.
- *   [I] the FRC counts at 2 MHz (cp-frc-2mhz), so one event is 16,683 us = 900,900 clocks of
- *       54 MHz, the MTG clock that VPH_PNL (same 900,900) reads as 59.94 Hz.  The earlier 27 MHz
- *       reading took the counts as microseconds (with a 1 us counter the 16,683 us period gave
- *       "HS jump").  The sensor's frame rate setting is not decoded [U].
+ *   [U] with the FRC at 2 MHz (cp-frc-2mhz) 33,366 counts would be 16,683 us = 900,900 clocks of
+ *       54 MHz, the MTG clock that VPH_PNL (same 900,900) reads as 59.94 Hz.  The model keeps the
+ *       27 MHz (29.97 Hz) generator: a 5 s run at 54 MHz (cap-1) never reached the AP mode
+ *       transition or capcon 0x3003, cause not found.  The sensor's frame rate is not decoded.
  *   [A] input 22 of unit 0 is the V sync of the CAM0_1 generator.  The firmware does not name the
  *       wiring between the MTG outputs and the unit inputs; every camera generator carries the
  *       same period here, so the choice sets the phase only.
@@ -4908,7 +4908,7 @@ static void cp_siop_create(void)
 #define CP_FRC0_INTID           0x25        /* INT_NO_FRC0 */
 #define CP_RTG0_INTID           0x26        /* INT_NO_RTG0 */
 #define CP_CAMV_INPUT           22
-#define CP_CAMV_CLK_HZ          54000000ULL /* [I] 900,900 clocks = 33366 FRC counts at 2 MHz (see above) */
+#define CP_CAMV_CLK_HZ          27000000ULL /* [U] see above; E9648's 54 MHz reading is for VPH_PNL/RECV */
 
 typedef struct CpCamV {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
@@ -5181,7 +5181,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
     a6700_snap_timer(b, m->rtg_timer);
     cp_camv = m;
     qemu_add_vm_change_state_handler(cp_camv_vm_state, m);
-    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (54 MHz [I]) -> "
+    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (27 MHz [U]) -> "
                  "VFC0 0xF5411414[23:0] += 1 [I] and unit-0 event input %u [A] -> INTID 0x25; "
                  "unit-0 counter +0xE0 (FRC steps, free-running [A]), channel latch and compare "
                  "timers -> INTID 0x26; no other register or reply; "
@@ -16035,7 +16035,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
     object_class_property_set_description(oc, "cp-camv-sync",
                                           "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
-                                          "0xF5410888 is set, each period (54 MHz clocks [I]) advances MTG VFC0 "
+                                          "0xF5410888 is set, each period (27 MHz clocks [U]) advances MTG VFC0 "
                                           "0xF5411414[23:0] by 1 (while VFC_EN bit 0 is set) and "
                                           "pulses input 22 of the unit-0 event router 0xF4830000 "
                                           "(INTID 0x25) with the unit counter in the channel latch; "
