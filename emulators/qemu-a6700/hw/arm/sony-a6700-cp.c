@@ -7427,18 +7427,120 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 }
 
 /*
+ * The scene of the simulated sensor [A]: a static test pattern (owner decision) in sensor coordinates, as RAW
+ * samples.  Active area 2072 x 1382 = the geometry of the L0 write ports (+0x24 = 4144 bytes of 16-bit containers,
+ * 1382 lines) [I].  CFA order RGGB, 14-bit samples, black level 512 [A]: no sensor register or CamCore setting that
+ * fixes them is decoded.  Upper two thirds: 8 colour bars (white, yellow, cyan, green, magenta, red, blue, black);
+ * below: a grey ramp, black at the left; a 1-line white frame at the edge; a black "L" in the top left corner.
+ */
+#define CP_SCENE_W      2072
+#define CP_SCENE_H      1382
+#define CP_SCENE_BLACK  512
+#define CP_SCENE_WHITE  16383
+
+/* 8-bit R, G, B of the pattern at one sensor position. */
+static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
+{
+    static const uint8_t bar[8] = { 7, 6, 3, 2, 5, 4, 1, 0 };     /* bit 2 R, bit 1 G, bit 0 B */
+    bool mark = (x >= 32 && x < 64 && y >= 32 && y < 224) || (x >= 32 && x < 160 && y >= 192 && y < 224);
+    unsigned rgb = bar[x * 8 / CP_SCENE_W];
+
+    if (x == 0 || y == 0 || x == CP_SCENE_W - 1 || y == CP_SCENE_H - 1) {
+        c[0] = c[1] = c[2] = 255;
+    } else if (mark) {
+        c[0] = c[1] = c[2] = 0;
+    } else if (y < CP_SCENE_H * 2 / 3) {
+        c[0] = rgb & 4 ? 255 : 0;
+        c[1] = rgb & 2 ? 255 : 0;
+        c[2] = rgb & 1 ? 255 : 0;
+    } else {
+        c[0] = c[1] = c[2] = x * 255 / (CP_SCENE_W - 1);
+    }
+}
+
+/* The RAW sample the sensor delivers at (x, y). */
+static unsigned cp_scene_raw(unsigned x, unsigned y)
+{
+    uint8_t c[3];
+
+    cp_scene_rgb(x, y, c);
+    return CP_SCENE_BLACK + c[(y & 1) + (x & 1)] * (CP_SCENE_WHITE - CP_SCENE_BLACK) / 255;
+}
+
+/* Reduced 8-bit luminance (BT.709 weights [A]) of a w x h picture of the scene, from the RGGB quad at each point. */
+static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
+{
+    unsigned x = (unsigned)((uint64_t)(2 * px + 1) * CP_SCENE_W / (2 * w)) & ~1u;
+    unsigned y = (unsigned)((uint64_t)(2 * py + 1) * CP_SCENE_H / (2 * h)) & ~1u;
+    unsigned r = cp_scene_raw(x, y) - CP_SCENE_BLACK;
+    unsigned g = (cp_scene_raw(x + 1, y) + cp_scene_raw(x, y + 1)) / 2 - CP_SCENE_BLACK;
+    unsigned b = cp_scene_raw(x + 1, y + 1) - CP_SCENE_BLACK;
+    unsigned l = (54 * r + 183 * g + 19 * b + 128) / 256;
+
+    return (l * 255 + (CP_SCENE_WHITE - CP_SCENE_BLACK) / 2) / (CP_SCENE_WHITE - CP_SCENE_BLACK);
+}
+
+/*
+ * A DRAM capture write port at the end of a frame: write the picture its registers describe.  [I] geometry from the
+ * AIC port words (cp_aic_port_get); [A] the content is the 8-bit reduced luminance of the scene, one byte per pixel,
+ * line bytes x lines (the only such port that runs is ch50, 256 x 170 in eSRAM; its real format is [U]).
+ * NULL when written, else why nothing was written.  Every line is checked to be RAM before the first write.
+ */
+static const char *cp_cev_dma_write(const uint32_t *regs)
+{
+    g_autofree uint8_t *buf = NULL;
+    CpAicPort p;
+
+    cp_aic_port_get(regs, &p);
+    for (unsigned i = 0x30 / 4; i <= 0x44 / 4; i++) {
+        if (regs[i]) {
+            return "multi-level line geometry (+0x30..+0x44) is not decoded";
+        }
+    }
+    if (((p.hi >> 8) & 3) != 0 && ((p.hi >> 8) & 3) != 3) {
+        return "AIC address space 1 or 2 is not modelled";
+    }
+    if (!p.lo || !p.lb || p.lb > 0x4000 || p.lines > 0x4000) {
+        return "address, line size or line count not decodable";
+    }
+    for (uint32_t i = 0; i < p.lines; i++) {
+        int64_t pa = cp_aic_line_pa(&p, i);
+
+        if (pa < 0 || !cp_aic_is_ram(pa, p.lb, true)) {
+            return "address is not backed by memory";
+        }
+    }
+    buf = g_malloc(p.lb);
+    for (uint32_t y = 0; y < p.lines; y++) {
+        for (uint32_t x = 0; x < p.lb; x++) {
+            buf[x] = cp_scene_luma(x, y, p.lb, p.lines);
+        }
+        if (address_space_write(&address_space_memory, (hwaddr)cp_aic_line_pa(&p, y), MEMTXATTRS_UNSPECIFIED,
+                                buf, p.lb) != MEMTX_OK) {
+            return "memory write failed";
+        }
+    }
+    return NULL;
+}
+
+/*
  * cp-camcore-events (default on; file-scope cp_camcore_events): the events of one sensor frame passing the CamCore
- * capture stages.  No pixel and no buffer is written.  Decode: prism-research artifacts/a6700-work/
- * plan-CM-liveview-pixels.md; without these events the CP never sees IntPigStartL0 and ends in the
+ * capture stages, and the data of its DRAM write ports.  Decode: prism-research artifacts/a6700-work/
+ * plan-CM-liveview-pixels.md and cp-capture.md; without these events the CP never sees IntPigStartL0 and ends in the
  * "FW: S-Ele Refresh ng force exception" (0x4B35C4) about 2.4 s after the start.
  *   [O] INTID 0x34 (handler 0x266838): CLV L0/L1/L2 at 0xF3C10000/0xF3C20000/0xF3C30000, status +0x68 and
  *       +0x6C write 1 to clear (0x7726D0); bit 26 -> IntPigStartLn, bit 27 -> IntPigEndLn.  The firmware writes
  *       +0x70 with these bits (0x77071E: 0x08000000 / 0x0C000000); [I] +0x70 is the enable.
  *   [O] INTID 0x6A (handler 0x7728B4): status 0xF3580794, written back to clear; bit 28 IntCamlvPigStart, bit 29
  *       IntCamlvPigEnd.  The firmware writes 0x30000000 to +0x798 (0x772102); [I] that is the enable.
- *   [I] AIF port +0x00 bit 0 (GO) reads 0 when a transfer ends.  Applied only to ports whose word has bit 12
- *       (the on-chip line links, ch41/ch42/ch47/ch48): they write no DRAM.  A port that writes DRAM keeps GO set,
- *       because this model writes no data.
+ *   [I] AIF port +0x00 bit 0 (GO) reads 0 when a transfer ends.  The port word (0xB44680, from the port type of
+ *       the start request 0xB45370) has bit 11 for an on-chip buffer (IIB, ring enable 0xF300B000 + 16 * id,
+ *       ch46) and bits 11 + 12 for an on-chip line link (IIL, ch41/ch42/ch47/ch48): [O] no address is programmed
+ *       for either, so no memory is written and the port ends at the frame end.  A port without these bits is a
+ *       DRAM/eSRAM port: a write port ends only after cp_cev_dma_write wrote its frame (else it keeps GO, logged
+ *       once); a DRAM read port is not modelled and keeps GO.
+ *   [O] The stop routine 0xB456AC clears GO itself, sets +0x04 bit 30 and +0x08 bit 31 and waits for +0x04 bit 31
+ *       (read 0 here: plain storage), so it needs nothing from the model.
  *   [O] Start / stop / restart handshake of the capture units (Camera::CamCore vtables; unit bases from the
  *       objects in real CP RAM).  Each unit has a GO block: init writes +X00 = 1; start (vtable +0x10) writes
  *       the load request +X10 = 1; stop (+0x0C) writes +X00 = 0, polls, acks, and does not write +X10; the
@@ -7464,8 +7566,8 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 #define CP_CEV_PIG_STAT     0x794
 #define CP_CEV_PIG_ENABLE   0x798
 #define CP_CEV_PIG_BITS     (BIT(28) | BIT(29))
-#define CP_CEV_PORT_LINK    BIT(12)
-#define CP_CEV_HEAD_RUN     0x400           /* offset in the CamHead page (L0, L2) */
+#define CP_CEV_PORT_LINK    (BIT(11) | BIT(12))     /* on-chip: IIB buffer or IIL line link */
+#define CP_CEV_HEAD_RUN    0x400           /* offset in the CamHead page (L0, L2) */
 #define CP_CEV_LANE_SET     0x670           /* offsets in the link page */
 #define CP_CEV_LANE_CLR     0x674
 
@@ -7488,11 +7590,19 @@ static const hwaddr cp_cev_load[] = {   /* load request words of the capture uni
 static const hwaddr cp_cev_page[] = {
     0xF3C10000ULL, 0xF3C20000ULL, 0xF3C30000ULL,        /* CLV L0..L2 containers */
     0xF3580000ULL, CP_SLVLINK_BASE,                     /* event status page, sensor link */
-    0xF3C11000ULL, 0xF3C22000ULL, 0xF3C32000ULL,        /* port pages of the link ports */
+    0xF3C11000ULL, 0xF3C22000ULL, 0xF3C32000ULL,        /* port pages of the CLV capture ports */
 };
 enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
 static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
-static const hwaddr cp_cev_port[] = { 0xF3C11480ULL, 0xF3C22200ULL, 0xF3C22400ULL, 0xF3C32200ULL };
+/* [O] the CLV capture ports (channel table 0x10E391C); write = a W port (ch46..50), else a read port */
+static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
+    { 0xF3C11400ULL, true },  { 0xF3C11480ULL, true },  { 0xF3C22200ULL, false }, { 0xF3C22400ULL, true },
+    { 0xF3C32200ULL, false }, { 0xF3C32380ULL, true },  { 0xF3C32480ULL, true },
+};
+/* file scope, not CpCev: the snapshot blob layout stays (section 10) */
+static uint32_t cp_cev_dma_frames;
+static uint32_t cp_cev_dma_logged;              /* bit per port: first frame written */
+static uint32_t cp_cev_dma_refused;             /* bit per port: refusal logged */
 
 typedef struct CpCev {
     qemu_irq irq_clv;           /* GIC input INTID - 32 (keep) */
@@ -7568,6 +7678,39 @@ static int64_t cp_cev_time(const CpCev *m, unsigned step)
     return m->vsync_ns + at[step];
 }
 
+/* The end of the frame for one capture port: a port with GO of a started stage ends, after its data. */
+static void cp_cev_port_end(CpCev *m, unsigned i)
+{
+    hwaddr addr = cp_cev_port[i].addr;
+    CpRegs *p = cp_cev_at(addr);
+    uint32_t *w = p ? &p->r[(addr & 0xFFF) >> 2] : NULL;
+    const char *why;
+
+    if (!w || !(*w & 1) || !cp_cev_stage_started(addr)) {
+        return;
+    }
+    if (*w & CP_CEV_PORT_LINK) {
+        *w &= ~1u;
+        m->go_cleared++;
+        return;
+    }
+    why = cp_cev_port[i].write ? cp_cev_dma_write(w) : "a DRAM read port is not modelled";
+    if (why) {
+        if (!(cp_cev_dma_refused & (1u << i))) {
+            cp_cev_dma_refused |= 1u << i;
+            error_printf("a6700-cp-camcore-events: port 0x%" HWADDR_PRIx " keeps GO: %s\n", addr, why);
+        }
+        return;
+    }
+    *w &= ~1u;
+    cp_cev_dma_frames++;
+    if (!(cp_cev_dma_logged & (1u << i))) {
+        cp_cev_dma_logged |= 1u << i;
+        error_printf("a6700-cp-camcore-events: port 0x%" HWADDR_PRIx " wrote scene luminance, space %u address "
+                     "0x%08x, %u bytes x %u lines [A]\n", addr, (w[6] >> 8) & 3, w[8], w[9], (w[11] & 0xFFFF) + 1);
+    }
+}
+
 static void cp_cev_fire(void *opaque)
 {
     CpCev *m = opaque;
@@ -7586,13 +7729,7 @@ static void cp_cev_fire(void *opaque)
         }
         if (m->step == 2) {
             for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
-                CpRegs *p = cp_cev_at(cp_cev_port[i]);
-                uint32_t *w = p ? &p->r[(cp_cev_port[i] & 0xFFF) >> 2] : NULL;
-
-                if (w && (*w & 1) && (*w & CP_CEV_PORT_LINK) && cp_cev_stage_started(cp_cev_port[i])) {
-                    *w &= ~1u;
-                    m->go_cleared++;
-                }
+                cp_cev_port_end(m, i);
             }
         }
         break;
@@ -7672,8 +7809,8 @@ static void cp_cev_exit(Notifier *n, void *data)
 {
     CpCev *m = cp_cev;
 
-    error_printf("a6700-cp-camcore-events: exit: frames %u, status bits set %u, link port GO cleared %u\n",
-                 m->frames, m->raised, m->go_cleared);
+    error_printf("a6700-cp-camcore-events: exit: frames %u, status bits set %u, link port GO cleared %u, "
+                 "DRAM port frames written %u\n", m->frames, m->raised, m->go_cleared, cp_cev_dma_frames);
 }
 
 static void cp_cev_create(DeviceState *gic)
@@ -7700,8 +7837,8 @@ static void cp_cev_create(DeviceState *gic)
     m->exit_notifier.notify = cp_cev_exit;
     qemu_add_exit_notifier(&m->exit_notifier);
     error_printf("sony-a6700-cp: cp-camcore-events=on: per camera V of a streaming sensor, CLV PIG start/end "
-                 "(INTID 0x34) and CamLV PIG start/end (INTID 0x6A) where enabled, link port GO cleared; no "
-                 "pixel is written [I/A]\n");
+                 "(INTID 0x34) and CamLV PIG start/end (INTID 0x6A) where enabled, link port GO cleared, DRAM "
+                 "write ports filled from a static test-pattern scene [I/A]\n");
 }
 
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
@@ -15721,7 +15858,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "[model] events of one sensor frame at each camera V while the sensor is awake and the link is started: "
         "CLV L0..L2 PIG start/end (status 0xF3Cn0068 bits 26/27, INTID 0x34), CamLV PIG start/end (status "
         "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports, the capture units' load "
-        "request words read 0 (taken at once); frame timing [A], no pixel is written. =off leaves these words plain storage with no interrupt. Default on");
+        "request words read 0 (taken at once); at the frame end a DRAM write port of a started stage gets the "
+        "scene of the simulated sensor, a static test pattern (colour bars, grey ramp, frame, corner mark) [A], "
+        "as reduced luminance in the geometry of its registers [A], then GO is cleared; frame timing [A]. =off "
+        "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
         "[model] plan AJ STP block (PBL STP engine, boot_init_stp, base table 0x119E5A0, E6700045): 7 units at "
