@@ -1,0 +1,103 @@
+name: Build and Release Prebuilt QEMU
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'qemu-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-qemu:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            plugin_ext: so
+          - os: macos-14
+            target: macos-arm64
+            plugin_ext: dylib
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache git ninja-build pkg-config \
+            libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev python3-venv
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja pkg-config glib pixman dtc ccache
+
+      - name: Stage and build sony-a6400 QEMU (ARM)
+        env:
+          A6400_QEMU_DIR: ${{ runner.temp }}/sony-a6400-qemu
+          ICOUNT_DET: "1"
+        run: |
+          bash emulators/qemu-a6400/setup-qemu.sh
+          cd "$A6400_QEMU_DIR/build"
+          ../configure --target-list=arm-softmmu --disable-docs --disable-werror --disable-gtk --disable-sdl --enable-plugins
+          ninja -j4 qemu-system-arm qemu-img
+          if [ -f "$GITHUB_WORKSPACE/emulators/qemu-a6400/tools/tcg_trace.c" ]; then
+            cc -O2 -shared -fPIC -I"$A6400_QEMU_DIR/include/qemu" \
+              "$GITHUB_WORKSPACE/emulators/qemu-a6400/tools/tcg_trace.c" \
+              -o "tcg_trace.${{ matrix.plugin_ext }}" || true
+          fi
+
+      - name: Package prebuilt QEMU bundle
+        shell: bash
+        run: |
+          OUT="$RUNNER_TEMP/dist"
+          mkdir -p "$OUT/bin" "$OUT/plugins"
+          cp "$RUNNER_TEMP/sony-a6400-qemu/build/qemu-system-arm" "$OUT/bin/"
+          cp "$RUNNER_TEMP/sony-a6400-qemu/build/qemu-img" "$OUT/bin/"
+          if [ -f "$RUNNER_TEMP/sony-a6400-qemu/build/tcg_trace.${{ matrix.plugin_ext }}" ]; then
+            cp "$RUNNER_TEMP/sony-a6400-qemu/build/tcg_trace.${{ matrix.plugin_ext }}" "$OUT/plugins/"
+          fi
+          TARBALL="sony-qemu-${{ matrix.target }}.tar.gz"
+          tar -C "$OUT" -czf "$TARBALL" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$TARBALL" > "${TARBALL}.sha256"
+          else
+            shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sony-qemu-${{ matrix.target }}
+          path: |
+            sony-qemu-${{ matrix.target }}.tar.gz
+            sony-qemu-${{ matrix.target }}.tar.gz.sha256
+
+  publish-release:
+    needs: build-qemu
+    if: startsWith(github.ref, 'refs/tags/qemu-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

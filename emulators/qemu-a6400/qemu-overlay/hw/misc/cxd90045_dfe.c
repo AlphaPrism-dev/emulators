@@ -207,9 +207,17 @@ struct Cxd90045DfeState {
     bool sgc0_waiting_ext;
     uint32_t sgc0_fcnt;
 
-    /* RdcW0 telemetry */
+    /* RdcW0 telemetry & latest DRAM frame metadata */
     uint32_t rdcw0_frames;
+    uint32_t last_rdcw0_pa;
+    uint32_t last_rdcw0_w;
+    uint32_t last_rdcw0_h;
+    uint32_t last_rdcw0_stride;
+    uint32_t last_rdcw0_max_val;
+    uint32_t last_rdcw0_seq;
 };
+
+static Cxd90045DfeState *cxd90045_dfe_active;
 
 static uint64_t dfe_ticks_to_ns(uint64_t ticks)
 {
@@ -337,7 +345,22 @@ static uint16_t dfe_sample_bayer_pixel(const Cxd90045DfeState *s,
     uint32_t span = max_val - black;
     uint32_t val;
 
-    if (s->lv_src && s->lv_src->kind != CXD90045_LV_NONE) {
+    if (s->lv_src && s->lv_src->kind == CXD90045_LV_COLORCHECKER) {
+        /* 24-patch (6x4) sRGB ColorChecker Classic RGGB linear values */
+        static const uint8_t cc24[24][3] = {
+            {115,  82,  68}, {194, 150, 130}, { 98, 122, 157}, { 87, 108,  67}, {133, 128, 177}, {103, 189, 170},
+            {214, 126,  44}, { 80,  91, 166}, {193,  90,  99}, { 94,  60, 108}, {157, 188,  64}, {224, 163,  46},
+            { 56,  61, 150}, { 70, 148,  73}, {175,  54,  60}, {231, 199,  31}, {187,  86, 149}, {  8, 133, 161},
+            {243, 243, 242}, {200, 200, 200}, {160, 160, 160}, {122, 122, 121}, { 85,  85,  85}, { 52,  52,  52},
+        };
+        uint32_t col = (w > 0) ? ((uint64_t)x * 6u) / w : 0u;
+        uint32_t row = (h > 0) ? ((uint64_t)y * 4u) / h : 0u;
+        if (col > 5u) col = 5u;
+        if (row > 3u) row = 3u;
+        const uint8_t *rgb = cc24[row * 6u + col];
+        uint32_t ch_v = (phase == 0u) ? rgb[0] : (phase == 3u ? rgb[2] : rgb[1]);
+        val = black + ((ch_v * span) / 255u);
+    } else if (s->lv_src && s->lv_src->kind != CXD90045_LV_NONE) {
         uint32_t luma = cxd90045_liveview_sample(s->lv_src, x, y, w, h);
         static const uint32_t gain_num[4] = { 16, 15, 14, 12 };
         val = black + ((luma * span * gain_num[phase]) / (255u * 16u));
@@ -388,6 +411,30 @@ static void dfe_dma_write_bayer(Cxd90045DfeState *s, uint32_t dst_pa,
                             (hwaddr)dst_pa + (hwaddr)y * stride_bytes,
                             MEMTXATTRS_UNSPECIFIED, row_buf, row_bytes);
     }
+    s->last_rdcw0_pa = dst_pa;
+    s->last_rdcw0_w = width;
+    s->last_rdcw0_h = height;
+    s->last_rdcw0_stride = stride_bytes;
+    s->last_rdcw0_max_val = max_val;
+    s->last_rdcw0_seq++;
+    cxd90045_dfe_active = s;
+}
+
+bool cxd90045_dfe_get_last_frame(Cxd90045DfeFrameInfo *out)
+{
+    Cxd90045DfeState *s = cxd90045_dfe_active;
+    if (!s || s->last_rdcw0_seq == 0 || s->last_rdcw0_w < 2u || s->last_rdcw0_h < 2u) {
+        return false;
+    }
+    if (out) {
+        out->pa = s->last_rdcw0_pa;
+        out->width = s->last_rdcw0_w;
+        out->height = s->last_rdcw0_h;
+        out->stride_bytes = s->last_rdcw0_stride;
+        out->max_val = s->last_rdcw0_max_val;
+        out->seq = s->last_rdcw0_seq;
+    }
+    return true;
 }
 
 static void dfe_process_rdcw0_frame(Cxd90045DfeState *s)
@@ -1128,6 +1175,12 @@ static void cxd90045_dfe_reset(DeviceState *dev)
     timer_del(s->path_end_timer);
     s->path_st0 = 0;
     s->path_st2 = 0;
+    s->last_rdcw0_pa = 0;
+    s->last_rdcw0_w = 0;
+    s->last_rdcw0_h = 0;
+    s->last_rdcw0_stride = 0;
+    s->last_rdcw0_max_val = 0;
+    s->last_rdcw0_seq = 0;
 
     memset(s->irq_vic_regs, 0, sizeof(s->irq_vic_regs));
     memset(s->leo_regs, 0, sizeof(s->leo_regs));
@@ -1275,6 +1328,38 @@ static bool dfe_path_end_needed(void *opaque)
     return ((Cxd90045DfeState *)opaque)->path_end_hle;
 }
 
+static bool dfe_rdcw0_frame_needed(void *opaque)
+{
+    Cxd90045DfeState *s = opaque;
+    return s->last_rdcw0_seq != 0;
+}
+
+static int dfe_rdcw0_frame_post_load(void *opaque, int version_id)
+{
+    Cxd90045DfeState *s = opaque;
+    if (s->last_rdcw0_seq != 0) {
+        cxd90045_dfe_active = s;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxd90045_dfe_rdcw0_frame = {
+    .name = "cxd90045-dfe/rdcw0-frame",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dfe_rdcw0_frame_needed,
+    .post_load = dfe_rdcw0_frame_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(last_rdcw0_pa, Cxd90045DfeState),
+        VMSTATE_UINT32(last_rdcw0_w, Cxd90045DfeState),
+        VMSTATE_UINT32(last_rdcw0_h, Cxd90045DfeState),
+        VMSTATE_UINT32(last_rdcw0_stride, Cxd90045DfeState),
+        VMSTATE_UINT32(last_rdcw0_max_val, Cxd90045DfeState),
+        VMSTATE_UINT32(last_rdcw0_seq, Cxd90045DfeState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxd90045_dfe_path_end = {
     .name = "cxd90045-dfe/path-end",
     .version_id = 1,
@@ -1332,6 +1417,7 @@ static const VMStateDescription vmstate_cxd90045_dfe = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd90045_dfe_path_end,
+        &vmstate_cxd90045_dfe_rdcw0_frame,
         NULL
     }
 };

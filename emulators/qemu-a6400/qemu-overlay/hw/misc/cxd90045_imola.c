@@ -35,6 +35,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "hw/misc/cxd90045_cam.h"
 
 #define TYPE_CXD90045_IMOLA "cxd90045-imola"
 OBJECT_DECLARE_SIMPLE_TYPE(CxdImolaState, CXD90045_IMOLA)
@@ -51,6 +52,7 @@ typedef struct ImolaResItem {
 struct CxdImolaState {
     SysBusDevice parent_obj;
     MemoryRegion host_iomem;
+    bool color_bars;
     qemu_irq irq;
     QEMUTimer *boot_timer;
     QEMUTimer *res_timer;
@@ -369,8 +371,52 @@ static size_t bs_emit_nal(uint8_t *dst, size_t cap, size_t pos,
     return pos;
 }
 
+/* Seed each colour change in the first row of an intra slice with I_PCM.
+ * The other macroblocks reproduce the edge pixels by horizontal prediction
+ * on that row and vertical prediction below it (H.264 8.3.3 and 8.3.4).
+ */
+static bool imola_pcm_column(unsigned x, unsigned width)
+{
+    return x == 0 || cxd90045_bar_uyvy(x - 1, width) !=
+                     cxd90045_bar_uyvy(x + 15, width);
+}
+
+static void imola_intra_blocks(ImolaBs *bs, bool bars, unsigned width,
+                               unsigned columns, unsigned count)
+{
+    for (unsigned mb = 0; mb < count; mb++) {
+        unsigned x = (mb % columns) * 16;
+        unsigned row = mb / columns;
+
+        if (!bars) {
+            bs_put_bits(bs, 0x27, 8); /* I_16x16 DC with zero residual */
+        } else if (row == 0 && imola_pcm_column(x, width)) {
+            bs_put_ue(bs, 25); /* I_PCM */
+            while (bs->bits_in_cur) {
+                bs_put_bits(bs, 0, 1);
+            }
+            for (unsigned i = 0; i < 256; i++) {
+                bs_put_bits(bs, cxd90045_bar_uyvy(x + i % 16, width)[1], 8);
+            }
+            for (unsigned uv = 0; uv <= 2; uv += 2) {
+                for (unsigned i = 0; i < 64; i++) {
+                    bs_put_bits(bs, cxd90045_bar_uyvy(x + 2 * (i % 8), width)[uv], 8);
+                }
+            }
+        } else {
+            bool pcm_neighbour = (row == 0 && imola_pcm_column(x - 16, width)) ||
+                                 (row == 1 && imola_pcm_column(x, width));
+            bs_put_ue(bs, row ? 1 : 2); /* Intra16 vertical or horizontal */
+            bs_put_ue(bs, row ? 2 : 1); /* matching chroma prediction */
+            bs_put_se(bs, 0);           /* mb_qp_delta */
+            /* An adjacent I_PCM block contributes 16 to CAVLC nC. */
+            bs_put_bits(bs, pcm_neighbour ? 3 : 1, pcm_neighbour ? 6 : 1);
+        }
+    }
+}
+
 static size_t imola_build_h264_au(uint8_t *buf, size_t cap,
-                                  uint32_t frame_idx, bool is_idr,
+                                  uint32_t frame_idx, bool is_idr, bool bars,
                                   size_t *nonvcl_len_out)
 {
     ImolaBs bs = { 0 };
@@ -456,9 +502,7 @@ static size_t imola_build_h264_au(uint8_t *buf, size_t cap,
         bs_put_ue(&bs, 0);                              /* disable_deblocking_filter */
         bs_put_se(&bs, 0);                              /* slice_alpha_c0_offset_div2 */
         bs_put_se(&bs, 0);                              /* slice_beta_offset_div2 */
-        for (int mb = 0; mb < 8160; mb++) {
-            bs_put_bits(&bs, 0x27, 8);
-        }
+        imola_intra_blocks(&bs, bars, 1920, 120, 8160);
         bs_rbsp_trailing(&bs);
         pos = bs_emit_nal(buf, cap, pos, 0x65, &bs);
     } else {
@@ -535,6 +579,24 @@ static double cl_fps(const CxdImolaState *s)
         return 0.0;
     }
     return (double)s->cl_timescale / (2.0 * (double)s->cl_nuit);
+}
+
+/* The A7C front end supplies 30000/1001 pictures per virtual second.
+ * Stock 60000/1001p therefore advances one media second in two virtual
+ * seconds. The mic already supplies pre-roll before ENC_START and the muxer
+ * drains it after ENC_STOP. Retain the selected timing across that interval,
+ * starting with the stock HD 60p setting. */
+unsigned cxd90045_movie_pcm_rate(DeviceState *imola)
+{
+    if (imola) {
+        CxdImolaState *s = CXD90045_IMOLA(imola);
+
+        if ((!s->cl_timescale && !s->cl_nuit) ||
+            (uint64_t)s->cl_timescale * 1001 == (uint64_t)s->cl_nuit * 120000) {
+            return 24000;
+        }
+    }
+    return 48000;
 }
 
 static uint32_t cl_mb_per_frame(const CxdImolaState *s)
@@ -983,9 +1045,7 @@ static size_t cl_build_au(CxdImolaState *s, uint8_t *buf, size_t cap,
         bs_put_ue(&bs, 0);
         bs_put_se(&bs, 0);
         bs_put_se(&bs, 0);
-        for (uint32_t mb = 0; mb < mbs; mb++) {
-            bs_put_bits(&bs, 0x27, 8);
-        }
+        imola_intra_blocks(&bs, s->color_bars, s->cl_w, wmb, mbs);
         bs_rbsp_trailing(&bs);
         pos = bs_emit_nal(buf, cap, pos, 0x65, &bs);
     } else {
@@ -1360,9 +1420,7 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
         if (pic.type == 'B' || pic.type == 'P') {
             bs_put_ue(&bs, n_mb);              /* mb_skip_run: all skipped */
         } else {
-            for (uint32_t mb = 0; mb < n_mb; mb++) {
-                bs_put_bits(&bs, 0x27, 8);     /* I_16x16_2_0_0, zero residual */
-            }
+            imola_intra_blocks(&bs, s->color_bars, s->cl_w, wmb, n_mb);
         }
         bs_rbsp_trailing(&bs);
         pos = bs_emit_nal(buf, cap, pos, nal, &bs);
@@ -1488,6 +1546,9 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             uint32_t mbs = cl_mb_per_frame(s);
             au_target = cl_au_bytes(s);
             au_cap = MAX((size_t)mbs + 8192u, au_target + 64u);
+            if (fd && s->color_bars) {
+                au_cap += 4096u * MIN(s->cl_slices, 255u);
+            }
         }
         g_autofree uint8_t *au = g_malloc(au_cap);
         size_t nonvcl_len = 0;
@@ -1506,7 +1567,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             au_len = cl ?
                 cl_build_au(s, au, au_cap, s->enc_frame_idx % gop, is_idr,
                             au_target, &nonvcl_len) :
-                imola_build_h264_au(au, 16384, s->enc_frame_idx, is_idr, &nonvcl_len);
+                imola_build_h264_au(au, 16384, s->enc_frame_idx, is_idr, s->color_bars, &nonvcl_len);
         }
         size_t vcl_len = (au_len > nonvcl_len) ? (au_len - nonvcl_len) : 0;
         uint64_t need = MAX(32768ULL, (uint64_t)((nonvcl_len + 63u) & ~63u) +
@@ -1832,6 +1893,7 @@ static void cxd90045_imola_reset(DeviceState *dev)
     memset(s->res_q_count, 0, sizeof(s->res_q_count));
     memset(s->res_inflight, 0, sizeof(s->res_inflight));
     s->cl_max_w = s->cl_max_h = 0;
+    s->cl_timescale = s->cl_nuit = 0;
     s->cl_valid = false;
     s->cl_frames = 0;
     s->cl_idr = 0;
@@ -2042,6 +2104,7 @@ static const VMStateDescription vmstate_cxd90045_imola = {
 };
 
 static const Property cxd90045_imola_properties[] = {
+    DEFINE_PROP_BOOL("color-bars", CxdImolaState, color_bars, false),
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
     /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
     DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),

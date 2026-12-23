@@ -14,7 +14,13 @@
 set -euo pipefail
 E="$(cd "$(dirname "$0")" && pwd)"
 R="$(cd "$E/../.." && pwd)"
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["qemu"]["version"])' "$R/tools/toolchain.json")"
+VERSION="$(python3 -c 'import json,os,sys
+r=sys.argv[1]
+for p in [os.path.join(r,"tools","toolchain.json"), os.path.join(r,"prism-research","tools","toolchain.json"), os.path.join(r,"..","prism-research","tools","toolchain.json"), os.path.join(r,"..","bionz-x-research","tools","toolchain.json")]:
+    if os.path.isfile(p):
+        print(json.load(open(p))["qemu"]["version"])
+        sys.exit(0)
+print("11.1.3")' "$R")"
 Q="${A6400_QEMU_DIR:-$HOME/sony-a6400-qemu-$VERSION}"
 PATCH="$E/patches/qemu-v$VERSION-sony-a6000.patch"
 [ -f "$PATCH" ] || { echo "No ILCE-6000 patch for QEMU $VERSION: $PATCH" >&2; exit 1; }
