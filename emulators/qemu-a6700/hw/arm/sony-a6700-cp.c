@@ -5011,6 +5011,16 @@ static void cp_siop_create(void)
  *       latch of each channel it sets; a timer expires when the counter equals its value (a value
  *       already passed waits for the 32-bit wrap).  Whether the hardware restarts the counter at an
  *       input event is [U]; the firmware arithmetic above holds in both cases.
+ *   Field bit (part of this model, =off removes it with camera V):
+ *   [O] the CamV handler samples the field of each camera V with 0xB0B7FE: record +0x0C =
+ *       (0xB7F510(14) == 1), bit 14 of the MTG status word 0xF5410800.  It logs "FW: fld jump
+ *       detected" when two successive events read the same value (0x4CACA2), and from a shutter
+ *       cycle of 2 camera V on (object +0xEDC) VD_Pre restarts the sequence (0x4D1C14) whenever
+ *       the remaining-V parity differs from the field (0x4CCB84).  With a constant bit the capture
+ *       restarts at every V and never reads out ("No Read. cause:no expose").
+ *   [I] the bit is the field signal of camera V and toggles once per camera V.
+ *   [A] its phase (0 before the first V; the restart above aligns the firmware to either phase),
+ *       and that it changes at the same instant as the event.  The stored word is not changed.
  * Nothing else is created: inputs other than 22, unit 1, every other register and all memory stay
  * as they are, and there is no reply.  The blob "cp-camv-sync" exists only with the option on.
  */
@@ -5042,6 +5052,10 @@ typedef struct CpCamV {
 
 static CpCamV *cp_camv;
 static CpRegs *cp_camv_pending_pipe;
+/* Field of the last camera V (MTG status bit 14).  Not in the snapshot: the firmware re-aligns to either phase. */
+static bool cp_camv_field;
+#define CP_CAMV_STATUS_OFF      0x800       /* MTG status word */
+#define CP_CAMV_FIELD_BIT       14          /* 0xB7F510(14) [O] */
 
 static void cp_cev_vsync(int64_t now, uint32_t period_ns);
 
@@ -5110,6 +5124,7 @@ static void cp_camv_tick(void *opaque)
         }
     }
     m->u0[0x04 >> 2] |= hit;
+    cp_camv_field = !cp_camv_field;         /* before the event handlers run */
     cp_camv_update_lines(m);
     cp_cev_vsync(now, m->last_period_ns);   /* cp-camcore-events: no-op unless on and the sensor streams */
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
@@ -5237,7 +5252,10 @@ static void cp_camv_written(const CpRegs *r, hwaddr word)
 /* Called from cp_regs_read: the live unit-0 counter. */
 static uint32_t cp_camv_counter_read(const CpRegs *r, hwaddr word, uint32_t v)
 {
-    if (!cp_camv || r->base != CP_FRC0_BASE || word != 0xE0) {
+    if (cp_camv && r->base == CP_MTG_PIPE_BASE && word == CP_CAMV_STATUS_OFF) {
+        return deposit32(v, CP_CAMV_FIELD_BIT, 1, cp_camv_field);
+    }
+    if(!cp_camv || r->base != CP_FRC0_BASE || word != 0xE0) {
         return v;
     }
     return cp_camv_counter(cp_camv, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
