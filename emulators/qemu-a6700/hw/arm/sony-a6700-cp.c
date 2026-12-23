@@ -667,6 +667,34 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_defect[] = {
     { 0xFF000000ULL, 0x20000 }, { 0xFF080000ULL, 0x30000 }, { 0xFF0B0000ULL, 0x30000 },
 };
 /*
+ * [O/I] Rest of the imaging register space that the firmware addresses and no other model maps (cp-isp),
+ * found by one scan of the CP image (literals, movw/movt pairs, base tables) against the machine map.
+ *   - ZPD (phase detect) F5801000..F580FFFF: SGC1, STR and the table memory at F5808000..F580FFFF that
+ *     0x786B14 fills with 0xFF (run ci-isp4, `UNMAPPED write addr=0xf5808000 pc=0x00612988`); the first
+ *     page stays cp-zpd-window. No ZPD status poll is known: the +0x904 status is read by the INTID 0xA2
+ *     handler 0x772690 only, and no job without sensor data completes.
+ *   - AIF / TDL port pages F300C000, F3021000, F30C0000, F3115000, F35A0000; motion estimation (APL/HME)
+ *     units F3850000, F3950000, F3A50000; image ports F43A2000, F43A9000; display monitor ports F4C30000,
+ *     F4C48000; image converter DCVP F54C0000. Names [I]; extents are the pages the literals reach [I].
+ * Plain storage; no status, interrupt or transfer.
+ *
+ * One handshake, on the port page F35A0000: the stop 0x799EEA writes 0 to +0x100 and loops while +0x110
+ * reads nonzero (0x799F12; +0x110 bit 0 is set by 0x79A064), so a write of 0 to +0x100 clears +0x110
+ * [O poll, A immediate]. +0x4 is write-1-clear status (read and written back by 0x277D6C) [I]; nothing
+ * sets it, so it stays 0.
+ */
+static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
+    { 0xF5801000ULL, 0xF000 }, { 0xF300C000ULL, 0x2000 }, { 0xF3021000ULL, 0x1000 },
+    { 0xF30C0000ULL, 0x1000 }, { 0xF3115000ULL, 0x1000 }, { 0xF35A0000ULL, 0x1000 },
+    { 0xF3850000ULL, 0x2000 }, { 0xF3950000ULL, 0x2000 }, { 0xF3A50000ULL, 0x2000 },
+    { 0xF43A2000ULL, 0x1000 }, { 0xF43A9000ULL, 0x2000 }, { 0xF4C30000ULL, 0x4000 },
+    { 0xF4C48000ULL, 0x2000 }, { 0xF54C0000ULL, 0x1000 },
+};
+#define CP_ISP_PORT_BASE    0xF35A0000ULL
+#define CP_ISP_PORT_STATUS  0x004
+#define CP_ISP_PORT_STOP    0x100
+#define CP_ISP_PORT_ACTIVE  0x110
+/*
  * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
  * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
  * Extent [O]: the window descriptor {0xF1280000, 2, 0xF1280000, 0x20000} is written to RAM 0x1ACDC00
@@ -7369,6 +7397,15 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (cp_scu_straps && s->setclr && s->base + word == 0xF1388F10) {
         return;                                 /* E6700002: BOOTMODE strap is read-only */
     }
+    if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the one port handshake */
+        if (word == CP_ISP_PORT_STATUS) {
+            s->r[word >> 2] &= ~v;
+            return;
+        }
+        if (word == CP_ISP_PORT_STOP && !v) {
+            s->r[CP_ISP_PORT_ACTIVE >> 2] = 0;
+        }
+    }
     if (!s->setclr || cp_is_scu_pll(s->base + word) || cp_is_scu_plain(s->base + word)) {
         s->r[word >> 2] = v;
         if (cp_ddr_phy && s->base == A6700_DDRC_BASE) {
@@ -12800,9 +12837,15 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
             cp_create_regs(sysmem, name, cp_isp_defect[i].base, cp_isp_defect[i].size, false);
         }
+        for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_live); i++) {
+            g_autofree char *name = g_strdup_printf("cp-isp-live%u", i);
+
+            cp_create_regs(sysmem, name, cp_isp_live[i].base, cp_isp_live[i].size, false);
+        }
         error_printf("sony-a6700-cp: cp-isp=on: image processing register space (7 cores F40..F46, "
-                     "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages, CamCore containers) as plain "
-                     "storage; no status, interrupt or image transfer\n");
+                     "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages, CamCore containers, ZPD "
+                     "F5801000..F580FFFF, port, motion, DCVP and monitor pages) as plain storage; "
+                     "F35A0000 stop clears +0x110 [A]; no status, interrupt or image transfer\n");
     }
     if (s->loader_exec) {
         /*
