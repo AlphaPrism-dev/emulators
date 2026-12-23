@@ -7365,17 +7365,19 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
  *   [I] AIF port +0x00 bit 0 (GO) reads 0 when a transfer ends.  Applied only to ports whose word has bit 12
  *       (the on-chip line links, ch41/ch42/ch47/ch48): they write no DRAM.  A port that writes DRAM keeps GO set,
  *       because this model writes no data.
- *   [O] CLV L2 CamHead 0xF3C30000: start (0x76CC60) writes +0x410 bit 0 = 1, the next start refuses while it
- *       reads 1 (0x76CC74, "FW: CLV Start Error"), and the stop (0x76CC2C) writes +0x400 = 0 and never writes
- *       +0x410.  [I] the head clears the bit when it has stopped; [A] at once, not at a frame end.
+ *   [O] CLV CamHeads L0 0xF3C10000 and L2 0xF3C30000: start (0x76CAEC / 0x76CC60) writes +0x410 bit 0 = 1, the
+ *       next start refuses while it reads 1 (0x76CB14 / 0x76CC74, "FW: CLV Start Error"), and the stop
+ *       (0x76CAA0 / 0x76CC2C) writes +0x400 = 0 and never writes +0x410.  [I] the head clears the bit when it
+ *       has stopped; [A] at once, not at a frame end.
  *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s) and the link start word
  *       0xF34906D0 bit 0 is set; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
  *       period/128, period/64, period*3/4 and period*3/4 + period/128 after camera V.
  */
 #define CP_CEV_CAMLV_INTID  0x6A
 #define CP_CEV_CLV_INTID    0x34
-#define CP_CEV_HEAD_RUN     0xF3C30400ULL
-#define CP_CEV_HEAD_BUSY    0xF3C30410ULL
+#define CP_CEV_L0_RUN       0xF3C10400ULL
+#define CP_CEV_L2_RUN       0xF3C30400ULL
+#define CP_CEV_HEAD_BUSY    0x410           /* offset in the CamHead page */
 #define CP_CEV_STAT         0x68
 #define CP_CEV_ENABLE       0x70
 #define CP_CEV_CLV_BITS     (BIT(26) | BIT(27))
@@ -7524,8 +7526,8 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
     if (!cp_cev) {
         return false;
     }
-    if (abs == CP_CEV_HEAD_RUN && !v) {
-        r->r[(CP_CEV_HEAD_BUSY - CP_CEV_HEAD_RUN + word) >> 2] &= ~1u;
+    if ((abs == CP_CEV_L0_RUN || abs == CP_CEV_L2_RUN) && !v) {
+        r->r[CP_CEV_HEAD_BUSY >> 2] &= ~1u;
         return false;                   /* the run word itself is plain storage */
     }
     if (r->base >= 0xF3C10000ULL && r->base <= 0xF3C30000ULL && !(r->base & 0xFFFF)) {
