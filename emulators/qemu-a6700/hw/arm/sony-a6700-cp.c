@@ -7439,14 +7439,13 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
  *   [I] AIF port +0x00 bit 0 (GO) reads 0 when a transfer ends.  Applied only to ports whose word has bit 12
  *       (the on-chip line links, ch41/ch42/ch47/ch48): they write no DRAM.  A port that writes DRAM keeps GO set,
  *       because this model writes no data.
- *   [O] CLV CamHeads L0 0xF3C10000 and L2 0xF3C30000: start (0x76CAEC / 0x76CC60) writes +0x410 bit 0 = 1, the
- *       next start refuses while it reads 1 (0x76CB14 / 0x76CC74, "FW: CLV Start Error"), and the stop
- *       (0x76CAA0 / 0x76CC2C) writes +0x400 = 0 and never writes +0x410.  [I] the head clears the bit when it
- *       has stopped; [A] at once, not at a frame end.
- *   [O] IIF units (vtables 0xD34480/0xD344E4/0xD34548, base 0xF3480000 + n * 0x100 in real CP RAM): start
- *       (0x76EE90) writes +0x1C10 = 1, the next start refuses while bit 0 reads 1 (0x76EF36), and the stop
- *       (0x76EDA8) leaves it alone when the unit holds no rectangle.  [I] the unit takes the request and
- *       clears the bit; [A] at once.
+ *   [O] Start / stop / restart handshake of the capture units (Camera::CamCore vtables; unit bases from the
+ *       objects in real CP RAM).  Each unit has a GO block: init writes +X00 = 1; start (vtable +0x10) writes
+ *       the load request +X10 = 1; stop (+0x0C) writes +X00 = 0, polls, acks, and does not write +X10; the
+ *       next start refuses while +X10 bit 0 reads 1 (vtable +0x14, "FW: CLV Start Error").  The load request
+ *       words are cp_cev_load below (CamCas, CamDcv, CamDev, CamHead, CamNrs, CamNrv, CamSig, IIF, FopdAf,
+ *       FopdRcraw, FopdTrig, ZpdPre, ZpdAif).  [I] a unit takes the request and clears the bit, also when it
+ *       is started again without a stop (the IIF does that); [A] at once, not at a frame end.
  *   [O] Link start (0x38E174) and stop (0x38E208) write the same +0x6D0 = 1.  What differs is written just
  *       before: the link configuration 0x38DDB8 writes one lane bit at a time to 0xF3490670 (and +0x678), the
  *       stop path 0x96FFA0 writes the same bits to +0x674 (and +0x67C).  [I] +0x670 / +0x674 are the set and
@@ -7459,11 +7458,6 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
  */
 #define CP_CEV_CAMLV_INTID  0x6A
 #define CP_CEV_CLV_INTID    0x34
-#define CP_CEV_L0_RUN       0xF3C10400ULL
-#define CP_CEV_L2_RUN       0xF3C30400ULL
-#define CP_CEV_HEAD_BUSY    0x410           /* offset in the CamHead page */
-#define CP_CEV_IIF_PAGE     0xF3481000ULL   /* IIF units 0..3 at 0xF3480000 + n * 0x100 */
-#define CP_CEV_IIF_LOAD     0xC10           /* offset in that page: unit register +0x1C10 */
 #define CP_CEV_STAT         0x68
 #define CP_CEV_ENABLE       0x70
 #define CP_CEV_CLV_BITS     (BIT(26) | BIT(27))
@@ -7476,6 +7470,21 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 #define CP_CEV_LANE_CLR     0x674
 
 static bool cp_camcore_events = true;
+
+static const hwaddr cp_cev_load[] = {   /* load request words of the capture units, see above */
+    0xF3820610ULL, 0xF3920610ULL, 0xF3C20610ULL,                        /* CamCas */
+    0xF3820810ULL, 0xF3920810ULL,                                       /* CamDcv */
+    0xF3820910ULL, 0xF3920910ULL,                                       /* CamNrv */
+    0xF3830A10ULL, 0xF3930A10ULL, 0xF3C30A10ULL,                        /* CamDev */
+    0xF3830410ULL, 0xF3930410ULL, 0xF3C30410ULL,                        /* CamNrs */
+    0xF3830B10ULL, 0xF3930B10ULL, 0xF3C30B10ULL,                        /* CamSig */
+    0xF3410410ULL, 0xF3510410ULL, 0xF3C10410ULL,                        /* CamHead */
+    0xF3481C10ULL, 0xF3481D10ULL, 0xF3481E10ULL, 0xF3481F10ULL,         /* IIF units 0..3 */
+    0xF3580410ULL,                                                      /* FopdAf */
+    0xF358051CULL, 0xF358055CULL, 0xF358059CULL, 0xF35805DCULL,         /* FopdTrig */
+    0xF3580D10ULL, 0xF3580E10ULL, 0xF3580F10ULL,                        /* FopdRcraw */
+    0xF5800200ULL, 0xF5800C10ULL,                                       /* ZpdAif, ZpdPre */
+};
 
 static const hwaddr cp_cev_page[] = {
     0xF3C10000ULL, 0xF3C20000ULL, 0xF3C30000ULL,        /* CLV L0..L2 containers */
@@ -7625,14 +7634,11 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
     if (!cp_cev) {
         return false;
     }
-    if ((abs == CP_CEV_L0_RUN || abs == CP_CEV_L2_RUN) && !v) {
-        r->r[CP_CEV_HEAD_BUSY >> 2] &= ~1u;
-        return false;                   /* the run word itself is plain storage */
-    }
-    if (r->base == CP_CEV_IIF_PAGE && word >= CP_CEV_IIF_LOAD && word <= CP_CEV_IIF_LOAD + 0x300 &&
-        (word & 0xFF) == (CP_CEV_IIF_LOAD & 0xFF)) {
-        r->r[word >> 2] = v & ~1u;      /* IIF load request: taken at once */
-        return true;
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_load); i++) {
+        if (abs == cp_cev_load[i]) {
+            r->r[word >> 2] = v & ~1u;  /* load request: taken at once */
+            return true;
+        }
     }
     if (r == cp_cev_regs[CEV_LINK]) {
         if (word == CP_CEV_LANE_SET) {
@@ -15712,8 +15718,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-camcore-events",
         "[model] events of one sensor frame at each camera V while the sensor is awake and the link is started: "
         "CLV L0..L2 PIG start/end (status 0xF3Cn0068 bits 26/27, INTID 0x34), CamLV PIG start/end (status "
-        "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports; frame timing [A], no pixel is "
-        "written. =off leaves these words plain storage with no interrupt. Default on");
+        "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports, the capture units' load "
+        "request words read 0 (taken at once); frame timing [A], no pixel is written. =off leaves these words plain storage with no interrupt. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
         "[model] plan AJ STP block (PBL STP engine, boot_init_stp, base table 0x119E5A0, E6700045): 7 units at "
