@@ -7147,9 +7147,11 @@ static void cp_slvsec_exit(Notifier *n, void *data)
  * +0x300 bit 0 was set and TX data was loaded, takes 10 us + 1 us per byte, then raises INTID 36 (level, gated by
  * +0x908 bit 0, cleared by +0x904 bit 0) and clears the start bit.
  * Sensor side [A, never a real sensor value]: a register file of 4096 bytes behind the frame addresses.  A write
- * element stores its data; a read element is answered with the stored value of the address in RX wire byte
- * (wire offset of the element + 3 + k) (0x97066C drops [ctrl+0x428] + 1 = 3 RX bytes [O] and byte-reverses the
- * words [I]); wire byte j sits in RX word j / 4 at bits 31 - 8 * (j % 4) downwards.  A register that was never
+ * element stores its data; a read element of k registers (n = 3 + 4k, builder 0x971730) is answered with the
+ * stored value of address + i in RX wire byte (wire offset of the element + 3 + i), i < k: 0x97066C drops
+ * [ctrl+0x428] + 1 = 3 RX bytes, copies the following bytes in wire order (ceil((k + 3) / 4) words) and its
+ * caller 0x97143A asks for k [O], so the value of register i is byte i of its output; wire byte j sits in RX
+ * word j / 4 at bits 31 - 8 * (j % 4) downwards [I].  A register that was never
  * written reads 0 and is logged by name "SENSOR_REG_0xNNN never written [U]" (first 32): no chip id, status or
  * calibration value of a real sensor is known, so none is made up.
  * The sensor start sequence itself is in prism-research artifacts/a6700-work/cf-slvsec.md.
@@ -7209,10 +7211,12 @@ static unsigned cp_p2s_frame(CpP2s *m)
         unsigned n = cp_p2s_tx_byte(m, pos + 1);
         unsigned cmd = cp_p2s_tx_byte(m, pos + 2);
         unsigned addr = (cp_p2s_tx_byte(m, pos + 3) << 8) | cp_p2s_tx_byte(m, pos + 4);
-        unsigned cnt = n >= 3 ? n - 3 : 0;
         bool rd = cmd == 0x82;
+        /* registers in the element: a read carries 4 dummy bytes per register */
+        unsigned cnt = n < 3 ? 0 : rd ? (n - 3) / 4 : n - 3;
 
-        if (cp_p2s_tx_byte(m, pos) != 0x81 || n < 4 || (cmd != 0x81 && cmd != 0x82) || pos + 2 + n > CP_P2S_MAXB) {
+        if (cp_p2s_tx_byte(m, pos) != 0x81 || n < 4 || (cmd != 0x81 && cmd != 0x82) || (rd && (n - 3) % 4) ||
+            pos + 2 + n > CP_P2S_MAXB) {
             m->bad++;
             error_printf("a6700-cp-p2s: frame %u: bad element at %u: %02x %02x %02x %02x %02x [U]\n", m->frames, pos,
                          cp_p2s_tx_byte(m, pos), cp_p2s_tx_byte(m, pos + 1), cp_p2s_tx_byte(m, pos + 2),
@@ -7369,8 +7373,14 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
  *       next start refuses while it reads 1 (0x76CB14 / 0x76CC74, "FW: CLV Start Error"), and the stop
  *       (0x76CAA0 / 0x76CC2C) writes +0x400 = 0 and never writes +0x410.  [I] the head clears the bit when it
  *       has stopped; [A] at once, not at a frame end.
- *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s) and the link start word
- *       0xF34906D0 bit 0 is set; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
+ *   [O] Link start (0x38E174) and stop (0x38E208) write the same +0x6D0 = 1.  What differs is written just
+ *       before: the link configuration 0x38DDB8 writes one lane bit at a time to 0xF3490670 (and +0x678), the
+ *       stop path 0x96FFA0 writes the same bits to +0x674 (and +0x67C).  [I] +0x670 / +0x674 are the set and
+ *       clear words of one lane enable mask; the set bits are kept in the +0x670 storage word.
+ *   [I] GO is cleared only when the CLV stage of the port is started: its +0x70 enable has a PIG bit and, for
+ *       L0 / L2, the head run word +0x400 bit 0 is set (0x76CA98 / 0x76CC26).  No run word of L1 is decoded.
+ *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s), 0xF34906D0 bit 0 is set and
+ *       the lane enable mask is not empty; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
  *       period/128, period/64, period*3/4 and period*3/4 + period/128 after camera V.
  */
 #define CP_CEV_CAMLV_INTID  0x6A
@@ -7385,6 +7395,9 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 #define CP_CEV_PIG_ENABLE   0x798
 #define CP_CEV_PIG_BITS     (BIT(28) | BIT(29))
 #define CP_CEV_PORT_LINK    BIT(12)
+#define CP_CEV_HEAD_RUN     0x400           /* offset in the CamHead page (L0, L2) */
+#define CP_CEV_LANE_SET     0x670           /* offsets in the link page */
+#define CP_CEV_LANE_CLR     0x674
 
 static bool cp_camcore_events = true;
 
@@ -7423,7 +7436,17 @@ static CpRegs *cp_cev_at(hwaddr abs)
 static bool cp_cev_streaming(void)
 {
     return cp_p2s && cp_p2s->sreg[0x19E] == 1 && cp_cev_regs[CEV_LINK] &&
-           (cp_cev_regs[CEV_LINK]->r[0x6D0 >> 2] & 1);
+           (cp_cev_regs[CEV_LINK]->r[0x6D0 >> 2] & 1) && cp_cev_regs[CEV_LINK]->r[CP_CEV_LANE_SET >> 2];
+}
+
+/* Is the CLV stage of this port page started (see [I] above)? */
+static bool cp_cev_stage_started(hwaddr port)
+{
+    unsigned n = ((port >> 16) & 0xF) - 1;  /* F3C1 / F3C2 / F3C3 -> CLV L0..L2 */
+    CpRegs *c = cp_cev_regs[n];
+
+    return c && (c->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS) &&
+           (n == 1 || (c->r[CP_CEV_HEAD_RUN >> 2] & 1));
 }
 
 static void cp_cev_lines(CpCev *m)
@@ -7482,7 +7505,7 @@ static void cp_cev_fire(void *opaque)
                 CpRegs *p = cp_cev_at(cp_cev_port[i]);
                 uint32_t *w = p ? &p->r[(cp_cev_port[i] & 0xFFF) >> 2] : NULL;
 
-                if (w && (*w & 1) && (*w & CP_CEV_PORT_LINK)) {
+                if (w && (*w & 1) && (*w & CP_CEV_PORT_LINK) && cp_cev_stage_started(cp_cev_port[i])) {
                     *w &= ~1u;
                     m->go_cleared++;
                 }
@@ -7529,6 +7552,16 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
     if ((abs == CP_CEV_L0_RUN || abs == CP_CEV_L2_RUN) && !v) {
         r->r[CP_CEV_HEAD_BUSY >> 2] &= ~1u;
         return false;                   /* the run word itself is plain storage */
+    }
+    if (r == cp_cev_regs[CEV_LINK]) {
+        if (word == CP_CEV_LANE_SET) {
+            r->r[word >> 2] |= v;
+            return true;
+        }
+        if (word == CP_CEV_LANE_CLR) {
+            r->r[CP_CEV_LANE_SET >> 2] &= ~v;
+        }
+        return false;
     }
     if (r->base >= 0xF3C10000ULL && r->base <= 0xF3C30000ULL && !(r->base & 0xFFFF)) {
         w1c = word == CP_CEV_STAT || word == CP_CEV_STAT + 4;
@@ -11890,6 +11923,42 @@ static void cp_standin_wake_fire2(void *opaque)
 /* plan AF parallel-time (file-scope cp_parallel_time, copied to the core flag a6700_parallel_time at init) */
 static bool cp_parallel_time = true;
 
+/*
+ * cp-isp: a 64 KiB CamCore container is storage below the modelled pages, so it is mapped only while the
+ * models that own its pages are on; otherwise their first access stays unmapped (fail-closed).
+ */
+static bool cp_isp_container_owned(const SonyA6700CpState *s, hwaddr base)
+{
+    switch (base) {
+    case 0xF3400000ULL:
+        return s->camtdl_window;
+    case 0xF3480000ULL:
+        return s->f348_window;
+    case 0xF3410000ULL:
+        return cp_camcore && s->aif_window;
+    case 0xF3510000ULL:
+        return cp_camcore && s->aif_window2;
+    case 0xF3C10000ULL:
+        return cp_camcore && s->aif_family >= 1;
+    case 0xF3820000ULL:
+        return cp_camcore && s->aif_family >= 2 && s->camtdl_ports >= 2;
+    case 0xF3920000ULL:
+        return cp_camcore && s->aif_family >= 3;
+    case 0xF3C20000ULL:
+        return cp_camcore && s->aif_family >= 4;
+    case 0xF3830000ULL:
+        return cp_camcore && s->aif_family >= 5;
+    case 0xF3930000ULL:
+        return cp_camcore && s->aif_family >= 6;
+    case 0xF3C30000ULL:
+        return cp_camcore && s->aif_family >= 7;
+    case 0xF3A20000ULL:
+        return cp_camcore && s->tdlaif_ports >= 2;
+    default:
+        return cp_camcore;
+    }
+}
+
 static void sony_a6700_cp_init(MachineState *machine)
 {
     a6700_parallel_time = cp_parallel_time;   /* plan AF: before the vCPUs are created */
@@ -13131,6 +13200,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_camcore); i++) {
             g_autofree char *name = g_strdup_printf("cp-isp-cam%u", i);
 
+            if (!cp_isp_container_owned(s, cp_isp_camcore[i])) {
+                continue;               /* its pages stay fail-closed */
+            }
             /* snapshot id above every base >> 12 value (20 bits) */
             cp_create_regs_at(sysmem, name, cp_isp_camcore[i], CP_ISP_SUB_SIZE, false, 0,
                               0x100000 | (int)(cp_isp_camcore[i] >> 12));
