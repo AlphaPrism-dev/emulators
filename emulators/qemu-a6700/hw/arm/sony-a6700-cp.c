@@ -53,6 +53,7 @@
 #include "exec/icount.h"
 #include "hw/sysbus.h"
 #include "hw/misc/unimp.h"
+#include "qemu/plugin.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
@@ -939,6 +940,17 @@ static MemTxResult cp_take_refusal(void)
     return MEMTX_OK;
 }
 
+/*
+ * Fail-closed stop without runctl: _exit(2) skips the atexit handlers, so the window-trace plugin would lose its
+ * cov/edge tables. Run its exit callback first (it takes its own lock and writes the same files as a normal exit).
+ */
+static void cp_stop_exit(void)
+{
+    a6700_logrl_flush();
+    qemu_plugin_atexit_cb();
+    _exit(2);
+}
+
 static void cp_unmapped(hwaddr addr, unsigned size, const char *what, uint64_t val)
 {
     ARMCPU *cpu = ARM_CPU(current_cpu);
@@ -967,8 +979,7 @@ static void cp_unmapped(hwaddr addr, unsigned size, const char *what, uint64_t v
             cp_refuse_pending = current_cpu != NULL;  /* a device DMA has no insn to abort */
             return;
         }
-        a6700_logrl_flush();
-        _exit(2);
+        cp_stop_exit();
     }
 }
 
@@ -2006,8 +2017,7 @@ static void cp_adam_unmapped(const char *what, hwaddr addr, unsigned size, uint6
             cp_refuse_pending = current_cpu != NULL;
             return;
         }
-        a6700_logrl_flush();
-        _exit(2);
+        cp_stop_exit();
     }
 }
 
