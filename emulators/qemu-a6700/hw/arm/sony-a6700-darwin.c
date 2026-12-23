@@ -230,6 +230,24 @@ static void csio_char_end(DwCsio *c, uint8_t v, uint32_t *lost)
 }
 
 /*
+ * plan AV: the slave is disabled (SCR RXE = 0 and TXE = 0, or UPCL) while a per-character frame runs, ev events in. The
+ * manual stops the current transmission and reception immediately [W CM p.113, p.115], so the frame stops at that guest
+ * time. The characters before ev / 2 are complete and stay as sent and received. The character in progress (ev odd) is
+ * dropped: its TX byte already left TDR, nothing enters FIFO2 [I]. The master reads 0xFF for it and for every later
+ * character, the SOT output sits high [I]; the partial bits of the dropped character are not rebuilt [A]. ans holds the
+ * answer so far and is completed here.
+ */
+static void csio_frame_cut(DwCsio *c, unsigned ev, unsigned n, uint8_t *ans)
+{
+    unsigned k = ev / 2;
+
+    c->shifting = false;
+    if (k < n) {
+        memset(ans + k, 0xFF, n - k);
+    }
+}
+
+/*
  * One AP frame through the slave (plan U shared path, plan X.1): the n bytes in enter RX, the n bytes out are shifted
  * from TX. With the slave off nothing moves and the reply is 0xFF [A]. The answer shifts a copy of the state, the apply
  * (at the stamp) and the =off path shift the real state with this function, so they cannot diverge. The per-character
@@ -3010,7 +3028,7 @@ static void mfs5_idle_arm(void);
  * of the TX FIFO, not popped (0xFF past the FIFO, or with the slave off), and the answer is kept with the seq.  The
  * frame is applied at its stamp (QEMU_CLOCK_VIRTUAL timer; a stamp already past at a resume fires at the resume):
  * the AP bytes enter RX, n bytes are popped from TX and must equal the answer, else the run stops fail-closed
- * (sio-stale-answer).  Darwin also cuts its stop to stamp + A6700_SIO_CUT_NS (U.1.2), the AP's cut.  Other stops:
+ * (sio-stale-answer; plan AV: except a CP frame whose slave is disabled while it runs, which stops there).  Darwin also cuts its stop to stamp + A6700_SIO_CUT_NS (U.1.2), the AP's cut.  Other stops:
  * sio-unstaggered (an XFER while Darwin runs, or Darwin past the stamp), sio-offset-unset, sio-pending-at-answer
  * (a frame not applied when the next asks for its answer).
  * plan Y.2 (per character): the XFER carries T (ns, 0 = one frame at the stamp). With darwin-mfs-fm3 on and T > 0 the
@@ -3028,6 +3046,7 @@ typedef struct DwSioRec {
     unsigned ev;                /* plan Y.2: events done (2 per character, or 1 for a whole frame) */
     bool on;                    /* slave enable at the answer */
     bool chars;                 /* plan Y.2: applied per character (darwin-mfs-fm3 on, T > 0, slave on) */
+    bool cut;                   /* plan AV: the slave was disabled inside this CP frame; the rest of its events move nothing */
     uint32_t lost, under;       /* plan Y.2: overrun and underrun counts of the events so far */
     uint8_t in[DW_FIFO], ans[DW_FIFO];
 } DwSioRec;
@@ -3224,10 +3243,20 @@ static void dw_sio_char_event(DwSioRec *r)
 {
     unsigned k = r->ev / 2;
 
+    if (r->cut) {
+        /* plan AV: stopped by a disable inside the frame. A re-enable in the same frame is not followed: a slave armed
+         * between two clock edges has no character alignment with the master [I], so the master reads 0xFF to the end of
+         * the frame [A]; the next XFER starts on a character boundary and finds the re-armed slave. */
+        r->ev++;
+        if (r->ev == dw_sio_nev(r)) {
+            dw_sio_finish(r, r->lost, r->under);
+        }
+        return;
+    }
     if (mfs5_slave_on() != r->on) {
         dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) was answered with the slave %s and "
-                  "character %u is applied with it %s", r->seq, r->stamp, r->on ? "on" : "off", k,
-                  r->on ? "off" : "on");
+                  "character %u is applied with it %s%s", r->seq, r->stamp, r->on ? "on" : "off", k,
+                  r->on ? "off" : "on", r->who ? "" : " (the AP's answer left at the XFER and cannot be cut, plan AV)");
         return;
     }
     if (!(r->ev & 1)) {
@@ -3249,6 +3278,34 @@ static void dw_sio_char_event(DwSioRec *r)
     if (r->ev == dw_sio_nev(r)) {
         dw_sio_finish(r, r->lost, r->under);
     }
+}
+
+/*
+ * plan AV: the firmware disabled the slave (SioReset 0xB5F2 -> 0xB560: for a channel with DMA flags (word +0x1C) the stop
+ * callback, then the NVIC clear-enable of the channel's lines (0xBD5E), then SCR &= ~0x1F [O static]). A CP frame that is running stops at this guest time (csio_frame_cut). The
+ * CP's answer is collected per character and leaves at the frame's end, so it carries the cut. The AP's answer left at the
+ * XFER and cannot be corrected: its frames keep the refusal in dw_sio_char_event. Frames not yet started keep it too.
+ * DMAC: the requests are the RX/TX interrupt lines (dw_mfs_irq); no character reaches FIFO2 after the cut, so no further RX
+ * request comes; the channel itself is stopped by the firmware's own DMACA write, which the DMAC model applies [I].
+ */
+static void dw_sio_slave_off(void)
+{
+    DwSioRec *r = g_queue_peek_head(&dw_sioq);
+    static unsigned logged;
+
+    if (!r || !r->who || !r->chars || r->cut || r->ev >= dw_sio_nev(r) ||
+        r->stamp > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+        return;
+    }
+    csio_frame_cut(&dw_mfs[5].csio, r->ev, r->n, r->ans);
+    r->cut = true;
+    if (logged++ < DW_LOG_MAX) {
+        error_printf("sony-a6700-darwin: mfs5 slave disabled inside CP XFER seq %u after %u events (character %u): "
+                     "the frame stops here, the CP reads 0xFF for the rest [I] (icount %" PRId64 ")\n",
+                     r->seq, r->ev, r->ev / 2, dw_icount());
+    }
+    mfs5_update();
+    mfs5_idle_arm();
 }
 
 /* plan Y.2: the next event of a frame: a character's event, or the whole frame's apply at its stamp. */
@@ -3802,6 +3859,7 @@ static bool dw_mfs_write(unsigned ch, uint32_t o, unsigned size, uint32_t val)
 {
     DwMfs *m = &dw_mfs[ch];
     static bool enable_logged;
+    bool was_on = ch == 5 && mfs5_slave_on();
 
     if (o == 0x08 && size <= 2) {
         if (!csio_tdr_write(&m->csio, val)) {
@@ -3821,6 +3879,9 @@ static bool dw_mfs_write(unsigned ch, uint32_t o, unsigned size, uint32_t val)
                       (unsigned)((val >> (8 * i)) & 0xFF));
             return true;
         }
+    }
+    if (was_on && !mfs5_slave_on()) {
+        dw_sio_slave_off();
     }
     dw_mfs_irq(ch);
     dw_mfs_kick(ch);

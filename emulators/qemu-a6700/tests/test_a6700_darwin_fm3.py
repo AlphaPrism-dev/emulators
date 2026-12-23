@@ -93,6 +93,17 @@ int main(void)
         } else if (!strcmp(cmd, "cstart")) {
             uint8_t v = csio_char_start(&c, &under);
             printf("%02x %u\n", v, (unsigned)under);
+        } else if (!strcmp(cmd, "fcut")) {
+            scanf("%u %1023s", &a, hx);
+            unsigned n = strlen(hx) / 2;
+            for (i = 0; i < n; i++) {
+                sscanf(hx + 2 * i, "%2hhx", &out[i]);
+            }
+            csio_frame_cut(&c, a, n, out);
+            for (i = 0; i < n; i++) {
+                printf("%02x", out[i]);
+            }
+            printf(" %u %u\n", (unsigned)c.shifting, (unsigned)csio_tbi(&c));
         } else if (!strcmp(cmd, "cend")) {
             scanf("%x", &a);
             csio_char_end(&c, (uint8_t)a, &lost);
@@ -303,6 +314,19 @@ class DarwinFm3Core(unittest.TestCase):
         self.assertEqual(out[tags["irq_last_start"]], "0 1")         # TX line only
         self.assertEqual(out[tags["ssr_last_end"]], "07")            # RDRF (128 held) and TBI (after the last bit)
         self.assertEqual(out[tags["irq_last_end"]], "1 1")           # RX line at the last RX end
+
+    def test_disable_inside_a_frame_truncates_it_at_the_character_in_progress(self):
+        # plan AV: 4-character frame; characters 0 and 1 complete, character 2 started (ev = 5) when the slave is disabled
+        out, _ = self.run_slave(["tdr 11", "tdr 22", "tdr 33",
+                                 "cstart", "cend a0", "cstart", "cend a1", "cstart",
+                                 "fcut 5 112233ff", "rdr", "rdr", "rdr"])
+        self.assertEqual(out[7], "33 0")                # character 2 left TDR before the disable
+        self.assertEqual(out[8], "1122ffff 0 1")        # 0 and 1 stay, 2 (dropped) and 3 read 0xFF; nothing in the shifter
+        self.assertEqual(out[9:12], ["a0 0", "a1 0", "00 1"])  # only the two completed characters entered FIFO2
+
+    def test_disable_between_characters_keeps_the_completed_ones(self):
+        out, _ = self.run_slave(["tdr 11", "cstart", "cend a0", "fcut 2 11ff"])
+        self.assertEqual(out[-1], "11ff 0 1")
 
     def test_firmware_two_flag_completion_once_under_the_equal_priority_tie(self):
         # The TX ISR has not run when the last RX end comes: TDRE stays set and TIE is never cleared, so both lines
