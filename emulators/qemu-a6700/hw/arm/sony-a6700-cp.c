@@ -3889,25 +3889,46 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
  *       reader and the panel shows nothing.
  *   [I] the frame sync is the MTG VPH_PNL tick (cp-vph-sync); at each tick the latched buffer is scanned out.
  *   [A] the OSD plane is 16 bpp, 4-bit R/G/B/A (R in bits 15:12, A in bits 3:0; the layout of the GPE draws and
- *       of the mixer output); the video planes (R4/R10 YUV) are not modelled, so the OSD is shown over black.
- * The picture is whatever the latched buffer holds in guest memory: no host drawing, no test pattern, no other
- * buffer when the port is not armed (the panel is black and says so).  It is written, only when it changed,
+ *       of the mixer output).
+ *
+ * cp-panel-video=on (default on, =off is the flag-off control): the video plane, read port R4 (0xF42A1400,
+ * panel slot with reader type 1, E9481).  [O] The port takes a bus address split as +0x18 bits 9:0 = address
+ * bits 33:24 and +0x20 = bits 23:0 (builder 0xBC1C70), +0x24 line bytes, +0x2C lines - 1 (observed: 1024 x 682);
+ * the video window is the word 0xF42AE230 (height << 16 | width; observed 720 x 480).
+ *   [I] GO is cleared once the plane was consumed at a VPH_PNL tick (the firmware refuses a new start while it is
+ *       set, 0xB44AAA); no port interrupt is enabled.  R10 (second strip) is not modelled and never seen armed.
+ *   [A] the plane is one 8-bit luminance per pixel (the layout the DSTLV write ports of this model use); where the
+ *       chroma of the real buffer lies is not decoded [U], so the video is shown grey, full range.  The plane is
+ *       sampled nearest into the window, window at the top left corner; the OSD (R5) is scaled over the window
+ *       and blended straight-alpha on top [A].  The last consumed frame stays until the next one [A].
+ * The picture is whatever the latched buffers hold in guest memory: no host drawing, no test pattern, no other
+ * buffer when the ports are not armed (the panel is black and says so).  It is written, only when it changed,
  * to <scanout-dir>/surf0-cNNNN-drawNNNN-WxH-rgba4444.{raw,json} and draws.jsonl, the files the launcher and
  * the web UI read; the AP's GPE draw tap is a separate debug source.  Without scanout-dir the model is inert.
  * State is file scope (layout-neutral, section 10): a restored rung shows black until the CP writes GO again.
  */
 #define CP_PNL_EXT_BASE     0xF42A1000ULL
+#define CP_PNL_R4_WORD      ((0xF42A1400ULL - CP_PNL_EXT_BASE) >> 2)
 #define CP_PNL_R5_WORD      ((0xF42A1480ULL - CP_PNL_EXT_BASE) >> 2)
+#define CP_PNL_WIN_WORD     ((0xF42AE230ULL - CP_PNL_EXT_BASE) >> 2)
+#define CP_PNL_WIN_MAX      2048        /* [A] bound on the window words before anything is allocated */
 #define CP_PNL_KEEP         512         /* newest frames kept in scanout-dir */
 #define CP_PNL_DEFAULT_W    640
 #define CP_PNL_DEFAULT_H    480
 
 static char *cp_scanout_dir;
+static bool cp_panel_video = true;
 
 static struct {
     bool on;
     bool latched;
     CpAicPort latch;
+    CpRegs *ext;                        /* the VPH extension window, set at its first write */
+    uint8_t *vid;                       /* last consumed R4 plane, 8-bit */
+    uint32_t vid_pa, vid_w, vid_h;      /* vid_w == 0: no video frame yet */
+    uint32_t win_w, win_h;
+    uint64_t vid_frames;
+    const char *vid_why;                /* last R4 refusal, logged once per reason */
     uint8_t *raw;                       /* scanned plane */
     uint8_t *img;                       /* last emitted picture, composited over black */
     size_t cap;
@@ -3969,11 +3990,12 @@ static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
     }
     json = g_strdup_printf(
         "{\n"
-        "  \"tool\": \"a6700 cp-panel (VPH OSD port R5 scanout)\",\n"
-        "  \"labels\": [\"the panel picture: the buffer the CP latched in VPH port R5, read from guest memory at the frame sync\", "
-        "\"OSD plane over black, the video plane is not modelled [A]\", \"wall_ns is host time since start, not deterministic\"],\n"
+        "  \"tool\": \"a6700 cp-panel (VPH OSD port R5 and video port R4 scanout)\",\n"
+        "  \"labels\": [\"the panel picture: the buffers the CP armed in VPH ports R5 (OSD) and R4 (video), read from guest memory at the frame sync\", "
+        "\"video plane: 8-bit luminance shown grey, chroma not decoded [A]\", \"wall_ns is host time since start, not deterministic\"],\n"
         "  \"machine\": \"sony-a6700-cp\",\n"
-        "  \"geometry_source\": \"VPH R5 port registers\",\n"
+        "  \"geometry_source\": \"VPH port registers; window word 0xF42AE230\",\n"
+        "  \"video_pa\": \"0x%08x\", \"video_width\": %u, \"video_height\": %u, \"video_frames\": %" PRIu64 ",\n"
         "  \"surface_index\": 0,\n"
         "  \"base_pa\": \"0x%08x\",\n"
         "  \"width\": %u,\n  \"height\": %u,\n  \"stride_px\": %u,\n  \"bytes_per_pixel\": 2,\n"
@@ -3985,7 +4007,8 @@ static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
         "  \"analysis\": {\"all_zero\": %s, \"uniform\": %s, \"first_pixel\": \"0x%04x\", "
         "\"nonzero_pixels\": %" PRIu64 ", \"total_pixels\": %u},\n"
         "  \"is_content\": %s\n}\n",
-        why ? 0u : cp_pnl.latch.lo, w, h, w, bytes, cp_pnl.emitted + 1, cp_pnl.emitted, now, wall,
+        cp_pnl.vid_pa, cp_pnl.vid_w, cp_pnl.vid_h, cp_pnl.vid_frames,
+        why || !cp_pnl.latched ? 0u : cp_pnl.latch.lo, w, h, w, bytes, cp_pnl.emitted + 1, cp_pnl.emitted, now, wall,
         why ? "true" : "false", why ? why : "", stem, sha, bytes, nonzero ? "false" : "true",
         uniform ? "true" : "false", lduw_le_p(cp_pnl.img), nonzero, w * h, nonzero ? "true" : "false");
     if (!g_file_set_contents(json_path, json, -1, &err)) {
@@ -4004,8 +4027,8 @@ static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
                 "\"kind\": \"%s\", \"dst_pa\": \"0x%08x\", \"w\": %u, \"h\": %u, \"clear\": false, "
                 "\"changed\": true, \"all_zero\": %s, \"uniform\": %s, \"nonzero_pixels\": %" PRIu64 ", "
                 "\"sha256\": \"%s\", \"guest_time_ns\": %" PRId64 ", \"wall_ns\": %" PRId64 "}\n",
-                cp_pnl.emitted, cp_pnl.emitted + 1, why ? 0u : cp_pnl.latch.lo, w, h,
-                why ? "panel-black" : "panel-scan", why ? 0u : cp_pnl.latch.lo, w, h,
+                cp_pnl.emitted, cp_pnl.emitted + 1, why || !cp_pnl.latched ? 0u : cp_pnl.latch.lo, w, h,
+                why ? "panel-black" : "panel-scan", why || !cp_pnl.latched ? 0u : cp_pnl.latch.lo, w, h,
                 nonzero ? "false" : "true", uniform ? "true" : "false", nonzero, sha, now, wall);
         fflush(cp_pnl.log);
     }
@@ -4047,52 +4070,138 @@ static void cp_panel_black(const char *why, int64_t now)
     cp_panel_emit(w, h, why, now);
 }
 
-/* The frame sync (VPH_PNL tick): scan out the buffer the CP latched, when it can have changed. */
+/* A VPH port splits the bus address: +0x18 bits 9:0 = bits 33:24, +0x20 = bits 23:0 [O]. */
+static void cp_panel_port_get(const uint32_t *regs, CpAicPort *p)
+{
+    cp_aic_port_get(regs, p);
+    p->lo = (p->lo & 0x00FFFFFF) | ((p->hi & 0xFF) << 24);
+}
+
+/*
+ * cp-panel-video: an R4 port with GO set is read whole into the video plane, then GO is cleared (end of
+ * transfer at the panel frame [I]).  A refusal reads nothing and leaves GO set.
+ */
+static void cp_panel_video_frame(void)
+{
+    CpRegs *r = cp_pnl.ext;
+    CpAicPort p;
+    uint32_t win, ww, wh;
+    const char *why;
+
+    if (!cp_panel_video || !r || !(r->r[CP_PNL_R4_WORD] & 1)) {
+        return;
+    }
+    cp_panel_port_get(&r->r[CP_PNL_R4_WORD], &p);
+    win = r->r[CP_PNL_WIN_WORD];
+    ww = win & 0xFFFF;
+    wh = win >> 16;
+    why = cp_aic_check(&p);
+    if (!why && (!ww || !wh || ww > CP_PNL_WIN_MAX || wh > CP_PNL_WIN_MAX)) {
+        why = "video window word 0xF42AE230 is not programmed or out of bounds";
+    }
+    if (!why) {
+        g_autofree uint8_t *plane = g_malloc((size_t)p.lb * p.lines);
+
+        why = cp_aic_plane_rw(&p, plane, false);
+        if (!why) {
+            g_free(cp_pnl.vid);
+            cp_pnl.vid = g_steal_pointer(&plane);
+        }
+    }
+    if (why) {
+        if (cp_pnl.vid_why != why) {
+            cp_pnl.vid_why = why;
+            error_printf("a6700-cp-panel: R4 keeps GO, space %u addr 0x%08x line %u bytes x %u lines: %s\n",
+                         (p.hi >> 8) & 3, p.lo, p.lb, p.lines, why);
+        }
+        return;
+    }
+    cp_pnl.vid_why = NULL;
+    cp_pnl.vid_pa = p.lo;
+    cp_pnl.vid_w = p.lb;
+    cp_pnl.vid_h = p.lines;
+    cp_pnl.win_w = ww;
+    cp_pnl.win_h = wh;
+    r->r[CP_PNL_R4_WORD] &= ~1u;
+    if (cp_pnl.vid_frames++ < 8 || cp_pnl.vid_frames % 100 == 0) {
+        error_printf("a6700-cp-panel: R4 frame #%" PRIu64 " space %u addr 0x%08x %u x %u into window %u x %u, "
+                     "GO cleared\n", cp_pnl.vid_frames, (p.hi >> 8) & 3, p.lo, p.lb, p.lines, ww, wh);
+    }
+}
+
+/* The frame sync (VPH_PNL tick): scan out the armed buffers, when the picture can have changed. */
 static void cp_panel_frame(int64_t now)
 {
     const char *why;
-    uint32_t w, h;
-    size_t bytes;
+    uint32_t w, h, osd_w = 0, osd_h = 0;
+    size_t bytes, osd_bytes = 0;
+    bool video;
 
     if (!cp_pnl.on || !cp_scanout_dir) {
         return;
     }
     cp_pnl.ticks++;
-    if (!cp_pnl.latched) {
+    cp_panel_video_frame();
+    video = cp_pnl.vid_w != 0;
+    if (!cp_pnl.latched && !video) {
         cp_panel_black("VPH OSD port R5 is not armed (the CP selected no buffer)", now);
         return;
     }
-    if (cp_pnl.latch.lb & 1) {
-        cp_panel_black("R5 line size is not a whole number of 16-bit pixels", now);
-        return;
-    }
-    w = cp_pnl.latch.lb / 2;
-    h = cp_pnl.latch.lines;
-    bytes = (size_t)cp_pnl.latch.lb * h;
-    if (cp_aic_check(&cp_pnl.latch)) {
+    if (cp_pnl.latched) {
+        if (cp_pnl.latch.lb & 1) {
+            cp_panel_black("R5 line size is not a whole number of 16-bit pixels", now);
+            return;
+        }
         why = cp_aic_check(&cp_pnl.latch);
-        cp_panel_black(why, now);
-        return;
+        if (why) {
+            cp_panel_black(why, now);
+            return;
+        }
+        osd_w = cp_pnl.latch.lb / 2;
+        osd_h = cp_pnl.latch.lines;
+        osd_bytes = (size_t)cp_pnl.latch.lb * osd_h;
     }
-    cp_panel_buffers(bytes);
+    w = video ? cp_pnl.win_w : osd_w;
+    h = video ? cp_pnl.win_h : osd_h;
+    bytes = (size_t)w * h * 2;
+    cp_panel_buffers(MAX(bytes, osd_bytes));
     cp_pnl.scans++;
-    why = cp_aic_plane_rw(&cp_pnl.latch, cp_pnl.raw, false);
-    if (why) {
-        cp_panel_black(why, now);
-        return;
+    if (osd_bytes) {
+        why = cp_aic_plane_rw(&cp_pnl.latch, cp_pnl.raw, false);
+        if (why) {
+            cp_panel_black(why, now);
+            return;
+        }
     }
     {
-        /* OSD over black: c' = c * a / 15 (rounded), opaque */
+        /* OSD over the video (or black): c' = (c * a + v * (15 - a)) / 15 (rounded), opaque */
         bool same = !cp_pnl.black && cp_pnl.w == w && cp_pnl.h == h;
         g_autofree uint8_t *out = g_malloc(bytes);
 
-        for (size_t i = 0; i < (size_t)w * h; i++) {
-            uint16_t v = lduw_le_p(cp_pnl.raw + 2 * i);
-            unsigned a = v & 15;
-            unsigned r = ((v >> 12) & 15) * a, g = ((v >> 8) & 15) * a, b = ((v >> 4) & 15) * a;
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                unsigned a = 0, c[3] = { 0, 0, 0 }, grey = 0;
 
-            stw_le_p(out + 2 * i, (uint16_t)((((r + 7) / 15) << 12) | (((g + 7) / 15) << 8) |
-                                             (((b + 7) / 15) << 4) | 15));
+                if (osd_bytes) {
+                    uint16_t v = lduw_le_p(cp_pnl.raw +
+                                           2 * ((size_t)(y * osd_h / h) * osd_w + x * osd_w / w));
+
+                    a = v & 15;
+                    c[0] = (v >> 12) & 15;
+                    c[1] = (v >> 8) & 15;
+                    c[2] = (v >> 4) & 15;
+                }
+                if (video) {
+                    unsigned luma = cp_pnl.vid[(size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w +
+                                               x * cp_pnl.vid_w / w];
+
+                    grey = (luma * 15 + 127) / 255;
+                }
+                for (int i = 0; i < 3; i++) {
+                    c[i] = (c[i] * a + grey * (15 - a) + 7) / 15;
+                }
+                stw_le_p(out + 2 * ((size_t)y * w + x), (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
+            }
         }
         if (same && !memcmp(out, cp_pnl.img, bytes)) {
             cp_pnl.skipped++;
@@ -4107,16 +4216,20 @@ static void cp_panel_frame(int64_t now)
 }
 
 /* After the store of a VPH extension-window word: GO of port R5 latches the registers, a clear stops it. */
-static void cp_panel_written(const CpRegs *r, hwaddr word)
+static void cp_panel_written(CpRegs *r, hwaddr word)
 {
-    if (!cp_pnl.on || r->base != CP_PNL_EXT_BASE || (word >> 2) != CP_PNL_R5_WORD) {
+    if (!cp_pnl.on || r->base != CP_PNL_EXT_BASE) {
+        return;
+    }
+    cp_pnl.ext = r;
+    if ((word >> 2) != CP_PNL_R5_WORD) {
         return;
     }
     if (!(r->r[CP_PNL_R5_WORD] & 1)) {
         cp_pnl.latched = false;
         return;
     }
-    cp_aic_port_get(&r->r[CP_PNL_R5_WORD], &cp_pnl.latch);
+    cp_panel_port_get(&r->r[CP_PNL_R5_WORD], &cp_pnl.latch);
     cp_pnl.latched = true;
     cp_pnl.latches++;
     if (cp_pnl.latches <= 8 || cp_pnl.latches % 100 == 0) {
@@ -4135,8 +4248,8 @@ static void cp_panel_create(void)
     cp_pnl.on = true;
     cp_pnl.t0_wall_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     error_printf("sony-a6700-cp: cp-panel=on: VPH OSD port R5 0xF42A1480 latched at GO, scanned out at the "
-                 "VPH_PNL tick as rgba4444 over black into %s (video plane not modelled [A])\n",
-                 cp_scanout_dir);
+                 "VPH_PNL tick as rgba4444 into %s; cp-panel-video=%s (R4 0xF42A1400 luminance shown grey under "
+                 "the OSD, chroma not decoded [A])\n", cp_scanout_dir, cp_panel_video ? "on" : "off");
 }
 
 static void cp_vphs_tick(void *opaque)
@@ -14738,6 +14851,17 @@ static void cp_set_cp_camcore_events(Object *obj, bool value, Error **errp)
     cp_camcore_events = value;
 }
 
+/* cp-panel-video (default on; file-scope, layout-neutral) */
+static bool cp_get_cp_panel_video(Object *obj, Error **errp)
+{
+    return cp_panel_video;
+}
+
+static void cp_set_cp_panel_video(Object *obj, bool value, Error **errp)
+{
+    cp_panel_video = value;
+}
+
 /* cp-isp (default on; file-scope, layout-neutral) */
 static bool cp_get_cp_isp(Object *obj, Error **errp)
 {
@@ -15656,6 +15780,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "[model] panel picture: the buffer the CP latches in VPH OSD port R5 (0xF42A1480) at GO, scanned out at the "
         "VPH_PNL tick (needs cp-vph-sync, cp-vph-ext-window and scanout-dir) as rgba4444 over black; an unarmed "
         "port gives a black panel; default: on, =off for a control");
+    object_class_property_add_bool(oc, "cp-panel-video", cp_get_cp_panel_video, cp_set_cp_panel_video);
+    object_class_property_set_description(oc, "cp-panel-video",
+        "[model] video plane of cp-panel: VPH port R4 (0xF42A1400) with GO set is read at the VPH_PNL tick (address "
+        "+0x18 bits 9:0 = bits 33:24, +0x20 = bits 23:0; line bytes +0x24, lines +0x2C), GO cleared, the plane "
+        "scaled nearest into the window word 0xF42AE230 and the OSD blended over it. Declared layout [A]: one 8-bit "
+        "luminance per pixel, shown grey (chroma not decoded), last frame held; R10 not modelled. =off leaves R4 "
+        "plain storage (GO stays set). Default on");
     object_class_property_add_str(oc, "scanout-dir", cp_get_scanout_dir, cp_set_scanout_dir);
     object_class_property_set_description(oc, "scanout-dir",
         "[param] directory of the panel picture files of cp-panel (surf0-*.raw/.json, draws.jsonl); "

@@ -902,6 +902,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-panel-video": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-pc-sample": {
     "group": "diagnostic",
     "type": "bool"
