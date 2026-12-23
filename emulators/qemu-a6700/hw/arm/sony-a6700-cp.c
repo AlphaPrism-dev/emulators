@@ -885,7 +885,7 @@ typedef struct SonyA6700CpState {
     bool cp_gpioint;         /* cp-gpioint: FUSB GPIO-interrupt block 0xF1030000 (file-scope state) */
     bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
-    bool cp_sio_peer_bonobo; /* E9873 cp-sio-peer-bonobo (stand-in, opt-in): Bonobo H8 peer on SIO channel 4 (needs cp-sio-xfer) */
+    bool cp_sio_peer_bonobo; /* E9873 cp-sio-peer-bonobo (model, default on): Bonobo H8 peer on SIO channel 4 (needs cp-sio-xfer) */
     uint32_t cp_sio_idle;    /* E9865 cp-sio-idle: bus idle level byte [A], default 0x00 */
     bool vph_u2_compare;     /* E9866 cp-vph-u2-compare: unit-2 timers are compare values on a 1 us counter */
     bool vph_sync_frame;     /* E9866 cp-vph-sync-frame: inputs 24/25 fire every second VPH_PNL tick */
@@ -4246,7 +4246,7 @@ static void cp_vphs_u2_written(CpVphSync *m, hwaddr word)
             cp_vphs_rtg_rearm(m);
             if (cp_vphu2->started <= 12 || delta > 0x7FFFFFFFu) {
                 error_printf("a6700-cp-vph-sync: unit 2 timer %d started: mode %u, compare %u, "
-                             "counter %u (%s%u us)\n", ch, mode, delay_us, cnt,
+                             "counter %u (%s%u counts)\n", ch, mode, delay_us, cnt,
                              delta > 0x7FFFFFFFu ? "already passed by " : "in ",
                              delta > 0x7FFFFFFFu ? (uint32_t)-delta : delta);
             }
@@ -4254,7 +4254,7 @@ static void cp_vphs_u2_written(CpVphSync *m, hwaddr word)
             m->rtg_deadline[ch] = now + (int64_t)delay_us * cp_frc_unit_ns();
             cp_vphs_rtg_rearm(m);
             if (m->rtg_fires < 12) {
-                error_printf("a6700-cp-vph-sync: unit 2 timer %d started: mode %u, %u us\n",
+                error_printf("a6700-cp-vph-sync: unit 2 timer %d started: mode %u, %u counts\n",
                              ch, mode, delay_us);
             }
         } else {
@@ -4874,14 +4874,14 @@ static void cp_siop_create(void)
  *       +0x888, CAM0_2 +0x898, CAM1_1 +0x8A8, CAM1_2 +0x8B8, DMYCAMLV/0/1 +0x8C8/+0x8D8/+0x8E8;
  *       bit 31 = on (0xB7FD66 for CAM0_1), period field bits 25:0 (0xB7FDC6).  All eight hold
  *       0x800DBF23 at rungs e9590 and f085-e81501 (900,900 clocks).
- *   [O] the firmware's own period of the CamV event is 33,366 us: the SyncTask timing record
- *       (pointer at 0x16A3CF4, rung e9590) holds +0x2C = 33366, +0x30 = 8341, +0x34 = 4170, CamV
- *       0x4CAB38 expects the int_HS count 7 at each event ("FW: HS jump" otherwise) and int_HS
- *       0x4D0458 re-arms itself 7 times at +0x34 = 4170 us.  Run e9767-c2 delivered the event
- *       every 16,683 us and the firmware took the "HS jump" branch 304 times in 304 events.
- *   [I] so one event on input 22 = 900,900 clocks of 27 MHz (33,366.67 us).  The 54 MHz reading
- *       of E9648 for VPH_PNL / RECV is not changed here; whether the camera generators run on
- *       half that clock or input 22 sees every second period is [U].
+ *   [O] the firmware's own period of the CamV event is 33,366 counts of the event-router FRC:
+ *       the SyncTask timing record (pointer at 0x16A3CF4, rung e9590) holds +0x2C = 33366,
+ *       +0x30 = 8341, +0x34 = 4170, CamV 0x4CAB38 expects the int_HS count 7 at each event
+ *       ("FW: HS jump" otherwise) and int_HS 0x4D0458 re-arms itself at +0x34 = 4170 counts.
+ *   [I] the FRC counts at 2 MHz (cp-frc-2mhz), so one event is 16,683 us = 900,900 clocks of
+ *       54 MHz, the MTG clock that VPH_PNL (same 900,900) reads as 59.94 Hz.  The earlier 27 MHz
+ *       reading took the counts as microseconds (with a 1 us counter the 16,683 us period gave
+ *       "HS jump").  The sensor's frame rate setting is not decoded [U].
  *   [A] input 22 of unit 0 is the V sync of the CAM0_1 generator.  The firmware does not name the
  *       wiring between the MTG outputs and the unit inputs; every camera generator carries the
  *       same period here, so the choice sets the phase only.
@@ -4908,7 +4908,7 @@ static void cp_siop_create(void)
 #define CP_FRC0_INTID           0x25        /* INT_NO_FRC0 */
 #define CP_RTG0_INTID           0x26        /* INT_NO_RTG0 */
 #define CP_CAMV_INPUT           22
-#define CP_CAMV_CLK_HZ          27000000ULL /* E9794: 27 MHz anchored - firmware camera V record 33366 us = 900,900 / 27e6 (FUN_00b0b746 / FUN_00b0b682); E9648's 54 MHz reading is for VPH_PNL/RECV */
+#define CP_CAMV_CLK_HZ          54000000ULL /* [I] 900,900 clocks = 33366 FRC counts at 2 MHz (see above) */
 
 typedef struct CpCamV {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
@@ -5181,7 +5181,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
     a6700_snap_timer(b, m->rtg_timer);
     cp_camv = m;
     qemu_add_vm_change_state_handler(cp_camv_vm_state, m);
-    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (27 MHz [I]) -> "
+    error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (54 MHz [I]) -> "
                  "VFC0 0xF5411414[23:0] += 1 [I] and unit-0 event input %u [A] -> INTID 0x25; "
                  "unit-0 counter +0xE0 (FRC steps, free-running [A]), channel latch and compare "
                  "timers -> INTID 0x26; no other register or reply; "
@@ -15701,7 +15701,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                    cp_set_vph_u2_compare);
     object_class_property_set_description(oc, "cp-vph-u2-compare",
                                           "[model] E9866: the unit-2 one-shot timer value is a "
-                                          "compare value on the free-running 1 us counter (+0xE0, "
+                                          "compare value on the free-running FRC counter (+0xE0, "
                                           "origin at run start [A]) and the unit-2 sync event "
                                           "stores the counter in the channel latch (+0x20+4k), as "
                                           "cp-camv-sync does for unit 0 (the firmware arms "
@@ -15742,7 +15742,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "family as the sibling qemu-a6400 cxd90014_evsel.c, not vendor truth): status +0x04, "
         "write-1-to-clear +0x08, mask +0x0C, enable +0x10 -> level INTID 0x27 [I], timer status "
         "+0xF4/enable +0xF8/clear +0xFC -> level INTID 0x28 [I], one-shot timers +0x110+8k as "
-        "compare values on the free-running 1 us counter +0xE0 [A origin at run start]; no event "
+        "compare values on the free-running FRC counter +0xE0 [A origin at run start]; no event "
         "source and no synthetic input events (default: on, =off restores the plain-storage page)");
     object_class_property_add_bool(oc, "cp-uart", cp_get_cp_uart, cp_set_cp_uart);
     object_class_property_set_description(oc, "cp-uart",
@@ -16035,7 +16035,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
     object_class_property_set_description(oc, "cp-camv-sync",
                                           "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
-                                          "0xF5410888 is set, each period (27 MHz clocks [I]) advances MTG VFC0 "
+                                          "0xF5410888 is set, each period (54 MHz clocks [I]) advances MTG VFC0 "
                                           "0xF5411414[23:0] by 1 (while VFC_EN bit 0 is set) and "
                                           "pulses input 22 of the unit-0 event router 0xF4830000 "
                                           "(INTID 0x25) with the unit counter in the channel latch; "
