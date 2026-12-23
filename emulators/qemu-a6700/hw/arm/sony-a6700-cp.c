@@ -6306,7 +6306,8 @@ static void cp_adam_cpus_create(MemoryRegion *space)
                  (unsigned)(NANOSECONDS_PER_SECOND / CP_ADAM_CNTFRQ), 1e9 / CP_ADAM_CNTFRQ);
 }
 
-static void cp_adam_npu_irq_update(void);   /* plan BJ, defined with the NPU registers */
+static uint32_t cp_adam_npu_pending;        /* plan BJ: NPU interrupt bits, see the NPU front end below */
+static void cp_adam_npu_irq_update(void);
 
 static void cp_adam_real_reset(void *opaque)
 {
@@ -6572,8 +6573,6 @@ static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned 
  */
 #define CP_ADAM_NPU_INTID 94
 #define CP_ADAM_NPU_FE_MAX (1u << 20)
-
-static uint32_t cp_adam_npu_pending;
 
 static void cp_adam_npu_irq_update(void)
 {
