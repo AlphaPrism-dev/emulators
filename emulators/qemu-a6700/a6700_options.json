@@ -565,11 +565,11 @@
     "type": "bool"
    },
    "sd-card-detect": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "sd-slot": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "sfifo-complete": {

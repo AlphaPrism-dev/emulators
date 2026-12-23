@@ -1452,18 +1452,21 @@ static void a6700_create_spacc(MemoryRegion *sysmem, bool id, bool engine)
 }
 
 /*
- * E9453 sd-card-detect (opt-in): mcmn_drv.ko card detect for root 0x20 (mmca, bound to
- * /nondev/rm2 by Backup key 0xD9013E = 2) reads the ioremapped word PA 0xF1388F44
- * (mcmnd_insmedia_arch_init) and returns bit 24 raw (FUN_0010ffa0 kind 1, not inverted);
- * the caller maps raw 0 to media code 3 (SD inserted) and raw 1 to 0 (none)
+ * E9453 sd-card-detect (default on, needs sd-slot): mcmn_drv.ko card detect for root 0x20
+ * (mmca, bound to /nondev/rm2 by Backup key 0xD9013E = 2) reads the ioremapped word PA
+ * 0xF1388F44 (mcmnd_insmedia_arch_init) and returns bit 24 raw (FUN_0010ffa0 kind 1, not
+ * inverted); the caller maps raw 0 to media code 3 (SD inserted) and raw 1 to 0 (none)
  * (FUN_001104a8, via case 6 of mcmnd_insmedia_checkinsertedmedia for slot 2 = mmca | 0xb0),
  * so the line is active low.  Write protect for mmca is bit 25 (getwpsw: protected when raw
- * != 0) [O].  With the property the word reads bits 24 and 25 as 0 (inserted, not
- * protected); without it the SCU RAM value (0 unless written, which also reads as
- * inserted).  The first reads are logged.
+ * != 0) [O].  mcmn_drv.ko has no interrupt (no request_irq in its imports): it polls this
+ * word [I].  With the property the word follows the slot's SD bus on every read: bit 24 = 1
+ * while no card is attached (empty slot, or a card removed at run time), 0 while one is;
+ * bit 25 = the card's read-only state.  Without it the SCU RAM value (0 unless written,
+ * which reads as inserted).  The first reads are logged.
  */
 #define A6700_SCU_MEDIA_DETECT 0xF1388F44
 static bool a6700_sd_detect;
+static SDBus *a6700_sd_bus;
 static unsigned a6700_sd_detect_reads;
 
 /* E9453: pass-through of the removable SDHCI interrupt (SPI 180) that logs the first raises. */
@@ -1704,14 +1707,21 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
     if (abs == 0xF1080020) {
         v |= BIT(18);
     }
-    if (abs == A6700_SCU_MEDIA_DETECT && a6700_sd_detect) {
+    if (abs == A6700_SCU_MEDIA_DETECT && a6700_sd_detect && a6700_sd_bus) {
+        bool in = sdbus_get_inserted(a6700_sd_bus);
+
         v &= ~(BIT(24) | BIT(25));
+        if (!in) {
+            v |= BIT(24);
+        } else if (sdbus_get_readonly(a6700_sd_bus)) {
+            v |= BIT(25);
+        }
         a6700_sd_detect_reads++;
         if (a6700_sd_detect_reads <= 4 ||
             !(a6700_sd_detect_reads & (a6700_sd_detect_reads - 1))) {
             qemu_log_mask(LOG_UNIMP, "a6700-sd: card detect word 0xF1388F44 read #%u -> "
-                          "0x%08x (bit 24 = 0: SD inserted, bit 25 = 0: not protected)\n",
-                          a6700_sd_detect_reads, v);
+                          "0x%08x (card %s)\n", a6700_sd_detect_reads, v,
+                          in ? "inserted" : "absent");
         }
     }
     if (a6700_pcie_iatu_unrolled && abs >= 0xF7000900 && abs < 0xF7001000) {
@@ -19549,6 +19559,7 @@ enum {
 #define A6700_DEFON2_PCIEDMA_DW (1ull << 51)       /* AA.3 */
 #define A6700_DEFON2_PCIE_MEM_CP_MAP (1ull << 52)  /* AA.3 */
 #define A6700_DEFON2_AP_CCG_HPI (1ull << 53)       /* plan AE */
+#define A6700_DEFON2_SD_CARD_DETECT (1ull << 54)   /* E9453: SCU media word follows the slot, needs sd-slot */
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -19667,6 +19678,7 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
     A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->sio_boundary_apply, sio_xfer_time, A6700_DEFON2_SIO_XFER_TIME,
                      "sio-xfer-time");
     A6700_DEFON2_DROP(!ms->i2c_designware, ap_ccg_hpi, A6700_DEFON2_AP_CCG_HPI, "ap-ccg-hpi");
+    A6700_DEFON2_DROP(!ms->sd_slot, sd_card_detect, A6700_DEFON2_SD_CARD_DETECT, "sd-card-detect");
 #undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
@@ -21029,6 +21041,7 @@ static bool sony_a6700_get_sd_card_detect(Object *obj, Error **errp)
 static void sony_a6700_set_sd_card_detect(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->sd_card_detect = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SD_CARD_DETECT;
 }
 
 static bool sony_a6700_get_cp_front_key(Object *obj, Error **errp)
@@ -21935,7 +21948,7 @@ static void sony_a6700_instance_init(Object *obj)
      * for flag-off controls).  Stand-ins (cp-stub, cp-peer and every cp-*-reply
      * row, cp-front-key, cp-udate, cp-front-media), debug (ap-send-trace*,
      * display-scanout), alternatives and host-input options (ap-keys,
-     * dwc3-gadget, sd-slot, sd-card-detect, pcie-rtsta-w1c, pcie-link-gen3,
+     * dwc3-gadget, pcie-rtsta-w1c, pcie-link-gen3,
      * cp-link-snap) keep their off defaults.
      * E9846 (owner authorization 2026-12-12: no owner gates for a6700):
      * gpe-draw-spc promotes from the E9444/E9445 libgpe.so decode to a
@@ -21980,6 +21993,8 @@ static void sony_a6700_instance_init(Object *obj)
     s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
     s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
     s->ap_ccg_hpi = true;          /* plan AE; drops (one line) without i2c-designware */
+    s->sd_slot = true;             /* E9453: the SD controller always exists; =off leaves 0xF10D2000 unmapped */
+    s->sd_card_detect = true;      /* E9453: SCU media word follows the slot; drops (one line) without sd-slot */
     s->parallel_time = true;       /* plan AF; =off: the upstream shared clock */
     s->ddr_phy = true;             /* DDR-PHY; =off leaves 0xF105E000/0xF13B8000 in the catch-all, no latches */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
@@ -25002,7 +25017,8 @@ static void sony_a6700_init(MachineState *machine)
     }
     if (ms->sd_slot) {
         /*
-         * E9453 removable SD slot (opt-in).  mmc_drv.ko device 0 (mmca) uses IP 0
+         * E9453 removable SD slot (default on: the controller is part of the machine, the slot
+         * is empty unless a card image is attached).  mmc_drv.ko device 0 (mmca) uses IP 0
          * (mmc_hwconf_get_ipid), the first udif MMC resource; the kernel udif table
          * gives mmc0 = 0xF10D2000 size 0x2000, IRQ 212 (SPI 180) (E9284 2.2) [O table,
          * I order].  Capabilities are an [A] copy of the eMMC controller's.  The card is
@@ -25035,9 +25051,10 @@ static void sony_a6700_init(MachineState *machine)
         qdev_realize_and_unref(card2, qdev_get_child_bus(sd2, "sd-bus"),
                                &error_fatal);
         a6700_sd_detect = ms->sd_card_detect;
+        a6700_sd_bus = SD_BUS(qdev_get_child_bus(sd2, "sd-bus"));
         error_printf("a6700-sd: removable SD slot 0xF10D2000 SPI 180 (E9453), card %s, "
                      "card detect %s\n", di2 ? "present (IF_SD index 1)" : "absent",
-                     a6700_sd_detect ? "asserted (0xF1388F44 bits 24/25 = 0, active low)" :
+                     a6700_sd_detect ? "follows the slot (0xF1388F44 bit 24, active low)" :
                      "SCU RAM value");
     }
 
@@ -26065,16 +26082,16 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_add_bool(oc, "sd-slot", sony_a6700_get_sd_slot,
                                    sony_a6700_set_sd_slot);
     object_class_property_set_description(oc, "sd-slot",
-                                          "[stand-in] E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
-                                          "(udif mmc0), with a QEMU SD card on IF_SD index 1 "
-                                          "when that drive is given (default: off)");
+                                          "[model] E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
+                                          "(udif mmc0); the slot is empty unless a QEMU SD card "
+                                          "drive is given on IF_SD index 1 (default: on)");
     object_class_property_add_bool(oc, "sd-card-detect", sony_a6700_get_sd_card_detect,
                                    sony_a6700_set_sd_card_detect);
     object_class_property_set_description(oc, "sd-card-detect",
-                                          "[stand-in] E9453: report the mmca card as inserted (SCU "
-                                          "0xF1388F44 bit 24 = 0 (active low), write protect "
-                                          "bit 25 = 0) "
-                                          "(requires sd-slot=on; default: off)");
+                                          "[model] E9453: SCU 0xF1388F44 bit 24 follows the slot "
+                                          "(0 = card inserted, active low; 1 = empty), write "
+                                          "protect bit 25 = card read-only "
+                                          "(needs sd-slot=on; default: on)");
     object_class_property_add_bool(oc, "cp-front-key",
                                    sony_a6700_get_cp_front_key,
                                    sony_a6700_set_cp_front_key);
