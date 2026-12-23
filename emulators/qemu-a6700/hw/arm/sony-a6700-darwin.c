@@ -4985,7 +4985,7 @@ static const struct DwBoardPin {
     { 0x5, 0x9, 1, "P59 [U]" },
     { 0x5, 0xD, 0, "P5D [U]" },
     { 0x5, 0xB, 1, "P5B AP XPWR_OFF, high [I]" },
-    { 0x2, 0x9, 1, "P29 not pressed; 0 would enter the MFS4 entry-5 path at 0xA2E0 [I]" },
+    { 0x2, 0x9, 0, "P29 idles low [I: H-level interrupt re-armed at the end of its own handler, so the line idles low]; low takes the MFS4 entry-5 path at 0xA2E0" },
 };
 
 static const struct DwBoardAdc {
