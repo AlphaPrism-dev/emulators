@@ -13275,8 +13275,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             error_printf("sony-a6700-cp: cp-gpe=sync (E9503): GPE units 0xF5500000/0xF5510000, "
                          "FIFO accounting depth 64, drain 1000 ns [A]; only the PE-unit sync "
                          "(PE[0] <- 1) and SP sync (0xD000) complete: status +0x14/+0x108, "
-                         "W1C +0x10/+0x104, INTID 0x7B..0x7E level; other commands NOT "
-                         "executed\n");
+                         "W1C +0x10/+0x104, INTID 0x7B..0x7E level; CMF ring (+0x70..+0x80) "
+                         "fill16/blit16 executed; other commands NOT executed\n");
         } else {
             error_printf("sony-a6700-cp: cp-gpe=fifo (E9502): GPE units 0xF5500000/0xF5510000, "
                          "FIFO accounting depth 64, drain 1000 ns [A], commands NOT executed\n");

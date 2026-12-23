@@ -67,8 +67,17 @@
  *     sees one rising edge per completion.  Active-high [A].
  *   - Completion time = the drain time (1000 ns after the first queued word) [A]: the library's
  *     own wait (FUN_00BD7EC6) first waits for the C-FIFO to drain, then for the flag.
- *   NOT modelled in `sync` either: no PE or SP register value is applied, no pixel is written,
- *   no other status bit (0x800, 0x1000, 0x10000, 0x100000, 0x40000000) is produced.
+ *   NOT modelled by the FIFO ports: no PE or SP register value is applied there, no pixel is
+ *   written, no other status bit (0x800, 0x1000, 0x10000, 0x100000, 0x40000000) is produced.
+ *
+ * CMF command ring (`sync`): the path the CP's OSD composition uses [O run ap-lv3: ring and
+ * command words in CP DRAM]. +0x70 ring address, +0x74 entries - 1, +0x80 bit 0 enable, +0x78
+ * write = one kick, read = entries not consumed (0 here). Entry = {0x40000000 | (words - 1),
+ * address >> 2}; a command is a list of register-set packets (cpgpe_cmf_run). Draws are CME
+ * fill16 / blit16 with the blend registers (cpgpe_draw), RGBA4444 [I, as the AP GPE], on CP
+ * physical addresses in RAM only. Register and blend meanings are those decoded for the AP
+ * (E9445) [I for the CP]. Commands run inside the kick write [A: no execution time]. Anything
+ * else is refused and writes nothing.
  *
  * This is the CP twin of the AP model's default (FIFO-only) path, A6700Gpe in
  * hw/arm/sony-a6700.c.  It is a separate device because the AP struct carries the AP-only
@@ -88,6 +97,8 @@
 #include "qemu/timer.h"
 #include "qom/object.h"
 #include "exec/memory.h"
+#include "exec/address-spaces.h"
+#include "qemu/bswap.h"
 
 #define TYPE_A6700_CPGPE "a6700-cpgpe"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700CpGpeState, A6700_CPGPE)
@@ -103,6 +114,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700CpGpeState, A6700_CPGPE)
 #define CPGPE_TERM      0xDECAFACEu
 #define CPGPE_SP_WRITE  0xB000u     /* SP register write, (count - 1) in bits 3:0 [O E9206 format] */
 #define CPGPE_SP_SYNCW  0xD000u     /* [O] FUN_00BD7B42 -> FUN_00BD7A12(unit, 0xD000) */
+#define CPGPE_PE_REGS   0x1000      /* [A] register number space of the 0xE000 packets */
 
 typedef struct A6700CpGpeUnit {
     MemoryRegion mr;
@@ -126,6 +138,10 @@ typedef struct A6700CpGpeUnit {
     bool line[2];
     uint64_t pe_syncs[2], sp_syncs, not_executed, unknown;
     qemu_irq irq[2];                /* INTID 0x7B + 2n + bank */
+    /* CMF command ring (sync=on); subsection sent only while a ring is enabled */
+    uint32_t pe[CPGPE_PE_REGS];     /* PE registers written by ring commands */
+    uint32_t cmf_tail;              /* next ring entry */
+    uint64_t draws;
 } A6700CpGpeUnit;
 
 struct A6700CpGpeState {
@@ -385,6 +401,14 @@ static void cpgpe_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     cpgpe_log(u->s, "unit %u write +0x%x <- 0x%08x (storage)\n", u->n, (unsigned)off,
               (uint32_t)val);
     u->r[off >> 2] = val;
+    if (u->s->sync) {
+        if (off == 0x78) {
+            cpgpe_cmf_kick(u);
+            u->r[off >> 2] = 0;         /* readback = entries not yet consumed */
+        } else if (off == 0x80 && (val & 1)) {
+            u->cmf_tail = 0;            /* [I] as the AP ring: enable restarts it */
+        }
+    }
 }
 
 static const MemoryRegionOps cpgpe_ops = {
@@ -423,12 +447,33 @@ static const VMStateDescription vmstate_a6700_cpgpe_unit_sync = {
     }
 };
 
+static bool cpgpe_unit_cmf_needed(void *opaque)
+{
+    A6700CpGpeUnit *u = opaque;
+
+    return u->s->sync && (u->r[0x80 >> 2] & 1);
+}
+
+static const VMStateDescription vmstate_a6700_cpgpe_unit_cmf = {
+    .name = "a6700-cpgpe-unit/cmf",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpgpe_unit_cmf_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(pe, A6700CpGpeUnit, CPGPE_PE_REGS),
+        VMSTATE_UINT32(cmf_tail, A6700CpGpeUnit),
+        VMSTATE_UINT64(draws, A6700CpGpeUnit),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_a6700_cpgpe_unit = {
     .name = "a6700-cpgpe-unit",
     .version_id = 1,
     .minimum_version_id = 1,
     .subsections = (const VMStateDescription * const []) {
         &vmstate_a6700_cpgpe_unit_sync,
+        &vmstate_a6700_cpgpe_unit_cmf,
         NULL
     },
     .fields = (const VMStateField[]) {
@@ -480,6 +525,9 @@ static void cpgpe_reset(DeviceState *dev)
         }
         u->srem = 0;
         u->sp_syncs = u->not_executed = u->unknown = 0;
+        memset(u->pe, 0, sizeof(u->pe));
+        u->cmf_tail = 0;
+        u->draws = 0;
     }
 }
 
