@@ -5145,9 +5145,16 @@ static const struct DwBoardPin {
     { 0x3, 0x3, 0, "P33 [U]" },
     { 0x3, 0x2, 1, "P32 [U]" },
     { 0x3, 0xF, 1, "P3F [U]" },
-    { 0x3, 0xD, 1, "P3D [U]" },
-    { 0x3, 0xE, 0, "P3E [U]" },
-    { 0x6, 0x2, 1, "P62 [U]" },
+    /*
+     * Media slot presence, low = card present [I]: P3D = RM1 (Memory Stick), P3E = RM2 (SD, mmca), P62 = RM3 (mmcb).
+     * The CP-to-AP frame byte +2 bits 4/5/6 are these pins inverted (builder 0xD660); the CP firmware turns bit 5 into
+     * rm2 port_state 1 in its front-media notice, which the AP reads as "card in the SD slot" [O]. The slot is empty by
+     * default (1); the launcher sets darwin-pins=P3E:0 together with the card image it attaches to the AP. The real
+     * capture (a card inserted) has P3E low. Door switch: no pin identified [U].
+     */
+    { 0x3, 0xD, 1, "P3D RM1 present = 0 [I]" },
+    { 0x3, 0xE, 1, "P3E RM2 (SD) present = 0 [I]; empty slot by default, darwin-pins=P3E:0 = card present" },
+    { 0x6, 0x2, 1, "P62 RM3 present = 0 [I]" },
     { 0x0, 0xD, 1, "P0D start-up level; falls to 0 after DW_P0D_FALL_NS (see dw_p0d_fire)" },
     { 0x6, 0x3, 1, "P63 AC adapter, 1 = none [I]" },
     { 0x5, 0x9, 1, "P59 [U]" },
