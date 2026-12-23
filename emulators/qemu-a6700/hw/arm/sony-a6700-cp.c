@@ -7443,6 +7443,10 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
  *       next start refuses while it reads 1 (0x76CB14 / 0x76CC74, "FW: CLV Start Error"), and the stop
  *       (0x76CAA0 / 0x76CC2C) writes +0x400 = 0 and never writes +0x410.  [I] the head clears the bit when it
  *       has stopped; [A] at once, not at a frame end.
+ *   [O] IIF units (vtables 0xD34480/0xD344E4/0xD34548, base 0xF3480000 + n * 0x100 in real CP RAM): start
+ *       (0x76EE90) writes +0x1C10 = 1, the next start refuses while bit 0 reads 1 (0x76EF36), and the stop
+ *       (0x76EDA8) leaves it alone when the unit holds no rectangle.  [I] the unit takes the request and
+ *       clears the bit; [A] at once.
  *   [O] Link start (0x38E174) and stop (0x38E208) write the same +0x6D0 = 1.  What differs is written just
  *       before: the link configuration 0x38DDB8 writes one lane bit at a time to 0xF3490670 (and +0x678), the
  *       stop path 0x96FFA0 writes the same bits to +0x674 (and +0x67C).  [I] +0x670 / +0x674 are the set and
@@ -7458,6 +7462,8 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 #define CP_CEV_L0_RUN       0xF3C10400ULL
 #define CP_CEV_L2_RUN       0xF3C30400ULL
 #define CP_CEV_HEAD_BUSY    0x410           /* offset in the CamHead page */
+#define CP_CEV_IIF_PAGE     0xF3481000ULL   /* IIF units 0..3 at 0xF3480000 + n * 0x100 */
+#define CP_CEV_IIF_LOAD     0xC10           /* offset in that page: unit register +0x1C10 */
 #define CP_CEV_STAT         0x68
 #define CP_CEV_ENABLE       0x70
 #define CP_CEV_CLV_BITS     (BIT(26) | BIT(27))
@@ -7622,6 +7628,11 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
     if ((abs == CP_CEV_L0_RUN || abs == CP_CEV_L2_RUN) && !v) {
         r->r[CP_CEV_HEAD_BUSY >> 2] &= ~1u;
         return false;                   /* the run word itself is plain storage */
+    }
+    if (r->base == CP_CEV_IIF_PAGE && word >= CP_CEV_IIF_LOAD && word <= CP_CEV_IIF_LOAD + 0x300 &&
+        (word & 0xFF) == (CP_CEV_IIF_LOAD & 0xFF)) {
+        r->r[word >> 2] = v & ~1u;      /* IIF load request: taken at once */
+        return true;
     }
     if (r == cp_cev_regs[CEV_LINK]) {
         if (word == CP_CEV_LANE_SET) {
