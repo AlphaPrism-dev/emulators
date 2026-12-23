@@ -193,6 +193,214 @@ static void cpgpe_update(A6700CpGpeUnit *u)
     }
 }
 
+/* ---- CMF command ring (sync=on) ------------------------------------------------------ */
+
+static bool cpgpe_is_ram(hwaddr pa, hwaddr n)
+{
+    hwaddr xlat, len = n;
+    MemoryRegion *mr;
+
+    mr = address_space_translate(&address_space_memory, pa, &xlat, &len, false,
+                                 MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && !memory_region_is_rom(mr) &&
+           !memory_region_is_romd(mr) && len >= n;
+}
+
+/* All n bytes at pa are RAM, then moved; false = nothing moved. */
+static bool cpgpe_mem(hwaddr pa, void *buf, size_t n, bool write)
+{
+    return cpgpe_is_ram(pa, n) &&
+           address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, buf, n,
+                            write) == MEMTX_OK;
+}
+
+static int cpgpe_factor(unsigned code, unsigned sa, const uint32_t *pe)
+{
+    switch (code) {
+    case 0:
+        return 0;
+    case 1:
+        return 255;
+    case 4:
+        return sa;
+    case 5:
+        return 255 - sa;
+    case 8:
+        return pe[0xB04] & 0xFF;
+    case 9:
+        return 255 - (pe[0xB05] & 0xFF);
+    }
+    return -1;
+}
+
+/* RGBA4444 source over destination with the blend registers 0xB01..0xB06. */
+static uint16_t cpgpe_blend(const uint32_t *pe, uint16_t src, uint16_t dst)
+{
+    uint32_t fac = pe[0xB02];
+    unsigned sc[4], dc[4], v, k, sa;
+    int f[4];
+
+    for (k = 0; k < 4; k++) {
+        sc[k] = ((src >> (12 - 4 * k)) & 0xF) * 0x11;
+        dc[k] = ((dst >> (12 - 4 * k)) & 0xF) * 0x11;
+    }
+    sa = sc[3];
+    if (pe[0xB01] & 2) {
+        sa = (sa * (pe[0xB06] & 0xFF) + 127) / 255;
+    }
+    for (k = 0; k < 4; k++) {
+        f[k] = cpgpe_factor((fac >> (8 * k)) & 0xFF, sa, pe);
+    }
+    for (k = 0; k < 3; k++) {
+        v = (sc[k] * f[2] + dc[k] * f[3] + 127) / 255;
+        dc[k] = MIN(v, 255);
+    }
+    v = (sa * f[0] + dc[3] * f[1] + 127) / 255;
+    dc[3] = MIN(v, 255);
+    return (dc[0] >> 4) << 12 | (dc[1] >> 4) << 8 | (dc[2] >> 4) << 4 | (dc[3] >> 4);
+}
+
+/*
+ * CME draw, started by PE[0xB00] <- 1: op PE[0xB10] 0xE1 fill16 (colour 0xB07, no blend) or
+ * 0x03 blit16 (source 0xB11; blend mode 0xB01 0/1/3), destination 0xB12, size 0xB13 =
+ * (w - 1) | (h - 1) << 16, pads 0xB14 = dst << 16 | src. Anything else writes nothing.
+ */
+static void cpgpe_draw(A6700CpGpeUnit *u)
+{
+    const uint32_t *pe = u->pe;
+    uint32_t op = pe[0xB10] & 0xFF, mode = pe[0xB01];
+    uint32_t w = (pe[0xB13] & 0xFFFF) + 1, h = (pe[0xB13] >> 16) + 1;
+    uint32_t dstride = (pe[0xB14] >> 16) + w, sstride = (pe[0xB14] & 0xFFFF) + w;
+    uint32_t dst = pe[0xB12], src = pe[0xB11];
+    g_autofree uint16_t *drow = NULL;
+    g_autofree uint16_t *srow = NULL;
+    bool ok;
+
+    ok = (op == 0xE1 && mode == 0) || (op == 0x03 && (mode == 0 || mode == 1 || mode == 3));
+    for (unsigned k = 0; ok && op == 0x03 && mode && k < 4; k++) {
+        ok = cpgpe_factor((pe[0xB02] >> (8 * k)) & 0xFF, 0, pe) >= 0;
+    }
+    /* both whole spans first: a refused draw changes no pixel */
+    ok = ok && w <= 4096 && h <= 4096 &&
+         cpgpe_is_ram(dst, ((uint64_t)(h - 1) * dstride + w) * 2) &&
+         (op == 0xE1 || cpgpe_is_ram(src, ((uint64_t)(h - 1) * sstride + w) * 2));
+    if (!ok) {
+        u->not_executed++;
+        cpgpe_log(u->s, "unit %u CMF draw REFUSED (not modelled or outside RAM): op 0x%02x "
+                  "blend 0x%x factors 0x%08x %ux%u src 0x%08x dst 0x%08x\n", u->n, op, mode,
+                  pe[0xB02], w, h, src, dst);
+        return;
+    }
+    drow = g_new(uint16_t, w);
+    srow = g_new(uint16_t, w);
+    for (uint32_t y = 0; ok && y < h; y++) {
+        hwaddr dpa = dst + (hwaddr)y * dstride * 2;
+
+        if (op == 0xE1) {
+            for (uint32_t x = 0; x < w; x++) {
+                drow[x] = cpu_to_le16(pe[0xB07]);
+            }
+        } else {
+            ok = cpgpe_mem(src + (hwaddr)y * sstride * 2, srow, w * 2, false) &&
+                 (!mode || cpgpe_mem(dpa, drow, w * 2, false));
+            for (uint32_t x = 0; ok && x < w; x++) {
+                drow[x] = mode ? cpu_to_le16(cpgpe_blend(pe, le16_to_cpu(srow[x]),
+                                                         le16_to_cpu(drow[x])))
+                               : srow[x];
+            }
+        }
+        ok = ok && cpgpe_mem(dpa, drow, w * 2, true);
+    }
+    u->draws++;
+    if (u->draws <= 32 || !(u->draws % 256)) {
+        cpgpe_log(u->s, "unit %u CMF draw #%" PRIu64 " %s blend 0x%x %ux%u src 0x%08x "
+                  "dst 0x%08x%s\n", u->n, u->draws, op == 0xE1 ? "fill16" : "blit16", mode,
+                  w, h, src, dst, ok ? "" : " FAILED");
+    }
+}
+
+/*
+ * One ring command: register-set packets {reg << 16 | 0xE000 | (pairs - 1), value, ...} with an
+ * optional 0xDECAFACE after each. PE[0xB00] <- 1 draws at once; PE[0] <- 1 is the PE-unit sync
+ * (bank 0 |= 0x01000000 after the whole command), PE[0] <- 0 is fire-and-forget.
+ */
+static void cpgpe_cmf_run(A6700CpGpeUnit *u, const uint32_t *w, uint32_t n)
+{
+    bool sync = false;
+    uint32_t i = 0;
+
+    while (i < n) {
+        uint32_t w0 = le32_to_cpu(w[i]);
+        uint32_t pairs = (w0 & 7) + 1;
+
+        if (((w0 >> 12) & 0xF) != 0xE || i + 2 * pairs > n) {
+            u->unknown++;
+            cpgpe_log(u->s, "unit %u CMF word %u = 0x%08x: not a register-set packet, rest of "
+                      "the command NOT executed, no completion\n", u->n, i, w0);
+            return;
+        }
+        for (uint32_t k = 0; k < pairs; k++, i += 2) {
+            uint32_t reg = le32_to_cpu(w[i]) >> 16, val = le32_to_cpu(w[i + 1]);
+
+            if (reg >= CPGPE_PE_REGS) {
+                u->unknown++;
+                cpgpe_log(u->s, "unit %u CMF PE register 0x%x out of range, rest of the "
+                          "command NOT executed, no completion\n", u->n, reg);
+                return;
+            }
+            u->pe[reg] = val;
+            if (reg == 0xB00 && (val & 1)) {
+                u->pe[reg] = 0;
+                cpgpe_draw(u);
+            } else if (reg == 0) {
+                sync = val & 1;
+                u->pe[0] = 0;
+            }
+        }
+        if (i < n && le32_to_cpu(w[i]) == CPGPE_TERM) {
+            i++;
+        }
+    }
+    if (sync) {
+        u->status[0] |= CPGPE_PE_SYNC;
+        u->pe_syncs[0]++;
+        cpgpe_update(u);
+    }
+}
+
+/*
+ * +0x78 write (kick): consume one ring entry {0x40000000 | (words - 1), address >> 2} at once, so
+ * +0x78 reads 0 pending [A: no execution time]. One kick = one entry, modelled or not.
+ */
+static void cpgpe_cmf_kick(A6700CpGpeUnit *u)
+{
+    uint32_t base = u->r[0x70 >> 2];
+    uint32_t entries = MIN((u->r[0x74 >> 2] & 0xFFFF) + 1, 4096);
+    uint32_t d[2], n, pa, entry = u->cmf_tail % entries;
+    g_autofree uint32_t *words = NULL;
+
+    if (!(u->r[0x80 >> 2] & 1) || !base || !cpgpe_mem(base + entry * 8, d, 8, false)) {
+        cpgpe_log(u->s, "unit %u CMF kick with ring 0x%08x, enable 0x%x: not consumed\n",
+                  u->n, base, u->r[0x80 >> 2]);
+        return;
+    }
+    u->cmf_tail = (entry + 1) % entries;
+    n = (le32_to_cpu(d[0]) & 0x3FFFFFFF) + 1;
+    pa = (le32_to_cpu(d[1]) & 0x3FFFFFFF) << 2;
+    if (!(le32_to_cpu(d[0]) & 0x40000000) || n > 4096) {
+        cpgpe_log(u->s, "unit %u CMF ring entry %u invalid (0x%08x 0x%08x), NOT executed\n",
+                  u->n, entry, le32_to_cpu(d[0]), le32_to_cpu(d[1]));
+        return;
+    }
+    words = g_new(uint32_t, n);
+    if (!cpgpe_mem(pa, words, (size_t)n * 4, false)) {
+        cpgpe_log(u->s, "unit %u CMF command 0x%08x + %u words outside RAM, NOT executed\n",
+                  u->n, pa, n);
+        return;
+    }
+    cpgpe_cmf_run(u, words, n);
+}
+
 static void cpgpe_packet_end(A6700CpGpeUnit *u, unsigned c)
 {
     if (u->psync[c]) {
