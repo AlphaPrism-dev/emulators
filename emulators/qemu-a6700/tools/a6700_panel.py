@@ -467,6 +467,16 @@ SIDE_FILES = {
            ("unimp", "unimp.log"), ("runctl", "runctl.jsonl"), ("pcgates", "pc_gates.log"),
            ("loopwatch", "loop_watch.log")),
 }
+#: Power-on launcher layout (plan AT; tools.research.a6700): one flat run directory for all three machines,
+#: recognised by summary.json with this schema (or the explicit side "power-on").  Frames: scanout/ (ap only).
+POWER_ON_SCHEMA = "a6700-power-on/1"
+POWER_ON_FILES = {
+    "ap": (("uart", "ap-uart0.log"), ("out", "ap.log"), ("unimp", "ap-unimp.log"), ("klog", "ap-klog.txt"),
+           ("draws", "scanout/draws.jsonl"), ("keys", KEYS_LIVE)),
+    "cp": (("uart", "cp-uart0.log"), ("out", "cp.log")),
+    "dw": (("out", "dw.log"),),
+}
+POWER_ON_TOP = (("loader", "loader-log.txt"), ("harness", "start.txt"))
 TOP_FILES = (("harness", "harness.log"), ("runner", "runner.out"), ("cprunner", "cp-runner.out"))
 SIDE_JSON = ("gates.json", "summary.json")
 TOP_JSON = ("harness.json",)
@@ -620,6 +630,7 @@ def live_record(answer, wall=None):
             "action": answer["action"], "seq": answer["seq"], "guest_ns": answer["guest_ns"],
             "icount": answer["icount"], "late_ns": late, "replay_exact": late <= 0,
             "effect": answer.get("effect"), "source": "webui",
+            **{k: answer[k] for k in ("request_epoch", "epoch", "relay_epoch") if k in answer},
             "wall": round(time.time() if wall is None else wall, 3)}
 
 
@@ -720,6 +731,11 @@ def run_layout(run_dir, side=None):
     cp/ (they appear after the harness starts, so the hook names the side)."""
     run_dir = Path(run_dir)
     if side is None:
+        try:
+            if json.loads((run_dir / "summary.json").read_text()).get("schema") == POWER_ON_SCHEMA:
+                return run_layout(run_dir, "power-on")
+        except (OSError, ValueError, AttributeError):
+            pass
         if (run_dir / "ap").is_dir() or (run_dir / "cp").is_dir() or (run_dir / "harness.log").exists():
             side = "cosim"
         elif (run_dir / "cp-uart.log").exists() or (run_dir / "stderr.log").exists():
@@ -728,8 +744,10 @@ def run_layout(run_dir, side=None):
             side = "ap"
     if side == "cosim":
         return {"mode": "cosim", "sides": {"ap": run_dir / "ap", "cp": run_dir / "cp"}}
+    if side == "power-on":
+        return {"mode": "power-on", "sides": {s: run_dir for s in POWER_ON_FILES}}
     if side not in ("ap", "cp"):
-        raise ValueError(f"side {side!r}: ap, cp or cosim")
+        raise ValueError(f"side {side!r}: ap, cp, cosim or power-on")
     return {"mode": side, "sides": {side: run_dir}}
 
 
@@ -758,9 +776,13 @@ class RunWatcher:
         self.lock = threading.Lock()
         self.tails = {}
         for s, d in self.layout["sides"].items():
-            for ch, rel in SIDE_FILES[s]:
+            for ch, rel in (POWER_ON_FILES if self.layout["mode"] == "power-on" else SIDE_FILES)[s]:
                 self.tails[f"{s}.{ch}"] = FileTail(d / rel)
-        if self.layout["mode"] == "cosim":
+        if self.layout["mode"] == "power-on":
+            for ch, rel in POWER_ON_TOP:
+                self.tails[ch] = FileTail(self.run_dir / rel)
+            self.timebase = None
+        elif self.layout["mode"] == "cosim":
             for ch, rel in TOP_FILES:
                 self.tails[ch] = FileTail(self.run_dir / rel)
             self.timebase = FileTail(self.run_dir / "timebase-samples.jsonl")
@@ -778,6 +800,8 @@ class RunWatcher:
         self._last_state = None
 
     def json_files(self):
+        if self.layout["mode"] == "power-on":        # one summary.json for the whole run, shown as the ap side's
+            return [("ap/summary.json", self.run_dir / "summary.json")]
         out = []
         for s, d in self.layout["sides"].items():
             out += [(f"{s}/{name}", d / name) for name in SIDE_JSON]
@@ -845,7 +869,7 @@ class RunWatcher:
                     self._event(side, "gate", f"{r.get('gate')} ({r.get('source')})",
                                 int(t * 1e9) if isinstance(t, (int, float)) else None)
         elif name.endswith("summary.json") and isinstance(value, dict):
-            self.state["sides"][side]["verdict"] = value.get("verdict")
+            self.state["sides"][side]["verdict"] = value.get("verdict") or (value.get("stop") or {}).get("reason")
             self._event(side, "summary", f"summary.json: verdict {value.get('verdict')} "
                         f"({str(value.get('verdict_reason') or value.get('exit_status') or '')[:160]})")
         elif name == "harness.json" and isinstance(value, dict):
@@ -855,6 +879,8 @@ class RunWatcher:
 
     def _frames(self):
         for s, d in self.layout["sides"].items():
+            if self.layout["mode"] == "power-on" and s != "ap":
+                continue
             for surface, (meta, _raw) in newest_frames(d / "scanout").items():
                 key = (s, surface)
                 prev = self.frames.get(key)
@@ -873,6 +899,8 @@ class RunWatcher:
     def _run_ended(self):
         if self.layout["mode"] == "cosim":
             return "harness.json" in self.json_value
+        if self.layout["mode"] == "power-on":
+            return "ap/summary.json" in self.json_value
         return all(f"{s}/summary.json" in self.json_value for s in self.layout["sides"])
 
     def poll_once(self):
@@ -1508,7 +1536,7 @@ def main(argv=None):
     ap.add_argument("--fps", type=float, default=3.0, help="browser frame poll rate (default 3)")
     run = ap.add_argument_group("per-run web UI (E6700008; started by the runners)")
     run.add_argument("--run", metavar="DIR", help="serve this one run directory (port 0 = any free port)")
-    run.add_argument("--side", choices=("ap", "cp", "cosim"), default=None,
+    run.add_argument("--side", choices=("ap", "cp", "cosim", "power-on"), default=None,
                      help="run kind (default: detected from the directory)")
     run.add_argument("--owner-pid", type=int, default=None,
                      help="runner pid: the UI ends --linger seconds after it is gone")

@@ -411,6 +411,35 @@ class RunWatcherTests(unittest.TestCase):
             self.assertEqual(w.state["sides"]["ap"]["uart_guest_s"], 2.25)
             self.assertTrue(w.state["ended"])
 
+    def test_power_on_layout_reads_the_launchers_file_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            rd = Path(d)
+            (rd / "summary.json").write_text(json.dumps({"schema": panel.POWER_ON_SCHEMA, "stop": {"reason": "budget"}}))
+            layout = panel.run_layout(rd)
+            self.assertEqual(layout["mode"], "power-on")
+            self.assertEqual(set(layout["sides"]), {"ap", "cp", "dw"})
+            (rd / "summary.json").unlink()
+            w = panel.RunWatcher(rd, panel.EventHub(), side="power-on")
+            (rd / "ap-uart0.log").write_text("[    0.500000] ap\n")
+            (rd / "cp-uart0.log").write_text("cp line\n")
+            (rd / "dw.log").write_text("dw line\n")
+            (rd / "start.txt").write_text("a6700 power-on: boot=rom\n")
+            w.poll_once()
+            self.assertEqual(list(w.history["ap.uart"]), ["[    0.500000] ap"])
+            self.assertEqual(list(w.history["cp.uart"]), ["cp line"])
+            self.assertEqual(list(w.history["dw.out"]), ["dw line"])
+            self.assertEqual(list(w.history["harness"]), ["a6700 power-on: boot=rom"])
+            self.assertFalse(w.state["ended"])
+            (rd / "summary.json").write_text(json.dumps({"schema": panel.POWER_ON_SCHEMA, "stop": {"reason": "budget"}}))
+            w.poll_once()
+            self.assertTrue(w.state["ended"])
+            self.assertEqual(w.state["sides"]["ap"]["verdict"], "budget")
+
+    def test_live_record_keeps_the_epochs_of_a_launcher_answer(self):
+        rec = panel.live_record({**_fired(1, 5), "request_epoch": 7, "epoch": 8})
+        self.assertEqual((rec["request_epoch"], rec["epoch"]), (7, 8))
+        self.assertNotIn("epoch", panel.live_record(_fired(2, 6)))
+
 
 def _sse_events(resp, want, limit=200):
     """Read SSE messages until an event named `want` arrives; returns (name, data) pairs."""
