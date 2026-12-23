@@ -1458,11 +1458,19 @@ static int cp_adam_region(uint32_t adam, unsigned size)
     return -1;
 }
 
+/* test-block-begin: adam-range */
 /* plan AW: the access lies inside Adam's DDR (adam.ddr, 0x10000000..0x1FFFFFFF) */
 static bool cp_adam_in_ddr(uint32_t adam, unsigned size)
 {
     return adam >= CP_ADAM_DDR_BASE && (uint64_t)adam - CP_ADAM_DDR_BASE + size <= 0x10000000u;
 }
+
+/* plan AX: the access lies inside Adam's SRAM (adam.sram, 0x0FE00000..0x0FFFFFFF), a plain view [O decode] */
+static bool cp_adam_in_sram(uint32_t adam, unsigned size)
+{
+    return adam >= CP_ADAM_FE_BASE && (uint64_t)adam - CP_ADAM_FE_BASE + size <= CP_ADAM_FE_SIZE;
+}
+/* test-block-end: adam-range */
 
 /* CP window offset -> Adam address (E9423 section 4.2); false = refused hole. */
 static bool cp_adam_xlate(hwaddr off, uint32_t *adam)
@@ -1633,7 +1641,8 @@ static bool cp_adam_readable(uint32_t adam, uint32_t len)
     if (adam >= CP_ADAM_REG_BASE && end <= CP_ADAM_REG_BASE + 8) {
         return true;    /* the boot request and status words, the only register page reads */
     }
-    return cp_adam_real && adam >= CP_ADAM_FE_BASE && end <= CP_ADAM_FE_BASE + CP_ADAM_FE_SIZE;
+    /* plan AX [O decode]: the result block read of the NB load (step 0x2B, Adam DDR 0x16DFE280) is a read request too */
+    return cp_adam_real && (cp_adam_in_sram(adam, len) || cp_adam_in_ddr(adam, len));
 }
 
 /*
@@ -1935,8 +1944,8 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
  *     0xFFFFFFFF [I], 0x000 clock control reads written | 0x30000 (the reset loop tests (v & 0x30000) == 0x30000 [O]),
  *     0x010 interrupt acknowledge is read-to-clear with no source (reads 0), 0x388 reads 0 (reset loop, bit 0 clear is
  *     good [O]). A silent NPU costs one 100 ms timeout of the init-states command, whose result is ignored [O]. The chip
- *     ID words 0x020/0x024/0x028/0x030 are storage, reset 0 [U values; the boot path compares none, network create
- *     later compares 0x030 with the network's target [U]].
+ *     ID words 0x020/0x024/0x028 are storage, reset 0 [U values; the boot path compares none]; 0x030 resets to 0xD4
+ *     (plan AX, cp_adam_real_reset).
  *   - JNP 0x0300C000 (INTID 140) and AIF 0x0300D000 (INTID 141), neither interrupt raised: storage, the busy
  *     registers read 0 (JNP +0x08 bit 0, AIF +0x04; the boot path only tests them [O]). The AIF LUT window (+0xE0..+0xFC)
  *     is write-only storage on the boot path [O]. JNP/AIF Initialize runs twice (loop 1 and loop 2); storage covers it.
@@ -2184,14 +2193,15 @@ static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val
         return cp_adam_real_reg_write(cpaddr, adam, val);
     }
     /*
-     * The SRAM regions (loader, app, parameter and trace blocks) and, plan AO, the NB archive region
-     * 0x17800000..+0x2800000 [O 0x1545BA, G16] in adam.ddr, 0x12 window writes only. The rest of DDR refuses.
+     * plan AX: SRAM is a plain view like DDR [O decode: Adam reads the HIF mailbox 0x0FE00000 with explicit cache
+     * invalidate, the signature of an external bus master]. The declared regions (loader, app, parameter and trace
+     * blocks, the NB archive 0x17800000..+0x2800000 [O 0x1545BA, G16]) only account and hash; 0x12 window writes only.
      */
     r = cp_adam_region(adam, size);
     if (cp_adam_in_ddr(adam, size)) {
         /* plan AW: the window is a plain view of Adam's DDR (fixed translation, bank register 0x01010800 [O]) */
         stn_le_p(cp_adam_ddr + (adam - CP_ADAM_DDR_BASE), size, val);
-    } else if (r < 0 || r > 3) {
+    } else if (!cp_adam_in_sram(adam, size)) {
         return cp_adam_refuse("write address", cpaddr, adam, val, true);
     } else {
         stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
@@ -6304,9 +6314,22 @@ static void cp_adam_real_reset(void *opaque)
     for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
         memset(cp_adam_pages[i].buf, 0, cp_adam_pages[i].size);
     }
+    /*
+     * plan AX: NPU +0x030 = 0xD4 [I: the app's init (fn 0xFE322B8) reads register 0x30 through the kernel-driver READ_REG
+     * (fn 0xFE36038) into [0xFEAF098] [O]; network create (fn 0xFE2E484) compares it with the NBG target word, 0xD4 in
+     * all 15 blobs of the NB archive [O]; the value itself and that the driver reads 0x03000030 are [I]]
+     */
+    stl_le_p(cp_adam_pages[CP_ADAM_PAGE_NPU].buf + 0x30, 0xD4);
     memset(cp_adam_ddrc, 0, CP_ADAM_DDRC_SIZE);
     memset(cp_adam_phy, 0, CP_ADAM_PHY_SIZE);
     memset(&cp_adam_dev, 0, sizeof(cp_adam_dev));
+    /* plan AX: the port 3 latch and the interrupt block are zero again, so the wires to the CP read low: no false edge */
+    cp_adam_hif_level = 0;
+    cp_adam_hif_irq_out = 0;
+    if (cp_adam_pin7_level) {
+        cp_adam_pin7_level = false;
+        qemu_set_irq(cp_adam_pin7_irq, 0);
+    }
 }
 
 /*
@@ -6315,13 +6338,99 @@ static void cp_adam_real_reset(void *opaque)
  * 0xFE3BD78/0xFE3BDCC]. Per port [O offsets, I semantics]:
  *   - +0x04 / +0x08 write 1 << pin = set / clear the output latch, the storage word at +0x00;
  *   - +0x24 / +0x28 set / clear the storage word at +0x20;
- *   - +0x10 reads the latch +0x00 back (loopback of the outputs): no direction register is decoded and there is
- *     no input source yet, so inputs read as the latch too (the wire to the CP, HIF pins 0..5, is [U]);
+ *   - +0x10 reads the latch +0x00 back (loopback of the outputs): no direction register is decoded, so inputs
+ *     without a wire read as the latch too; port 3 (0x01005400) pins 4 and 5 read the CP wire level (plan AX);
  *   - the set / clear aliases read 0, as a6700-gpio and cp-gpioint [I];
- *   - everything else stays storage [U], including the interrupt block of port 0x01005400 (INTID 0x20 + pin); no
- *     GPIO interrupt is raised.
+ *   - everything else stays storage [U]. The pin interrupts of port 3 (INTID 0x20 + pin) are the block at
+ *     0x01006000 (plan AX, below).
  * The Adam loader's patch writes at 0x01005120..0x01005660 [O census 4] go through the same decode.
  */
+
+/*
+ * plan AX: the Adam GPIO port 3 interrupt block, 8 words at 0x01006000, bit n = pin n of port 3 [O fn 0xFE3C2F8..0xFE3C772;
+ * names [I]]: +0x00 MASK (1 = masked), +0x04 both-edge flag, +0x08 raw pin level (read only), +0x0C latched status
+ * (read only), +0x10 CLEAR (write 1 clears status bit n, reads 0), +0x14 type bit 0, +0x18 type bit 1, +0x1C unused. Reset
+ * 0 [A]. Type (+0x18, +0x14) = (0,1) high and (0,0) low [I: mode 1 is high level or rising edge, equivalent for a latched
+ * pulse]. Status bit n latches whenever the condition holds, evaluated on every write to the block and on every
+ * pin change, only for the wired pins (CP P0.6 -> pin 4, CP P8.5 -> pin 5 [I]); an unwired input never meets a
+ * condition [A], so pin 1 (mode 0) does not fire at attach. The GIC line n = status & !MASK, level, INTID 0x20 + n.
+ * A wired pin with +0x04 set or type 2 or 3 is not configured on this image [O attach accepts mode 0 or 1]: logged, stop.
+ */
+/* test-block-begin: adam-hif */
+#define CP_ADAM_HIF_WIRED   0x30u
+#define CP_ADAM_HIF_MASK    0
+#define CP_ADAM_HIF_BOTH    1
+#define CP_ADAM_HIF_RAW     2
+#define CP_ADAM_HIF_STATUS  3
+#define CP_ADAM_HIF_CLEAR   4
+#define CP_ADAM_HIF_TYPE0   5
+#define CP_ADAM_HIF_TYPE1   6
+
+/* false: a wired pin has a type this image never configures */
+static bool cp_adam_hif_eval(uint32_t *w, uint32_t level)
+{
+    bool ok = true;
+
+    for (unsigned n = 0; n < 16; n++) {
+        uint32_t bit = 1u << n;
+        unsigned type = ((w[CP_ADAM_HIF_TYPE0] >> n) & 1) | (((w[CP_ADAM_HIF_TYPE1] >> n) & 1) << 1);
+
+        if (!(CP_ADAM_HIF_WIRED & bit)) {
+            continue;
+        }
+        if ((w[CP_ADAM_HIF_BOTH] & bit) || type > 1) {
+            ok = false;
+        } else if (((level & bit) != 0) == (type == 1)) {
+            w[CP_ADAM_HIF_STATUS] |= bit;
+        }
+    }
+    return ok;
+}
+
+static uint32_t cp_adam_hif_irq(const uint32_t *w)
+{
+    return w[CP_ADAM_HIF_STATUS] & ~w[CP_ADAM_HIF_MASK] & 0x3Fu;
+}
+
+static uint32_t cp_adam_hif_read(const uint32_t *w, uint32_t level, unsigned i)
+{
+    switch (i) {
+    case CP_ADAM_HIF_RAW:
+        return level & 0xFFFFu;
+    case CP_ADAM_HIF_CLEAR:
+        return 0;
+    default:
+        return w[i];
+    }
+}
+
+/* v is the new word; for CLEAR only the bits written as 1. false as cp_adam_hif_eval */
+static bool cp_adam_hif_write(uint32_t *w, uint32_t level, unsigned i, uint32_t v)
+{
+    if (i == CP_ADAM_HIF_CLEAR) {
+        w[CP_ADAM_HIF_STATUS] &= ~v;
+    } else if (i != CP_ADAM_HIF_RAW && i != CP_ADAM_HIF_STATUS) {
+        w[i] = v;
+    }
+    return cp_adam_hif_eval(w, level);
+}
+
+/* port 3 RDATA: the CP wire level for pins 4 and 5, the latch for the rest */
+static uint32_t cp_adam_hif_rdata(uint32_t latch, uint32_t level)
+{
+    return (latch & ~CP_ADAM_HIF_WIRED) | (level & CP_ADAM_HIF_WIRED);
+}
+/* test-block-end: adam-hif */
+
+#define CP_ADAM_PAGE_GPIOB  12      /* plan AX: index of the page at 0x01006000 */
+#define CP_ADAM_P3_OFF      0x400   /* port 3 inside the 0x01005000 page */
+
+static DeviceState *cp_adam_gic_dev;    /* Adam's GIC, input INTID - 32 */
+static qemu_irq cp_adam_pin7_irq;       /* CP input line 17 * 32 + 0 (port 0x11 pin 0) */
+static uint32_t cp_adam_hif_level;      /* CP wire levels at port 3 pins 4 and 5, bit n */
+static uint32_t cp_adam_hif_irq_out;    /* the GIC lines driven so far, bit n */
+static bool cp_adam_pin7_level;         /* the level driven on line 544 so far */
+
 static bool cp_adam_gpio_read(const uint8_t *buf, hwaddr off, unsigned size, uint64_t *v)
 {
     hwaddr word = off & ~3ULL;
@@ -6336,10 +6445,91 @@ static bool cp_adam_gpio_read(const uint8_t *buf, hwaddr off, unsigned size, uin
         return true;
     case 0x10:
         latch = ldl_le_p(buf + (off & ~0xFFULL));
+        if ((off & ~0xFFULL) == CP_ADAM_P3_OFF) {
+            latch = cp_adam_hif_rdata(latch, cp_adam_hif_level);
+        }
         *v = (latch >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
         return true;
     }
     return false;
+}
+
+static void cp_adam_hif_load(uint32_t *w)
+{
+    for (unsigned i = 0; i < 8; i++) {
+        w[i] = ldl_le_p(cp_adam_pages[CP_ADAM_PAGE_GPIOB].buf + i * 4);
+    }
+}
+
+static void cp_adam_hif_store(const uint32_t *w)
+{
+    for (unsigned i = 0; i < 8; i++) {
+        stl_le_p(cp_adam_pages[CP_ADAM_PAGE_GPIOB].buf + i * 4, w[i]);
+    }
+}
+
+/* store the evaluated words and drive the GIC lines that changed; a bad type stops (fail closed) */
+static void cp_adam_hif_commit(const uint32_t *w, bool ok, hwaddr addr, unsigned size, uint64_t val)
+{
+    uint32_t out = cp_adam_hif_irq(w);
+
+    cp_adam_hif_store(w);
+    for (unsigned n = 0; n < 6; n++) {
+        if ((out ^ cp_adam_hif_irq_out) & (1u << n)) {
+            qemu_set_irq(qdev_get_gpio_in(cp_adam_gic_dev, n), (out >> n) & 1);
+        }
+    }
+    cp_adam_hif_irq_out = out;
+    if (!ok) {
+        cp_adam_unmapped("gpio-b pin type", addr, size, val);
+    }
+}
+
+/* the CP output wired to port 3 pin @n (4 or 5) changed */
+static void cp_adam_hif_pin(void *opaque, int n, int level)
+{
+    uint32_t w[8];
+
+    cp_adam_hif_level = level ? cp_adam_hif_level | (1u << n) : cp_adam_hif_level & ~(1u << n);
+    cp_adam_hif_load(w);
+    cp_adam_hif_commit(w, cp_adam_hif_eval(w, cp_adam_hif_level), 0x01006000, 4, level);
+}
+
+static uint64_t cp_adam_hif_page_read(hwaddr off, unsigned size)
+{
+    uint32_t w[8];
+
+    if (off >= 0x20) {
+        return ldn_le_p(cp_adam_pages[CP_ADAM_PAGE_GPIOB].buf + off, size);
+    }
+    cp_adam_hif_load(w);
+    return (cp_adam_hif_read(w, cp_adam_hif_level, off >> 2) >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void cp_adam_hif_page_write(hwaddr off, uint64_t val, unsigned size)
+{
+    uint32_t w[8], v, lane_mask = MAKE_64BIT_MASK(0, size * 8) << ((off & 3) * 8);
+    uint32_t lane = ((uint32_t)val << ((off & 3) * 8)) & lane_mask;
+    unsigned i = off >> 2;
+
+    if (off >= 0x20) {
+        stn_le_p(cp_adam_pages[CP_ADAM_PAGE_GPIOB].buf + off, size, val);
+        return;
+    }
+    cp_adam_hif_load(w);
+    v = i == CP_ADAM_HIF_CLEAR ? lane : (w[i] & ~lane_mask) | lane;
+    cp_adam_hif_commit(w, cp_adam_hif_write(w, cp_adam_hif_level, i, v), 0x01006000 + off, size, val);
+}
+
+/* Adam port 3 pin 7 is the output to the CP (INTID 0x120 through plan AV's GPIOINT stage): follow the latch */
+static void cp_adam_p3_sync(const uint8_t *buf)
+{
+    bool v = (ldl_le_p(buf + CP_ADAM_P3_OFF) >> 7) & 1;
+
+    if (v != cp_adam_pin7_level) {
+        cp_adam_pin7_level = v;
+        qemu_set_irq(cp_adam_pin7_irq, v);
+    }
 }
 
 static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned size)
@@ -6420,6 +6610,9 @@ static uint64_t cp_adam_page_read(void *opaque, hwaddr off, unsigned size)
     if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_read(p->buf, off, size, &v)) {
         return v;
     }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIOB]) {
+        return cp_adam_hif_page_read(off, size);
+    }
     if (cp_adam_npu_read(p, off, size, &v)) {
         return v;
     }
@@ -6433,10 +6626,16 @@ static void cp_adam_page_write(void *opaque, hwaddr off, uint64_t val, unsigned 
     if (off + size > p->size) {
         return;
     }
-    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_write(p->buf, off, val, size)) {
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIOB]) {
+        cp_adam_hif_page_write(off, val, size);
         return;
     }
-    stn_le_p(p->buf + off, size, val);
+    if (p != &cp_adam_pages[CP_ADAM_PAGE_GPIO] || !cp_adam_gpio_write(p->buf, off, val, size)) {
+        stn_le_p(p->buf + off, size, val);
+    }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO]) {
+        cp_adam_p3_sync(p->buf);   /* plan AX: also the set / clear aliases 0x01005404 / 0x01005408 */
+    }
 }
 
 static const MemoryRegionOps cp_adam_page_ops = {
@@ -6800,6 +6999,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
      */
     qdev_prop_set_bit(gic, "a6700-eoir-idle-deactivates", true);
     sysbus_realize_and_unref(gicbus, &error_fatal);
+    cp_adam_gic_dev = gic;   /* plan AX: the port 3 pin interrupts, INTID 0x20 + pin */
     memory_region_add_subregion(space, CP_ADAM_GICD, sysbus_mmio_get_region(gicbus, 0));
     memory_region_add_subregion(space, CP_ADAM_GICC, sysbus_mmio_get_region(gicbus, 1));
     for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
@@ -6888,7 +7088,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
                  CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
     error_printf("sony-a6700-cp: adam app devices (plan AO): PL330 0x%x INTIDs 91/92 abort 93 and 0x%x 142/143 "
                  "abort 144 [A], PL022 0x%x INTID 65 and 0x%x INTID 71 [A] (no slave), GPIO ports "
-                 "0x01005100..0x01005600 set/clear/loopback [I] (no interrupt), 0x01019000 storage [I]; "
+                 "0x01005100..0x01005600 set/clear/loopback [I] (port 3 pins 4/5 read the CP wire, pin interrupts plan AX), 0x01019000 storage [I]; "
                  "fail-closed: NPU front-end 0x03002000/0x03003000, 0x03100000\n",
                  CP_ADAM_PL330A, CP_ADAM_PL330B, CP_ADAM_SSP0, CP_ADAM_SSP1);
     error_printf("sony-a6700-cp: adam app devices (plan AP): SP804 x4 per-timer INTID 51 + 2m + t [O], NPU 0x03000000 "
@@ -6921,6 +7121,14 @@ static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
     cp_adam_p97 = qdev_get_gpio_in(gpio, 9 * 32 + 7);
     qdev_connect_gpio_out_named(gpio, "out", 8 * 32 + 4,
                                 qemu_allocate_irq(cp_adam_boot_req, NULL, 0));
+    /*
+     * plan AX wires [O: CP pin setup 0x62B3BE, pulse 0x155FF8, Adam IRQ roles]: CP P0.6 (step 0x06 kick) -> Adam
+     * port 3 pin 4 [I, high], CP P8.5 (error trigger 0x1D) -> pin 5 [I, medium]; Adam pin 7 -> CP input line 544
+     * (port 0x11 pin 0, GIC INTID 0x120 through the GPIOINT stage). P8.6 and P9.11 stay unconnected [U].
+     */
+    cp_adam_pin7_irq = qdev_get_gpio_in(gpio, 17 * 32 + 0);
+    qdev_connect_gpio_out_named(gpio, "out", 0 * 32 + 6, qemu_allocate_irq(cp_adam_hif_pin, NULL, 4));
+    qdev_connect_gpio_out_named(gpio, "out", 8 * 32 + 5, qemu_allocate_irq(cp_adam_hif_pin, NULL, 5));
 
     memory_region_init(space, NULL, "adam-sysmem", 4 * GiB);
     memory_region_init_io(catchall, NULL, &cp_adam_unmapped_ops, NULL, "adam.unmapped",
@@ -13391,7 +13599,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "adam",
                                           "[model] plan AI: the Adam unit as a real processor: "
                                           "two cortex-a7 cores (own cluster and SRAM 0x0FE00000) "
-                                          "behind the OSPI slave on CS1 and the CP window 0xD4000000; "
+                                          "behind the OSPI slave on CS1 and the CP window 0xD4000000 "
+                                          "(SRAM and DDR plain views, read requests over DDR); "
+                                          "plan AX: Adam GPIO port 3 pin interrupts (INTID 0x20 + pin) "
+                                          "wired to CP P0.6 -> pin 4, P8.5 -> pin 5 and pin 7 -> CP "
+                                          "port 0x11 pin 0, NPU register 0x030 = 0xD4; "
                                           "needs cp-ospi-model and -icount; excludes adam-stub and "
                                           "cp-ospi-nor; default: on");
     object_class_property_add_bool(oc, "adam-stub", cp_get_adam_stub, cp_set_adam_stub);
