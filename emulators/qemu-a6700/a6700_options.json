@@ -990,6 +990,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-vfxmix": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-vout-ready": {
     "group": "model",
     "type": "bool"

@@ -793,6 +793,7 @@ typedef struct SonyA6700CpState {
     bool ospi_model;
     bool gap_hs_latch;       /* E9599 cp-hs-latch */
     bool gap_prc_ports;      /* E9599 cp-prc-ports */
+    bool vfxmix;             /* cp-vfxmix: VFXMIX units 0xF5540000.. */
     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
     bool gap_adc_irq;        /* E9599 cp-adc-irq */
     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
@@ -5083,6 +5084,311 @@ static bool cp_gap_write(CpRegs *s, hwaddr word, uint32_t v)
 }
 
 /*
+ * cp-vfxmix=on (default on, section 10 of AGENTS.md; =off is the flag-off control): the three VFXMIX
+ * plane mixers 0xF5540000 + n * 0x10000 (n = 0..2; VDF VfxmixExecutorDevPanel/DevEvf/DevHdmi), the
+ * block that ddl_VfxmixTransferStart (0xB93850) programs.  Driver: ddl_Vfxmix* 0xB93336..0xB944E6
+ * (strings "[VDF]S_Vfxmix", "dgis_VfxmixAifSetDmaSize"), first reached by the E-bl-ap run at the
+ * write 0xF5541004 = 0x180 (pc 0xB93392).  Contract from cpapp-b.bin (E9480 section 4 is the
+ * static decode; the rest was decoded for this model):
+ *   [O] mixer registers +0x1004, +0x107C, +0x1080, +0x10B8, +0x1100, +0x1118 (fields: E9480 table;
+ *       0xB9335A/0xB9342C/0xB93492/0xB93560 write, each store is read back and shadowed in
+ *       0x019C9F44/0x019B FD8C, a posting read): no read-modify-write of hardware state, plain
+ *       storage here.  The blend itself is [U].
+ *   [O] three AIC ports per unit (table 0x010E391C, stride 12, idx 0xBE..0xC6): R0 +0x200, R1 +0x280,
+ *       W0 +0x380.  Port +0x00 bit 0 = GO and busy (set 0xB44A36, read 0xB44AAA, cleared by the stop
+ *       0xB44AD4), GO is refused with -3 while busy (0xB4568C); +0x04 bit 31 = a second busy
+ *       (0xB44B0A, six reads in 0xB942D0), +0x28..+0x44 and +0x60 = the DMA descriptor
+ *       (0xB4499A, 0xB45370, 0xB4557A): plain storage here, the address and size are not used.
+ *   [O] unit +0x00 = port status, one nibble per port (R0 nibble 0, R1 nibble 1, W0 nibble 3; unit
+ *       word at table word 0, nibble = byte +9).  The ISR 0x76+n (0xB93C80 -> 0xB9443C) writes 7 to
+ *       R0/R1 and 6 to W0, tests bit 0 of the W0 nibble (0xB4554E) and writes 1: the write must clear
+ *       only the written bits, i.e. write-1-to-clear [I]; bit 0 = port done [I], bits 1/2 = errors [U]
+ *       (never set).  +0x10 and +0x18 (written 3 by the generic AIC open 0xB450C0 only) are plain.
+ *   [O] interrupts: INTID 0x76+n "VFXMIX n" (handler 0xB93C7B/0xB93E01/0xB93E07) = transfer done,
+ *       enabled by 0xB9374E (OS ena_int 0x5D8B90); INTID 0xEF+n "INT_NO_XSYNC_VFXMIXn" (handler
+ *       0xB93E0D/75/7B, INTNO 0x00E8C12C + 0x1C n, word 6 = 2) = the frame sync at which the armed
+ *       transfer is started: 0xB93E12 sets state 3 and does GO on the enabled ports (0xB943A6).
+ *       The sync ISR acknowledges no register.
+ *   [A] done line = W0 nibble bit 0, level (not gated by +0x10/+0x18: the VFXMIX driver never writes
+ *       them); GO completes after a fixed 1 ms of virtual time (a frame is 16.7 ms); completion sets
+ *       bit 0 of the nibble of every port whose GO bit is still set and clears that GO bit.
+ *   [I] sync source = MTG_REG_SYN_VFXMIXn at cp-pipe 0xF5410940 + 0x10 n (strings MTG_REG_SYN_VFXMIXn_*,
+ *       enable 0xB80E84 bit 31, period 0xB80EE4 bits 25:0, the VPH_PNL layout of cp-vph-sync): one
+ *       pulse per ((reg & 0x3FFFFFF) + 1) clocks of 54 MHz while bit 31 is set and the period field is
+ *       not 0; [A] edge trigger set on the GIC input at run start (as INTID 251), pulse 1 ms.
+ * NOT modelled: the mixing arithmetic.  W0 memory is never written, R0/R1 are never read, so the
+ * blended plane that the real unit produces does not exist; the driver sees a completed transfer
+ * (start, busy, done) only.  Errors, overflow bits, the +0x04 busy and the DMA address windows are
+ * not modelled.  The CP-side display path after the done callback (VdfVfxmixCb -> VPH plane update)
+ * therefore runs on an unwritten W0 buffer.  State: register words (cp-regs sections) plus the
+ * blob "cp-vfxmix" (file-scope model, only with the option on).
+ */
+#define CP_VFX_BASE             0xF5540000ULL
+#define CP_VFX_STRIDE           0x10000ULL
+#define CP_VFX_N                3
+#define CP_VFX_SIZE             0x2000
+#define CP_VFX_DONE_INTID       0x76
+#define CP_VFX_XSYNC_INTID      0xEF
+#define CP_VFX_MTG_OFF          0x940
+#define CP_VFX_MTG_STEP         0x10
+#define CP_VFX_BUSY_NS          1000000LL   /* [A] */
+#define CP_VFX_HOLD_NS          1000000LL   /* [A] sync pulse width */
+
+static const struct { hwaddr off; unsigned shift; const char *name; } cp_vfx_port[3] = {
+    { 0x200, 0, "R0" }, { 0x280, 4, "R1" }, { 0x380, 12, "W0" },
+};
+
+typedef struct CpVfx {
+    CpRegs *unit[CP_VFX_N];         /* (keep) */
+    uint32_t *pipe_r;               /* cp-pipe storage words (keep) */
+    qemu_irq done[CP_VFX_N];        /* (keep) */
+    qemu_irq xsync[CP_VFX_N];       /* (keep) */
+    GICState *gic;                  /* (keep) */
+    QEMUTimer *busy_timer[CP_VFX_N];    /* (keep) */
+    QEMUTimer *xs_timer[CP_VFX_N];      /* (keep) */
+    QEMUTimer *xs_lower[CP_VFX_N];      /* (keep) */
+    int64_t xs_next[CP_VFX_N];
+    uint32_t starts[CP_VFX_N];
+    uint32_t dones[CP_VFX_N];
+    uint32_t xs_ticks[CP_VFX_N];
+} CpVfx;
+
+static CpVfx *cp_vfx;
+
+static uint32_t cp_vfx_xs_reg(const CpVfx *m, unsigned n)
+{
+    return m->pipe_r[(CP_VFX_MTG_OFF + CP_VFX_MTG_STEP * n) >> 2];
+}
+
+static bool cp_vfx_xs_enabled(const CpVfx *m, unsigned n)
+{
+    uint32_t reg = cp_vfx_xs_reg(m, n);
+
+    return (reg & BIT(31)) && (reg & 0x3FFFFFF);
+}
+
+static int64_t cp_vfx_xs_period_ns(const CpVfx *m, unsigned n)
+{
+    uint64_t clocks = (uint64_t)(cp_vfx_xs_reg(m, n) & 0x3FFFFFF) + 1;
+
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_MTG_CLK_HZ);
+}
+
+static void cp_vfx_line(CpVfx *m, unsigned n)
+{
+    qemu_set_irq(m->done[n], (m->unit[n]->r[0] >> cp_vfx_port[2].shift) & 1);
+}
+
+static void cp_vfx_done(void *opaque)
+{
+    CpVfx *m = opaque;
+    unsigned n;
+
+    for (n = 0; n < CP_VFX_N; n++) {
+        CpRegs *u = m->unit[n];
+        unsigned done = 0;
+
+        if (timer_pending(m->busy_timer[n])) {
+            continue;
+        }
+        for (unsigned p = 0; p < 3; p++) {
+            uint32_t *w = &u->r[cp_vfx_port[p].off >> 2];
+
+            if (*w & 1) {
+                *w &= ~1u;
+                u->r[0] |= 1u << cp_vfx_port[p].shift;
+                done++;
+            }
+        }
+        if (done) {
+            m->dones[n]++;
+            if (m->dones[n] <= 8 || m->dones[n] % 100 == 0) {
+                error_printf("a6700-cp-vfxmix: unit %u transfer #%u done (%u ports, no pixel "
+                             "data produced) status 0x%08x -> INTID %d\n", n, m->dones[n], done,
+                             u->r[0], CP_VFX_DONE_INTID + n);
+            }
+            cp_vfx_line(m, n);
+        }
+    }
+}
+
+static void cp_vfx_xs_lower(void *opaque)
+{
+    CpVfx *m = opaque;
+
+    for (unsigned n = 0; n < CP_VFX_N; n++) {
+        if (!timer_pending(m->xs_lower[n])) {
+            qemu_set_irq(m->xsync[n], 0);
+        }
+    }
+}
+
+static void cp_vfx_xs_tick(void *opaque)
+{
+    CpVfx *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned n = 0; n < CP_VFX_N; n++) {
+        int64_t period;
+
+        if (timer_pending(m->xs_timer[n]) || m->xs_next[n] == 0 || m->xs_next[n] > now) {
+            continue;
+        }
+        if (!cp_vfx_xs_enabled(m, n)) {
+            m->xs_next[n] = 0;
+            continue;
+        }
+        period = cp_vfx_xs_period_ns(m, n);
+        m->xs_ticks[n]++;
+        qemu_set_irq(m->xsync[n], 1);
+        timer_mod(m->xs_lower[n], now + MIN(CP_VFX_HOLD_NS, period / 2));
+        if (m->xs_ticks[n] <= 4 || m->xs_ticks[n] % 600 == 0) {
+            error_printf("a6700-cp-vfxmix: unit %u sync tick %u at %" PRId64 " ns, period %" PRId64
+                         " ns -> INTID %d\n", n, m->xs_ticks[n], now, period,
+                         CP_VFX_XSYNC_INTID + n);
+        }
+        m->xs_next[n] += period;
+        if (m->xs_next[n] <= now) {
+            m->xs_next[n] = now + period;
+        }
+        timer_mod(m->xs_timer[n], m->xs_next[n]);
+    }
+}
+
+/* One timer callback per unit would need a unit argument; the three units share this dispatcher. */
+static void cp_vfx_xs_arm(CpVfx *m, unsigned n, int64_t now)
+{
+    m->xs_next[n] = now + cp_vfx_xs_period_ns(m, n);
+    timer_mod(m->xs_timer[n], m->xs_next[n]);
+}
+
+static void cp_vfx_xs_update(CpVfx *m, unsigned n)
+{
+    if (cp_vfx_xs_enabled(m, n)) {
+        if (!timer_pending(m->xs_timer[n])) {
+            cp_vfx_xs_arm(m, n, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            error_printf("a6700-cp-vfxmix: unit %u sync enabled (MTG reg 0x%08x): pulse every "
+                         "%" PRId64 " ns\n", n, cp_vfx_xs_reg(m, n), cp_vfx_xs_period_ns(m, n));
+        }
+    } else if (timer_pending(m->xs_timer[n])) {
+        timer_del(m->xs_timer[n]);
+        m->xs_next[n] = 0;
+        error_printf("a6700-cp-vfxmix: unit %u sync stopped (MTG reg 0x%08x)\n", n,
+                     cp_vfx_xs_reg(m, n));
+    }
+}
+
+/* Pre-store hook of cp_regs_write: true when the word was stored here. */
+static bool cp_vfx_write(CpRegs *s, hwaddr word, uint32_t v)
+{
+    CpVfx *m = cp_vfx;
+    unsigned n;
+
+    if (!m) {
+        return false;
+    }
+    if (s->base == CP_MTG_PIPE_BASE) {
+        if (word >= CP_VFX_MTG_OFF && word < CP_VFX_MTG_OFF + CP_VFX_MTG_STEP * CP_VFX_N &&
+            ((word - CP_VFX_MTG_OFF) % CP_VFX_MTG_STEP) == 0) {
+            s->r[word >> 2] = v;
+            cp_vfx_xs_update(m, (word - CP_VFX_MTG_OFF) / CP_VFX_MTG_STEP);
+            return true;
+        }
+        return false;
+    }
+    if (s->base < CP_VFX_BASE || s->base >= CP_VFX_BASE + CP_VFX_STRIDE * CP_VFX_N) {
+        return false;
+    }
+    n = (s->base - CP_VFX_BASE) / CP_VFX_STRIDE;
+    if (word == 0) {
+        s->r[0] &= ~v;                      /* W1C status nibbles [I] */
+        cp_vfx_line(m, n);
+        return true;
+    }
+    for (unsigned p = 0; p < 3; p++) {
+        if (word == cp_vfx_port[p].off) {
+            uint32_t old = s->r[word >> 2];
+
+            s->r[word >> 2] = v;
+            if ((v & 1) && !(old & 1)) {
+                m->starts[n]++;
+                if (m->starts[n] <= 8 || m->starts[n] % 100 == 0) {
+                    error_printf("a6700-cp-vfxmix: unit %u port %s GO (start #%u, window "
+                                 "+0x%03x = 0x%08x)\n", n, cp_vfx_port[p].name, m->starts[n],
+                                 (unsigned)word + 0x28, s->r[(word + 0x28) >> 2]);
+                }
+                if (!timer_pending(m->busy_timer[n])) {
+                    timer_mod(m->busy_timer[n],
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_VFX_BUSY_NS);
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cp_vfx_vm_state(void *opaque, bool running, RunState state)
+{
+    CpVfx *m = opaque;
+
+    if (!running) {
+        return;
+    }
+    for (unsigned n = 0; n < CP_VFX_N; n++) {
+        gic_irq_state *st = &m->gic->irq_state[CP_VFX_XSYNC_INTID + n];
+
+        if (!st->edge_trigger) {
+            st->edge_trigger = true;        /* [A] the firmware never programs ICFGR for it */
+        }
+        if (!timer_pending(m->xs_timer[n]) && cp_vfx_xs_enabled(m, n)) {
+            cp_vfx_xs_arm(m, n, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
+    }
+}
+
+static void cp_vfx_create(MemoryRegion *sysmem, CpRegs *pipe, DeviceState *gic)
+{
+    CpVfx *m = g_new0(CpVfx, 1);
+    A6700SnapBlob *b;
+
+    m->pipe_r = pipe->r;
+    m->gic = ARM_GIC_COMMON(gic);
+    for (unsigned n = 0; n < CP_VFX_N; n++) {
+        g_autofree char *name = g_strdup_printf("cp-vfxmix%u", n);
+        MemoryRegion *mr = cp_create_regs(sysmem, name, CP_VFX_BASE + CP_VFX_STRIDE * n,
+                                          CP_VFX_SIZE, false);
+
+        m->unit[n] = container_of(mr, CpRegs, mr);
+        m->done[n] = qdev_get_gpio_in(gic, CP_VFX_DONE_INTID + n - 32);
+        m->xsync[n] = qdev_get_gpio_in(gic, CP_VFX_XSYNC_INTID + n - 32);
+        m->busy_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vfx_done, m);
+        m->xs_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vfx_xs_tick, m);
+        m->xs_lower[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vfx_xs_lower, m);
+    }
+    b = a6700_snap_register("cp-vfxmix", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, unit));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, pipe_r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, done));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xsync));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, gic));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, busy_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xs_timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xs_lower));
+    for (unsigned n = 0; n < CP_VFX_N; n++) {
+        a6700_snap_timer(b, m->busy_timer[n]);
+        a6700_snap_timer(b, m->xs_timer[n]);
+        a6700_snap_timer(b, m->xs_lower[n]);
+    }
+    cp_vfx = m;
+    qemu_add_vm_change_state_handler(cp_vfx_vm_state, m);
+    error_printf("sony-a6700-cp: cp-vfxmix=on: VFXMIX units 0xF5540000/0xF5550000/0xF5560000 "
+                 "(8 KiB, ports R0/R1/W0, done INTID 0x76.., sync INTID 0xEF.. from MTG "
+                 "0xF5410940+0x10n at 54 MHz [I]); transfers start, run 1 ms [A] and complete; "
+                 "the mixing result is NOT computed (W0 never written)\n");
+}
+
+/*
  * E9607 cp-mtg-status=on (default on, E9605 policy; =off is the flag-off control): MTG status
  * bit 28 of 0xF5410800.  [O, cpapp-b.bin] 0xB7F510(n) returns bit n of that word; the sync
  * notify routine 0x1E396C reads 0xB7F510(0x1C) for id 5 (table 0x1E3DB8, E9606), stores it as
@@ -6098,6 +6404,9 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
     }
     if (cp_gap_write(s, word, v)) {     /* E9599: no-op unless a cp-hs-latch/-prc-ports/-scu-cmd/-adc-irq opt-in is on */
+        return;
+    }
+    if (cp_vfx_write(s, word, v)) {     /* cp-vfxmix: no-op unless the option is on */
         return;
     }
     if (cp_scu_straps && s->setclr && s->base + word == 0xF1388F10) {
@@ -10699,6 +11008,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         if (s->mtg_recv_tick) {
             cp_mtg_recv_create(container_of(pipe_mr, CpRegs, mr), gic, s->mtg_recv_period_ns);
         }
+        if (s->vfxmix) {
+            cp_vfx_create(sysmem, container_of(pipe_mr, CpRegs, mr), gic);
+        }
         if (s->evr_diag_input >= 0 && (!s->vph_sync || !s->evr_diag_period_ns)) {
             error_report("sony-a6700-cp: cp-evr-diag-pulse (DIAGNOSTIC STAND-IN) needs "
                          "cp-vph-sync=on (its status path) and cp-evr-diag-period-ns");
@@ -12087,6 +12399,7 @@ static void cp_set_ospi_model(Object *obj, bool value, Error **errp)
     }
 CP_GAP_PROP(gap_hs_latch, "cp-hs-latch")
 CP_GAP_PROP(gap_prc_ports, "cp-prc-ports")
+CP_GAP_PROP(vfxmix, "cp-vfxmix")
 CP_GAP_PROP(gap_scu_cmd, "cp-scu-cmd")
 CP_GAP_PROP(gap_adc_irq, "cp-adc-irq")
 
@@ -13217,6 +13530,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->ospi_model = true;
     SONY_A6700_CP_MACHINE(obj)->gap_hs_latch = true;
     SONY_A6700_CP_MACHINE(obj)->gap_prc_ports = true;
+    SONY_A6700_CP_MACHINE(obj)->vfxmix = true;
     SONY_A6700_CP_MACHINE(obj)->gap_scu_cmd = true;
     SONY_A6700_CP_MACHINE(obj)->gap_adc_irq = true;
     SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
@@ -13486,6 +13800,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-prc-ports",
         "[model] E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
         "clears when the stop bit 30 is written; default: on (E9605), =off for a control");
+    object_class_property_add_bool(oc, "cp-vfxmix", cp_get_vfxmix, cp_set_vfxmix);
+    object_class_property_set_description(oc, "cp-vfxmix",
+        "[model] VFXMIX plane mixers 0xF5540000/0xF5550000/0xF5560000: AIC ports R0/R1/W0 with GO/busy, "
+        "W1C port status, done INTID 0x76+n, frame sync INTID 0xEF+n from MTG 0xF5410940+0x10n; "
+        "transfers complete but the mixed pixels are not computed; default: on, =off for a control");
     object_class_property_add_bool(oc, "cp-scu-cmd", cp_get_gap_scu_cmd, cp_set_gap_scu_cmd);
     object_class_property_set_description(oc, "cp-scu-cmd",
         "[model] E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "
