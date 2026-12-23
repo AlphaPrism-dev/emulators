@@ -5369,16 +5369,21 @@ static void cp_vfx_create(MemoryRegion *sysmem, CpRegs *pipe, DeviceState *gic)
         m->xs_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vfx_xs_tick, m);
         m->xs_lower[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_vfx_xs_lower, m);
     }
-    b = a6700_snap_register("cp-vfxmix", 0, m, sizeof(*m));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, unit));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, pipe_r));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, done));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xsync));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, gic));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, busy_timer));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xs_timer));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xs_lower));
+    /*
+     * A blob holds at most A6700_SNAP_MAX_TIMERS (4) timers: one blob per unit (section n) carries
+     * that unit's three timers.  Every blob also carries the whole shared struct, so the words are
+     * restored three times with the same bytes.
+     */
     for (unsigned n = 0; n < CP_VFX_N; n++) {
+        b = a6700_snap_register("cp-vfxmix", (int)n, m, sizeof(*m));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, unit));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, pipe_r));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, done));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xsync));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, gic));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, busy_timer));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xs_timer));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpVfx, xs_lower));
         a6700_snap_timer(b, m->busy_timer[n]);
         a6700_snap_timer(b, m->xs_timer[n]);
         a6700_snap_timer(b, m->xs_lower[n]);
