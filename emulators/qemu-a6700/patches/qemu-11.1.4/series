@@ -22,4 +22,5 @@
 0022-a6700-patch-pl330_exec_limit.patch
 0023-a6700-patch-sp804_timer_irq.patch
 0024-a6700-patch-gic_eoir_idle.patch
-0025-a6700-build-integration.patch
+0025-a6700-patch-nvic_level_yield.patch
+0026-a6700-build-integration.patch

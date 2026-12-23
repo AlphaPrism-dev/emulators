@@ -2475,6 +2475,14 @@ static uint32_t dw_power_state(void)
  * TMCR write, timer expiry and register read recomputes the NVIC lines from the flags. base-timer=off restores the stored block.
  */
 static bool dw_base_timer = true;       /* base-timer */
+/*
+ * nvic-level-yield (patch 0025): MFS5 RX (IRQ 21) and TX (IRQ 22) have equal priority and each ISR returns without clearing its
+ * level source; the second ISR to run completes the transfer [O 0xBB46/0xBBF2]. With both lines pending at one cpsie (the idle
+ * window 0x7162..0x7222 is masked for 123 instructions) the returning IRQ 21 would win every arbitration and IRQ 22 never ran
+ * (storm, 0xBB46 x 585,013 in bm-panel). The part cannot be racing at that rate, so a returning level IRQ yields to an already
+ * pending exception of the same priority [I].
+ */
+static bool dw_nvic_level_yield = true; /* nvic-level-yield */
 static DwBt dw_bt[DW_BT_CH];
 static QEMUTimer *dw_bt_timer[DW_BT_CH];
 
@@ -5220,6 +5228,7 @@ static void sony_a6700_darwin_init(MachineState *machine)
     qdev_prop_set_uint8(armv7m, "num-prio-bits", 4);          /* [I] FM3 */
     qdev_prop_set_string(armv7m, "cpu-type", ARM_CPU_TYPE_NAME("cortex-m3"));
     qdev_prop_set_bit(armv7m, "enable-bitband", true);        /* [O harness] GPIO/ADC/DMAC */
+    qdev_prop_set_bit(armv7m, "a6700-level-yield", dw_nvic_level_yield);
     qdev_prop_set_uint32(armv7m, "init-nsvtor", DW_IMAGE_BASE);
     qdev_prop_set_uint32(armv7m, "init-svtor", DW_IMAGE_BASE);
     qdev_connect_clock_in(armv7m, "cpuclk", sysclk);
@@ -5547,6 +5556,16 @@ static void dw_set_base_timer(Object *obj, bool value, Error **errp)
     dw_base_timer = value;
 }
 
+static bool dw_get_nvic_level_yield(Object *obj, Error **errp)
+{
+    return dw_nvic_level_yield;
+}
+
+static void dw_set_nvic_level_yield(Object *obj, bool value, Error **errp)
+{
+    dw_nvic_level_yield = value;
+}
+
 static bool dw_get_mfs2_wire(Object *obj, Error **errp)
 {
     return dw_mfs2_wire;
@@ -5692,6 +5711,11 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "PPG and PWM modes the firmware selects, UDIR/STC flags, NVIC IRQ 28..31, "
                                           "39, 40, 46, IRQ031MON; the power sequencer's ch11 timer); default: on, "
                                           "=off: the block is stored only, as before");
+    object_class_property_add_bool(oc, "nvic-level-yield", dw_get_nvic_level_yield, dw_set_nvic_level_yield);
+    object_class_property_set_description(oc, "nvic-level-yield",
+                                          "[model] patch 0025: an NVIC level IRQ that returns with its line still high "
+                                          "is pending again but an already pending exception of the same priority runs "
+                                          "first (MFS5 RX/TX ISR pair); default: on, =off: QEMU's lowest number first");
     object_class_property_add_bool(oc, "darwin-mfs2-wire", dw_get_mfs2_wire, dw_set_mfs2_wire);
     object_class_property_set_description(oc, "darwin-mfs2-wire",
                                           "[stand-in] E6700011 Z.3: MFS2 (ch.2) on the board pins P48 (SIN2) and P49 "

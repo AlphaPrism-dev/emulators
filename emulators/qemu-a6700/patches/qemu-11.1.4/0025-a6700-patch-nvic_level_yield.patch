@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: [PATCH 25/26] a6700 patch nvic_level_yield
+
+Darwin (Cortex-M3) MFS5: the RX (IRQ 21) and TX (IRQ 22) ISRs have equal priority 0 and each marks
+its own flag without clearing its level source; the second one to run completes the transfer. When
+both lines are already pending at the cpsie after a masked idle window, QEMU's
+armv7m_nvic_complete_irq re-pends the returning, still asserted IRQ 21 before the tail-chain
+arbitration, and the lowest number wins again, so IRQ 22 never runs. New NVIC property
+"a6700-level-yield" (bool, default false; aliased on the ARMv7M container): when set, an external
+exception that returns with its level line still high is pending again at once, but an already
+pending exception of the same priority is chosen first (the lowest number among them); the next
+acknowledge ends the preference. Priorities, preemption, late arrival, single level interrupts and
+the v8M security-extension path are unchanged. No vmstate field is added (the one flag is cached
+state, like vectpending).
+
+Patch 0025 is applied after 0024 and before the build integration (0026).
+---
+ hw/arm/armv7m.c                | 2 ++
+ hw/intc/armv7m_nvic.c          | 22 ++++++++++++++++++++++
+ include/hw/intc/armv7m_nvic.h  | 2 ++
+ 3 files changed, 26 insertions(+)
+
+diff --git a/hw/arm/armv7m.c b/hw/arm/armv7m.c
+index 68a1cbd..94b6bad 100644
+--- a/hw/arm/armv7m.c
++++ b/hw/arm/armv7m.c
+@@ -260,6 +260,8 @@ static void armv7m_instance_init(Object *obj)
+                               OBJECT(&s->nvic), "num-irq");
+     object_property_add_alias(obj, "num-prio-bits",
+                               OBJECT(&s->nvic), "num-prio-bits");
++    object_property_add_alias(obj, "a6700-level-yield",
++                              OBJECT(&s->nvic), "a6700-level-yield");
+
+     object_initialize_child(obj, "systick-reg-ns", &s->systick[M_REG_NS],
+                             TYPE_SYSTICK);
+diff --git a/hw/intc/armv7m_nvic.c b/hw/intc/armv7m_nvic.c
+index a7651f8..e4f37ab 100644
+--- a/hw/intc/armv7m_nvic.c
++++ b/hw/intc/armv7m_nvic.c
+@@ -341,6 +341,24 @@ static void nvic_recompute_state(NVICState *s)
+         }
+     }
+
++    if (s->a6700_level_yield && pend_irq && pend_irq == s->a6700_yield_irq) {
++        /*
++         * a6700-level-yield: the exception that has just returned with its
++         * level line still high yields to an already pending exception of
++         * the same priority (the lowest number among them); it is pending
++         * again and runs after that one.
++         */
++        for (i = 1; i < s->num_irq; i++) {
++            VecInfo *other = &s->vectors[i];
++
++            if (i != pend_irq && other->enabled && other->pending &&
++                other->prio == pend_prio) {
++                pend_irq = i;
++                break;
++            }
++        }
++    }
++
+     if (active_prio > 0) {
+         active_prio &= nvic_gprio_mask(s, false);
+     }
+@@ -813,6 +831,7 @@ void armv7m_nvic_acknowledge_irq(NVICState *s)
+     trace_nvic_acknowledge_irq(pending, s->vectpending_prio);
+
+     vec->active = 1;
++    s->a6700_yield_irq = 0;
+     nvic_update_pending_state(s, vec, pending, 0);
+
+     write_v7m_exception(env, s->vectpending);
+@@ -916,6 +935,7 @@ int armv7m_nvic_complete_irq(NVICState *s, int irq, bool secure)
+     }
+
+     vec->active = 0;
++    s->a6700_yield_irq = (s->a6700_level_yield && vec->level) ? irq : 0;
+     if (vec->level) {
+         /* Re-pend the exception if it's still held high; only
+          * happens for external IRQs
+@@ -2621,6 +2641,8 @@ static const Property props_nvic[] = {
+      * to use a reasonable default.
+      */
+     DEFINE_PROP_UINT8("num-prio-bits", NVICState, num_prio_bits, 0),
++    /* a6700: a returning level IRQ yields to a pending exception of equal priority */
++    DEFINE_PROP_BOOL("a6700-level-yield", NVICState, a6700_level_yield, false),
+ };
+
+ static void armv7m_nvic_reset(DeviceState *dev)
+diff --git a/include/hw/intc/armv7m_nvic.h b/include/hw/intc/armv7m_nvic.h
+index e699546..b400e43 100644
+--- a/include/hw/intc/armv7m_nvic.h
++++ b/include/hw/intc/armv7m_nvic.h
+@@ -75,6 +75,8 @@ struct NVICState {
+     bool vectpending_is_s_banked;
+     int exception_prio; /* group prio of the highest prio active exception */
+     int vectpending_prio; /* group prio of the exception in vectpending */
++    bool a6700_level_yield; /* a6700-level-yield (armv7m_nvic.c) */
++    int a6700_yield_irq; /* the level IRQ that has just returned (0: none); not migrated */
+
+     MemoryRegion sysregmem;
+

@@ -1188,6 +1188,10 @@
     "group": "param",
     "type": "str"
    },
+   "nvic-level-yield": {
+    "group": "model",
+    "type": "bool"
+   },
    "sio-boundary-apply": {
     "group": "model",
     "type": "bool"
