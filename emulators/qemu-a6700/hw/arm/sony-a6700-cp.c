@@ -5155,6 +5155,9 @@ typedef struct CpVfx {
 
 static CpVfx *cp_vfx;
 
+static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
+                                    hwaddr base, hwaddr size, bool setclr);
+
 static uint32_t cp_vfx_xs_reg(const CpVfx *m, unsigned n)
 {
     return m->pipe_r[(CP_VFX_MTG_OFF + CP_VFX_MTG_STEP * n) >> 2];
