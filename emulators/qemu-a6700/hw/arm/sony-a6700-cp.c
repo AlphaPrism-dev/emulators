@@ -1979,7 +1979,7 @@ typedef struct CpAdamPage {
 
 static DeviceState *cp_adam_gic_dev;    /* plan AX: Adam's GIC, input INTID - 32 */
 static qemu_irq cp_adam_pin7_irq;       /* CP input line 17 * 32 + 0 (port 0x11 pin 0) */
-static uint32_t cp_adam_hif_level;      /* CP wire levels at port 3 pins 4 and 5, bit n */
+static uint32_t cp_adam_hif_level;      /* CP wire levels at port 3 pin 5, bit n */
 static uint32_t cp_adam_hif_irq_out;    /* the GIC lines driven so far, bit n */
 static bool cp_adam_pin7_level;         /* the level driven on line 544 so far */
 
@@ -6345,7 +6345,7 @@ static void cp_adam_real_reset(void *opaque)
  *   - +0x04 / +0x08 write 1 << pin = set / clear the output latch, the storage word at +0x00;
  *   - +0x24 / +0x28 set / clear the storage word at +0x20;
  *   - +0x10 reads the latch +0x00 back (loopback of the outputs): no direction register is decoded, so inputs
- *     without a wire read as the latch too; port 3 (0x01005400) pins 4 and 5 read the CP wire level (plan AX);
+ *     without a wire read as the latch too; port 3 (0x01005400) pin 5 reads the CP wire level (plan AX);
  *   - the set / clear aliases read 0, as a6700-gpio and cp-gpioint [I];
  *   - everything else stays storage [U]. The pin interrupts of port 3 (INTID 0x20 + pin) are the block at
  *     0x01006000 (plan AX, below).
@@ -6358,12 +6358,12 @@ static void cp_adam_real_reset(void *opaque)
  * (read only), +0x10 CLEAR (write 1 clears status bit n, reads 0), +0x14 type bit 0, +0x18 type bit 1, +0x1C unused. Reset
  * 0 [A]. Type (+0x18, +0x14) = (0,1) high and (0,0) low [I: mode 1 is high level or rising edge, equivalent for a latched
  * pulse]. Status bit n latches whenever the condition holds, evaluated on every write to the block and on every
- * pin change, only for the wired pins (CP P0.6 -> pin 4, CP P8.5 -> pin 5 [I]); an unwired input never meets a
+ * pin change, only for the wired pin (CP P0.6 -> pin 5 [I, high]); an unwired input never meets a
  * condition [A], so pin 1 (mode 0) does not fire at attach. The GIC line n = status & !MASK, level, INTID 0x20 + n.
  * A wired pin with +0x04 set or type 2 or 3 is not configured on this image [O attach accepts mode 0 or 1]: logged, stop.
  */
 /* test-block-begin: adam-hif */
-#define CP_ADAM_HIF_WIRED   0x30u
+#define CP_ADAM_HIF_WIRED   0x20u
 #define CP_ADAM_HIF_MASK    0
 #define CP_ADAM_HIF_BOTH    1
 #define CP_ADAM_HIF_RAW     2
@@ -6421,7 +6421,7 @@ static bool cp_adam_hif_write(uint32_t *w, uint32_t level, unsigned i, uint32_t 
     return cp_adam_hif_eval(w, level);
 }
 
-/* port 3 RDATA: the CP wire level for pins 4 and 5, the latch for the rest */
+/* port 3 RDATA: the CP wire level for pin 5, the latch for the rest */
 static uint32_t cp_adam_hif_rdata(uint32_t latch, uint32_t level)
 {
     return (latch & ~CP_ADAM_HIF_WIRED) | (level & CP_ADAM_HIF_WIRED);
@@ -6485,7 +6485,7 @@ static void cp_adam_hif_commit(const uint32_t *w, bool ok, hwaddr addr, unsigned
     }
 }
 
-/* the CP output wired to port 3 pin @n (4 or 5) changed */
+/* the CP output wired to port 3 pin @n (5) changed */
 static void cp_adam_hif_pin(void *opaque, int n, int level)
 {
     uint32_t w[8];
@@ -7088,7 +7088,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
                  CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
     error_printf("sony-a6700-cp: adam app devices (plan AO): PL330 0x%x INTIDs 91/92 abort 93 and 0x%x 142/143 "
                  "abort 144 [A], PL022 0x%x INTID 65 and 0x%x INTID 71 [A] (no slave), GPIO ports "
-                 "0x01005100..0x01005600 set/clear/loopback [I] (port 3 pins 4/5 read the CP wire, pin interrupts plan AX), 0x01019000 storage [I]; "
+                 "0x01005100..0x01005600 set/clear/loopback [I] (port 3 pin 5 reads the CP wire, pin interrupts plan AX), 0x01019000 storage [I]; "
                  "fail-closed: NPU front-end 0x03002000/0x03003000, 0x03100000\n",
                  CP_ADAM_PL330A, CP_ADAM_PL330B, CP_ADAM_SSP0, CP_ADAM_SSP1);
     error_printf("sony-a6700-cp: adam app devices (plan AP): SP804 x4 per-timer INTID 51 + 2m + t [O], NPU 0x03000000 "
@@ -7123,12 +7123,12 @@ static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
                                 qemu_allocate_irq(cp_adam_boot_req, NULL, 0));
     /*
      * plan AX wires [O: CP pin setup 0x62B3BE, pulse 0x155FF8, Adam IRQ roles]: CP P0.6 (step 0x06 kick) -> Adam
-     * port 3 pin 4 [I, high], CP P8.5 (error trigger 0x1D) -> pin 5 [I, medium]; Adam pin 7 -> CP input line 544
-     * (port 0x11 pin 0, GIC INTID 0x120 through the GPIOINT stage). P8.6 and P9.11 stay unconnected [U].
+     * port 3 pin 5 [I, high: IRQ5 / INTID 0x25 is the only intake that reads the OSPI mailbox; pin 4 is the SPI
+     * memory service, whose getter 0xFE20210 only reads a frame]; Adam pin 7 -> CP input line 544
+     * (port 0x11 pin 0, GIC INTID 0x120 through the GPIOINT stage). P8.5, P8.6, P9.11 and pin 4 stay unwired [U].
      */
     cp_adam_pin7_irq = qdev_get_gpio_in(gpio, 17 * 32 + 0);
-    qdev_connect_gpio_out_named(gpio, "out", 0 * 32 + 6, qemu_allocate_irq(cp_adam_hif_pin, NULL, 4));
-    qdev_connect_gpio_out_named(gpio, "out", 8 * 32 + 5, qemu_allocate_irq(cp_adam_hif_pin, NULL, 5));
+    qdev_connect_gpio_out_named(gpio, "out", 0 * 32 + 6, qemu_allocate_irq(cp_adam_hif_pin, NULL, 5));
 
     memory_region_init(space, NULL, "adam-sysmem", 4 * GiB);
     memory_region_init_io(catchall, NULL, &cp_adam_unmapped_ops, NULL, "adam.unmapped",
@@ -13602,7 +13602,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "behind the OSPI slave on CS1 and the CP window 0xD4000000 "
                                           "(SRAM and DDR plain views, read requests over DDR); "
                                           "plan AX: Adam GPIO port 3 pin interrupts (INTID 0x20 + pin) "
-                                          "wired to CP P0.6 -> pin 4, P8.5 -> pin 5 and pin 7 -> CP "
+                                          "wired to CP P0.6 -> pin 5 and pin 7 -> CP "
                                           "port 0x11 pin 0, NPU register 0x030 = 0xD4; "
                                           "needs cp-ospi-model and -icount; excludes adam-stub and "
                                           "cp-ospi-nor; default: on");

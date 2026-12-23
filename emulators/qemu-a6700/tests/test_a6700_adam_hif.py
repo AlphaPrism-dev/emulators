@@ -106,37 +106,37 @@ class AdamHif(unittest.TestCase):
         return res.stdout.splitlines()
 
     def test_a_pulse_shorter_than_the_isr_latency_stays_latched(self):
-        out = self.run_cmds(ATTACHED + ["irq", "pin 4 1", "pin 4 0", "irq", "r 3", "r 2"])
-        self.assertEqual(out[-3:], ["10", "10", "0"])    # the line is up after the pin fell again; raw level low
+        out = self.run_cmds(ATTACHED + ["irq", "pin 5 1", "pin 5 0", "irq", "r 3", "r 2"])
+        self.assertEqual(out[-3:], ["20", "20", "0"])   # the line is up after the pin fell again; raw level low
 
     def test_clear_of_one_bit_leaves_the_others(self):
-        out = self.run_cmds(ATTACHED + ["pin 4 1", "pin 5 1", "pin 4 0", "pin 5 0", "irq", "w 4 10", "irq", "r 4"])
-        self.assertEqual([out[-4], out[-2], out[-1]], ["30", "20", "0"])    # the read-OR-write of the driver clears only pin 4
+        out = self.run_cmds(ATTACHED + ["pin 5 1", "pin 5 0", "irq", "w 4 10", "irq", "r 4"])
+        self.assertEqual([out[-4], out[-2], out[-1]], ["20", "20", "0"])    # the read-OR-write of the driver clears only pin 4
 
     def test_mask_holds_the_line_low_and_keeps_the_status(self):
-        out = self.run_cmds(ATTACHED + ["w 0 10", "pin 4 1", "pin 4 0", "irq", "r 3", "w 0 0", "irq"])
-        self.assertEqual([out[-4], out[-3], out[-1]], ["0", "10", "10"])   # masked: line low, status kept, then up
+        out = self.run_cmds(ATTACHED + ["w 0 20", "pin 5 1", "pin 5 0", "irq", "r 3", "w 0 0", "irq"])
+        self.assertEqual([out[-4], out[-3], out[-1]], ["0", "20", "20"])  # masked: line low, status kept, then up
 
     def test_an_unwired_pin_never_fires(self):
-        # pin 1 mode 0 (type low) is attached and its pin reads low, as at the real attach
-        out = self.run_cmds(attach([(5, 1), (4, 1), (1, 0)]) + ["pin 1 0", "irq", "r 3"])
+        # pin 1 mode 0 (type low) is attached and its pin reads low, as at the real attach; pin 4 has no wire
+        out = self.run_cmds(attach([(5, 1), (4, 1), (1, 0)]) + ["pin 1 0", "pin 4 1", "irq", "r 3"])
         self.assertEqual(out[-2:], ["0", "0"])
 
     def test_high_type_does_not_fire_while_the_pin_is_low(self):
-        out = self.run_cmds(ATTACHED + ["pin 4 0", "irq"])
+        out = self.run_cmds(ATTACHED + ["pin 5 0", "irq"])
         self.assertEqual(out[-1], "0")
 
     def test_a_clear_while_the_condition_holds_latches_again(self):
-        out = self.run_cmds(ATTACHED + ["pin 4 1", "w 4 10", "irq"])
-        self.assertEqual(out[-1], "10")
+        out = self.run_cmds(ATTACHED + ["pin 5 1", "w 4 20", "irq"])
+        self.assertEqual(out[-1], "20")
 
     def test_an_unknown_type_on_a_wired_pin_is_reported(self):
-        out = self.run_cmds(["w 6 10", "w 5 0"])
+        out = self.run_cmds(["w 6 20", "w 5 0"])
         self.assertEqual(out, ["0", "0"])
 
-    def test_rdata_returns_the_wire_level_for_pins_4_and_5_only(self):
-        out = self.run_cmds(["pin 4 1", "rdata ff", "rdata 0"])
-        self.assertEqual(out[-2:], ["df", "10"])
+    def test_rdata_returns_the_wire_level_for_pin_5_only(self):
+        out = self.run_cmds(["pin 4 1", "pin 5 1", "rdata 0", "pin 5 0", "rdata ff"])
+        self.assertEqual(out[-3:], ["20", "1", "df"])   # the middle value is the pulse's latched status
 
     def test_sram_and_ddr_ranges_refuse_a_crossing_access(self):
         out = self.run_cmds(["sram fe00000 16", "sram ffffff0 16", "sram ffffff0 17", "sram fdffffc 8",
