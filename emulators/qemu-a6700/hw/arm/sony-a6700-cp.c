@@ -7059,17 +7059,19 @@ static void cp_slvsec_exit(Notifier *n, void *data)
  *   interrupt: INTID 0x24 (cpmap slot 36, handler 0x38F75C tail-calls the ISR 0x9705D0, which writes +0x904 and
  *   sets event flag 0x1E; P2SWaitTransComp 0x38F568 waits for that flag for 2 ticks and otherwise resets the
  *   controller through 0x9704DA).
- * Frames [I, from the builders 0x971674 / 0x971730]: elements {0x81, n, addr_hi, addr_lo, data...} with n = bytes
- * after the n byte, burst elements for consecutive addresses, terminated by a 0 byte.  A read-back element has 4
- * dummy data bytes per register.  [A] the controller launches the frame at the first +0x800 write after +0x300
- * bit 0 was set and TX data was loaded, takes 10 us + 1 us per byte, then raises INTID 0x24 (level, gated by
+ * Frames [O, from the builders 0x971674 (write) and 0x971730 (read)]: elements {0x81, n, cmd, addr_hi, addr_lo,
+ * data...}; n = bytes after the n byte (patched when the element is closed, 0x970580), cmd = 0x81 write / 0x82
+ * read [I], consecutive addresses extend one element, a 0 byte ends the frame.  A read element carries 4 dummy
+ * data bytes per added register.  [I] the first two bytes (0x81, n) are P2S framing and not on the sensor wire:
+ * the wire is cmd, addr_hi, addr_lo, data.  [A] the controller launches the frame at the first +0x800 write after
+ * +0x300 bit 0 was set and TX data was loaded, takes 10 us + 1 us per byte, then raises INTID 36 (level, gated by
  * +0x908 bit 0, cleared by +0x904 bit 0) and clears the start bit.
  * Sensor side [A, never a real sensor value]: a register file of 4096 bytes behind the frame addresses.  A write
- * element stores its data; a read-back frame (+0x308 [2:0] == 1 [I]) answers each read element with the stored
- * value of the address, RX wire byte (element offset + 3 + k) (0x97066C shifts the RX by [ctrl+0x428] + 1 = 3
- * bytes [I]); wire byte j sits in RX word j / 4 at bits 31 - 8 * (j % 4) downwards (the same routine byte-reverses
- * the words [I]).  A register that was never written reads 0 and is logged by name "SENSOR_REG_0xNNN never
- * written [U]" (first 32): no chip id, status or calibration value of a real sensor is known, so none is made up.
+ * element stores its data; a read element is answered with the stored value of the address in RX wire byte
+ * (wire offset of the element + 3 + k) (0x97066C drops [ctrl+0x428] + 1 = 3 RX bytes [O] and byte-reverses the
+ * words [I]); wire byte j sits in RX word j / 4 at bits 31 - 8 * (j % 4) downwards.  A register that was never
+ * written reads 0 and is logged by name "SENSOR_REG_0xNNN never written [U]" (first 32): no chip id, status or
+ * calibration value of a real sensor is known, so none is made up.
  * The sensor start sequence itself is in prism-research artifacts/a6700-work/cf-slvsec.md.
  */
 #define CP_P2S_BASE         0xF4800000ULL
@@ -7094,7 +7096,7 @@ typedef struct CpP2s {
     bool pending;               /* interrupt status */
     uint8_t sreg[CP_P2S_NREG];  /* sensor register file */
     uint8_t svalid[CP_P2S_NREG];
-    uint32_t frames, reads, writes, bytes, bad, unwritten, raised, busy_restart;
+    uint32_t frames, reads, writes, bytes, bad, unwritten, raised, busy_restart, logged;
 } CpP2s;
 
 static CpP2s *cp_p2s;
@@ -7118,21 +7120,23 @@ static void cp_p2s_rx_put(CpP2s *m, unsigned j, uint8_t b)
 }
 
 /* Decode the loaded frame; returns its length in bytes. */
-static unsigned cp_p2s_frame(CpP2s *m, bool readback)
+static unsigned cp_p2s_frame(CpP2s *m)
 {
-    unsigned pos = 0, i;
+    unsigned pos = 0, wire = 0, i;
 
     memset(&m->r[CP_P2S_RX >> 2], 0, CP_P2S_MAXB);
-    while (pos + 4 <= CP_P2S_MAXB && cp_p2s_tx_byte(m, pos) != 0) {
+    while (pos + 5 <= CP_P2S_MAXB && cp_p2s_tx_byte(m, pos) != 0) {
         unsigned n = cp_p2s_tx_byte(m, pos + 1);
-        unsigned addr = (cp_p2s_tx_byte(m, pos + 2) << 8) | cp_p2s_tx_byte(m, pos + 3);
-        unsigned cnt = n >= 2 ? n - 2 : 0;
+        unsigned cmd = cp_p2s_tx_byte(m, pos + 2);
+        unsigned addr = (cp_p2s_tx_byte(m, pos + 3) << 8) | cp_p2s_tx_byte(m, pos + 4);
+        unsigned cnt = n >= 3 ? n - 3 : 0;
+        bool rd = cmd == 0x82;
 
-        if (cp_p2s_tx_byte(m, pos) != 0x81 || n < 3 || pos + 2 + n > CP_P2S_MAXB) {
+        if (cp_p2s_tx_byte(m, pos) != 0x81 || n < 4 || (cmd != 0x81 && cmd != 0x82) || pos + 2 + n > CP_P2S_MAXB) {
             m->bad++;
-            error_printf("a6700-cp-p2s: frame %u: bad element at %u: %02x %02x %02x %02x [U]\n", m->frames, pos,
+            error_printf("a6700-cp-p2s: frame %u: bad element at %u: %02x %02x %02x %02x %02x [U]\n", m->frames, pos,
                          cp_p2s_tx_byte(m, pos), cp_p2s_tx_byte(m, pos + 1), cp_p2s_tx_byte(m, pos + 2),
-                         cp_p2s_tx_byte(m, pos + 3));
+                         cp_p2s_tx_byte(m, pos + 3), cp_p2s_tx_byte(m, pos + 4));
             return pos;
         }
         for (i = 0; i < cnt; i++) {
@@ -7141,26 +7145,26 @@ static unsigned cp_p2s_frame(CpP2s *m, bool readback)
             if (a >= CP_P2S_NREG) {
                 m->bad++;
                 error_printf("a6700-cp-p2s: SENSOR_REG_0x%04x outside the 4 KiB register file [U]\n", a);
-            } else if (readback) {
-                if (!m->svalid[a]) {
-                    if (m->unwritten++ < 32) {
-                        error_printf("a6700-cp-p2s: read of SENSOR_REG_0x%04x never written: reads 0, not a "
-                                     "real sensor value [U]\n", a);
-                    }
+            } else if (rd) {
+                if (!m->svalid[a] && m->unwritten++ < 32) {
+                    error_printf("a6700-cp-p2s: read of SENSOR_REG_0x%04x never written: reads 0, not a "
+                                 "real sensor value [U]\n", a);
                 }
-                cp_p2s_rx_put(m, pos + 3 + i, m->sreg[a]);
+                cp_p2s_rx_put(m, wire + 3 + i, m->sreg[a]);
                 m->reads++;
             } else {
-                m->sreg[a] = cp_p2s_tx_byte(m, pos + 4 + i);
+                m->sreg[a] = cp_p2s_tx_byte(m, pos + 5 + i);
                 m->svalid[a] = 1;
                 m->writes++;
             }
         }
-        if (m->frames < 64 && addr < CP_P2S_NREG) {
-            error_printf("a6700-cp-p2s: frame %u %s SENSOR_REG_0x%04x x%u\n", m->frames,
-                         readback ? "read" : "write", addr, cnt);
+        if (m->logged < 96) {
+            m->logged++;
+            error_printf("a6700-cp-p2s: frame %u %s SENSOR_REG_0x%04x x%u\n", m->frames, rd ? "read" : "write",
+                         addr, cnt);
         }
         pos += 2 + n;
+        wire += n;
     }
     return pos + 1;
 }
@@ -7172,14 +7176,13 @@ static void cp_p2s_arm_timer(CpP2s *m, unsigned bytes)
 
 static void cp_p2s_launch(CpP2s *m)
 {
-    bool readback = (m->r[0x308 >> 2] & 7) == 1;
     unsigned len;
 
     if (m->busy) {
         m->busy_restart++;
         error_printf("a6700-cp-p2s: launch while a frame is pending: the earlier frame is dropped [U]\n");
     }
-    len = cp_p2s_frame(m, readback);
+    len = cp_p2s_frame(m);
     m->frames++;
     m->bytes += len;
     m->armed = false;
