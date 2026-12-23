@@ -126,11 +126,12 @@ class AvLine(unittest.TestCase):
         self.assertEqual(out[-1].split(), ["100:1", "100:0", "200:1", "300:0"])
 
     def test_a_line_more_than_a_tick_after_its_frame_is_late(self):
-        out = self.run_cmds(["late 30000000 1000 0",          # within a tick of its own stamp
-                             "late 34000000 1000 0",          # more than a tick after its own stamp
-                             "late 34500000 1400000 1000000",  # measured from the frame end, not the stamp
-                             "late 34000000 1400000 1000000"])
-        self.assertEqual(out, ["0", "1", "1", "0"])
+        out = self.run_cmds(["late 34500000 1400000 1000000",  # follows the frame within a tick, measured from its end
+                             "late 34000000 1400000 1000000",
+                             "late 30000000 1000 0",           # no CP frame: no deadline
+                             "late 134000000 1000 0",          # a boundary up to 100 ms away is not late
+                             "late 134000000 50000000 1000000"])  # stamped more than a tick after the frame end: no deadline
+        self.assertEqual(out, ["1", "0", "0", "0", "0"])
 
     def test_pin_16_rising_gives_one_pulse_and_falling_none(self):
         out = self.run_cmds(LOADER + ["pin 16 0", "pin 16 1", "pin 16 1", "rises 16", "pin 16 0", "rises 16"])

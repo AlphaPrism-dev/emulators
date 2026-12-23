@@ -63,7 +63,8 @@
  * stamp + A6700_SIO_CUT_NS.  A frame in flight across a boundary asks for its stop again when the machine resumes.
  * plan AV (role cp, HELLO version 4): Darwin's P09 level changes arrive as LINE frames {id, level, stamp} between the answers; they
  * are queued in stamp order and applied to the CP's input port 0x11 pin 0x10 when the CP resumes at a boundary (sio_line_apply);
- * one applied more than a tick (33.3 ms) after its frame is the stop "link-line-late".
+ * one applied more than a tick (33.3 ms) after the CP frame it follows (within a tick) is the stop "link-line-late"; a line
+ * that follows no CP frame has no deadline.
  * Snapshots are blocked while the device exists.
  */
 #include "qemu/osdep.h"
@@ -283,13 +284,15 @@ static bool sio_line_insert(SioLine *q, unsigned *n, SioLine l)
 
 /*
  * A line is late when it is applied more than one CP tick after the end of the frame it follows.  cp_end is the end of the
- * CP's last frame; a line that does not follow it within a tick is measured from its own stamp.
+ * CP's last frame.  A line that does not follow it within a tick has no deadline: the next lockstep boundary can be up to
+ * 100 ms away, so it is applied at the next resume and is never late.
  */
 static bool sio_line_late(int64_t now, int64_t stamp, int64_t cp_end)
 {
-    int64_t ref = (cp_end > 0 && stamp >= cp_end && stamp - cp_end <= SIO_LINE_TICK_NS) ? cp_end : stamp;
-
-    return now - ref > SIO_LINE_TICK_NS;
+    if (!(cp_end > 0 && stamp >= cp_end && stamp - cp_end <= SIO_LINE_TICK_NS)) {
+        return false;
+    }
+    return now - cp_end > SIO_LINE_TICK_NS;
 }
 /* test-block-end: sio-line */
 
@@ -337,7 +340,7 @@ static bool sio_line_take(A6700SioState *s, const uint8_t *body, uint32_t len)
     return true;
 }
 
-/* Applies the queued lines whose stamp the CP's clock has reached, in stamp order; a late line is the stop link-line-late. */
+/* Applies the queued lines whose stamp the CP's clock has reached, in stamp order; a line late after its CP frame is the stop link-line-late. */
 static void sio_line_apply(A6700SioState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);

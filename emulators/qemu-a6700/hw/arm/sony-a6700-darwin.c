@@ -493,35 +493,43 @@ static void exti_sample(DwExti *e, const uint16_t inp[16])
 }
 
 /*
- * NVIC line of INTxx [W MP Table 1-2 p.271-273]: IRQCMODE 0: INT00..07 -> IRQ4, INT08..31 -> IRQ5; IRQCMODE 1:
- * INT00..07 -> IRQ12, INT08..31 -> IRQ13. RCINTSEL (single channels to IRQ3..10) is refused when non-zero, so no
- * channel is moved elsewhere.
+ * NVIC line of INTxx [I: firmware stub table at word 0x433C + 4n; the manual's Table 1-2 does not describe this part's
+ * IRQ 4..8, 11 and 41]: INT01..05 -> IRQ4..8 (one stub each), INT00/06/07 -> IRQ12, INT08..15 -> IRQ13,
+ * INT16..23 -> IRQ11, INT24..31 -> IRQ41 [O stubs 0x675E..0x67A2 and their channel masks]. IRQCMODE does not move
+ * them. RCINTSEL (single channels to IRQ3..10) is refused when non-zero, so no channel is moved elsewhere.
  */
-static unsigned exti_line_of(bool cmode1, unsigned ch)
+static unsigned exti_line_of(unsigned ch)
 {
-    if (cmode1) {
-        return ch < 8 ? 12 : 13;
+    if (ch >= 1 && ch <= 5) {
+        return ch + 3;
     }
-    return ch < 8 ? 4 : 5;
+    if (ch < 8) {
+        return 12;
+    }
+    if (ch < 16) {
+        return 13;
+    }
+    return ch < 24 ? 11 : 41;
 }
 
 /* IRQnnMON batch of a line [W MP §1.20 p.711-716]: bit k = the k-th channel of the line with ENIR and EIRR set */
-static uint32_t exti_batch(const DwExti *e, bool cmode1, unsigned line)
+static uint32_t exti_batch(const DwExti *e, unsigned line)
 {
     uint32_t pend = e->enir & e->eirr;
+    uint32_t batch = 0;
+    unsigned k = 0;
 
-    if (line == exti_line_of(cmode1, 0)) {
-        return pend & 0xFF;
+    for (unsigned ch = 0; ch < 32; ch++) {
+        if (exti_line_of(ch) == line) {
+            batch |= ((pend >> ch) & 1) << k++;
+        }
     }
-    if (line == exti_line_of(cmode1, 8)) {
-        return (pend >> 8) & 0xFFFFFF;
-    }
-    return 0;
+    return batch;
 }
 
-static bool exti_line(const DwExti *e, bool cmode1, unsigned line)
+static bool exti_line(const DwExti *e, unsigned line)
 {
-    return exti_batch(e, cmode1, line) != 0;
+    return exti_batch(e, line) != 0;
 }
 
 static uint32_t exti_reg_read(const DwExti *e, uint32_t reg)
@@ -2580,9 +2588,8 @@ static bool dw_bt_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
  * modelled); the single-channel IRQs 28..30, 39, 40, 46 have no monitor read [O 0x1AC02..0x1AC5C].
  * plan X.2: IRQCMODE +0x0C (bit 0, reset 0 [W MP p.382]; the firmware never writes it [O]); RCINTSEL0 +0x210 and
  * RCINTSEL1 +0x214 (stored; non-zero is refused, the single-channel selection is not modelled [W MP §4.32-4.33
- * p.383-386]); IRQ04MON +0x24, IRQ05MON +0x28 (the EXTI lines of IRQCMODE 0) and IRQ12MON +0x44, IRQ13MON +0x48
- * (IRQCMODE 1). Under IRQCMODE 1, IRQ4/5 carry only RCINTSEL factors, so they read 0. Under IRQCMODE 0, IRQ12/13
- * carry other sources, which are not modelled: REFUSE. Any other offset is a REFUSE.
+ * p.383-386]); IRQ04MON +0x24, IRQ05MON +0x28, IRQ12MON +0x44, IRQ13MON +0x48 read the batch of the EXTI line
+ * (exti_line_of; IRQCMODE does not change it). Any other offset is a REFUSE.
  */
 static bool dw_exti_fm3 = true;         /* darwin-exti-fm3 */
 
@@ -2590,20 +2597,11 @@ static void dw_exti_update(void);
 
 static bool irqmon_line(unsigned line, uint32_t *v)
 {
-    bool cmode1 = dw.io[0x3100C] & 1;
-
     if (!dw_exti_fm3) {
         return false;
     }
-    if (cmode1 == (line >= 12)) {
-        *v = exti_batch(&dw.exti, cmode1, line);
-        return true;
-    }
-    if (cmode1) {
-        *v = 0;
-        return true;
-    }
-    return false;
+    *v = exti_batch(&dw.exti, line);
+    return true;
 }
 
 static uint32_t dw_mfs_irqmon(unsigned ch);
@@ -2669,9 +2667,8 @@ static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
         dw_drq_changed();
         return true;
     }
-    if (o >= 0x0C && o + size <= 0x10) {                  /* IRQCMODE: selects the EXTI lines */
+    if (o >= 0x0C && o + size <= 0x10) {                  /* IRQCMODE: stored, does not move the EXTI lines */
         st_put(off, size, val);
-        dw_exti_update();
         return true;
     }
     if (o >= 0x210 && o + size <= 0x218) {                /* RCINTSEL0/1 */
@@ -2691,13 +2688,13 @@ static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 /*
  * EXTI 0x40030000 (plan X.2, model X1) [W MP ch.8 p.427-435]. The registers are the pure block above; this is the
  * glue. The pad inputs are the GPIO input level of each pin: the PCR pull-up baseline, overridden by darwin-pins and
- * board-pin [I, as PDIR]. The IRQ lines follow IRQCMODE. =off (darwin-exti-fm3): the registers are stored only, as
- * before plan X.2.
+ * board-pin [I, as PDIR]. The IRQ lines are the firmware's stub layout (exti_line_of). =off (darwin-exti-fm3): the
+ * registers are stored only, as before plan X.2.
  */
 static void dw_exti_update(void)
 {
+    static const uint8_t lines[] = { 4, 5, 6, 7, 8, 11, 12, 13, 41 };
     uint16_t inp[16];
-    bool cmode1 = dw.io[0x3100C] & 1;
 
     if (!dw_exti_fm3) {
         return;
@@ -2709,10 +2706,9 @@ static void dw_exti_update(void)
         inp[p] = in & 0xFFFF;
     }
     exti_sample(&dw.exti, inp);
-    qemu_set_irq(dw.nvic[4], exti_line(&dw.exti, cmode1, 4));
-    qemu_set_irq(dw.nvic[5], exti_line(&dw.exti, cmode1, 5));
-    qemu_set_irq(dw.nvic[12], exti_line(&dw.exti, cmode1, 12));
-    qemu_set_irq(dw.nvic[13], exti_line(&dw.exti, cmode1, 13));
+    for (unsigned i = 0; i < ARRAY_SIZE(lines); i++) {
+        qemu_set_irq(dw.nvic[lines[i]], exti_line(&dw.exti, lines[i]));
+    }
 }
 
 static bool exti_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)

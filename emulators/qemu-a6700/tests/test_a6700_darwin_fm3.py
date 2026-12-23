@@ -131,11 +131,11 @@ int main(void)
             exti_routing_changed(&e);
             printf("ok\n");
         } else if (!strcmp(cmd, "line")) {
-            scanf("%u %u", &a, &b);
-            printf("%u\n", (unsigned)exti_line(&e, a, b));
+            scanf("%u", &a);
+            printf("%u\n", (unsigned)exti_line(&e, a));
         } else if (!strcmp(cmd, "batch")) {
-            scanf("%u %u", &a, &b);
-            printf("%08x\n", exti_batch(&e, a, b));
+            scanf("%u", &a);
+            printf("%08x\n", exti_batch(&e, a));
         } else {
             printf("unknown %s\n", cmd);
             return 2;
@@ -366,9 +366,9 @@ class DarwinFm3Core(unittest.TestCase):
         # ELVR INT06 = H level (01 at bits 13:12); P2A (port 2, pin A) is the power switch (ON = 0) [I]
         out, _ = self.run_cmds([
             "init 1", "ew c 1000", "ew 0 40",     # ELVR H, ENIR INT06 only; the level is low: no factor
-            "er 4", "line 0 4",
+            "er 4", "line 12",
             "pin 2 a 1",                          # power switch released: the H level is detected
-            "er 4", "line 0 4",
+            "er 4", "line 12",
             "ew 8 ffffffbf",                      # EICL clear while the level is still high
             "er 4",                               # re-latched while the level holds [W MP p.430]
             "pin 2 a 0",                          # the level ends: the factor is held until EICL
@@ -386,7 +386,7 @@ class DarwinFm3Core(unittest.TestCase):
 
     def test_level_active_at_power_on_fires_when_enabled(self):
         # L level (the reset ELVR) with P2A = 0: latched at power-on; the line rises when ENIR enables it [MP p.429]
-        out, _ = self.run_cmds(["init 1", "pin 2 a 0", "er 4", "line 0 4", "ew 0 40", "line 0 4"])
+        out, _ = self.run_cmds(["init 1", "pin 2 a 0", "er 4", "line 12", "ew 0 40", "line 12"])
         self.assertEqual(int(out[2], 16) & 0x40, 0x40)
         self.assertEqual(out[3], "0")
         self.assertEqual(out[5], "1")
@@ -394,7 +394,7 @@ class DarwinFm3Core(unittest.TestCase):
     def test_rising_and_falling_edges_latch_once(self):
         out, _ = self.run_cmds([
             "init 1", "ew c 2000", "ew 0 40",           # rising on INT06 (10 at bits 13:12), enabled
-            "pin 2 a 1", "er 4", "line 0 4",            # 0 -> 1 (the seed was 0): latched
+            "pin 2 a 1", "er 4", "line 12",            # 0 -> 1 (the seed was 0): latched
             "ew 8 ffffffbf", "er 4",                    # EICL clears; no level, so no re-latch
             "pin 2 a 1", "er 4",                        # no transition
             "pin 2 a 0", "er 4",                        # 1 -> 0 is not rising
@@ -420,14 +420,19 @@ class DarwinFm3Core(unittest.TestCase):
                                 "pin 2 a 1", "er 4"])
         self.assertEqual(int(out[-1], 16) & 0x40, 0x40)
 
-    def test_irqcmode_selects_the_nvic_lines(self):
-        # P2A (INT06) and P3F (INT15) are low and enabled, the only enabled channels: both latched (reset ELVR = L)
-        out, _ = self.run_cmds(["init 1", "pin 2 a 0", "pin 3 f 0", "ew 0 8040",
-                                "line 0 4", "line 0 5", "line 0 12", "line 0 13",
-                                "line 1 4", "line 1 5", "line 1 12", "line 1 13",
-                                "batch 0 4", "batch 0 5", "batch 1 12", "batch 1 13"])
-        self.assertEqual(out[4:12], ["1", "1", "0", "0", "0", "0", "1", "1"])
-        self.assertEqual(out[12:16], ["00000040", "00000080", "00000040", "00000080"])
+    def test_nvic_lines_follow_the_firmware_stub_table(self):
+        # reset ELVR = L: a low pad level latches an enabled channel. INT06 (P2A), INT15 (P3F), INT18 (P62), INT24 (P59)
+        # are enabled with their pads low, so each raises exactly one line (IRQ12, 13, 11, 41)
+        out, _ = self.run_cmds(["init 1", "pin 2 a 0", "pin 3 f 0", "pin 6 2 0", "pin 5 9 0", "ew 0 01048040",
+                                "line 12", "line 13", "line 11", "line 41", "line 4", "line 8",
+                                "batch 12", "batch 13", "batch 11", "batch 41"])
+        self.assertEqual(out[6:12], ["1", "1", "1", "1", "0", "0"])
+        self.assertEqual(out[12:16], ["00000002", "00000080", "00000004", "00000001"])
+
+    def test_int05_high_level_raises_irq8_not_irq4(self):
+        # P29 (INT05) high at H level (ELVR field 5 = 01 at bits 11:10)
+        out, _ = self.run_cmds(["init 1", "ew c 400", "pin 2 9 1", "ew 0 20", "line 8", "line 4", "line 12"])
+        self.assertEqual(out[-3:], ["1", "0", "0"])
 
     def test_setup_table_pins_reach_their_channels(self):
         # INT16 is P60 and INT01 is P25 in the firmware's EPFR setup list (0x369DC); both rising, both enabled
