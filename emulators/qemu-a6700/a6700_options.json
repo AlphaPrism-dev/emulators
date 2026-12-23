@@ -706,6 +706,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-camcore-events": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-camtdl-ports": {
     "group": "param",
     "type": "uint32"

@@ -4862,6 +4862,8 @@ typedef struct CpCamV {
 static CpCamV *cp_camv;
 static CpRegs *cp_camv_pending_pipe;
 
+static void cp_cev_vsync(int64_t now, uint32_t period_ns);
+
 static uint32_t cp_camv_period_ns(const CpCamV *m)
 {
     uint64_t clocks = (uint64_t)(m->pipe_r[CP_CAMV_GEN_OFF >> 2] & 0x3FFFFFF) + 1;
@@ -4928,6 +4930,7 @@ static void cp_camv_tick(void *opaque)
     }
     m->u0[0x04 >> 2] |= hit;
     cp_camv_update_lines(m);
+    cp_cev_vsync(now, m->last_period_ns);   /* cp-camcore-events: no-op unless on and the sensor streams */
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
         error_printf("a6700-cp-camv-sync: camera V %u at %" PRId64 " ns, period %u ns (MTG CAM0_1 "
                      "0x%08x): VFC_EN 0x%03x, VFC0 MAIN_L 0x%08x%s -> unit 0 input %u: channels "
@@ -7349,6 +7352,228 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
                  CP_P2S_INTID);
 }
 
+/*
+ * cp-camcore-events (default on; file-scope cp_camcore_events): the events of one sensor frame passing the CamCore
+ * capture stages.  No pixel and no buffer is written.  Decode: prism-research artifacts/a6700-work/
+ * plan-CM-liveview-pixels.md; without these events the CP never sees IntPigStartL0 and ends in the
+ * "FW: S-Ele Refresh ng force exception" (0x4B35C4) about 2.4 s after the start.
+ *   [O] INTID 0x34 (handler 0x266838): CLV L0/L1/L2 at 0xF3C10000/0xF3C20000/0xF3C30000, status +0x68 and
+ *       +0x6C write 1 to clear (0x7726D0); bit 26 -> IntPigStartLn, bit 27 -> IntPigEndLn.  The firmware writes
+ *       +0x70 with these bits (0x77071E: 0x08000000 / 0x0C000000); [I] +0x70 is the enable.
+ *   [O] INTID 0x6A (handler 0x7728B4): status 0xF3580794, written back to clear; bit 28 IntCamlvPigStart, bit 29
+ *       IntCamlvPigEnd.  The firmware writes 0x30000000 to +0x798 (0x772102); [I] that is the enable.
+ *   [I] AIF port +0x00 bit 0 (GO) reads 0 when a transfer ends.  Applied only to ports whose word has bit 12
+ *       (the on-chip line links, ch41/ch42/ch47/ch48): they write no DRAM.  A port that writes DRAM keeps GO set,
+ *       because this model writes no data.
+ *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s) and the link start word
+ *       0xF34906D0 bit 0 is set; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
+ *       period/128, period/64, period*3/4 and period*3/4 + period/128 after camera V.
+ */
+#define CP_CEV_CAMLV_INTID  0x6A
+#define CP_CEV_CLV_INTID    0x34
+#define CP_CEV_STAT         0x68
+#define CP_CEV_ENABLE       0x70
+#define CP_CEV_CLV_BITS     (BIT(26) | BIT(27))
+#define CP_CEV_PIG_STAT     0x794
+#define CP_CEV_PIG_ENABLE   0x798
+#define CP_CEV_PIG_BITS     (BIT(28) | BIT(29))
+#define CP_CEV_PORT_LINK    BIT(12)
+
+static bool cp_camcore_events = true;
+
+static const hwaddr cp_cev_page[] = {
+    0xF3C10000ULL, 0xF3C20000ULL, 0xF3C30000ULL,        /* CLV L0..L2 containers */
+    0xF3580000ULL, CP_SLVLINK_BASE,                     /* event status page, sensor link */
+    0xF3C11000ULL, 0xF3C22000ULL, 0xF3C32000ULL,        /* port pages of the link ports */
+};
+enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
+static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
+static const hwaddr cp_cev_port[] = { 0xF3C11480ULL, 0xF3C22200ULL, 0xF3C22400ULL, 0xF3C32200ULL };
+
+typedef struct CpCev {
+    qemu_irq irq_clv;           /* GIC input INTID - 32 (keep) */
+    qemu_irq irq_pig;           /* keep */
+    QEMUTimer *timer;           /* next event of the running frame (keep) */
+    Notifier exit_notifier;     /* keep */
+    int64_t vsync_ns;
+    uint32_t period_ns;
+    uint32_t step;
+    uint32_t frames, raised, go_cleared, logged;
+} CpCev;
+
+static CpCev *cp_cev;
+
+static CpRegs *cp_cev_at(hwaddr abs)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_page); i++) {
+        if (cp_cev_page[i] == (abs & ~0xFFFULL)) {
+            return cp_cev_regs[i];
+        }
+    }
+    return NULL;
+}
+
+static bool cp_cev_streaming(void)
+{
+    return cp_p2s && cp_p2s->sreg[0x19E] == 1 && cp_cev_regs[CEV_LINK] &&
+           (cp_cev_regs[CEV_LINK]->r[0x6D0 >> 2] & 1);
+}
+
+static void cp_cev_lines(CpCev *m)
+{
+    uint32_t clv = 0, pig = 0;
+
+    for (unsigned n = 0; n < 3; n++) {
+        CpRegs *c = cp_cev_regs[n];
+
+        if (c) {
+            clv |= c->r[CP_CEV_STAT >> 2] & c->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS;
+        }
+    }
+    if (cp_cev_regs[CEV_PIG]) {
+        pig = cp_cev_regs[CEV_PIG]->r[CP_CEV_PIG_STAT >> 2] &
+              cp_cev_regs[CEV_PIG]->r[CP_CEV_PIG_ENABLE >> 2] & CP_CEV_PIG_BITS;
+    }
+    qemu_set_irq(m->irq_clv, clv != 0);
+    qemu_set_irq(m->irq_pig, pig != 0);
+}
+
+static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
+{
+    if (r && (r->r[enable >> 2] & bit)) {
+        r->r[word >> 2] |= bit;
+        cp_cev->raised++;
+    }
+}
+
+static int64_t cp_cev_time(const CpCev *m, unsigned step)
+{
+    int64_t p = m->period_ns;
+    const int64_t at[] = { p / 128, p / 64, p * 3 / 4, p * 3 / 4 + p / 128 };
+
+    return m->vsync_ns + at[step];
+}
+
+static void cp_cev_fire(void *opaque)
+{
+    CpCev *m = opaque;
+
+    if (!cp_cev_streaming()) {
+        return;                 /* sensor or link stopped within the frame: nothing more arrives */
+    }
+    switch (m->step) {
+    case 0:
+        cp_cev_set(cp_cev_regs[CEV_PIG], CP_CEV_PIG_STAT, CP_CEV_PIG_ENABLE, BIT(28));
+        break;
+    case 1:
+    case 2:
+        for (unsigned n = 0; n < 3; n++) {
+            cp_cev_set(cp_cev_regs[n], CP_CEV_STAT, CP_CEV_ENABLE, m->step == 1 ? BIT(26) : BIT(27));
+        }
+        if (m->step == 2) {
+            for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
+                CpRegs *p = cp_cev_at(cp_cev_port[i]);
+                uint32_t *w = p ? &p->r[(cp_cev_port[i] & 0xFFF) >> 2] : NULL;
+
+                if (w && (*w & 1) && (*w & CP_CEV_PORT_LINK)) {
+                    *w &= ~1u;
+                    m->go_cleared++;
+                }
+            }
+        }
+        break;
+    default:
+        cp_cev_set(cp_cev_regs[CEV_PIG], CP_CEV_PIG_STAT, CP_CEV_PIG_ENABLE, BIT(29));
+        break;
+    }
+    cp_cev_lines(m);
+    if (++m->step < 4) {
+        timer_mod(m->timer, cp_cev_time(m, m->step));
+    }
+}
+
+/* Camera V (cp_camv_tick): start one frame if the sensor is awake and the link is started. */
+static void cp_cev_vsync(int64_t now, uint32_t period_ns)
+{
+    CpCev *m = cp_cev;
+
+    if (!m || !cp_cev_streaming()) {
+        return;
+    }
+    m->vsync_ns = now;
+    m->period_ns = period_ns;
+    m->step = 0;
+    if (!m->frames++) {
+        error_printf("a6700-cp-camcore-events: first sensor frame at %" PRId64 " ns, period %u ns\n",
+                     now, period_ns);
+    }
+    timer_mod(m->timer, cp_cev_time(m, 0));
+}
+
+/* Called before the generic store: write-1-to-clear status words and the enables.  True if handled. */
+static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
+{
+    hwaddr abs = r->base + word;
+    bool w1c = false, enable = false;
+
+    if (!cp_cev) {
+        return false;
+    }
+    if (r->base >= 0xF3C10000ULL && r->base <= 0xF3C30000ULL && !(r->base & 0xFFFF)) {
+        w1c = word == CP_CEV_STAT || word == CP_CEV_STAT + 4;
+        enable = word == CP_CEV_ENABLE;
+    } else if (r == cp_cev_regs[CEV_PIG]) {
+        w1c = word == CP_CEV_PIG_STAT;
+        enable = word == CP_CEV_PIG_ENABLE;
+    }
+    if (!w1c && !enable) {
+        return false;
+    }
+    r->r[word >> 2] = w1c ? r->r[word >> 2] & ~v : v;
+    if (enable && cp_cev->logged < 16) {
+        cp_cev->logged++;
+        error_printf("a6700-cp-camcore-events: enable 0x%" HWADDR_PRIx " = 0x%08x\n", abs, v);
+    }
+    cp_cev_lines(cp_cev);
+    return true;
+}
+
+static void cp_cev_exit(Notifier *n, void *data)
+{
+    CpCev *m = cp_cev;
+
+    error_printf("a6700-cp-camcore-events: exit: frames %u, status bits set %u, link port GO cleared %u\n",
+                 m->frames, m->raised, m->go_cleared);
+}
+
+static void cp_cev_create(DeviceState *gic)
+{
+    CpCev *m;
+    A6700SnapBlob *b;
+
+    if (!cp_camv || !cp_p2s || !cp_cev_regs[0] || !cp_cev_regs[CEV_PIG] || !cp_cev_regs[CEV_LINK]) {
+        error_printf("sony-a6700-cp: cp-camcore-events=on stays inert: needs cp-camv-sync, cp-imager-p2s, "
+                     "cp-slvsec and cp-camcore\n");
+        return;
+    }
+    m = g_new0(CpCev, 1);
+    m->irq_clv = qdev_get_gpio_in(gic, CP_CEV_CLV_INTID - 32);
+    m->irq_pig = qdev_get_gpio_in(gic, CP_CEV_CAMLV_INTID - 32);
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_cev_fire, m);
+    b = a6700_snap_register("cp-camcore-events", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCev, irq_clv));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCev, irq_pig));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCev, timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCev, exit_notifier));
+    a6700_snap_timer(b, m->timer);
+    cp_cev = m;
+    m->exit_notifier.notify = cp_cev_exit;
+    qemu_add_exit_notifier(&m->exit_notifier);
+    error_printf("sony-a6700-cp: cp-camcore-events=on: per camera V of a streaming sensor, CLV PIG start/end "
+                 "(INTID 0x34) and CamLV PIG start/end (INTID 0x6A) where enabled, link port GO cleared; no "
+                 "pixel is written [I/A]\n");
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -7443,7 +7668,10 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
     }
     cp_port_capture(s, word, v);
-    if (cp_gap_write(s, word, v)) {     /* E9599: no-op unless a cp-hs-latch/-prc-ports/-scu-cmd/-adc-irq opt-in is on */
+    if (cp_cev_write(s, word, v)) {     /* cp-camcore-events: no-op unless on */
+        return;
+    }
+    if (cp_gap_write(s, word, v)) {    /* E9599: no-op unless a cp-hs-latch/-prc-ports/-scu-cmd/-adc-irq opt-in is on */
         return;
     }
     if (cp_vfx_write(s, word, v)) {     /* cp-vfxmix: no-op unless the option is on */
@@ -7530,6 +7758,12 @@ static MemoryRegion *cp_create_regs_at(MemoryRegion *sysmem, const char *name, h
     }
     memory_region_init_io(&s->mr, NULL, &cp_regs_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, priority);
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_page); i++) {
+        /* the CPU reaches the region of the higher priority; cp-isp maps a lower one at some of these bases */
+        if (cp_cev_page[i] == base && priority > 0) {
+            cp_cev_regs[i] = s;
+        }
+    }
     {
         /* E9413 snapshot state: the register words (one section per window base) */
         A6700SnapBlob *b = a6700_snap_register("cp-regs", snap_id, s, sizeof(*s));
@@ -12848,6 +13082,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_create_regs(sysmem, name, cp_camcore_pages[i], CP_CAMCORE_PAGE, false);
         }
     }
+    if (cp_camcore_events) {
+        cp_cev_create(gic);     /* after the camcore pages and the sensor models above */
+    }
     if (cp_stp) {
         /*
          * [O/I] cp-stp (plan AJ): seven plain 0x2000 STP windows; +0x1000 (ACL_STP_REG_READY)
@@ -14147,6 +14384,17 @@ static void cp_set_cp_imager_p2s(Object *obj, bool value, Error **errp)
     cp_imager_p2s = value;
 }
 
+/* cp-camcore-events (default on; file-scope, layout-neutral) */
+static bool cp_get_cp_camcore_events(Object *obj, Error **errp)
+{
+    return cp_camcore_events;
+}
+
+static void cp_set_cp_camcore_events(Object *obj, bool value, Error **errp)
+{
+    cp_camcore_events = value;
+}
+
 /* cp-isp (default on; file-scope, layout-neutral) */
 static bool cp_get_cp_isp(Object *obj, Error **errp)
 {
@@ -15278,6 +15526,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "(INTID 36, frames {0x81, n, addr_hi, addr_lo, data} launched at the +0x800 write after the TX load [A]) "
         "with a 4 KiB sensor register file of what the firmware wrote [A]; never-written registers read 0 and are "
         "logged as [U], no sensor value is invented. =off leaves cp-hs plain storage with no interrupt. Default on");
+    object_class_property_add_bool(oc, "cp-camcore-events", cp_get_cp_camcore_events, cp_set_cp_camcore_events);
+    object_class_property_set_description(oc, "cp-camcore-events",
+        "[model] events of one sensor frame at each camera V while the sensor is awake and the link is started: "
+        "CLV L0..L2 PIG start/end (status 0xF3Cn0068 bits 26/27, INTID 0x34), CamLV PIG start/end (status "
+        "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports; frame timing [A], no pixel is "
+        "written. =off leaves these words plain storage with no interrupt. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
         "[model] plan AJ STP block (PBL STP engine, boot_init_stp, base table 0x119E5A0, E6700045): 7 units at "
