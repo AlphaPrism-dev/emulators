@@ -5154,6 +5154,21 @@ static const struct DwBoardPin {
     { 0x5, 0xD, 0, "P5D [U]" },
     { 0x5, 0xB, 1, "P5B AP XPWR_OFF, high [I]" },
     { 0x2, 0x9, 0, "P29 idles low [I: H-level interrupt re-armed at the end of its own handler, so the line idles low]; low takes the MFS4 entry-5 path at 0xA2E0" },
+    /*
+     * Mechanism position sensors read by the start-up check 0x2838A (and again by 0x21934, error 0x21, via 0x2843C): the
+     * table at 0x392F4 names P25 (0x114, sensor 0, active level 1) and P26 (0x118, sensor 1, active level 0) [O]; the
+     * check reports 0x10 for P25 = 1, 0x11 for P26 = 0 and 0x12 for P60 = 0, so the levels it accepts are (0, 1, 1).
+     * Nothing in the real camera's data shows these three lines (the real RAM holds only the result: no error latched,
+     * TLV 3 data[2] = 0), so all three are [A], chosen as the levels the check treats as normal; P25 = 1 was the
+     * pull-up default and raised error 0x10 (CP 0x87 -> the "Kamerafehler" dialog).
+     */
+    { 0x2, 0x5, 0, "P25 position sensor 0, inactive = 0 [A: the level 0x2838A accepts; real level not in the evidence]" },
+    { 0x2, 0x6, 1, "P26 position sensor 1, inactive = 1 [A: the level 0x2838A accepts; same as the pull-up default]" },
+    { 0x6, 0x0, 1, "P60 mechanism line read as input by 0x2838A, accepted = 1 [A: same as the pull-up default]" },
+    /* 0x13AD4 (TLV 3 data[3] bit 0, battery/pack state 0xD758) reads pin code 0x1A8 = port 3, pin A (the P6A of
+     * cc-mecherr is a mislabel: 0x80 * port + 4 * pin); the real CP RAM holds data[3] = 3, so bit 0 = 1 and the pin
+     * reads 1 [I: the result is pin AND a state test]; ours read 0 (data[3] = 2). */
+    { 0x3, 0xA, 1, "P3A (pin code 0x1A8) pack/battery state input, 1 [I from the real TLV 3 data[3] bit 0]" },
 };
 
 static const struct DwBoardAdc {
