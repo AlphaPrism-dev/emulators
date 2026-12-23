@@ -7408,8 +7408,12 @@ static const MemoryRegionOps cp_regs_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
-                                    hwaddr base, hwaddr size, bool setclr)
+/*
+ * As cp_create_regs, at a chosen priority and snapshot instance id. The id is base >> 12 for every
+ * window that owns its base; a lower-priority window behind other pages needs its own.
+ */
+static MemoryRegion *cp_create_regs_at(MemoryRegion *sysmem, const char *name, hwaddr base,
+                                       hwaddr size, bool setclr, int priority, int snap_id)
 {
     CpRegs *s = g_new0(CpRegs, 1);
 
@@ -7424,16 +7428,22 @@ static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
         s->r[0x2CC / 4] = 0x05;
     }
     memory_region_init_io(&s->mr, NULL, &cp_regs_ops, s, name, size);
-    memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+    memory_region_add_subregion_overlap(sysmem, base, &s->mr, priority);
     {
         /* E9413 snapshot state: the register words (one section per window base) */
-        A6700SnapBlob *b = a6700_snap_register("cp-regs", (int)(base >> 12), s, sizeof(*s));
+        A6700SnapBlob *b = a6700_snap_register("cp-regs", snap_id, s, sizeof(*s));
 
         a6700_snap_keep(b, A6700_SNAP_FIELD(CpRegs, mr));
         a6700_snap_keep(b, A6700_SNAP_FIELD(CpRegs, r));
         a6700_snap_buf(b, s->r, size);
     }
     return &s->mr;
+}
+
+static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
+                                    hwaddr base, hwaddr size, bool setclr)
+{
+    return cp_create_regs_at(sysmem, name, base, size, setclr, 1, (int)(base >> 12));
 }
 
 /*
@@ -12771,10 +12781,10 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         }
         for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_camcore); i++) {
             g_autofree char *name = g_strdup_printf("cp-isp-cam%u", i);
-            MemoryRegion *mr = cp_create_regs(sysmem, name, cp_isp_camcore[i], CP_ISP_SUB_SIZE, false);
 
-            memory_region_del_subregion(sysmem, mr);
-            memory_region_add_subregion_overlap(sysmem, cp_isp_camcore[i], mr, 0);
+            /* snapshot id above every base >> 12 value (20 bits) */
+            cp_create_regs_at(sysmem, name, cp_isp_camcore[i], CP_ISP_SUB_SIZE, false, 0,
+                              0x100000 | (int)(cp_isp_camcore[i] >> 12));
         }
         error_printf("sony-a6700-cp: cp-isp=on: image processing register space (7 cores F40..F46, "
                      "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages, CamCore containers) as plain "
