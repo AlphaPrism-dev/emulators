@@ -1447,6 +1447,12 @@ static int cp_adam_region(uint32_t adam, unsigned size)
     return -1;
 }
 
+/* plan AW: the access lies inside Adam's DDR (adam.ddr, 0x10000000..0x1FFFFFFF) */
+static bool cp_adam_in_ddr(uint32_t adam, unsigned size)
+{
+    return adam >= CP_ADAM_DDR_BASE && (uint64_t)adam - CP_ADAM_DDR_BASE + size <= 0x10000000u;
+}
+
 /* CP window offset -> Adam address (E9423 section 4.2); false = refused hole. */
 static bool cp_adam_xlate(hwaddr off, uint32_t *adam)
 {
@@ -2172,27 +2178,29 @@ static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val
      * 0x17800000..+0x2800000 [O 0x1545BA, G16] in adam.ddr, 0x12 window writes only. The rest of DDR refuses.
      */
     r = cp_adam_region(adam, size);
-    if (r < 0 || r > 4) {
-        return cp_adam_refuse("write address", cpaddr, adam, val, true);
-    }
-    if (r == 4) {
+    if (cp_adam_in_ddr(adam, size)) {
+        /* plan AW: the window is a plain view of Adam's DDR (fixed translation, bank register 0x01010800 [O]) */
         stn_le_p(cp_adam_ddr + (adam - CP_ADAM_DDR_BASE), size, val);
+    } else if (r < 0 || r > 3) {
+        return cp_adam_refuse("write address", cpaddr, adam, val, true);
     } else {
         stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
     }
     if (cp_adam.crc_armed) {
         cp_adam_crc_bytes(val, size);
     }
-    if (!cp_adam.region_hi[r] || adam < cp_adam.region_lo[r]) {
-        cp_adam.region_lo[r] = adam;
-    }
-    if (adam + size > cp_adam.region_hi[r]) {
-        cp_adam.region_hi[r] = adam + size;
+    if (r >= 0) {   /* the boot-request hashes cover the declared regions, incl. the NB archive */
+        if (!cp_adam.region_hi[r] || adam < cp_adam.region_lo[r]) {
+            cp_adam.region_lo[r] = adam;
+        }
+        if (adam + size > cp_adam.region_hi[r]) {
+            cp_adam.region_hi[r] = adam + size;
+        }
     }
     if (cp_adam.win_logged < 16) {
         cp_adam.win_logged++;
         fprintf(stderr, "adam: write %s adam=0x%08x size=%u val=0x%" PRIx64 " pc=0x%08x\n",
-                cp_adam_regions[r].name, adam, size, val, cp_adam_pc());
+                r >= 0 ? cp_adam_regions[r].name : "ddr", adam, size, val, cp_adam_pc());
     }
     return MEMTX_OK;
 }
@@ -2216,6 +2224,10 @@ static MemTxResult cp_adam_real_win_read(void *opaque, hwaddr off, uint64_t *dat
             return cp_adam_refuse("status read before Adam wrote it", cpaddr, adam, 0, false);
         }
         *data = ldl_le_p(cp_adam_regpage + (adam - CP_ADAM_REG_BASE));
+        return MEMTX_OK;
+    }
+    if (cp_adam_in_ddr(adam, size)) {
+        *data = ldn_le_p(cp_adam_ddr + (adam - CP_ADAM_DDR_BASE), size);
         return MEMTX_OK;
     }
     if (adam < CP_ADAM_FE_BASE || adam - CP_ADAM_FE_BASE + size > CP_ADAM_FE_SIZE) {
