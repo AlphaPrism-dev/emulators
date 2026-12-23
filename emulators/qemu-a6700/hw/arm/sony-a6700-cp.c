@@ -647,6 +647,17 @@ static const hwaddr cp_isp_front[] = {
 };
 static const hwaddr cp_isp_f348[] = { 0xF3482000ULL, 0xF3484000ULL, 0xF3486000ULL };
 /*
+ * [O/I] CamCore containers: the table writers address a container base + 0xA000..0xF000 (FUN_007756C6,
+ * run ci-isp1 `UNMAPPED write addr=0xf3c1c000 pc=0x007758e0`), beyond the pages of cp-camcore. Each
+ * container is a 64 KiB storage window below the other models (priority 0 under their 1), so the CamCore
+ * pages with their pinned word and the AIF/AIC port pages keep their own behaviour.
+ */
+static const hwaddr cp_isp_camcore[] = {
+    0xF3400000ULL, 0xF3410000ULL, 0xF3510000ULL, 0xF3610000ULL, 0xF3820000ULL, 0xF3830000ULL,
+    0xF3920000ULL, 0xF3930000ULL, 0xF3A20000ULL, 0xF3A30000ULL, 0xF3C00000ULL, 0xF3C10000ULL,
+    0xF3C20000ULL, 0xF3C30000ULL,
+};
+/*
  * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
  * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
  * Extent [O]: the window descriptor {0xF1280000, 2, 0xF1280000, 0x20000} is written to RAM 0x1ACDC00
@@ -12758,9 +12769,16 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
             cp_create_regs(sysmem, name, cp_isp_f348[i], 0x1000, false);
         }
+        for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_camcore); i++) {
+            g_autofree char *name = g_strdup_printf("cp-isp-cam%u", i);
+            MemoryRegion *mr = cp_create_regs(sysmem, name, cp_isp_camcore[i], CP_ISP_SUB_SIZE, false);
+
+            memory_region_del_subregion(sysmem, mr);
+            memory_region_add_subregion_overlap(sysmem, cp_isp_camcore[i], mr, 0);
+        }
         error_printf("sony-a6700-cp: cp-isp=on: image processing register space (7 cores F40..F46, "
-                     "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages) as plain storage; no status, "
-                     "interrupt or image transfer\n");
+                     "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages, CamCore containers) as plain "
+                     "storage; no status, interrupt or image transfer\n");
     }
     if (s->loader_exec) {
         /*
