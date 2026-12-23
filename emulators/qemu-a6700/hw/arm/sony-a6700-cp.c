@@ -7483,8 +7483,7 @@ static const hwaddr cp_cev_load[] = {   /* load request words of the capture uni
     0xF3580410ULL,                                                      /* FopdAf */
     0xF358051CULL, 0xF358055CULL, 0xF358059CULL, 0xF35805DCULL,         /* FopdTrig */
     0xF3580D10ULL, 0xF3580E10ULL, 0xF3580F10ULL,                        /* FopdRcraw */
-    0xF5800200ULL, 0xF5800C10ULL,                                       /* ZpdAif, ZpdPre */
-};
+};                                      /* ZpdAif +0x200 and ZpdPre +0xC10: page 0xF5800000, cp_zpd_write */
 
 static const hwaddr cp_cev_page[] = {
     0xF3C10000ULL, 0xF3C20000ULL, 0xF3C30000ULL,        /* CLV L0..L2 containers */
@@ -9138,6 +9137,9 @@ static void cp_zpd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
 
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
+    }
+    if (cp_cev && (word == 0x200 || word == 0xC10)) {
+        v &= ~1u;                       /* ZpdAif / ZpdPre load request, see cp_cev_load */
     }
     s->r[word >> 2] = v;
 }
