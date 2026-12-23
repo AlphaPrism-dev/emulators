@@ -6306,6 +6306,8 @@ static void cp_adam_cpus_create(MemoryRegion *space)
                  (unsigned)(NANOSECONDS_PER_SECOND / CP_ADAM_CNTFRQ), 1e9 / CP_ADAM_CNTFRQ);
 }
 
+static void cp_adam_npu_irq_update(void);   /* plan BJ, defined with the NPU registers */
+
 static void cp_adam_real_reset(void *opaque)
 {
     /* a machine reset starts the Adam boot again: the next first request releases CPU0 */
@@ -6326,6 +6328,8 @@ static void cp_adam_real_reset(void *opaque)
      * all 15 blobs of the NB archive [O]; the value itself and that the driver reads 0x03000030 are [I]]
      */
     stl_le_p(cp_adam_pages[CP_ADAM_PAGE_NPU].buf + 0x30, 0xD4);
+    cp_adam_npu_pending = 0;
+    cp_adam_npu_irq_update();
     memset(cp_adam_ddrc, 0, CP_ADAM_DDRC_SIZE);
     memset(cp_adam_phy, 0, CP_ADAM_PHY_SIZE);
     memset(&cp_adam_dev, 0, sizeof(cp_adam_dev));
@@ -6555,12 +6559,83 @@ static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned 
 }
 
 /*
- * plan AP: the derived registers of the NPU, JNP and AIF pages (the rest of each page is storage). No command is
- * executed and no interrupt is raised, so every status the boot path polls reads "idle" [O decode adam-npu-jnp.md]:
+ * plan BJ NPU front end (file-scope state, layout-neutral). The app's VIP driver submits a command buffer in fn 0xFE3AD88:
+ * it appends LOAD_STATE 0x08010E01 = 0x44 (event 4) and END 0x10000000 when the buffer has none (0xFE3AE9C), writes the
+ * buffer address to +0x654 and (size + 7) / 8 | 0x10000 to +0x3A4 (0xFE3AE78..0xFE3AE88) [O]. Its INTID 94 handler
+ * 0xFE36CD0 reads +0x010 and, when non-zero, stores it as the status and sets event flag bit 1; the create's wait
+ * (cmd 4, fn 0xFE375D0, 20000 ticks) and the boot init-states wait (100 ticks) sleep on that flag [O]. The Vivante FE
+ * layout is [I]: opcode = word >> 27 (1 LOAD_STATE: count (25:16, 0 = 1024), state address (15:0), count data words, padded
+ * to 8 bytes; 2 END; 3 NOP, 5 WAIT, 7 STALL: 8 bytes; 6 LINK: jump to the second word). A load of state 0xE01 raises
+ * interrupt bit (value & 0x1F) at once [A timing]; the line is high while pending & +0x014 (enable) is non-zero; a read of
+ * +0x010 returns and clears the pending bits [I]. Other state loads have no effect here [A]; another opcode stops the
+ * program, logs once, and raises nothing (the waiter then times out as before). A fetch error raises bit 31 [I].
+ */
+#define CP_ADAM_NPU_INTID 94
+#define CP_ADAM_NPU_FE_MAX (1u << 20)
+
+static uint32_t cp_adam_npu_pending;
+
+static void cp_adam_npu_irq_update(void)
+{
+    uint32_t en = ldl_le_p(cp_adam_pages[CP_ADAM_PAGE_NPU].buf + 0x14);
+
+    qemu_set_irq(qdev_get_gpio_in(cp_adam_gic_dev, CP_ADAM_NPU_INTID - 32), (cp_adam_npu_pending & en) != 0);
+}
+
+static void cp_adam_npu_fe_run(void)
+{
+    uint32_t pc = ldl_le_p(cp_adam_pages[CP_ADAM_PAGE_NPU].buf + 0x654);
+    uint32_t cmd[2], data[1024];
+
+    for (unsigned n = 0; n < CP_ADAM_NPU_FE_MAX; n++) {
+        unsigned op;
+
+        if (address_space_read(&cp_adam_as, pc, MEMTXATTRS_UNSPECIFIED, cmd, 8) != MEMTX_OK) {
+            fprintf(stderr, "adam: NPU FE fetch error at 0x%08x\n", pc);
+            cp_adam_npu_pending |= 1u << 31;
+            break;
+        }
+        cmd[0] = le32_to_cpu(cmd[0]);
+        cmd[1] = le32_to_cpu(cmd[1]);
+        op = cmd[0] >> 27;
+        if (op == 1) {
+            unsigned cnt = (cmd[0] >> 16) & 0x3FF, addr = cmd[0] & 0xFFFF;
+
+            cnt = cnt ? cnt : 1024;
+            data[0] = cpu_to_le32(cmd[1]);
+            if (cnt > 1 && address_space_read(&cp_adam_as, pc + 8, MEMTXATTRS_UNSPECIFIED, data + 1,
+                                              (cnt - 1) * 4) != MEMTX_OK) {
+                fprintf(stderr, "adam: NPU FE fetch error at 0x%08x\n", pc + 8);
+                cp_adam_npu_pending |= 1u << 31;
+                break;
+            }
+            for (unsigned i = 0; i < cnt; i++) {
+                if (addr + i == 0xE01) {
+                    cp_adam_npu_pending |= 1u << (le32_to_cpu(data[i]) & 0x1F);
+                }
+            }
+            pc += ((1 + cnt + 1) & ~1u) * 4;
+        } else if (op == 2) {
+            break;
+        } else if (op == 3 || op == 5 || op == 7) {
+            pc += 8;
+        } else if (op == 6) {
+            pc = cmd[1];
+        } else {
+            fprintf(stderr, "adam: NPU FE opcode %u (word 0x%08x) at 0x%08x not modelled\n", op, cmd[0], pc);
+            break;
+        }
+    }
+    cp_adam_npu_irq_update();
+}
+
+/*
+ * plan AP: the derived registers of the NPU, JNP and AIF pages (the rest of each page is storage). The boot path
+ * polls these statuses, so they read "idle" [O decode adam-npu-jnp.md]; plan BJ adds the interrupt source above:
  *   - NPU +0x004 idle: all 20 bits set (wait-idle tests (v & 0xFFFFF) == 0xFFFFF; the reset loop tests bit 0 set) [O];
  *   - NPU +0x000 clock control: the written value with bits 17:16 (IDLE_3D / IDLE_2D) set [I], as the reset loop
  *     requires (v & 0x30000) == 0x30000 [O];
- *   - NPU +0x010 interrupt acknowledge: read-to-clear, no source, so 0 [I]; +0x388 reads 0 (reset loop: bit 0 clear is
+ *   - NPU +0x010 interrupt acknowledge: read-to-clear, the pending event bits [I]; +0x388 reads 0 (reset loop: bit 0 clear is
  *     good [O]);
  *   - JNP +0x08 bit 0 and AIF +0x04 busy read 0 [O: init refuses on bit 0 set; AIF loops while non-zero].
  */
@@ -6578,6 +6653,10 @@ static bool cp_adam_npu_read(const CpAdamPage *p, hwaddr off, unsigned size, uin
             w = 0xFFFFFFFF;
             break;
         case 0x010:
+            w = cp_adam_npu_pending;
+            cp_adam_npu_pending = 0;
+            cp_adam_npu_irq_update();
+            break;
         case 0x388:
             w = 0;
             break;
@@ -6632,6 +6711,13 @@ static void cp_adam_page_write(void *opaque, hwaddr off, uint64_t val, unsigned 
     }
     if (p != &cp_adam_pages[CP_ADAM_PAGE_GPIO] || !cp_adam_gpio_write(p->buf, off, val, size)) {
         stn_le_p(p->buf + off, size, val);
+    }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_NPU]) {
+        if ((off & ~3ULL) == 0x14) {
+            cp_adam_npu_irq_update();
+        } else if ((off & ~3ULL) == 0x3A4 && (ldl_le_p(p->buf + 0x3A4) & 0x10000)) {
+            cp_adam_npu_fe_run();
+        }
     }
     if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO]) {
         cp_adam_p3_sync(p->buf);   /* plan AX: also the set / clear aliases 0x01005404 / 0x01005408 */
