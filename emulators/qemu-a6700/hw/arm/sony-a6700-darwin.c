@@ -4765,26 +4765,174 @@ static DwBlock *dw_find(uint32_t off)
     return NULL;
 }
 
+/* test-block-begin: darwin-rtc */
 /*
- * RTC 0x4003B000, only the bits the firmware polls [O darwin_core.bin, bit-band alias 0x42760000]: WTCR1 (+0) bit 3 SRST
- * is written 1 at 0xC7F0 and polled at 0xC7F2; WTCR2 (+4) bit 0 CREAD is written at 0xC828 and polled at 0xC836 / 0xC7E6;
- * 0xC8BA writes WTCLKS (+0x20) = 0 and polls WTCLKM (+0x21) == 2. SRST and CREAD self-clear on the write, WTCLKM reads 2
- * after WTCLKS = 0 [I FM3 RTC]. No running time, no RUN logic, no interrupt; every other byte is plain storage.
+ * RTC 0x4003B000 (FM3 real-time clock) as a set, running clock on the backup supply (plan bu-state).
+ * Firmware decode [O darwin_core.bin, bit-band alias 0x42760000 = byte 0x4003B000]:
+ *  - "Clock valid" is one bit: 0xC800 (the time read, called by the CP frame builder 0x7BC8 and the status builder 0x4C90)
+ *    reads WTCR1 bit 2 (alias +8, RUN).  RUN clear: buffer type 1 and no time; RUN set: CREAD (WTCR2 bit 0, alias +0x80)
+ *    latches the time, 0xC9FA reads WTSR..WTYR as BCD (+0xC sec, +0xD min, +0xE hour, +0xF day, +0x11 month, +0x12 year of
+ *    2000) and the buffer type is 2.  No oscillator-stop bit, no backup flag and no stored setting enters this decision;
+ *    byte [0x20000015] only chooses whether 0xC8BA also loads WTBR/WTCLKS-side settings when it starts the clock.
+ *  - Type 1 is made by the AP command with SRST (0xC7E4: WTCR1 bit 3 written 1, polled until bit 3 and bit 2 are clear);
+ *    type 2 by the AP command that sets the time and starts it (0xC8BA: time bytes, WTCLKS = 0, WTCLKM == 2 poll, ST = bit 0
+ *    written 1, RUN polled until set; with RUN already set it writes the time under WTCR1 bit 5 and waits for bit 6 clear).
+ * Model [I FM3 RTC, A]: ST (bit 0) starts and stops the count and RUN (bit 2) follows it; SRST stops it (both clear);
+ * bit 6 never reads set; CREAD self-clears and latches the running time into the time bytes; a write of the time bytes
+ * under bit 5 re-bases the count when bit 5 is cleared again.  The power-on state is the backup supply keeping the clock
+ * running: ST and RUN set, time = DW_RTC_DEFAULT (2026-12-13 12:00:00, the date of the camera RAM dump [A, fixed so that
+ * runs stay deterministic]), advancing with the guest's virtual clock.  No interrupt, no alarm.
  */
+#define DW_RTC_SIZE     0x40
+#define DW_RTC_DEFAULT_Y 2026
+#define DW_RTC_DEFAULT_M 12
+#define DW_RTC_DEFAULT_D 13
+#define DW_RTC_DEFAULT_H 12
+
+typedef struct DwRtc {
+    uint8_t reg[DW_RTC_SIZE];
+    int64_t base_sec;                   /* seconds since 2000-01-01 00:00:00 at base_ns */
+    int64_t base_ns;
+} DwRtc;
+
+static int64_t dw_rtc_days(int y, int m, int d)      /* days since 2000-01-01 (proleptic Gregorian) */
+{
+    int64_t era;
+    unsigned yoe, doy, doe;
+
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = (unsigned)(y - era * 400);
+    doy = (153u * (unsigned)(m > 2 ? m - 3 : m + 9) + 2) / 5 + (unsigned)d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468 - 10957;
+}
+
+static void dw_rtc_civil(int64_t days, int *y, int *m, int *d)
+{
+    int64_t z = days + 10957 + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = (int)(yoe + era * 400) + (*m <= 2);
+}
+
+static uint8_t dw_rtc_bcd(unsigned v)
+{
+    return (uint8_t)(((v / 10) << 4) | (v % 10));
+}
+
+static unsigned dw_rtc_unbcd(uint8_t b)
+{
+    return (b >> 4) * 10u + (b & 0xF);
+}
+
+/* the running time as BCD in WTSR..WTYR (the CREAD latch) */
+static void dw_rtc_latch(DwRtc *r, int64_t now_ns)
+{
+    int64_t s = r->base_sec + (now_ns > r->base_ns ? (now_ns - r->base_ns) / 1000000000LL : 0);
+    int64_t days = s / 86400;
+    unsigned rem = (unsigned)(s % 86400);
+    int y, m, d;
+
+    dw_rtc_civil(days, &y, &m, &d);
+    r->reg[0xC] = dw_rtc_bcd(rem % 60);
+    r->reg[0xD] = dw_rtc_bcd(rem / 60 % 60);
+    r->reg[0xE] = dw_rtc_bcd(rem / 3600);
+    r->reg[0xF] = dw_rtc_bcd((unsigned)d);
+    r->reg[0x10] = (uint8_t)((days % 7 + 7 + 6) % 7);       /* 2000-01-01 was a Saturday; 0 = Sunday [A] */
+    r->reg[0x11] = dw_rtc_bcd((unsigned)m);
+    r->reg[0x12] = dw_rtc_bcd((unsigned)(y - 2000) % 100);
+}
+
+/* take the count from the time bytes (a start, or the end of a write under bit 5) */
+static void dw_rtc_rebase(DwRtc *r, int64_t now_ns)
+{
+    r->base_sec = dw_rtc_days(2000 + (int)dw_rtc_unbcd(r->reg[0x12]), (int)dw_rtc_unbcd(r->reg[0x11]),
+                              (int)dw_rtc_unbcd(r->reg[0xF])) * 86400 + dw_rtc_unbcd(r->reg[0xE]) * 3600 +
+                  dw_rtc_unbcd(r->reg[0xD]) * 60 + dw_rtc_unbcd(r->reg[0xC]);
+    r->base_ns = now_ns;
+}
+
+static void dw_rtc_reset(DwRtc *r, int64_t now_ns)
+{
+    memset(r->reg, 0, sizeof(r->reg));
+    r->reg[0] = 0x05;                                       /* ST and RUN: the backup supply keeps the clock running */
+    r->reg[0x21] = 2;                                       /* WTCLKM follows WTCLKS = 0 */
+    r->base_sec = dw_rtc_days(DW_RTC_DEFAULT_Y, DW_RTC_DEFAULT_M, DW_RTC_DEFAULT_D) * 86400 + DW_RTC_DEFAULT_H * 3600;
+    r->base_ns = now_ns;
+    dw_rtc_latch(r, now_ns);
+}
+
+static void dw_rtc_write_byte(DwRtc *r, unsigned i, uint8_t v, int64_t now_ns)
+{
+    switch (i) {
+    case 0: {
+        uint8_t old = r->reg[0];
+
+        if (v & 0x08) {                                     /* SRST: stop and reset the count */
+            r->reg[0] = v & ~0x4D;
+            break;
+        }
+        v &= ~0x44;                                         /* RUN is set below; bit 6 reads 0 */
+        if ((v & 1) && !(old & 4)) {
+            dw_rtc_rebase(r, now_ns);                       /* start from the time bytes */
+        }
+        if ((old & 0x20) && !(v & 0x20) && (old & 4)) {
+            dw_rtc_rebase(r, now_ns);                       /* end of a time write while running */
+        }
+        r->reg[0] = v | ((v & 1) ? 4 : 0);
+        break;
+    }
+    case 4:
+        r->reg[4] = v & ~1;                                 /* CREAD self-clears */
+        if ((v & 1) && (r->reg[0] & 4)) {
+            dw_rtc_latch(r, now_ns);
+        }
+        break;
+    case 0x20:
+        r->reg[0x20] = v;
+        if (!v) {
+            r->reg[0x21] = 2;
+        }
+        break;
+    case 0x21:
+        break;                                              /* WTCLKM is read-only */
+    default:
+        r->reg[i] = v;
+        break;
+    }
+}
+
+static void dw_rtc_write(DwRtc *r, unsigned o, unsigned size, uint32_t val, int64_t now_ns)
+{
+    for (unsigned k = 0; k < size && o + k < DW_RTC_SIZE; k++) {
+        dw_rtc_write_byte(r, o + k, (uint8_t)(val >> (8 * k)), now_ns);
+    }
+}
+
+static uint32_t dw_rtc_read(const DwRtc *r, unsigned o, unsigned size)
+{
+    uint32_t v = 0;
+
+    for (unsigned k = 0; k < size && o + k < DW_RTC_SIZE; k++) {
+        v |= (uint32_t)r->reg[o + k] << (8 * k);
+    }
+    return v;
+}
+/* test-block-end: darwin-rtc */
+
+static DwRtc dw_rtc;                                        /* file scope: layout-neutral (E9771) */
+
 static void rtc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 {
-    uint8_t wtclkm = dw.io[off - o + 0x21];
-
-    st_put(off, size, val);
-    dw.io[off - o + 0x21] = wtclkm;                 /* WTCLKM is read-only */
-    if (o <= 0x20 && o + size > 0x20 && !dw.io[off - o + 0x20]) {
-        dw.io[off - o + 0x21] = 2;
-    }
-    if (o <= 0 && o + size > 0) {
-        dw.io[off - o] &= ~0x08;
-    }
-    if (o <= 4 && o + size > 4) {
-        dw.io[off - o + 4] &= ~0x01;
+    if (o + size <= DW_RTC_SIZE) {
+        dw_rtc_write(&dw_rtc, o, size, val, dw_clock_ns());
+    } else {
+        st_put(off, size, val);                             /* beyond the register set: plain storage as before */
     }
 }
 
@@ -4817,6 +4965,7 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_MFS3:
     case BK_MFS5:   ok = dw_mfs_block_read(b, off, o, size, &v); break;
     case BK_DMAC:   ok = dw_dmac_read(off, o, size, &v); break;
+    case BK_RTC:    v = (o + size <= DW_RTC_SIZE) ? dw_rtc_read(&dw_rtc, o, size) : st_get(off, size); break;
     default:        v = st_get(off, size); break;
     }
     if (!ok) {
@@ -4998,7 +5147,7 @@ static const struct DwBoardPin {
     { 0x3, 0xD, 1, "P3D [U]" },
     { 0x3, 0xE, 0, "P3E [U]" },
     { 0x6, 0x2, 1, "P62 [U]" },
-    { 0x0, 0xD, 1, "P0D power-source wait enable [I]" },
+    { 0x0, 0xD, 1, "P0D start-up level; falls to 0 after DW_P0D_FALL_NS (see dw_p0d_fire)" },
     { 0x6, 0x3, 1, "P63 AC adapter, 1 = none [I]" },
     { 0x5, 0x9, 1, "P59 [U]" },
     { 0x5, 0xD, 0, "P5D [U]" },
@@ -5017,11 +5166,34 @@ static const struct DwBoardAdc {
     { 0, 3, 0x800, "unit 0 ch 3 [A, E6700011]" },
     { 1, 4, 0xE00, "power-switch ladder [A, E6700011]" },
     /* plan AS R3, 12-bit values (the firmware uses >>2); which side is normal is [U] unless noted */
-    { 0, 7, 0xD3C, "unit 0 ch 7: 10-bit 847, class 2 of 714/815/879/906 (0x257DC) [A]" },
+    /* the real frame (CP RAM dump 2026-12-13) holds the 10-bit value 535 = 12-bit 0x85C..0x85F, class 0 of 714/815/879/906
+     * (0x257DC) [O]; what the channel measures is [U]: 0x153F0 averages 8 reads gated by feature 8 and ranks them in 5 bands */
+    { 0, 7, 0x85C, "unit 0 ch 7: 10-bit 535, class 0 [O real frame]; quantity [U]" },
     { 0, 6, 0x600, "unit 0 ch 6: 10-bit 384, mean below the alarm ~481 (0x268FE) [A]" },
     { 1, 8, 0x800, "unit 1 ch 8: 10-bit 512, normal side <= 521 (0x247B6, 0x144E2) [O code, A value]" },
     { 1, 5, 0x800, "unit 1 ch 5: 10-bit 512, inert while feature 9 is off [A]" },
 };
+
+/*
+ * P0D (port 0 pin 13, EXTI channel 31 [O X1], an input never written by Darwin [O]).  Readers [O]: the power-source wait 0x941A
+ * (runs only while P0D = 1; logs "PWR BATT" / "PWR ACV" / "USB PWR"), the start-condition check 0x13A52 (P0D = 1 is one of
+ * four conjunct conditions), the getter 0x13736, the edge re-arm 0x1CC2E, and the CP frame +0x62 bit 3 (builder 0x7CC2).
+ * The real camera reads 1 during the loader phase (backup-derived AP reply 0x4A09 has bit 11 set, 20 replies up to icount
+ * 474k) and 0 at run time (real frame +0x62 bit 3 = 0, first frame builder read at about 1.77 s guest) [O].  What drives the
+ * pin is [U]; its role is [I] "power-source wait / start condition active".  The model keeps 1 for the loader phase and
+ * drops it to 0 at DW_P0D_FALL_NS [A, between the two observations]; an explicit darwin-pins / board-pin P0D wins.
+ */
+#define DW_P0D_FALL_NS  500000000LL
+static bool dw_p0d_fall = true;
+static QEMUTimer *dw_p0d_timer;
+
+static void dw_p0d_fire(void *opaque)
+{
+    if (dw_p0d_fall) {
+        dw_pin_set(0x0, 0xD, 0);
+        dw_exti_update();
+    }
+}
 
 static void dw_pin_set(unsigned port, unsigned pin, unsigned level)
 {
@@ -5104,6 +5276,9 @@ static void dw_parse_pins(const char *s)
             error_report("darwin-pins: '%s' is not P<port><pin>:<0|1> (hex digits, e.g. P5B:1), "
                          "tokens separated by '/'", t);
             exit(1);
+        }
+        if (port == 0 && pin == 0xD) {
+            dw_p0d_fall = false;                /* an explicit P0D level wins over the timed fall */
         }
         dw_pin_set(port, pin, t[4] - '0');
     }
@@ -5202,6 +5377,11 @@ static void sony_a6700_darwin_init(MachineState *machine)
     dw_board_inputs();                                         /* T.1: board defaults first */
     dw_parse_adc(ms->adc);
     dw_parse_pins(ms->pins);
+    dw_rtc_reset(&dw_rtc, dw_clock_ns());                      /* set, running clock on the backup supply */
+    dw_p0d_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_p0d_fire, NULL);
+    if (dw_board_power_on && dw_p0d_fall) {
+        timer_mod(dw_p0d_timer, dw_clock_ns() + DW_P0D_FALL_NS);
+    }
     st_put(0x39004, 4, 0xFFFFFFFF);                            /* CRCINIT reset [I] */
     dw.crc = 0xFFFF;
 
@@ -5633,6 +5813,9 @@ static void dw_set_board_pin(Object *obj, const char *value, Error **errp)
                        "tokens separated by '/'", t);
             g_strfreev(tok);
             return;
+        }
+        if (port == 0 && pin == 0xD) {
+            dw_p0d_fall = false;                /* an explicit P0D level wins over the timed fall */
         }
         dw_pin_set(port, pin, t[4] - '0');
     }
