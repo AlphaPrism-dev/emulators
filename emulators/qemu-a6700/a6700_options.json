@@ -770,6 +770,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-frc-2mhz": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-front-media": {
     "group": "param",
     "type": "uint32"
@@ -963,7 +967,7 @@
     "type": "str"
    },
    "cp-sio-peer-bonobo": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "cp-sio-window": {

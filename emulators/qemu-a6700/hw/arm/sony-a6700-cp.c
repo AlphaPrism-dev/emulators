@@ -3377,7 +3377,8 @@ static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_pe
  *       +0x114+8k, start/mode +0x110+8k (written last, 1 = one-shot; 0 = stop, 0x27126C), status
  *       +0xF4 (bit k), clear +0xFC, init writes +0xF8 = 0x3FF.  The sync ISR arms 0xBC7500 ->
  *       0x7957C4(slot 0x14 = unit 2 channel 0, delay 0x104A/0x1388 + r0, mode 1); 8 steps of
- *       0x104A = 33.36 ms = one 29.97 Hz frame, so the delay unit is 1 us [I].
+ *       0x104A = 33.36 ms = one 29.97 Hz frame, so the delay unit is 1 us [I].  Superseded by
+ *       cp-frc-2mhz (0.5 us, so the 8 steps span one 59.94 Hz frame) [I].
  *   [O] MTG VPH_PNL (cp-pipe +0x9A0): bit 31 on/off (0xB8179C), bits 25:0 period (0xB817FC); the
  *       cold run writes 0x800DBF23 = 900,900 + 1 clocks = exactly one 59.94 Hz frame at 54 MHz
  *       [I, E9648; read as 29.97 Hz at 27 MHz [A] before E9648].
@@ -3450,13 +3451,32 @@ typedef struct CpVphU2Cmp {
 static CpVphU2Cmp *cp_vphu2;
 static bool cp_vphs_sync_frame;     /* E9866 cp-vph-sync-frame, set at creation */
 
+/*
+ * cp-frc-2mhz (default on, =off keeps 1 us steps): the counter +0xE0 and the compare timers of the
+ * three event-router units count at 2 MHz.
+ *   [O] the handler 0x4DCBAC is named "int_2khz_handler" (string 0x4DCC68) and re-arms itself on
+ *       unit 1 (slot 10) at argument + 1000 counts; it reads "now" from unit 0 (0x795800(0)), so
+ *       units 0 and 1 share one time base.
+ *   [O] real CP RAM: two consecutive runs of its hook 0xAA1AC2 are stamped 492 us apart
+ *       (CNTPCT / 2, 0xBD16E0).  0xA8DDA8 drops the Bonobo tick when the interval is above
+ *       4 * [0x1955C2B] = 748 us or below 4 * [0x1955C2C] = 200 us.
+ *   [I] hence 1000 counts = 500 us.  Unit 2 is given the same rate [A] (one IP block; a timer armed
+ *       with a "now" value of another unit must not be in the future by seconds).
+ */
+static bool cp_frc_2mhz = true;
+
+static int64_t cp_frc_unit_ns(void)
+{
+    return cp_frc_2mhz ? 500 : 1000;
+}
+
 static uint32_t cp_vphu2_counter(int64_t now)
 {
     if (!cp_vphu2->origin_set) {
         cp_vphu2->origin_set = true;
         cp_vphu2->origin_ns = now;
     }
-    return (uint32_t)((now - cp_vphu2->origin_ns) / 1000);
+    return (uint32_t)((now - cp_vphu2->origin_ns) / cp_frc_unit_ns());
 }
 
 static uint32_t cp_vphs_period_ns(const CpVphSync *m)
@@ -4217,7 +4237,8 @@ static void cp_vphs_u2_written(CpVphSync *m, hwaddr word)
             uint32_t delta = delay_us - cnt;    /* modulo 2^32 us */
 
             m->rtg_deadline[ch] = cp_vphu2->origin_ns +
-                                  ((now - cp_vphu2->origin_ns) / 1000 + delta) * 1000;
+                                  ((now - cp_vphu2->origin_ns) / cp_frc_unit_ns() + delta) *
+                                  cp_frc_unit_ns();
             if (m->rtg_deadline[ch] <= 0) {
                 m->rtg_deadline[ch] = 1;        /* 0 means "not armed" */
             }
@@ -4230,7 +4251,7 @@ static void cp_vphs_u2_written(CpVphSync *m, hwaddr word)
                              delta > 0x7FFFFFFFu ? (uint32_t)-delta : delta);
             }
         } else if (mode) {
-            m->rtg_deadline[ch] = now + (int64_t)delay_us * 1000;
+            m->rtg_deadline[ch] = now + (int64_t)delay_us * cp_frc_unit_ns();
             cp_vphs_rtg_rearm(m);
             if (m->rtg_fires < 12) {
                 error_printf("a6700-cp-vph-sync: unit 2 timer %d started: mode %u, %u us\n",
@@ -4369,7 +4390,7 @@ static void cp_vphu2_create(bool compare, bool sync_frame)
         a6700_snap_register("cp-vph-u2-compare", 0, c, sizeof(*c));
         cp_vphu2 = c;
         error_printf("sony-a6700-cp: cp-vph-u2-compare=on (E9866): unit-2 one-shot timer values "
-                     "are compare values on the 1 us counter +0xE0 [A origin at run start]; "
+                     "are compare values on the FRC counter +0xE0 [A origin at run start]; "
                      "sync events latch the counter in +0x20+4k\n");
     }
     if (sync_frame) {
@@ -4526,6 +4547,45 @@ typedef struct CpSioPeer {
 
 static CpSioPeer *cp_siop;
 
+/*
+ * Status exchange of the running MCU (40-byte full-duplex frames; TX `39 07 07 <page> <commands>`):
+ *   [O] the CP copies a reply only when byte 2 is 7 and, with n = byte 3, the XOR of the LE halfwords
+ *       1 .. 18-n, XORed with halfword 19, is 0x0F0F (0xA8BFBA, 0xA8C31C); the validated frame in real
+ *       CP RAM has n = 4.
+ *   [O] bytes 4..9 are the two-axis-plus position words the parser 0x40DA90 reads (0xA8D576); the live
+ *       camera holds them at -2, -1, -3 with targets 0.
+ *   [A] no command field of the TX frame is decoded, so the carriage stays centred (positions 0), and
+ *       every other status field is 0 [U]; TX bytes 4..7 are logged when they change.
+ * The CP polls the ready line P11.9 (0xA8BCEE) before each exchange; the MCU holds it high [A: no busy
+ * time].
+ */
+#define CP_SIOP_STATUS_LEN      40
+#define CP_SIOP_READY_PIN       "11.9"
+
+static uint32_t cp_siop_status_frames;
+
+static void cp_siop_status(uint8_t *w)
+{
+    static uint32_t last_cmd, changes;
+    uint32_t cmd = w[4] | (w[5] << 8) | (w[6] << 16) | ((uint32_t)w[7] << 24);
+    uint16_t ck;
+
+    if (!cp_siop_status_frames++ || cmd != last_cmd) {
+        if (changes++ < CP_SIOP_LOG_FIRST) {
+            error_printf("a6700-cp-sio-peer: status %u: kind 0x%02x page %u, TX bytes 4..7 %02x %02x "
+                         "%02x %02x (command fields not decoded)\n", cp_siop_status_frames, w[1], w[3],
+                         w[4], w[5], w[6], w[7]);
+        }
+        last_cmd = cmd;
+    }
+    memset(w, 0, CP_SIOP_STATUS_LEN);
+    w[2] = 0x07;
+    w[3] = 4;
+    ck = (w[2] | (w[3] << 8)) ^ 0x0F0F;     /* all other covered halfwords are 0 */
+    w[38] = ck & 0xFF;
+    w[39] = ck >> 8;
+}
+
 /* TX frame w[0..len) -> reply written over w (first len bytes); false = not a frame, idle fill instead */
 static bool cp_siop_exchange(CpSioPeer *p, uint8_t *w, unsigned len, uint8_t idle)
 {
@@ -4537,6 +4597,10 @@ static bool cp_siop_exchange(CpSioPeer *p, uint8_t *w, unsigned len, uint8_t idl
     if (len < 8 || len > sizeof(tx) || w[0] != 0x39) {
         p->frames[3]++;
         return false;
+    }
+    if (len == CP_SIOP_STATUS_LEN && (w[1] < 0x0D || w[1] > 0x0F)) {
+        cp_siop_status(w);
+        return true;
     }
     memcpy(tx, w, len);
     switch (tx[1]) {
@@ -4586,8 +4650,9 @@ static void cp_siop_exit(Notifier *n, void *data)
     CpSioPeer *p = cp_siop;
 
     error_printf("a6700-cp-sio-peer: exit: frames header %u data %u trailer %u (cmd!=0: %u) other %u, "
-                 "NAKs %u, final sum 0x%04x, last W 0x%04x\n", p->frames[0], p->frames[1], p->frames[2],
-                 p->cmd_frames, p->frames[3], p->naks, p->sum & 0xFFFF, p->last_w);
+                 "NAKs %u, final sum 0x%04x, last W 0x%04x, status %u\n", p->frames[0], p->frames[1],
+                 p->frames[2], p->cmd_frames, p->frames[3], p->naks, p->sum & 0xFFFF, p->last_w,
+                 cp_siop_status_frames);
 }
 
 static void cp_siox_fire(void *opaque)
@@ -4876,14 +4941,14 @@ static bool cp_camv_enabled(const CpCamV *m)
     return m->pipe_r[CP_CAMV_GEN_OFF >> 2] & BIT(31);
 }
 
-/* Unit-0 counter +0xE0 [A]: 1 us steps from the model's first run start. */
+/* Unit-0 counter +0xE0: FRC steps (cp-frc-2mhz) from the model's first run start [A]. */
 static uint32_t cp_camv_counter(CpCamV *m, int64_t now)
 {
     if (!m->origin_set) {
         m->origin_set = true;
         m->origin_ns = now;
     }
-    return (uint32_t)((now - m->origin_ns) / 1000);
+    return (uint32_t)((now - m->origin_ns) / cp_frc_unit_ns());
 }
 
 /* Level lines of unit 0 from the register words. */
@@ -5035,7 +5100,8 @@ static void cp_camv_written(const CpRegs *r, hwaddr word)
             uint32_t delta = value - cnt;       /* compare match, modulo 2^32 us */
 
             m->rtg_deadline[ch] = m->origin_ns +
-                                  ((now - m->origin_ns) / 1000 + delta) * 1000;
+                                  ((now - m->origin_ns) / cp_frc_unit_ns() + delta) *
+                                  cp_frc_unit_ns();
             if (m->rtg_deadline[ch] <= 0) {
                 m->rtg_deadline[ch] = 1;        /* 0 means "not armed" */
             }
@@ -5114,7 +5180,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
     qemu_add_vm_change_state_handler(cp_camv_vm_state, m);
     error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (27 MHz [I]) -> "
                  "VFC0 0xF5411414[23:0] += 1 [I] and unit-0 event input %u [A] -> INTID 0x25; "
-                 "unit-0 counter +0xE0 (1 us [I], free-running [A]), channel latch and compare "
+                 "unit-0 counter +0xE0 (FRC steps, free-running [A]), channel latch and compare "
                  "timers -> INTID 0x26; no other register or reply; "
                  "opt-in until verified\n", CP_CAMV_INPUT);
 }
@@ -6583,7 +6649,7 @@ static uint32_t cp_evr1_counter(CpEvr1 *m, int64_t now)
         m->origin_set = 1;
         m->origin_ns = now;
     }
-    return (uint32_t)((now - m->origin_ns) / 1000);
+    return (uint32_t)((now - m->origin_ns) / cp_frc_unit_ns());
 }
 
 static void cp_evr1_update(CpEvr1 *m)
@@ -6665,7 +6731,8 @@ static void cp_evr1_written(CpRegs *r, hwaddr word)
             uint32_t cnt = cp_evr1_counter(m, now);
             uint32_t delta = cmp - cnt;             /* modulo 2^32 us */
 
-            m->deadline[k] = m->origin_ns + ((now - m->origin_ns) / 1000 + delta) * 1000;
+            m->deadline[k] = m->origin_ns +
+                             ((now - m->origin_ns) / cp_frc_unit_ns() + delta) * cp_frc_unit_ns();
             if (m->deadline[k] <= 0) {
                 m->deadline[k] = 1;
             }
@@ -6705,7 +6772,7 @@ static void cp_evr1_create(MemoryRegion *mr, DeviceState *gic)
     cp_evr1 = m;
     qemu_add_vm_change_state_handler(cp_evr1_vm_state, m);
     error_printf("sony-a6700-cp: cp-evsel-u1=on (E9870): event-router unit 1 0xF4840000, status/"
-                 "clear/enable lines INTID 0x27, one-shot timers (compare values on the 1 us "
+                 "clear/enable lines INTID 0x27, one-shot timers (compare values on the FRC "
                  "counter +0xE0) INTID 0x28; no event source, no synthetic input events\n");
 }
 
@@ -13272,6 +13339,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                                                 CP_LENS_DETECT_RESET_HIGH : "",
                                                 adam_boot || cp_lens_detect_open ? "," : "",
                                                 CP_CTL_IDLE_HIGH);
+        if (s->cp_sio_peer_bonobo) {    /* the Bonobo MCU's ready line, see cp_siop_status */
+            char *with_bnb = g_strdup_printf("%s%s%s", high, *high ? "," : "", CP_SIOP_READY_PIN);
+
+            g_free(high);
+            high = with_bnb;
+        }
         if (s->spi0_slave) {
             /* E6700003 [A]: the REQ input reads high (deasserted) until the AP drives it */
             char *with_req = g_strdup_printf("%s%s%s", high, *high ? "," : "",
@@ -14933,6 +15006,17 @@ static void cp_set_lens_detect_open(Object *obj, bool value, Error **errp)
     cp_lens_detect_open = value;
 }
 
+/* cp-frc-2mhz (default on): see the contract at cp_frc_unit_ns(). */
+static bool cp_get_frc_2mhz(Object *obj, Error **errp)
+{
+    return cp_frc_2mhz;
+}
+
+static void cp_set_frc_2mhz(Object *obj, bool value, Error **errp)
+{
+    cp_frc_2mhz = value;
+}
+
 /* E9770 cp-mtg-ref-tick (opt-in until verified) */
 static bool cp_get_mtg_ref_tick(Object *obj, Error **errp)
 {
@@ -15436,8 +15520,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-sio-peer-bonobo", cp_get_sio_peer_bonobo,
                                    cp_set_sio_peer_bonobo);
     object_class_property_set_description(oc, "cp-sio-peer-bonobo",
-                                          "[stand-in] E9873: software peer for the Bonobo (H8) download "
-                                          "link on SIO channel 4 (needs cp-sio-xfer=on): replies to the "
+                                          "[model] E9873: the Bonobo (H8) MCU on SIO channel 4 (needs "
+                                          "cp-sio-xfer=on): 40-byte status frames (centred carriage, "
+                                          "ready line P11.9 high); download: replies to the "
                                           "0x0E/0x0F/0x0D frames with the running 16-bit word sum of the "
                                           "data received earlier (RX bytes 4,5) and cmd<<4 in byte 3 of "
                                           "0x0D frames, the values the CP reply parsers 0xA50490 and "
@@ -15810,6 +15895,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0xF90AA4 / 0xF90AA5, read inverted by LIF 0xA2CA9E) reads 1 "
                                           "from reset: empty mount, no lens is modelled (default: on, "
                                           "=off for a control)");
+    object_class_property_add_bool(oc, "cp-frc-2mhz", cp_get_frc_2mhz, cp_set_frc_2mhz);
+    object_class_property_set_description(oc, "cp-frc-2mhz",
+                                          "[model] the event-router FRC counters (+0xE0) and compare "
+                                          "timers count at 2 MHz (int_2khz_handler period 1000 = 500 "
+                                          "us); =off keeps 1 us steps (default: on)");
     object_class_property_add(oc, "cp-mtg-recv-period-ns", "uint32", cp_get_mtg_recv_period_ns,
                               cp_set_mtg_recv_period_ns, NULL, NULL);
     object_class_property_set_description(oc, "cp-mtg-recv-period-ns",
