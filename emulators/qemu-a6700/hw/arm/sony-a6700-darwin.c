@@ -3037,6 +3037,7 @@ static bool dw_sio_bapply_set;
 static int64_t dw_sio_offset;           /* [harness] sio-vclock-offset-ns: Darwin vclock minus AP vclock */
 static bool dw_sio_offset_set;
 static int64_t dw_sio_last_at;
+static int64_t dw_sio_cp_cut;       /* plan AR: the cut at the end of the CP frame in flight, 0 = none (file scope, layout-neutral) */
 static GQueue dw_sioq = G_QUEUE_INIT;   /* received XFERs not yet applied, in stamp order */
 static QEMUTimer *dw_sio_timer;
 
@@ -3133,11 +3134,22 @@ static void dw_sio_arm(void)
     timer_mod(dw_sio_timer, dw_sio_ev_at(head));
 }
 
-/* A resume fires the frames whose stamp is already past (the stop overshoot, plan U notes 2). */
+/*
+ * A resume fires the frames whose stamp is already past (the stop overshoot, plan U notes 2). A CP frame that ends
+ * after the boundary of its epoch had its cut dropped (a6700_timebase_cut ignores a cut at or after next_ns), so the
+ * resume asks for it again until the end is reached, as the CP role does (sio_vm_change in a6700-sio.c).
+ */
 static void dw_sio_vm_change(void *opaque, bool running, RunState state)
 {
     if (running) {
-        dw_sio_drain(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        dw_sio_drain(now);
+        if (dw_sio_cp_cut > now) {
+            a6700_timebase_cut(dw_sio_cp_cut);
+        } else {
+            dw_sio_cp_cut = 0;
+        }
     }
 }
 
@@ -3333,7 +3345,12 @@ static void dw_sio_receive(unsigned who, uint32_t seq, int64_t stamp, int64_t t_
                      in[0], who ? 0 : r->ans[0], dw_icount());
     }
     /* plan U.1.2: the AP's cut, in Darwin's clock; plan AR: the CP's is the end of T plus the settle, after the last event */
-    a6700_timebase_cut(who ? at + t_ns + A6700_SIO_SETTLE_NS : at + A6700_SIO_CUT_NS);
+    if (who) {
+        dw_sio_cp_cut = at + t_ns + A6700_SIO_SETTLE_NS;
+        a6700_timebase_cut(dw_sio_cp_cut);
+    } else {
+        a6700_timebase_cut(at + A6700_SIO_CUT_NS);
+    }
     dw_sio_arm();
 }
 
