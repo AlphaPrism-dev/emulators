@@ -23120,27 +23120,69 @@ static void a6700_i2c_register(void)
 type_init(a6700_i2c_register);
 
 /*
+ * eMMC SDHCI vendor word +0xF8 (0xF10D60F8), the register of the existing eMMC controller model; no option of its own.
+ * [O emmc.ko text 0x1dd8..0x1de8] init reads it once and keeps bit 2 in [host+0x7c]; [O 0x3e00..0x3e2c] the clock
+ * code does a read-modify-write of this word that sets or clears bit 2 to follow [host+0x7c] and keeps every other bit.
+ * [O set_host_params, bi-emmc-usb.md A.1] with [host+0x7c] set the driver skips the per-request clock-enable wait (5 SD clocks,
+ * a jiffy-granular spin: 709 calls in run bd-ap). Bit 2 = "SD clock free-running" [I]; the real camera's remount time
+ * (1.4 ms per FAT partition, hw3 dmesg) fits only the skip [I]. The live value of the word is [U] (no SDHCI dump
+ * has +0xF8). Reset value 0x4 [I]; a write stores the word, so the driver's read-modify-write is idempotent.
+ * File scope, no vmstate (E9771).
+ */
+static uint32_t a6700_emmc_vendor_f8 = 0x4;
+
+static uint64_t a6700_emmc_vendor_read(void *opaque, hwaddr off, unsigned size)
+{
+    return a6700_emmc_vendor_f8;
+}
+
+static void a6700_emmc_vendor_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    a6700_emmc_vendor_f8 = (uint32_t)val;
+}
+
+static const MemoryRegionOps a6700_emmc_vendor_ops = {
+    .read = a6700_emmc_vendor_read,
+    .write = a6700_emmc_vendor_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
  * AP-09 plan AE: CCG HPI target at i2c0 0x08 (ap-ccg-hpi, default ON; =off leaves 0x08 unpopulated, so it NACKs).
  * [I] the same HPI semantics as the Darwin model (sony-a6700-darwin.c, dw_ccg_*; X11): a 16-bit address, low byte
  * first; the address count resets on START_SEND; reads use the current address; both auto-increment. Three sections
  * x 16 parts x 256 bytes, as in Darwin; sections 3..15 read 0 and drop writes [A].
  * [U] the same chip as Darwin's CCG, or a second one. This is a separate instance: the AP runs in its own QEMU
  * process, so the two register files cannot be shared without a new link.
- * [A] reset: DEVICE_MODE (0x0000) = 0x01, FW1 (the driver accepts 0..2; FW1 vs FW2 [U]); everything else 0. INTR
- * stays 0: the AP's INT pin (Backup 0xF908AF/B0) is not decoded [U] and is not wired, so there is no reset event.
+ * [A] reset: DEVICE_MODE (0x0000) = 0x01, FW1 (the driver accepts 0..2; FW1 vs FW2 [U]); everything else 0.
+ * No partner attached [A]: the only event is RESET_COMPLETE.
+ * Pins [O Backup map A, cp_volume lookup; usb_beets.ko 0x96dc..0x9744, 0x9b20..0x9b94]: 0xF908AD/AE = 0x11/0x0D
+ * = P17.13 (the driver writes 0 in suspend and 1 in resume, then calls request_threaded_irq, rising edge) and
+ * 0xF908AF/B0 = 0x11/0x0F = P17.15 (INT; INTID 88 + 15 = 103, the "Beets" line of the real /proc/interrupts [O]).
+ * [I] P17.13 is the chip's reset/enable input, high = running: a falling edge resets the chip (registers to the
+ * reset values, INT low) and a rising edge starts its boot. After the boot time [A] the chip reports
+ * RESET_COMPLETE [O code 0x80, as the Darwin model]: RESPONSE (0x7E) = 0x80 and INTR bit 0 set. INT (P17.15) is high
+ * while INTR != 0 [I: the request is rising edge]; the INTR write-1-to-clear lowers it. Nothing else raises INT. With
+ * gpio-model off there is no pin to wire: the chip answers on the bus but raises no event (one log line).
  */
 #define TYPE_A6700_CCG_HPI "a6700-ccg-hpi"
 #define A6700_CCG_HPI_SECTIONS 3
 #define A6700_CCG_HPI_INTR     0x06     /* [O] CY_HPI_DEV_REG_INTR_ADDR: write-1-to-clear */
 #define A6700_CCG_HPI_RESP     0x7E     /* [O] CY_HPI_DEV_REG_RESPONSE */
+#define A6700_CCG_HPI_RESET_COMPLETE 0x80   /* [O] response code, as DW_CCG_RESET in the Darwin model */
+#define A6700_CCG_HPI_BOOT_NS  20000000LL   /* [A] time from the reset release to RESET_COMPLETE */
+#define A6700_CCG_XRES_LINE    (17 * 32 + 13)   /* [O] Backup 0xF908AD/AE: port 17, bit 13 */
+#define A6700_CCG_INT_LINE     (17 * 32 + 15)   /* [O] Backup 0xF908AF/B0: port 17, bit 15 */
 
+/* test-block-begin: ap-ccg-hpi */
 typedef struct A6700CcgHpiState {
     I2CSlave parent_obj;
     uint8_t mem[A6700_CCG_HPI_SECTIONS][16][256];
     uint16_t addr;
     unsigned an;                       /* address bytes received in this transfer */
 } A6700CcgHpiState;
-OBJECT_DECLARE_SIMPLE_TYPE(A6700CcgHpiState, A6700_CCG_HPI)
 
 /* the registers the master cannot change: the same set as dw_ccg_ro in sony-a6700-darwin.c */
 static bool a6700_ccg_hpi_ro(unsigned sec, unsigned part, unsigned off)
@@ -23173,14 +23215,82 @@ static uint8_t a6700_ccg_hpi_get(A6700CcgHpiState *s, uint16_t a)
     return sec < A6700_CCG_HPI_SECTIONS ? s->mem[sec][part][a & 0xFF] : 0;
 }
 
-static void a6700_ccg_hpi_reset(DeviceState *d)
+static void a6700_ccg_hpi_reset_regs(A6700CcgHpiState *s)
 {
-    A6700CcgHpiState *s = A6700_CCG_HPI(d);
-
     memset(s->mem, 0, sizeof(s->mem));
     s->addr = 0;
     s->an = 0;
     s->mem[0][0][0x00] = 0x01;         /* DEVICE_MODE: FW1 [A] */
+}
+
+/* INT (P17.15) is high while any INTR bit is set [I] */
+static bool a6700_ccg_hpi_int_level(const A6700CcgHpiState *s)
+{
+    return s->mem[0][0][A6700_CCG_HPI_INTR] != 0;
+}
+
+/* the chip finished its boot: RESET_COMPLETE in RESPONSE and INTR bit 0 [O code 0x80; the Darwin model] */
+static void a6700_ccg_hpi_reset_complete(A6700CcgHpiState *s)
+{
+    s->mem[0][0][A6700_CCG_HPI_RESP] = A6700_CCG_HPI_RESET_COMPLETE;
+    s->mem[0][0][A6700_CCG_HPI_INTR] |= 0x01;
+}
+/* test-block-end: ap-ccg-hpi */
+
+OBJECT_DECLARE_SIMPLE_TYPE(A6700CcgHpiState, A6700_CCG_HPI)
+
+/*
+ * File scope, no struct field (E9771): the INT output to P17.15 and the boot timer. One CCG per machine.
+ */
+static qemu_irq a6700_ccg_hpi_int_out;
+static QEMUTimer *a6700_ccg_hpi_boot_timer;
+
+static void a6700_ccg_hpi_int_update(A6700CcgHpiState *s)
+{
+    qemu_set_irq(a6700_ccg_hpi_int_out, a6700_ccg_hpi_int_level(s));
+}
+
+/* the chip's reset: registers to their reset values, no pending boot, INT low */
+static void a6700_ccg_hpi_chip_reset(A6700CcgHpiState *s)
+{
+    timer_del(a6700_ccg_hpi_boot_timer);
+    a6700_ccg_hpi_reset_regs(s);
+    a6700_ccg_hpi_int_update(s);
+}
+
+static void a6700_ccg_hpi_reset(DeviceState *d)
+{
+    a6700_ccg_hpi_chip_reset(A6700_CCG_HPI(d));
+}
+
+static void a6700_ccg_hpi_boot_done(void *opaque)
+{
+    A6700CcgHpiState *s = opaque;
+
+    a6700_ccg_hpi_reset_complete(s);
+    a6700_ccg_hpi_int_update(s);
+}
+
+/* P17.13 (Backup 0xF908AD/AE): low resets the chip, high releases it and starts its boot [I] */
+static void a6700_ccg_hpi_xres(void *opaque, int n, int level)
+{
+    A6700CcgHpiState *s = opaque;
+
+    if (!level) {
+        a6700_ccg_hpi_chip_reset(s);
+    } else if (!timer_pending(a6700_ccg_hpi_boot_timer)) {
+        timer_mod(a6700_ccg_hpi_boot_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_CCG_HPI_BOOT_NS);
+    }
+}
+
+static void a6700_ccg_hpi_instance_init(Object *obj)
+{
+    A6700CcgHpiState *s = A6700_CCG_HPI(obj);
+
+    qdev_init_gpio_in_named(DEVICE(obj), a6700_ccg_hpi_xres, "xres", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &a6700_ccg_hpi_int_out, "int", 1);
+    a6700_ccg_hpi_boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_ccg_hpi_boot_done, s);
 }
 
 static int a6700_ccg_hpi_event(I2CSlave *i2c, enum i2c_event event)
@@ -23205,6 +23315,7 @@ static int a6700_ccg_hpi_send(I2CSlave *i2c, uint8_t data)
         s->an = 2;
     } else {
         a6700_ccg_hpi_put(s, s->addr++, data);
+        a6700_ccg_hpi_int_update(s);
     }
     return 0;
 }
@@ -23232,6 +23343,7 @@ static const TypeInfo a6700_ccg_hpi_info = {
     .name = TYPE_A6700_CCG_HPI,
     .parent = TYPE_I2C_SLAVE,
     .instance_size = sizeof(A6700CcgHpiState),
+    .instance_init = a6700_ccg_hpi_instance_init,
     .class_init = a6700_ccg_hpi_class_init,
 };
 
@@ -24547,7 +24659,15 @@ static void sony_a6700_init(MachineState *machine)
         I2CBus *i2c0 = a6700_create_i2c(gic, 0xF1012000, 216);   /* i2c0, DT SPI 0xd8 -> INTID 248 */
         a6700_create_i2c(gic, 0xF1013000, 217);   /* i2c1, DT SPI 0xd9 -> INTID 249 */
         if (ms->ap_ccg_hpi) {       /* plan AE: usb_beets reads DEVICE_MODE from 0x08 on i2c0 */
-            i2c_slave_create_simple(i2c0, TYPE_A6700_CCG_HPI, 0x08);
+            DeviceState *ccg = DEVICE(i2c_slave_create_simple(i2c0, TYPE_A6700_CCG_HPI, 0x08));
+
+            if (ms->gpio_dev) {     /* INT -> P17.15 (INTID 103); P17.13 is the chip's reset input */
+                qdev_connect_gpio_out_named(ccg, "int", 0, qdev_get_gpio_in(ms->gpio_dev, A6700_CCG_INT_LINE));
+                qdev_connect_gpio_out_named(ms->gpio_dev, "out", A6700_CCG_XRES_LINE,
+                                            qdev_get_gpio_in_named(ccg, "xres", 0));
+            } else {
+                error_printf("a6700-ccg-hpi: no gpio-model, INT and reset pins (P17.15, P17.13) not wired; no RESET_COMPLETE event\n");
+            }
         }
     }
     a6700_ddrc_cmd_on = ms->ddrc_cmd;               /* plan R.2 */
@@ -24792,6 +24912,12 @@ static void sony_a6700_init(MachineState *machine)
             sdhci->dma_ready_opaque = crypt_window;
         }
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd), 0, 0xF10D6000, 1);
+        {
+            MemoryRegion *vendor = g_new0(MemoryRegion, 1);
+
+            memory_region_init_io(vendor, NULL, &a6700_emmc_vendor_ops, NULL, "a6700-emmc-vendor-f8", 4);
+            memory_region_add_subregion_overlap(sysmem, 0xF10D60F8, vendor, 2);
+        }
         /* IRQ_EMMC0 = 208 in Sony's irqs.h; global number minus 32 = SPI 176 */
         sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gic, 176));
         bus = qdev_get_child_bus(sd, "sd-bus");

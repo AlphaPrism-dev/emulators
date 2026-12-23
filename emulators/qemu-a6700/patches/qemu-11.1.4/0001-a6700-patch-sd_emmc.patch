@@ -4,10 +4,10 @@ Date: Mon, 14 Dec 2026 00:00:00 +0000
 Subject: [PATCH 01/19] a6700 patch sd_emmc
 
 ---
- hw/sd/sd.c            | 92 ++++++++++++++++++++++++++++++++++++++++---
+ hw/sd/sd.c            | 94 ++++++++++++++++++++++++++++++++++++++++---
  hw/sd/sdhci.c         |  6 ++-
  include/hw/sd/sdhci.h |  1 +
- 3 files changed, 92 insertions(+), 7 deletions(-)
+ 3 files changed, 94 insertions(+), 7 deletions(-)
 
 diff --git a/hw/sd/sd.c b/hw/sd/sd.c
 index 6402355..3f35712 100644
@@ -53,7 +53,7 @@ index 6402355..3f35712 100644
      sd->cid[15] = (sd_crc7(sd->cid, 15) << 1) | 1;
  }
  
-@@ -537,9 +547,13 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
+@@ -537,9 +547,15 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
      sd->ext_csd[205] = 0x46; /* Min read perf for 4bit@26Mhz */
      sd->ext_csd[EXT_CSD_CARD_TYPE] = 0b11;
      sd->ext_csd[EXT_CSD_STRUCTURE] = 2;
@@ -64,6 +64,8 @@ index 6402355..3f35712 100644
 +    if (sd->a6700_real_geometry) {
 +        sd->ext_csd[EXT_CSD_CARD_TYPE] = 0x57;   /* DEVICE_TYPE, live value [O] */
 +        sd->ext_csd[231] = 0x55;                 /* SEC_FEATURE_SUPPORT, live value [O] */
++        sd->ext_csd[502] = 0x01;                 /* BKOPS_SUPPORT, live value [O]; BKOPS_STATUS reads 0 */
++        sd->ext_csd[503] = 0x01;                 /* HPI_FEATURES, live value [O] */
 +    }
  
      /* Mode segment (RW) */
