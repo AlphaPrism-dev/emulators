@@ -4,7 +4,9 @@ No QEMU, camera or firmware image. The block between ``test-block-begin/end: dar
 ``hw/arm/sony-a6700-darwin.c`` is compiled with the host C compiler against stub hooks (a small RAM, a TDR that
 swallows bytes, an RDR that hands out bytes) and driven from stdin with the register writes of the setup worker 0x6392
 (DMACSA, DMACDA, DMACB, then DMACA with EB). The cases check the transfer, TC, the SS status, the interrupt line and
-its clear (the handler 0x64C6 writes DMACB with SS = 0), the stop by DE, and the refusal of modes no driver uses.
+its clear (the handler 0x64C6 writes DMACB with SS = 0), the stop by DE, software block copy and fixed-source fill,
+hardware block against burst (BC and TC above 0, one request edge each), pause by PB and DMACR.DH with resume, and the
+refusal of the combinations the manual prohibits.
 The QEMU glue (address space, NVIC line, MFS request lines) needs a QEMU build. Skipped when no C compiler is found.
 """
 
@@ -79,6 +81,10 @@ int main(void)
         } else if (!strcmp(cmd, "req")) {                 /* a request line and a service pass, like dw_mfs_irq */
             scanf("%u", &n);
             dw_drq[n] = true;
+            dw_dmac_service();
+        } else if (!strcmp(cmd, "rel")) {                 /* a request line drops */
+            scanf("%u", &n);
+            dw_drq[n] = false;
             dw_dmac_service();
         } else if (!strcmp(cmd, "ram")) {
             scanf("%x %x", &off, &val);
@@ -191,11 +197,87 @@ class DarwinDmac(unittest.TestCase):
         self.assertEqual(int(out[1], 16) & 0x80000000, 0)
         self.assertEqual((int(out[2], 16) >> 16) & 7, 2)
 
-    def test_modes_no_driver_uses_are_refused(self):
-        block = setup(0, 0x20000000, 0x40038508, 0x00000000 | (1 << 24), dmaca(0x37, 3))     # MS 0: block transfer
-        self.assertEqual(self.run_cmds(["wr 0 4 80000000"] + block + ["refused"])[-1], "1")
-        soft = setup(0, 0x20000000, 0x40038508, TX_B, 0x80000000 | (1 << 29) | 3)              # software trigger
-        self.assertEqual(self.run_cmds(["wr 0 4 80000000"] + soft + ["refused"])[-1], "1")
+    def test_software_block_copy_runs_bc_plus_1_times_tc_plus_1_units_and_ends_with_ss_5(self):
+        cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0x10 + i:x}" for i in range(12)]
+        # MS 0 block, TW half-word, CI; ST with EB, BC 1, TC 2: 2 * 3 half-words
+        cmds += setup(2, 0x20000000, 0x20000100, (1 << 26) | (1 << 19), 0xA0010002)
+        cmds += ["rd 30", "rd 34", "rd 38", "rd 3c", "get 100", "get 10b", "get 10c", "irq"]
+        out = self.run_cmds(cmds)
+        self.assertEqual(out[0], "0")                                    # EB and ST cleared, BC and TC 0 (no reload)
+        self.assertEqual(out[1], "40d0000")                              # SS 5, CI kept
+        self.assertEqual(out[2:4], ["2000000c", "2000010c"])
+        self.assertEqual(out[4:7], ["10", "1b", "0"])
+        self.assertEqual(out[7], "1")
+
+    def test_software_fill_with_a_fixed_source_repeats_the_word(self):
+        cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0xAA + i:x}" for i in range(4)]
+        # MS 0, TW word, FS, CI; ST, BC 0, TC 3: four words from one address
+        cmds += setup(3, 0x20000000, 0x20000200, (2 << 26) | (1 << 25) | (1 << 19), 0xA0000003)
+        cmds += ["get 200", "get 20f", "get 210", "get 20d", "rd 48", "rd 4c", "rd 44"]
+        out = self.run_cmds(cmds)
+        self.assertEqual(out[:4], ["aa", "ad", "0", "ab"])
+        self.assertEqual(out[4:6], ["20000000", "20000210"])              # FS: the source stays
+        self.assertEqual((int(out[6], 16) >> 16) & 7, 5)
+
+    def test_hardware_block_takes_one_block_per_request_edge_and_burst_all_blocks_on_one_edge(self):
+        cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0x10 + i:x}" for i in range(6)]
+        # channel 0: IS 0x25 (IDREQ 5) block, BC 1, TC 2; channel 1: IS 0x26 (IDREQ 6) burst, same BC and TC
+        cmds += setup(0, 0x20000000, 0x20000100, 0, 0x92810002)
+        cmds += setup(1, 0x20000000, 0x20000300, 1 << 28, 0x93010002)
+        cmds += ["req 5", "rd 10", "get 101", "get 102", "req 5", "rd 10", "rel 5", "req 5", "rd 10", "rel 5", "req 5",
+                 "rd 10", "rd 14", "get 105", "get 106", "rd 20", "rd 24", "get 300"]
+        cmds += ["req 6", "rd 20", "rd 24", "get 300", "get 305", "get 306"]
+        out = self.run_cmds(cmds)
+        self.assertEqual(out[0:3], ["92810001", "11", "0"])               # one block of 2 bytes, TC 1
+        self.assertEqual(out[3], "92810001")                              # the level held: no second edge
+        self.assertEqual(out[4], "92810000")
+        self.assertEqual(out[5], "12800000")                              # the third block ends it, EB cleared
+        self.assertEqual(out[6], "50000")                                 # SS 5
+        self.assertEqual(out[7:9], ["15", "0"])
+        self.assertEqual(out[9:12], ["93010002", "10000000", "0"])        # channel 1 waits for its request
+        self.assertEqual(out[12], "13000000")
+        self.assertEqual(out[13], "10050000")
+        self.assertEqual(out[14:17], ["10", "15", "0"])                   # (BC + 1) * (TC + 1) = 6 bytes at once
+
+    def test_pause_by_pb_and_dh_stops_a_started_transfer_and_resume_needs_a_new_request_edge(self):
+        cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0x10 + i:x}" for i in range(4)]
+        cmds += setup(0, 0x20000000, 0x20000100, 0, 0x92800003)         # IS 0x25 block, BC 0, TC 3
+        cmds += ["req 5", "rd 10", "wr 10 4 d2800002", "rd 14", "rel 5", "req 5", "get 101",
+                 "wr 10 4 92800002", "rd 14", "get 101", "rel 5", "req 5", "get 101", "rd 10",
+                 "wr 0 4 81000000", "rd 14", "rd 0", "wr 0 4 80000000", "rd 14", "rd 0"]
+        out = self.run_cmds(cmds)
+        self.assertEqual(out[:2], ["92800002", "70000"])                  # paused after the first block: SS 7
+        self.assertEqual(out[2], "0")                                     # the edge during the pause is ignored
+        self.assertEqual(out[3:5], ["0", "0"])                            # resume: SS 0, no transfer without an edge
+        self.assertEqual(out[5:7], ["11", "92800001"])
+        self.assertEqual(out[7:9], ["70000", "c1000000"])                 # DH != 0: SS 7 and DMACR.DS
+        self.assertEqual(out[9:11], ["0", "80000000"])
+
+    def test_software_transfer_enabled_with_pb_waits_and_runs_when_the_pause_is_cancelled(self):
+        cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0x10 + i:x}" for i in range(2)]
+        cmds += setup(2, 0x20000000, 0x20000100, 0, 0xE0000001)         # EB, PB and ST, TC 1
+        cmds += ["rd 34", "get 100", "wr 30 4 a0000001", "get 100", "get 101", "rd 34", "rd 30"]
+        out = self.run_cmds(cmds)
+        self.assertEqual(out[:2], ["0", "0"])                             # nothing started, SS unchanged
+        self.assertEqual(out[2:4], ["10", "11"])
+        self.assertEqual(out[4:], ["50000", "0"])
+
+    def test_combinations_the_manual_prohibits_are_refused(self):
+        cases = [
+            (0x30000000, dmaca(0x37, 3)),                                 # MS 3
+            (0x0C000000, dmaca(0x37, 3)),                                 # TW 3
+            (0, dmaca(0x05, 3)),                                          # IS 1..0x1F
+            (0, 0xA0000000 | (0x37 << 23)),                               # ST with a hardware IS
+            (0x20000000, 0xA0000003),                                     # software demand transfer
+            (1, 0xA0000003),                                              # software transfer with EM
+            (TX_B, dmaca(0x37, 3) | (1 << 16)),                           # demand with BC
+        ]
+        for b, a in cases:
+            with self.subTest(b=hex(b), a=hex(a)):
+                cmds = ["wr 0 4 80000000"] + setup(0, 0x20000000, 0x40038508, b, a) + ["refused"]
+                self.assertEqual(self.run_cmds(cmds)[-1], "1")
+        ok = setup(0, 0x20000000, 0x20000100, 0, dmaca(0x37, 3))         # hardware block is accepted
+        self.assertEqual(self.run_cmds(["wr 0 4 80000000"] + ok + ["refused"])[-1], "0")
 
 
 if __name__ == "__main__":

@@ -2691,10 +2691,14 @@ static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
  * board-pin [I, as PDIR]. The IRQ lines are the firmware's stub layout (exti_line_of). =off (darwin-exti-fm3): the
  * registers are stored only, as before plan X.2.
  */
+static void dw_dmac_request(unsigned idreq, bool level);
+static void dw_dmac_service(void);
 static void dw_exti_update(void)
 {
     static const uint8_t lines[] = { 4, 5, 6, 7, 8, 11, 12, 13, 41 };
     uint16_t inp[16];
+    DwExti nvic;
+    uint32_t drq = st_get(0x31000, 4);
 
     if (!dw_exti_fm3) {
         return;
@@ -2706,9 +2710,16 @@ static void dw_exti_update(void)
         inp[p] = in & 0xFFFF;
     }
     exti_sample(&dw.exti, inp);
+    /* DRQSEL bits 28..31 route INT00..INT03 to the DMAC as IDREQ[28..31] instead of the NVIC [W MP p.283] */
+    nvic = dw.exti;
+    nvic.enir &= ~(drq >> 28 & 0xF);
     for (unsigned i = 0; i < ARRAY_SIZE(lines); i++) {
-        qemu_set_irq(dw.nvic[lines[i]], exti_line(&dw.exti, lines[i]));
+        qemu_set_irq(dw.nvic[lines[i]], exti_line(&nvic, lines[i]));
     }
+    for (unsigned k = 0; k < 4; k++) {
+        dw_dmac_request(28 + k, (drq >> (28 + k) & 1) && (dw.exti.enir & dw.exti.eirr & BIT(k)));
+    }
+    dw_dmac_service();
 }
 
 static bool exti_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
@@ -3512,8 +3523,22 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
  * 0x6501 = handler 0x6500 for vector 54 = IRQ 38; the NVIC gets the shared line).  The default-on request path is the
  * peripheral interrupt signal routed by DRQSEL [W MP p.283-284]: request n = DRQSEL bit n (MFS5 RX bit 22, TX bit 23; the
  * entry 3 descriptors at 0x39598 select IS 0x36 and 0x37 [O], [I] for the other channels).
- * Modelled: demand transfer (MS 2) on a hardware request, TW, FS, FD, RC/RS/RD reload, EM, EI/CI, SS, DMACR.DE.  Software
- * trigger (ST), block and burst transfer and pause (PB, DH) are refused when programmed: no firmware path uses them.
+ * Users [O, the only callers of the start 0x643E through the table word 0x37880]: channel 6 (0x15ADA: ADC unit 1 scan, IS 0x26,
+ * demand, halfword, FS and FD, EM and all reloads, no interrupt) and channel 2 (0x35B90: one word from 0x40023004 to a
+ * buffer, IS 0x3F = IDREQ[31] = external interrupt ch.3 routed by DRQSEL bit 31, MS 0 block, BC 0, TC 0, FS, no EI/CI,
+ * ST 0: a hardware block transfer, not a software copy; the end is polled: 0x6302 and 0x632E read EB and SS 5, 0x35C36
+ * stops the channel).  MFS5 uses the demand channels 0 and 1.  No driver sets ST.
+ * Modelled [W MP ch.9 p.443-483, whole device]: software (ST, IS 0) and hardware (IS 0x20 + n) trigger; block (one block
+ * of BC + 1 units per request or ST, TC + 1 blocks), burst (all (BC + 1) * (TC + 1) units on one request) and demand
+ * (one unit per request level, BC 0, TC + 1 units); hardware block and burst start on the rising edge of the request;
+ * TW; FS; FD; RC/RS/RD reload at a successful end; EM; EI/CI; SS 1..5 and 7; PB and DMACR.DH pause (SS 7 while a
+ * started transfer is paused, no interrupt); DE = 0 and EB = 0 stop (SS 2 for a started transfer); DMACR.DS; PR (rotation).
+ * [A] A transfer completes at once in guest time: the pause and the stop of a started channel can only see the gaps
+ * between the blocks of the requests of one service pass; the manual's transfer gap is the pass.  No driver depends on the
+ * duration.  [A] An access that crosses 2^32 ends with SS 1.  [A] DE = 0 leaves EB set [W MP p.471]; a stop of a channel
+ * that has not started (waiting for its first request) leaves SS alone except for demand channels, whose MFS5 firmware
+ * behaviour (SS 2 on a stop) is kept as it was.  Refused (prohibited by the manual): MS 3, TW 3, IS 1..0x1F, ST with IS
+ * or with demand or with EM, demand with BC.
  */
 #define DW_IRQ_DMAC     38
 /* the bus, the NVIC line and the refusal state of the machine (the unit test of this block stubs them) */
@@ -3538,14 +3563,25 @@ enum { DMA_SS_ADDR = 1, DMA_SS_STOP = 2, DMA_SS_SRC = 3, DMA_SS_DST = 4, DMA_SS_
 typedef struct DwDmacCh {
     uint32_t a, b, sa, da;
     uint32_t a0, sa0, da0;      /* the values at enable, for the reload bits */
+    bool run;                   /* Transfer state: the first request was taken (not Wait-1st-trigger) */
 } DwDmacCh;
 
 static struct {
     uint32_t cr;
     DwDmacCh ch[DW_DMAC_CH];
-    bool busy;
+    bool busy, again;
+    unsigned rot;               /* PR = 1: the channel after the last one served starts the next pass */
 } dw_dmac;
 static bool dw_drq[32];         /* transfer request lines IDREQ[n] */
+static bool dw_drq_prev[32];    /* the level at the last service pass: hardware block and burst start on the rising edge */
+
+static unsigned dmac_dh(void) { return (dw_dmac.cr >> 24) & 0xF; }
+
+/* a channel that took its first request; demand channels count as started at enable (the MFS5 behaviour, [A]) */
+static bool dmac_started(const DwDmacCh *c)
+{
+    return (c->a & DMA_EB) && (c->run || ((c->b >> 28) & 3) == 2);
+}
 
 static unsigned dmac_ss(const DwDmacCh *c) { return (c->b >> 16) & 7; }
 
@@ -3569,13 +3605,32 @@ static void dmac_update_irq(void)
 
 static bool dmac_active(const DwDmacCh *c)
 {
-    return (c->a & DMA_EB) && !(c->a & DMA_PB) && (dw_dmac.cr & BIT(31));
+    return (c->a & DMA_EB) && !(c->a & DMA_PB) && (dw_dmac.cr & BIT(31)) && !dmac_dh();
+}
+
+/* DS follows DE and DH: every transfer stops at once here [A], so all channels are stopped when DE = 0 or DH != 0 */
+static void dmac_set_ds(void)
+{
+    dw_dmac.cr = (dw_dmac.cr & ~BIT(30)) | ((!(dw_dmac.cr & BIT(31)) || dmac_dh()) ? BIT(30) : 0);
+}
+
+/* pause state of a channel: SS 7 while a started transfer is paused, SS 0 when the pause is cancelled [W MP p.457-458] */
+static void dmac_pause_update(DwDmacCh *c)
+{
+    bool paused = (c->a & DMA_PB) || dmac_dh();
+
+    if (paused && dmac_started(c)) {
+        dmac_set_ss(c, 7);
+    } else if (!paused && dmac_ss(c) == 7) {
+        dmac_set_ss(c, 0);
+    }
 }
 
 static void dmac_end(DwDmacCh *c, unsigned ss)
 {
     dmac_set_ss(c, ss);
-    c->a &= ~DMA_PB;
+    c->a &= ~(DMA_PB | DMA_ST);
+    c->run = false;
     if (ss != DMA_SS_OK || !(c->b & DMB_EM)) {
         c->a &= ~DMA_EB;
     }
@@ -3590,25 +3645,39 @@ static void dmac_end(DwDmacCh *c, unsigned ss)
     }
 }
 
-/* one transfer unit of a channel (demand mode, TW bytes) */
-static void dmac_unit(DwDmacCh *c)
+/* one access pair of a channel (TW bytes); false when it ended in an error status */
+static bool dmac_xfer(DwDmacCh *c)
 {
     unsigned size = 1u << ((c->b >> 26) & 3);
     uint8_t buf[4];
 
+    c->run = true;
+    if ((!(c->b & BIT(25)) && c->sa + (size - 1) < c->sa) || (!(c->b & BIT(24)) && c->da + (size - 1) < c->da)) {
+        dmac_end(c, DMA_SS_ADDR);
+        return false;
+    }
     if (!dw_dmac_bus(false, c->sa, buf, size)) {
         dmac_end(c, DMA_SS_SRC);
-        return;
+        return false;
     }
     if (!dw_dmac_bus(true, c->da, buf, size)) {
         dmac_end(c, DMA_SS_DST);
-        return;
+        return false;
     }
     if (!(c->b & BIT(25))) {
         c->sa += size;
     }
     if (!(c->b & BIT(24))) {
         c->da += size;
+    }
+    return true;
+}
+
+/* one transfer unit of a channel (demand mode, TW bytes) */
+static void dmac_unit(DwDmacCh *c)
+{
+    if (!dmac_xfer(c)) {
+        return;
     }
     if (!(c->a & 0xFFFF)) {
         dmac_end(c, DMA_SS_OK);
@@ -3617,27 +3686,71 @@ static void dmac_unit(DwDmacCh *c)
     }
 }
 
-/* Runs every enabled channel whose request line is asserted, until no line moves a unit any more. */
+/* one block of BC + 1 units and TC - 1; false when the channel ended (error or the last block) */
+static bool dmac_block(DwDmacCh *c)
+{
+    for (unsigned i = 0; i <= ((c->a >> 16) & 0xF); i++) {
+        if (!dmac_xfer(c)) {
+            return false;
+        }
+    }
+    if (!(c->a & 0xFFFF)) {
+        dmac_end(c, DMA_SS_OK);
+        return false;
+    }
+    c->a--;
+    return true;
+}
+
+/*
+ * Runs every enabled channel whose request is asserted, until no line moves a unit any more.  A pass gives each channel one
+ * block (software or hardware block mode, the transfer gap), or the whole transfer (burst); the demand channels take a unit
+ * for every request level.  The channel order is fixed (ch.0 first) or rotates after the last channel served (DMACR.PR).
+ */
 static void dw_dmac_service(void)
 {
     bool moved;
 
     if (dw_dmac.busy) {
+        dw_dmac.again = true;
         return;
     }
     dw_dmac.busy = true;
     do {
-        moved = false;
-        for (unsigned n = 0; n < DW_DMAC_CH && !dw_dmac_refused(); n++) {
-            DwDmacCh *c = &dw_dmac.ch[n];
-            unsigned is = (c->a >> 23) & 0x3F;
+        bool edge[32];
 
-            while (dmac_active(c) && (is & 0x20) && dw_drq[is & 0x1F] && !dw_dmac_refused()) {
-                dmac_unit(c);
+        moved = dw_dmac.again;
+        dw_dmac.again = false;
+        for (unsigned i = 0; i < 32; i++) {
+            edge[i] = dw_drq[i] && !dw_drq_prev[i];
+            dw_drq_prev[i] = dw_drq[i];
+        }
+        for (unsigned k = 0; k < DW_DMAC_CH && !dw_dmac_refused(); k++) {
+            unsigned n = (k + ((dw_dmac.cr & BIT(28)) ? dw_dmac.rot : 0)) % DW_DMAC_CH;
+            DwDmacCh *c = &dw_dmac.ch[n];
+            unsigned is = (c->a >> 23) & 0x3F, ms = (c->b >> 28) & 3;
+
+            if (!dmac_active(c)) {
+                continue;
+            }
+            if (ms == 2) {
+                while (dmac_active(c) && (is & 0x20) && dw_drq[is & 0x1F] && !dw_dmac_refused()) {
+                    dmac_unit(c);
+                    dw_dmac.rot = n + 1;
+                    moved = true;
+                }
+            } else if ((c->a & DMA_ST) || ((is & 0x20) && edge[is & 0x1F])) {
+                if (ms == 0) {
+                    dmac_block(c);
+                } else {
+                    while (dmac_block(c)) {
+                    }
+                }
+                dw_dmac.rot = n + 1;
                 moved = true;
             }
         }
-    } while (moved);
+    } while (moved && !dw_dmac_refused());
     dw_dmac.busy = false;
     dmac_update_irq();
 }
@@ -3661,32 +3774,41 @@ static void dmac_write_a(unsigned n, uint32_t v)
 {
     DwDmacCh *c = &dw_dmac.ch[n];
     bool was = c->a & DMA_EB;
+    unsigned is = (v >> 23) & 0x3F, ms = (c->b >> 28) & 3;
 
+    if ((v & DMA_EB) && (!was || ((v & DMA_ST) && !(c->a & DMA_ST)))) {
+        /* the combinations the manual prohibits [W MP p.454, 477-481] */
+        if (ms == 3 || ((c->b >> 26) & 3) == 3 || (is && !(is & 0x20)) || ((v & DMA_ST) && (is || ms == 2 ||
+                                                                                          (c->b & DMB_EM))) ||
+            (ms == 2 && ((v >> 16) & 0xF))) {
+            dw_refuse("dmac: channel %u DMACA 0x%x DMACB 0x%x is a combination the manual prohibits", n, v, c->b);
+            return;
+        }
+    }
     if ((v & DMA_EB) && !was) {
-        if (v & DMA_ST) {
-            dw_refuse("dmac: channel %u software trigger (DMACA 0x%x) is not modelled", n, v);
-            return;
-        }
-        if (((c->b >> 28) & 3) != 2) {
-            dw_refuse("dmac: channel %u transfer mode MS %u (DMACB 0x%x) is not modelled, only demand transfer", n,
-                      (c->b >> 28) & 3, c->b);
-            return;
-        }
         c->a = v;
         c->a0 = v;
         c->sa0 = c->sa;
         c->da0 = c->da;
+        c->run = false;
     } else if (!(v & DMA_EB) && was) {
+        bool started = dmac_started(c);
+
         c->a = v & ~DMA_PB;
-        dmac_end(c, DMA_SS_STOP);
-        c->a = (c->a & ~DMA_EB);
-    } else {
-        if (v & DMA_PB) {
-            dw_refuse("dmac: channel %u pause (DMACA 0x%x) is not modelled", n, v);
-            return;
+        if (started) {
+            dmac_end(c, DMA_SS_STOP);
         }
+        c->a &= ~(DMA_EB | DMA_PB | DMA_ST);
+        c->run = false;
+    } else {
+        bool stop = was && dmac_started(c) && (c->a & DMA_ST) && !(v & DMA_ST);   /* ST cleared during the transfer */
+
         c->a = v;
+        if (stop) {
+            dmac_end(c, DMA_SS_STOP);
+        }
     }
+    dmac_pause_update(c);
 }
 
 /* register word at the word offset w (0 DMACR, 0x10..0x8F the channels) */
@@ -3703,17 +3825,18 @@ static void dmac_write(uint32_t o, unsigned size, uint32_t val)
     cur = dmac_reg(w);
     v = size == 4 ? val : (cur & ~(((1u << (8 * size)) - 1) << (8 * (o - w)))) | (val << (8 * (o - w)));
     if (w == 0) {
-        if (v & 0x0F000000) {
-            dw_refuse("dmac: DMACR.DH 0x%x (pause of all channels) is not modelled", v);
-            return;
-        }
         dw_dmac.cr = v;
-        if (!(v & BIT(31))) {                         /* DE = 0: every enabled channel stops [W MP p.475] */
-            for (n = 0; n < DW_DMAC_CH; n++) {
-                if (dw_dmac.ch[n].a & DMA_EB) {
-                    dmac_end(&dw_dmac.ch[n], DMA_SS_STOP);
+        dmac_set_ds();
+        for (n = 0; n < DW_DMAC_CH; n++) {
+            DwDmacCh *c = &dw_dmac.ch[n];
+
+            if (!(v & BIT(31)) && dmac_started(c)) {  /* DE = 0: a started transfer stops, EB stays set [W MP p.471, 475] */
+                dmac_end(c, DMA_SS_STOP);
+                if (((c->b >> 28) & 3) != 2) {            /* the demand channels clear EB, as the MFS5 model did [A] */
+                    c->a |= DMA_EB;
                 }
             }
+            dmac_pause_update(c);
         }
     } else {
         DwDmacCh *c = &dw_dmac.ch[n];
@@ -3735,6 +3858,11 @@ static bool dw_dmac_bus(bool write, uint32_t addr, uint8_t *buf, unsigned size)
                           : address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, buf, size);
 
     return r == MEMTX_OK;
+}
+
+static void dw_dmac_request(unsigned idreq, bool level)
+{
+    dw_drq[idreq] = level;
 }
 
 static void dw_dmac_irq(bool level)
@@ -3774,6 +3902,7 @@ static void dw_drq_changed(void)
     for (unsigned ch = 0; ch < DW_MFS_CH; ch++) {
         dw_mfs_irq(ch);
     }
+    dw_exti_update();
 }
 
 /*
