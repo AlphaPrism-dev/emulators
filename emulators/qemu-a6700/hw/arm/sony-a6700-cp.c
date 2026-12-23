@@ -1891,7 +1891,7 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
 #define CP_ADAM_DDR_SIZE  0x10000000u
 #define CP_ADAM_CPRAM_BASE 0xF8000000ULL /* [I] CP RAM for the buffer objects (census 6, loader-independent) */
 #define CP_ADAM_CPRAM_SIZE 0x01000000u   /* 16 MiB: M6 pages 0xF8000000..0xF8FFFFFF */
-#define CP_ADAM_NSTORE    12
+#define CP_ADAM_NSTORE    16
 /*
  * plan AO (adam=on, default on; file-scope state, layout-neutral except the added devices): the app devices on the
  * path from its entry 0x0FE10000 to B004 = 3 (census adam-app-census.md sections 2 and 5; app fn = function of
@@ -1964,11 +1964,15 @@ static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
     { "adam.jnp", 0x0300C000, 0x1000, false, NULL },       /* plan AP: JNP engine, +0x08 bit 0 busy */
     { "adam.aif", 0x0300D000, 0x1000, false, NULL },       /* plan AP: AIF block, +0x04 busy */
     { "adam.key", 0x01018000, 0x1000, false, NULL },       /* plan AP: key block of the DDR power library, +0x18 bit 3 = 0 */
+    { "adam.gpio-b", 0x01006000, 0x1000, false, NULL },    /* plan AW: GPIO bank B, 8-word register file, pins 0x20..0x2F, no alias [O fn 0xFE3C6E6, 0xFE3C5E6] */
+    { "adam.ssp-dma1", 0x0100C000, 0x1000, false, NULL },  /* plan AW: SSP DMA unit 1, same register block as 0x0100B000, no copy engine [A: no copy use decoded] */
+    { "adam.clk-cmd0", 0x01011000, 0x1000, false, NULL },  /* plan AW: write-only power/clock commands (+0xC00) [O fn 0xFE4386C..0xFE43980] */
+    { "adam.clk-cmd1", 0x01031000, 0x1000, false, NULL },  /* plan AW: write-only power/clock commands (+0xB0/+0xB4) */
 };
 
 typedef struct CpAdamDev {
     uint32_t phy_msg;           /* a training message is present: set by MicroReset 0, cleared by the ack */
-    uint32_t dma[0x40 / 4];     /* copy engine +0x00..+0x3C (loader +0x1680) */
+    uint32_t dma[0x80 / 4];     /* copy engine +0x00..+0x3C (loader +0x1680), channel 1 words +0x58/+0x60 (app SPI open) */
     int64_t dfi_complete_deadline;  /* plan AK: 0x03207800 bit 0 reads 0 before this QEMU_CLOCK_VIRTUAL time */
 } CpAdamDev;
 
@@ -6415,6 +6419,9 @@ static const MemoryRegionOps cp_adam_page_ops = {
  * +0x10 = length - 1, +0x14 source, +0x18 destination (= 0x02000000 + 2 x regaddr [O]), +0x1C/+0x20
  * fixed, +0x28 = 0x11100000 starts the copy, +0x30 bit 16 is the busy poll (loader +0x1778 expects 0).
  * The copy completes at once [A timing]; the registers are stored as written.
+ * plan AW: the app's SPI open (0xFE3D046..0xFE3D060) read-modify-writes +0x28 and +0x58 (clears bits 0..1 and
+ * bit 28). The copy starts only when bit 28 rises in a +0x28 write of exactly 0x11100000 [A: bit meaning not
+ * decoded], so the app's writes never replay the loader's copy.
  */
 static void cp_adam_dma_start(void)
 {
@@ -6458,8 +6465,10 @@ static void cp_adam_dma_write(void *opaque, hwaddr off, uint64_t val, unsigned s
     if (off >= sizeof(cp_adam_dev.dma)) {
         return;
     }
+    uint32_t old = cp_adam_dev.dma[off / 4];
+
     cp_adam_dev.dma[off / 4] = val;
-    if (off == 0x28) {
+    if (off == 0x28 && (uint32_t)val == 0x11100000u && !(old & 0x10000000u)) {
         cp_adam_dma_start();
     }
 }
@@ -6835,7 +6844,7 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     memory_region_init_ram(f8, NULL, "cp.adam-buffers", CP_ADAM_CPRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, CP_ADAM_CPRAM_BASE, f8);
 
-    b = a6700_snap_register("cp-adam", 3, &cp_adam_dev, sizeof(cp_adam_dev));
+    b = a6700_snap_register("cp-adam", 4, &cp_adam_dev, sizeof(cp_adam_dev));
     for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
         a6700_snap_buf(b, cp_adam_pages[i].buf, cp_adam_pages[i].size);
     }
