@@ -1977,6 +1977,12 @@ typedef struct CpAdamPage {
 #define CP_ADAM_PAGE_JNP  9
 #define CP_ADAM_PAGE_AIF  10
 
+static DeviceState *cp_adam_gic_dev;    /* plan AX: Adam's GIC, input INTID - 32 */
+static qemu_irq cp_adam_pin7_irq;       /* CP input line 17 * 32 + 0 (port 0x11 pin 0) */
+static uint32_t cp_adam_hif_level;      /* CP wire levels at port 3 pins 4 and 5, bit n */
+static uint32_t cp_adam_hif_irq_out;    /* the GIC lines driven so far, bit n */
+static bool cp_adam_pin7_level;         /* the level driven on line 544 so far */
+
 static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
     { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4); GPIO ports (plan AO) */
     { "adam.crg", 0x01010000, 0x1000, false, NULL },       /* CRG; the CP's bank 0x800 and drive 0xC50 land here */
@@ -6424,12 +6430,6 @@ static uint32_t cp_adam_hif_rdata(uint32_t latch, uint32_t level)
 
 #define CP_ADAM_PAGE_GPIOB  12      /* plan AX: index of the page at 0x01006000 */
 #define CP_ADAM_P3_OFF      0x400   /* port 3 inside the 0x01005000 page */
-
-static DeviceState *cp_adam_gic_dev;    /* Adam's GIC, input INTID - 32 */
-static qemu_irq cp_adam_pin7_irq;       /* CP input line 17 * 32 + 0 (port 0x11 pin 0) */
-static uint32_t cp_adam_hif_level;      /* CP wire levels at port 3 pins 4 and 5, bit n */
-static uint32_t cp_adam_hif_irq_out;    /* the GIC lines driven so far, bit n */
-static bool cp_adam_pin7_level;         /* the level driven on line 544 so far */
 
 static bool cp_adam_gpio_read(const uint8_t *buf, hwaddr off, unsigned size, uint64_t *v)
 {
