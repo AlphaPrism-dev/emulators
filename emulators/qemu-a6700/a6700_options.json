@@ -802,6 +802,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-isp": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-jpeg": {
     "group": "model",
     "type": "bool"

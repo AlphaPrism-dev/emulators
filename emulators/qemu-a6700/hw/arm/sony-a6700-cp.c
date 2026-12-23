@@ -619,6 +619,34 @@ static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
 #define CP_STP_READY_OFF 0x1000
 static bool cp_stp = true;
 /*
+ * [O/I] cp-isp (file-scope cp_isp, default on; =off leaves the windows unmapped, the fail-closed
+ * state): the CP image processing register space as named plain storage (reset 0, writes read back).
+ * Sources [O]: the unit base tables of cpapp-b (0xE799AC F4n00000, 0xE4B358 F4n10000/+0x7000, 0xDDB3F8
+ * F4n20000, 0x49780C F4n60000, 0x497B90 F4n70000, 0xE715B8 F4n09000, 0x4974D4 F4nB/C0000) and the
+ * resizer objects in real camera CP RAM (RcHwAccess / RcHwAccessDst at 0x19C52F4..0x19C5F38: pages
+ * x0000..x2000, x4000..x9000, xB000..xE000 of each unit). Seven cores F40..F46 [O tables], each with
+ * sub-blocks 0, 1, 2, 4, 5, 6, 7, B and C [I: windows of 64 KiB]; sub-block 3 is cp-stp. Outside the
+ * cores: the resizer units F35B0000, F35E0000, F3C90000, F3D90000, F3E90000 [O objects] and the three
+ * F348 pages next to cp-f348-window [O table 0x26620C]. First stop it replaces: run cf-slvs2,
+ * `UNMAPPED write addr=0xf4340004 val=0x303 pc=0x00b89dba` (RcHwAccess slot 2, interrupt-enable clear).
+ *
+ * The decoded accesses are configuration, set/clear interrupt enables (+0x0/+0x4, +0x8/+0xC), and
+ * write-1-clear status (+0x10 status / +0x14 clear on F4n10000; +0x20C / +0x210 on F4n20000). Bounded
+ * polls of RcHwAccessDst (0xB8A942, +0xC == 1, at most 8 reads) need no model. NOT modelled: any
+ * status, interrupt or transfer. A resize or capture job therefore stays incomplete and visible as a
+ * wait (no completion without an image to write).
+ */
+static bool cp_isp = true;
+#define CP_ISP_CORES     7
+#define CP_ISP_CORE_BASE 0xF4000000ULL
+#define CP_ISP_STRIDE    0x100000ULL
+#define CP_ISP_SUB_SIZE  0x10000
+static const uint8_t cp_isp_subs[] = { 0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x7, 0xB, 0xC };
+static const hwaddr cp_isp_front[] = {
+    0xF35B0000ULL, 0xF35E0000ULL, 0xF3C90000ULL, 0xF3D90000ULL, 0xF3E90000ULL,
+};
+static const hwaddr cp_isp_f348[] = { 0xF3482000ULL, 0xF3484000ULL, 0xF3486000ULL };
+/*
  * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
  * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
  * Extent [O]: the window descriptor {0xF1280000, 2, 0xF1280000, 0x20000} is written to RAM 0x1ACDC00
@@ -12711,6 +12739,29 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             container_of(mr, CpRegs, mr)->r[CP_STP_READY_OFF / 4] = 1;
         }
     }
+    if (cp_isp) {
+        for (unsigned n = 0; n < CP_ISP_CORES; n++) {
+            for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_subs); i++) {
+                g_autofree char *name = g_strdup_printf("cp-isp-core%u-%x", n, cp_isp_subs[i]);
+
+                cp_create_regs(sysmem, name, CP_ISP_CORE_BASE + n * CP_ISP_STRIDE +
+                               cp_isp_subs[i] * (hwaddr)CP_ISP_SUB_SIZE, CP_ISP_SUB_SIZE, false);
+            }
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_front); i++) {
+            g_autofree char *name = g_strdup_printf("cp-isp-rc%u", i);
+
+            cp_create_regs(sysmem, name, cp_isp_front[i], CP_ISP_SUB_SIZE, false);
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_f348); i++) {
+            g_autofree char *name = g_strdup_printf("cp-isp-f348-%u", i);
+
+            cp_create_regs(sysmem, name, cp_isp_f348[i], 0x1000, false);
+        }
+        error_printf("sony-a6700-cp: cp-isp=on: image processing register space (7 cores F40..F46, "
+                     "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages) as plain storage; no status, "
+                     "interrupt or image transfer\n");
+    }
     if (s->loader_exec) {
         /*
          * [A] The loader's PCIe controller register traffic (diagnostic
@@ -13956,6 +14007,17 @@ static void cp_set_cp_imager_p2s(Object *obj, bool value, Error **errp)
     cp_imager_p2s = value;
 }
 
+/* cp-isp (default on; file-scope, layout-neutral) */
+static bool cp_get_cp_isp(Object *obj, Error **errp)
+{
+    return cp_isp;
+}
+
+static void cp_set_cp_isp(Object *obj, bool value, Error **errp)
+{
+    cp_isp = value;
+}
+
 /* cp-stp (default on; file-scope cp_stp, plan AJ) */
 static bool cp_get_cp_stp(Object *obj, Error **errp)
 {
@@ -15059,6 +15121,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "F3A30000/F3C30000 stores its value with bits 0 and 16 cleared (FUN_00262E34 completes at once). "
         "B+0x1000 of the RdcL0 groups stays with cp-aif-window. Ignores cp-rdcl0-groups (one log line). "
         "=off: these pages stay unmapped (fail-closed, the stop at F3410158). Default on");
+    object_class_property_add_bool(oc, "cp-isp", cp_get_cp_isp, cp_set_cp_isp);
+    object_class_property_set_description(oc, "cp-isp",
+        "[model] CP image processing register space F4n00000 (7 cores), resizer units F35B/F35E/F3C9/F3D9/F3E9 "
+        "and F348 pages as plain storage, no status, interrupt or transfer (default on; off = unmapped)");
     object_class_property_add_bool(oc, "cp-slvsec", cp_get_cp_slvsec, cp_set_cp_slvsec);
     object_class_property_set_description(oc, "cp-slvsec",
         "[model] image sensor link: SLVS-EC M-PHY units 0xF1248000/0xF1248100 (CetusSlvsecMphy 0x38E3EC/0x38EA70/"
