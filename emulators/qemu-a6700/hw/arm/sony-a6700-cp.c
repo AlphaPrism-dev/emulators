@@ -7481,14 +7481,17 @@ static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
 }
 
 /*
- * A DRAM capture write port at the end of a frame: write the picture its registers describe.  [I] geometry from the
- * AIC port words (cp_aic_port_get); [A] the content is the 8-bit reduced luminance of the scene, one byte per pixel,
- * line bytes x lines (the only such port that runs is ch50, 256 x 170 in eSRAM; its real format is [U]).
- * NULL when written, else why nothing was written.  Every line is checked to be RAM before the first write.
+ * A DRAM port at the end of a frame.  A write port gets the picture its registers describe: [I] geometry from the AIC
+ * port words (cp_aic_port_get); [I] when the line pitch (line bytes + gap) is wider than a line, the port writes one
+ * vertical strip of a picture that is one pitch wide, starting at its address modulo the pitch (ch76 and ch80, 512
+ * bytes each at pitch 1024); [A] the content is the 8-bit reduced luminance of the scene, one byte per pixel (the
+ * real formats of ch50 and ch76/80 are [U]).  A read port only consumes its source.  NULL when done, else why
+ * nothing was done.  Every line is checked to be RAM before the first access.
  */
-static const char *cp_cev_dma_write(const uint32_t *regs)
+static const char *cp_cev_dma(const uint32_t *regs, bool write)
 {
     g_autofree uint8_t *buf = NULL;
+    uint32_t width, x0 = 0;
     CpAicPort p;
 
     cp_aic_port_get(regs, &p);
@@ -7506,14 +7509,25 @@ static const char *cp_cev_dma_write(const uint32_t *regs)
     for (uint32_t i = 0; i < p.lines; i++) {
         int64_t pa = cp_aic_line_pa(&p, i);
 
-        if (pa < 0 || !cp_aic_is_ram(pa, p.lb, true)) {
+        if (pa < 0 || !cp_aic_is_ram(pa, p.lb, write)) {
             return "address is not backed by memory";
+        }
+    }
+    if (!write) {
+        return NULL;
+    }
+    width = p.lb;
+    if (p.gap > 0 && p.gap <= 0x4000) {
+        width = p.lb + p.gap;
+        x0 = p.lo % width;
+        if (x0 + p.lb > width) {
+            return "strip does not fit its line pitch";
         }
     }
     buf = g_malloc(p.lb);
     for (uint32_t y = 0; y < p.lines; y++) {
         for (uint32_t x = 0; x < p.lb; x++) {
-            buf[x] = cp_scene_luma(x, y, p.lb, p.lines);
+            buf[x] = cp_scene_luma(x0 + x, y, width, p.lines);
         }
         if (address_space_write(&address_space_memory, (hwaddr)cp_aic_line_pa(&p, y), MEMTXATTRS_UNSPECIFIED,
                                 buf, p.lb) != MEMTX_OK) {
@@ -7537,8 +7551,8 @@ static const char *cp_cev_dma_write(const uint32_t *regs)
  *       the start request 0xB45370) has bit 11 for an on-chip buffer (IIB, ring enable 0xF300B000 + 16 * id,
  *       ch46) and bits 11 + 12 for an on-chip line link (IIL, ch41/ch42/ch47/ch48): [O] no address is programmed
  *       for either, so no memory is written and the port ends at the frame end.  A port without these bits is a
- *       DRAM/eSRAM port: a write port ends only after cp_cev_dma_write wrote its frame (else it keeps GO, logged
- *       once); a DRAM read port is not modelled and keeps GO.
+ *       DRAM/eSRAM port: it ends after cp_cev_dma wrote its frame (write port) or checked its source (read port);
+ *       else it keeps GO, logged once.
  *   [O] The stop routine 0xB456AC clears GO itself, sets +0x04 bit 30 and +0x08 bit 31 and waits for +0x04 bit 31
  *       (read 0 here: plain storage), so it needs nothing from the model.
  *   [O] Start / stop / restart handshake of the capture units (Camera::CamCore vtables; unit bases from the
@@ -7591,13 +7605,21 @@ static const hwaddr cp_cev_page[] = {
     0xF3C10000ULL, 0xF3C20000ULL, 0xF3C30000ULL,        /* CLV L0..L2 containers */
     0xF3580000ULL, CP_SLVLINK_BASE,                     /* event status page, sensor link */
     0xF3C11000ULL, 0xF3C22000ULL, 0xF3C32000ULL,        /* port pages of the CLV capture ports */
+    0xF3C80000ULL, 0xF3C90000ULL, 0xF3D90000ULL,        /* TDLLV page, DSTLV0/1 windows */
 };
 enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
 static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
-/* [O] the CLV capture ports (channel table 0x10E391C); write = a W port (ch46..50), else a read port */
+/*
+ * [O] the live view capture ports (channel table 0x10E391C): CLV ch41..50, TDLLV ch81..83 and DSTLV0/1 ch73..80.
+ * [I] TDLLV and DSTLV take their input from CLV L2 (ch49 -> IIB4 -> ch81), so their frame ends with the L2 frame.
+ * write: a W port (+0x280 / +0x380 of the DSTLV groups), else a read port.
+ */
 static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C11400ULL, true },  { 0xF3C11480ULL, true },  { 0xF3C22200ULL, false }, { 0xF3C22400ULL, true },
-    { 0xF3C32200ULL, false }, { 0xF3C32380ULL, true },  { 0xF3C32480ULL, true },
+    { 0xF3C32200ULL, false }, { 0xF3C32300ULL, false }, { 0xF3C32380ULL, true },  { 0xF3C32480ULL, true },
+    { 0xF3C80200ULL, false }, { 0xF3C80300ULL, true },  { 0xF3C80380ULL, true },
+    { 0xF3C91200ULL, false }, { 0xF3C91280ULL, true },  { 0xF3C91300ULL, false }, { 0xF3C91380ULL, true },
+    { 0xF3D91200ULL, false }, { 0xF3D91280ULL, true },  { 0xF3D91300ULL, false }, { 0xF3D91380ULL, true },
 };
 /* file scope, not CpCev: the snapshot blob layout stays (section 10) */
 static uint32_t cp_cev_dma_frames;
@@ -7620,8 +7642,10 @@ static CpCev *cp_cev;
 static CpRegs *cp_cev_at(hwaddr abs)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_page); i++) {
-        if (cp_cev_page[i] == (abs & ~0xFFFULL)) {
-            return cp_cev_regs[i];
+        CpRegs *r = cp_cev_regs[i];
+
+        if (r && abs >= r->base && abs - r->base < memory_region_size(&r->mr)) {
+            return r;
         }
     }
     return NULL;
@@ -7636,7 +7660,8 @@ static bool cp_cev_streaming(void)
 /* Is the CLV stage of this port page started (see [I] above)? */
 static bool cp_cev_stage_started(hwaddr port)
 {
-    unsigned n = ((port >> 16) & 0xF) - 1;  /* F3C1 / F3C2 / F3C3 -> CLV L0..L2 */
+    /* F3C1 / F3C2 / F3C3 -> CLV L0..L2; the TDLLV and DSTLV ports follow L2 */
+    unsigned n = port < 0xF3C40000ULL ? ((port >> 16) & 0xF) - 1 : 2;
     CpRegs *c = cp_cev_regs[n];
 
     return c && (c->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS) &&
@@ -7683,7 +7708,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
 {
     hwaddr addr = cp_cev_port[i].addr;
     CpRegs *p = cp_cev_at(addr);
-    uint32_t *w = p ? &p->r[(addr & 0xFFF) >> 2] : NULL;
+    uint32_t *w = p ? &p->r[(addr - p->base) >> 2] : NULL;
     const char *why;
 
     if (!w || !(*w & 1) || !cp_cev_stage_started(addr)) {
@@ -7694,7 +7719,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
         m->go_cleared++;
         return;
     }
-    why = cp_cev_port[i].write ? cp_cev_dma_write(w) : "a DRAM read port is not modelled";
+    why = cp_cev_dma(w, cp_cev_port[i].write);
     if (why) {
         if (!(cp_cev_dma_refused & (1u << i))) {
             cp_cev_dma_refused |= 1u << i;
@@ -7703,6 +7728,9 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
         return;
     }
     *w &= ~1u;
+    if (!cp_cev_port[i].write) {
+        return;
+    }
     cp_cev_dma_frames++;
     if (!(cp_cev_dma_logged & (1u << i))) {
         cp_cev_dma_logged |= 1u << i;
