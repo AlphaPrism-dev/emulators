@@ -63,7 +63,7 @@ typedef struct SonyA6700DarwinState {
 
 #define DW_IMAGE_SIZE   0x38320u     /* [O] darwin_core.bin */
 #define DW_IMAGE_BASE   0x4200u      /* [O] link base, vector table */
-#define DW_FLASH_BASE   0x4000u      /* ROM region start (1 KiB page aligned) [A] */
+#define DW_FLASH_BASE   0x0u         /* FM3 main flash starts at 0 [W]; 0..0x41FF (boot block) is not in the image: erased [A] */
 #define DW_FLASH_END    0x40000u     /* [A] 256 KiB flash */
 #define DW_SRAM_BASE    0x20000000u
 #define DW_SRAM_SIZE    0x4000u      /* [O] 0x4E58..0x4E64 */
@@ -4868,7 +4868,7 @@ static const MemoryRegionOps dw_io_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-/* Everything outside flash, SRAM, the I/O window and the PPB (the boot block 0x0..0x3FFF too). */
+/* Everything outside flash, SRAM, the I/O window and the PPB. */
 static uint64_t dw_bg_read(void *opaque, hwaddr addr, unsigned size)
 {
     dw_refuse("read of unmapped 0x%08" HWADDR_PRIx " size %u", addr, size);
@@ -4877,22 +4877,6 @@ static uint64_t dw_bg_read(void *opaque, hwaddr addr, unsigned size)
 
 static void dw_bg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
-    if (addr < DW_FLASH_BASE && (dw.io[0x00000] & 3) != 1) {
-        /*
-         * Code flash below the image, 0x0..0x3FFF: FM3 main flash starts at 0 [W]; its content is
-         * not in the image, so a read stays a REFUSE.  A store in read mode is dropped as in
-         * dw_flash_write [I].  The firmware does it: 0x24A64 cancels the two timers at 0x20003D30,
-         * which only 0x24A08 / 0x24A20 initialise (another path); the list unlink 0xB3C4 of the
-         * zeroed node stores 0 to 0x0 and 0x4 [O].
-         */
-        static unsigned logged;
-
-        if (logged++ < DW_LOG_MAX) {
-            error_printf("sony-a6700-darwin: store 0x%" PRIx64 " to flash 0x%08" HWADDR_PRIx
-                         " in read mode dropped [I] (icount %" PRId64 ")\n", val, addr, dw_icount());
-        }
-        return;
-    }
     dw_refuse("write 0x%" PRIx64 " to unmapped 0x%08" HWADDR_PRIx " size %u", val, addr, size);
 }
 
@@ -4907,7 +4891,9 @@ static const MemoryRegionOps dw_bg_ops = {
  * A store to flash while the flash interface is in read mode does not change it [I FM3]; the
  * firmware does this itself: 0x6A78 / 0x6A80 call the NVIC enable helper 0x7470 with -2 (PendSV)
  * and -5 (SVCall), whose address arithmetic wraps to 0x0000E0FC (values 0x40000000, 0x08000000)
- * [O].  Such stores are logged and dropped.  With the flash interface in programming mode
+ * [O].  The firmware also stores below the image, 0x0..0x41FF: 0x24A64 cancels the two timers at 0x20003D30, which
+ * only 0x24A08 / 0x24A20 initialise (another path); the list unlink 0xB3C4 of the zeroed node stores 0 to 0x0 and 0x4;
+ * the MFS5 RX-only segments store to a NULL pointer [O].  Such stores are logged and dropped.  With the flash interface in programming mode
  * (FASZR 0x40000000 = 1, 16-bit [I FM3]) a store is a REFUSE: flash programming is not modelled.
  */
 static void dw_flash_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
@@ -4935,6 +4921,32 @@ static uint64_t dw_flash_read(void *opaque, hwaddr addr, unsigned size)
 
 static const MemoryRegionOps dw_flash_ops = {
     .read = dw_flash_read,
+    .write = dw_flash_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * The boot block 0x0..0x41FF is part of darwin.flash (erased, 0xFF [A]); the firmware reads it too: the MFS5 TX-only
+ * segments have a NULL RX pointer and the RX-only ones a NULL TX pointer, so the DMAC channel 0 reads from address 0 [O,
+ * ay-link].  A read goes through this window to leave one visible line; the content is the flash's.
+ */
+static MemoryRegion dw_boot_mr;
+
+static uint64_t dw_boot_read(void *opaque, hwaddr addr, unsigned size)
+{
+    static bool logged;
+
+    if (!logged) {
+        logged = true;
+        error_printf("sony-a6700-darwin: read of boot flash 0x%08" HWADDR_PRIx " size %u, content not in the image, "
+                     "0xFF [A] (icount %" PRId64 ")\n", addr, size, dw_icount());
+    }
+    return ldn_le_p((uint8_t *)memory_region_get_ram_ptr(&dw_flash_mr) + addr, size);
+}
+
+static const MemoryRegionOps dw_boot_ops = {
+    .read = dw_boot_read,
     .write = dw_flash_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
@@ -5183,6 +5195,8 @@ static void sony_a6700_darwin_init(MachineState *machine)
     memset(flash, 0xFF, DW_FLASH_END - DW_FLASH_BASE);         /* erased flash [A] */
     memcpy(flash + (DW_IMAGE_BASE - DW_FLASH_BASE), img, len);
     memory_region_add_subregion(sysmem, DW_FLASH_BASE, &dw_flash_mr);
+    memory_region_init_io(&dw_boot_mr, NULL, &dw_boot_ops, NULL, "darwin.bootflash", DW_IMAGE_BASE);
+    memory_region_add_subregion_overlap(sysmem, 0, &dw_boot_mr, 1);
     memory_region_init_ram(&dw_sram_mr, NULL, "darwin.sram", DW_SRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, DW_SRAM_BASE, &dw_sram_mr);
     memory_region_init_io(&dw_io_mr, NULL, &dw_io_ops, NULL, "darwin.io", DW_IO_SIZE);
