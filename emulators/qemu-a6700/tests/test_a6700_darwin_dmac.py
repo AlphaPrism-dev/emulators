@@ -82,6 +82,9 @@ int main(void)
             scanf("%u", &n);
             dw_drq[n] = true;
             dw_dmac_service();
+        } else if (!strcmp(cmd, "lvl")) {                 /* a request line rises, no service pass */
+            scanf("%u", &n);
+            dw_drq[n] = true;
         } else if (!strcmp(cmd, "rel")) {                 /* a request line drops */
             scanf("%u", &n);
             dw_drq[n] = false;
@@ -238,6 +241,16 @@ class DarwinDmac(unittest.TestCase):
         self.assertEqual(out[12], "13000000")
         self.assertEqual(out[13], "10050000")
         self.assertEqual(out[14:17], ["10", "15", "0"])                   # (BC + 1) * (TC + 1) = 6 bytes at once
+
+    def test_a_request_already_high_at_enable_needs_a_new_edge_with_or_without_a_service_pass_in_between(self):
+        # MP p.467: moving from Disable to Wait-1st-trigger with the request high does not detect an edge
+        for first in ("req 5", "lvl 5"):                                  # a service pass ran, or none
+            cmds = ["wr 0 4 80000000", "ram 0 55", first]
+            cmds += setup(0, 0x20000000, 0x20000100, 0, 0x92800000)      # IS 0x25 block, BC 0, TC 0
+            cmds += ["rd 10", "get 100", "rel 5", "req 5", "get 100", "rd 10"]
+            out = self.run_cmds(cmds)
+            self.assertEqual(out[:2], ["92800000", "0"], first)           # still waiting, nothing moved
+            self.assertEqual(out[2:], ["55", "12800000"], first)          # the next edge starts it and ends it
 
     def test_pause_by_pb_and_dh_stops_a_started_transfer_and_resume_needs_a_new_request_edge(self):
         cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0x10 + i:x}" for i in range(4)]

@@ -111,7 +111,7 @@ class AdamHif(unittest.TestCase):
 
     def test_clear_of_one_bit_leaves_the_others(self):
         out = self.run_cmds(ATTACHED + ["pin 5 1", "pin 5 0", "irq", "w 4 10", "irq", "r 4"])
-        self.assertEqual([out[-4], out[-2], out[-1]], ["20", "20", "0"])    # the read-OR-write of the driver clears only pin 4
+        self.assertEqual([out[-4], out[-2], out[-1]], ["20", "20", "0"])    # the read-OR-write of the driver clears only pin 5
 
     def test_mask_holds_the_line_low_and_keeps_the_status(self):
         out = self.run_cmds(ATTACHED + ["w 0 20", "pin 5 1", "pin 5 0", "irq", "r 3", "w 0 0", "irq"])

@@ -6566,13 +6566,22 @@ static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned 
  * 0xFE36CD0 reads +0x010 and, when non-zero, stores it as the status and sets event flag bit 1; the create's wait
  * (cmd 4, fn 0xFE375D0, 20000 ticks) and the boot init-states wait (100 ticks) sleep on that flag [O]. The Vivante FE
  * layout is [I]: opcode = word >> 27 (1 LOAD_STATE: count (25:16, 0 = 1024), state address (15:0), count data words, padded
- * to 8 bytes; 2 END; 3 NOP, 5 WAIT, 7 STALL: 8 bytes; 6 LINK: jump to the second word). A load of state 0xE01 raises
- * interrupt bit (value & 0x1F) at once [A timing]; the line is high while pending & +0x014 (enable) is non-zero; a read of
- * +0x010 returns and clears the pending bits [I]. Other state loads have no effect here [A]; another opcode stops the
- * program, logs once, and raises nothing (the waiter then times out as before). A fetch error raises bit 31 [I].
+ * to 8 bytes; 2 END; 3 NOP, 7 WAIT [I], 9 STALL [O: 0x48000000 + token 0x701 in the 274 shader buffers of the 15 networks of
+ * default.nab]: 8 bytes; 8 LINK [O: the driver's builder 0xFE2FEC4 writes 0x40000000 | prefetch size, the target in the second
+ * word]). This replaces the first guess (5 WAIT, 6 LINK, 7 STALL). A load of state 0xE01 raises interrupt bit (value & 0x1F) at
+ * once [A timing]; the line is high while pending & +0x014 (enable) is non-zero; a read of +0x010 returns and clears the
+ * pending bits [I].
+ * The model computes nothing, so only a buffer without compute work completes (the NPU belongs to the `adam` model and its
+ * `=off` control; it has no option of its own). Init set [O], the states the init-states buffers load: boot buffer (fn
+ * 0xFE37CC8) 0xE12, 0xE21; network init buffer (section 0xFFFF, 0x28 bytes, identical in all 15 networks) 0x28A, 0xE13,
+ * 0xE4E, 0xE4F, 0xE50; its trailer (section 0xFFFE, 4 of 15 networks) 0xE03; the driver's own event 0xE01 (0xFE3AE9C).
+ * Compute kicks [O position in the network command buffers, name [I etnaviv register names]]: 0x248 (CL kicker, value
+ * 0xBADABEEB, last load of every shader/PPU buffer), 0x428 and 0x429 (NN, after the instruction address 0xE4C), 0x42E (TP).
+ * A buffer with a kick, a state outside the init set, an opcode not listed above, a start or LINK address outside Adam DDR or
+ * SRAM or not 8-byte aligned, or a LINK loop that hits the iteration cap raises nothing (logged once per cause; the firmware's
+ * own timeout and error path runs). The events apply only when the whole buffer was accepted. A fetch error raises bit 31 [I].
  */
 #define CP_ADAM_NPU_INTID 94
-#define CP_ADAM_NPU_FE_MAX (1u << 20)
 
 static void cp_adam_npu_irq_update(void)
 {
@@ -6581,18 +6590,58 @@ static void cp_adam_npu_irq_update(void)
     qemu_set_irq(qdev_get_gpio_in(cp_adam_gic_dev, CP_ADAM_NPU_INTID - 32), (cp_adam_npu_pending & en) != 0);
 }
 
-static void cp_adam_npu_fe_run(void)
+static bool cp_adam_npu_fetch(uint32_t addr, void *buf, unsigned len)
 {
-    uint32_t pc = ldl_le_p(cp_adam_pages[CP_ADAM_PAGE_NPU].buf + 0x654);
-    uint32_t cmd[2], data[1024];
+    return address_space_read(&cp_adam_as, addr, MEMTXATTRS_UNSPECIFIED, buf, len) == MEMTX_OK;
+}
+
+/* test-block-begin: adam-npu-fe */
+#define CP_ADAM_NPU_FE_MAX (1u << 20)
+
+enum { CP_NPU_REJ_OP, CP_NPU_REJ_STATE, CP_NPU_REJ_KICK_SH, CP_NPU_REJ_KICK_NN, CP_NPU_REJ_KICK_TP,
+       CP_NPU_REJ_ADDR, CP_NPU_REJ_LOOP };
+static uint32_t cp_adam_npu_logged;     /* bit per rejection cause: logged once */
+
+static void cp_adam_npu_reject(unsigned cause, const char *what, uint32_t a, uint32_t b)
+{
+    if (!(cp_adam_npu_logged & (1u << cause))) {
+        cp_adam_npu_logged |= 1u << cause;
+        fprintf(stderr, "adam: NPU FE refuses the buffer: %s 0x%08x (0x%08x); no event, the firmware times out\n",
+                what, a, b);
+    }
+}
+
+/* [O] the states the init-states buffers load, see the comment above */
+static bool cp_adam_npu_init_state(uint32_t s)
+{
+    switch (s) {
+    case 0xE01: case 0xE03: case 0xE12: case 0xE13: case 0xE21: case 0x28A: case 0xE4E: case 0xE4F: case 0xE50:
+        return true;
+    }
+    return false;
+}
+
+static bool cp_adam_npu_cmd_addr_ok(uint32_t a, unsigned size)
+{
+    return !(a & 7) && (cp_adam_in_ddr(a, size) || cp_adam_in_sram(a, size));
+}
+
+/* 0 = accepted (*events set), 1 = refused (no event), 2 = fetch error */
+static int cp_adam_npu_fe_eval(uint32_t pc, uint32_t *events)
+{
+    uint32_t cmd[2], data[1024], ev = 0;
+    bool ended = false;
 
     for (unsigned n = 0; n < CP_ADAM_NPU_FE_MAX; n++) {
         unsigned op;
 
-        if (address_space_read(&cp_adam_as, pc, MEMTXATTRS_UNSPECIFIED, cmd, 8) != MEMTX_OK) {
+        if (!cp_adam_npu_cmd_addr_ok(pc, 8)) {
+            cp_adam_npu_reject(CP_NPU_REJ_ADDR, "command address", pc, 0);
+            return 1;
+        }
+        if (!cp_adam_npu_fetch(pc, cmd, 8)) {
             fprintf(stderr, "adam: NPU FE fetch error at 0x%08x\n", pc);
-            cp_adam_npu_pending |= 1u << 31;
-            break;
+            return 2;
         }
         cmd[0] = le32_to_cpu(cmd[0]);
         cmd[1] = le32_to_cpu(cmd[1]);
@@ -6602,29 +6651,83 @@ static void cp_adam_npu_fe_run(void)
 
             cnt = cnt ? cnt : 1024;
             data[0] = cpu_to_le32(cmd[1]);
-            if (cnt > 1 && address_space_read(&cp_adam_as, pc + 8, MEMTXATTRS_UNSPECIFIED, data + 1,
-                                              (cnt - 1) * 4) != MEMTX_OK) {
+            if (cnt > 1 && (!cp_adam_npu_cmd_addr_ok(pc + 8, (cnt - 1) * 4) ||
+                            !cp_adam_npu_fetch(pc + 8, data + 1, (cnt - 1) * 4))) {
+                if (!cp_adam_npu_cmd_addr_ok(pc + 8, (cnt - 1) * 4)) {
+                    cp_adam_npu_reject(CP_NPU_REJ_ADDR, "state data address", pc + 8, cnt);
+                    return 1;
+                }
                 fprintf(stderr, "adam: NPU FE fetch error at 0x%08x\n", pc + 8);
-                cp_adam_npu_pending |= 1u << 31;
-                break;
+                return 2;
             }
             for (unsigned i = 0; i < cnt; i++) {
-                if (addr + i == 0xE01) {
-                    cp_adam_npu_pending |= 1u << (le32_to_cpu(data[i]) & 0x1F);
+                uint32_t s = addr + i;
+
+                if (s == 0x248) {
+                    cp_adam_npu_reject(CP_NPU_REJ_KICK_SH, "shader/PPU kick, state", s, pc);
+                } else if (s == 0x428 || s == 0x429) {
+                    cp_adam_npu_reject(CP_NPU_REJ_KICK_NN, "NN kick, state", s, pc);
+                } else if (s == 0x42E) {
+                    cp_adam_npu_reject(CP_NPU_REJ_KICK_TP, "TP kick, state", s, pc);
+                } else if (!cp_adam_npu_init_state(s)) {
+                    cp_adam_npu_reject(CP_NPU_REJ_STATE, "state outside the init set", s, pc);
+                } else {
+                    if (s == 0xE01) {
+                        ev |= 1u << (le32_to_cpu(data[i]) & 0x1F);
+                    }
+                    continue;
                 }
+                return 1;
             }
             pc += ((1 + cnt + 1) & ~1u) * 4;
         } else if (op == 2) {
+            ended = true;
             break;
-        } else if (op == 3 || op == 5 || op == 7) {
+        } else if (op == 3 || op == 7 || op == 9) {
             pc += 8;
-        } else if (op == 6) {
+        } else if (op == 8) {
             pc = cmd[1];
         } else {
-            fprintf(stderr, "adam: NPU FE opcode %u (word 0x%08x) at 0x%08x not modelled\n", op, cmd[0], pc);
-            break;
+            cp_adam_npu_reject(CP_NPU_REJ_OP, "opcode word", cmd[0], pc);
+            return 1;
         }
     }
+    if (!ended) {
+        cp_adam_npu_reject(CP_NPU_REJ_LOOP, "iteration cap reached at", pc, 0);
+        return 1;
+    }
+    *events = ev;
+    return 0;
+}
+
+/* run the buffer at @pc: the pending bits change only when it was accepted (or on a fetch error) */
+static void cp_adam_npu_fe_apply(uint32_t pc, uint32_t *pending)
+{
+    uint32_t ev = 0;
+
+    switch (cp_adam_npu_fe_eval(pc, &ev)) {
+    case 0:
+        *pending |= ev;
+        break;
+    case 2:
+        *pending |= 1u << 31;
+        break;
+    }
+}
+
+/* a read of +0x010 returns and clears the pending bits [I] */
+static uint32_t cp_adam_npu_ack(uint32_t *pending)
+{
+    uint32_t w = *pending;
+
+    *pending = 0;
+    return w;
+}
+/* test-block-end: adam-npu-fe */
+
+static void cp_adam_npu_fe_run(void)
+{
+    cp_adam_npu_fe_apply(ldl_le_p(cp_adam_pages[CP_ADAM_PAGE_NPU].buf + 0x654), &cp_adam_npu_pending);
     cp_adam_npu_irq_update();
 }
 
@@ -6652,8 +6755,7 @@ static bool cp_adam_npu_read(const CpAdamPage *p, hwaddr off, unsigned size, uin
             w = 0xFFFFFFFF;
             break;
         case 0x010:
-            w = cp_adam_npu_pending;
-            cp_adam_npu_pending = 0;
+            w = cp_adam_npu_ack(&cp_adam_npu_pending);
             cp_adam_npu_irq_update();
             break;
         case 0x388:

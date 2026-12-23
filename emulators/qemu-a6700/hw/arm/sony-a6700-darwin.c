@@ -3953,6 +3953,16 @@ static void dmac_write_a(unsigned n, uint32_t v)
         }
     }
     if ((v & DMA_EB) && !was) {
+        if (is & 0x20) {
+            /*
+             * Disable -> Wait-1st-trigger with the request already high: the rising edge is not detected and the
+             * transfer waits for the next one [W MP p.467, section 4.4 step 13, "In the case of Block transfer mode ..."].
+             * The level is taken as seen at enable, whether or not an unrelated service pass ran since it rose; other
+             * channels on the line get their pending edge first.
+             */
+            dw_dmac_service();
+            dw_drq_prev[is & 0x1F] = dw_drq[is & 0x1F];
+        }
         c->a = v;
         c->a0 = v;
         c->sa0 = c->sa;
