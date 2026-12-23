@@ -7376,6 +7376,59 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
+/*
+ * Log-only capture of the capture and video port programs (plan-CK step C): no behaviour change. Ports [O,
+ * channel table 0x10E391C] CLV ch 41, 42, 44, 46..50, DST/TDL ch 51..72, DSTLV/TDLLV ch 73..83, and the VPH
+ * readers R4 / R10. Printed: +0x00..+0x44 at the first 4 GO writes (+0x00 bit 0) and the first 8 writes of
+ * +0x04 / +0x08 of each port. Register words only, no memory content.
+ */
+static const struct { uint32_t addr; const char *name; } cp_port_cap[] = {
+    { 0xF3C22200, "ch41" }, { 0xF3C32200, "ch42" }, { 0xF3C32300, "ch44" }, { 0xF3C11400, "ch46" },
+    { 0xF3C11480, "ch47" }, { 0xF3C22400, "ch48" }, { 0xF3C32380, "ch49" }, { 0xF3C32480, "ch50" },
+    { 0xF40B1200, "ch51" }, { 0xF40B1300, "ch52" }, { 0xF40B1280, "ch53" }, { 0xF40B1380, "ch54" },
+    { 0xF41B1200, "ch55" }, { 0xF41B1300, "ch56" }, { 0xF41B1280, "ch57" }, { 0xF41B1380, "ch58" },
+    { 0xF40C1200, "ch59" }, { 0xF40C1300, "ch60" }, { 0xF40C1280, "ch61" }, { 0xF40C1380, "ch62" },
+    { 0xF41C1200, "ch63" }, { 0xF41C1300, "ch64" }, { 0xF41C1280, "ch65" }, { 0xF41C1380, "ch66" },
+    { 0xF40A0200, "ch67" }, { 0xF40A0280, "ch68" }, { 0xF40A0300, "ch69" }, { 0xF40A0380, "ch70" },
+    { 0xF40A0400, "ch71" }, { 0xF40A0480, "ch72" }, { 0xF3C91200, "ch73" }, { 0xF3C91300, "ch74" },
+    { 0xF3C91280, "ch75" }, { 0xF3C91380, "ch76" }, { 0xF3D91200, "ch77" }, { 0xF3D91300, "ch78" },
+    { 0xF3D91280, "ch79" }, { 0xF3D91380, "ch80" }, { 0xF3C80200, "ch81" }, { 0xF3C80300, "ch82" },
+    { 0xF3C80380, "ch83" }, { 0xF42A1400, "vph-R4" }, { 0xF42A4300, "vph-R10" },
+};
+
+static uint64_t cp_dmac_guest_pc(void);
+
+static void cp_port_capture(CpRegs *s, hwaddr word, uint32_t v)
+{
+    static uint8_t go_seen[ARRAY_SIZE(cp_port_cap)], st_seen[ARRAY_SIZE(cp_port_cap)];
+    uint32_t addr = s->base + word, reg = addr & 0x7F;
+    bool go = reg == 0 && (v & 1);
+
+    if (!go && reg != 0x4 && reg != 0x8) {
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_port_cap); i++) {
+        if (cp_port_cap[i].addr != (addr & ~0x7FU)) {
+            continue;
+        }
+        if (go && go_seen[i] < 4) {
+            g_autoptr(GString) line = g_string_new(NULL);
+
+            g_string_printf(line, "a6700-cp-port: %s GO#%u 0x%08x +00=%08x", cp_port_cap[i].name,
+                            ++go_seen[i], addr, v);
+            for (unsigned r = 4; r <= 0x44; r += 4) {
+                g_string_append_printf(line, " +%02x=%08x", r, s->r[(word + r) >> 2]);
+            }
+            error_printf("%s pc=0x%08" PRIx64 "\n", line->str, cp_dmac_guest_pc());
+        } else if (!go && st_seen[i] < 8) {
+            st_seen[i]++;
+            error_printf("a6700-cp-port: %s write +%02x=%08x pc=0x%08" PRIx64 "\n", cp_port_cap[i].name,
+                         reg, v, cp_dmac_guest_pc());
+        }
+        return;
+    }
+}
+
 static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     CpRegs *s = opaque;
@@ -7388,6 +7441,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
     }
+    cp_port_capture(s, word, v);
     if (cp_gap_write(s, word, v)) {     /* E9599: no-op unless a cp-hs-latch/-prc-ports/-scu-cmd/-adc-irq opt-in is on */
         return;
     }
