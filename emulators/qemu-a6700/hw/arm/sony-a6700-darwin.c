@@ -2290,7 +2290,8 @@ static bool bt_iosel_nonzero(unsigned o, unsigned size, uint32_t val)
 
 enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
        BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI, BK_MFS,       /* BK_MFS: MFS ch.1, 2, 4, 6, 7 (plan Z.1) */
-       BK_BT };                                         /* BK_BT: Base Timer (plan AQ); base-timer=off: BK_STORE */
+       BK_BT,                                           /* BK_BT: Base Timer (plan AQ); base-timer=off: BK_STORE */
+       BK_RTC };                                        /* BK_RTC: the polled RTC bits (plan AS) */
 
 typedef struct DwBlock {
     uint32_t base, size;
@@ -2322,7 +2323,7 @@ static DwBlock dw_blocks[] = {
     { 0x40038600, 0x0100, BK_MFS,    "mfs6" },
     { 0x40038700, 0x0100, BK_MFS,    "mfs7" },
     { 0x40039000, 0x1000, BK_CRC,    "crc" },
-    { 0x4003B000, 0x1000, BK_STORE,  "rtc" },
+    { 0x4003B000, 0x1000, BK_RTC,    "rtc" },
     { 0x40060000, 0x1000, BK_DMAC,   "dmac" },
 };
 
@@ -2586,10 +2587,17 @@ static bool irqmon_line(unsigned line, uint32_t *v)
     return false;
 }
 
+static uint32_t dw_mfs_irqmon(unsigned ch);
+
 static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 {
     uint32_t wo = o & ~3u;
     unsigned line = 0;
+
+    if (o >= 0x50 && o + size <= 0x58) {                       /* plan AS: IRQ15MON / IRQ16MON, MFS ch.0 / ch.1 */
+        *v = word_part(dw_mfs_irqmon((wo - 0x50) / 4), wo, o, size);
+        return true;
+    }
 
     if (o >= 0x4C && o + size <= 0x50) {
         *v = word_part(dtim_mis(0) | (dtim_mis(1) << 1), 0x4C, o, size);
@@ -2966,6 +2974,15 @@ static bool dw_mfs2_wire = true;            /* darwin-mfs2-wire [stand-in] */
 static bool dw_mfs2_wire_set;
 static bool dw_mfs2_single = true;          /* darwin-mfs2-wiring=single-wire [A] */
 static bool dw_mfs2_pull_hi = true;         /* darwin-mfs2-pull=high [A] */
+
+/* IRQ15MON..IRQ18MON word of MFS ch.0..3 [W MP p.356]: bit 0 = RX, bit 1 = TX; the status bit 2 has no source here [A] */
+static uint32_t dw_mfs_irqmon(unsigned ch)
+{
+    bool rx, tx;
+
+    mfs_irq_lines(&dw_mfs[ch], &rx, &tx);
+    return (rx ? 1u : 0u) | (tx ? 2u : 0u);
+}
 
 static bool mfs5_slave_on(void)
 {
@@ -4308,6 +4325,29 @@ static DwBlock *dw_find(uint32_t off)
     return NULL;
 }
 
+/*
+ * RTC 0x4003B000, only the bits the firmware polls [O darwin_core.bin, bit-band alias 0x42760000]: WTCR1 (+0) bit 3 SRST
+ * is written 1 at 0xC7F0 and polled at 0xC7F2; WTCR2 (+4) bit 0 CREAD is written at 0xC828 and polled at 0xC836 / 0xC7E6;
+ * 0xC8BA writes WTCLKS (+0x20) = 0 and polls WTCLKM (+0x21) == 2. SRST and CREAD self-clear on the write, WTCLKM reads 2
+ * after WTCLKS = 0 [I FM3 RTC]. No running time, no RUN logic, no interrupt; every other byte is plain storage.
+ */
+static void rtc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    uint8_t wtclkm = dw.io[off - o + 0x21];
+
+    st_put(off, size, val);
+    dw.io[off - o + 0x21] = wtclkm;                 /* WTCLKM is read-only */
+    if (o <= 0x20 && o + size > 0x20 && !dw.io[off - o + 0x20]) {
+        dw.io[off - o + 0x21] = 2;
+    }
+    if (o <= 0 && o + size > 0) {
+        dw.io[off - o] &= ~0x08;
+    }
+    if (o <= 4 && o + size > 4) {
+        dw.io[off - o + 4] &= ~0x01;
+    }
+}
+
 static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
 {
     uint32_t off = addr, v = 0;
@@ -4387,6 +4427,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_MFS5:   ok = dw_mfs_block_write(b, off, o, size, val); break;
     case BK_DMAC:   ok = dw_dmac_write(off, o, size, val); break;
     case BK_LVD:    ok = guard_write(b, off, o, size, val); break;
+    case BK_RTC:    rtc_write(off, o, size, val); break;
     default:        st_put(off, size, val); break;
     }
     if (!ok) {
@@ -4507,6 +4548,7 @@ static const struct DwBoardPin {
     { 0x5, 0x9, 1, "P59 [U]" },
     { 0x5, 0xD, 0, "P5D [U]" },
     { 0x5, 0xB, 1, "P5B AP XPWR_OFF, high [I]" },
+    { 0x2, 0x9, 1, "P29 not pressed; 0 would enter the MFS4 entry-5 path at 0xA2E0 [I]" },
 };
 
 static const struct DwBoardAdc {
@@ -4519,6 +4561,11 @@ static const struct DwBoardAdc {
     { 0, 2, 0x800, "unit 0 ch 2 [A, E6700011]" },
     { 0, 3, 0x800, "unit 0 ch 3 [A, E6700011]" },
     { 1, 4, 0xE00, "power-switch ladder [A, E6700011]" },
+    /* plan AS R3, 12-bit values (the firmware uses >>2); which side is normal is [U] unless noted */
+    { 0, 7, 0xD3C, "unit 0 ch 7: 10-bit 847, class 2 of 714/815/879/906 (0x257DC) [A]" },
+    { 0, 6, 0x600, "unit 0 ch 6: 10-bit 384, mean below the alarm ~481 (0x268FE) [A]" },
+    { 1, 8, 0x800, "unit 1 ch 8: 10-bit 512, normal side <= 521 (0x247B6, 0x144E2) [O code, A value]" },
+    { 1, 5, 0x800, "unit 1 ch 5: 10-bit 512, inert while feature 9 is off [A]" },
 };
 
 static void dw_pin_set(unsigned port, unsigned pin, unsigned level)
