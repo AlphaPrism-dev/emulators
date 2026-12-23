@@ -882,6 +882,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "cp-panel": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-pc-sample": {
     "group": "diagnostic",
     "type": "bool"
@@ -1065,6 +1069,10 @@
    "pcie-prsnt-net": {
     "group": "model",
     "type": "bool"
+   },
+   "scanout-dir": {
+    "group": "param",
+    "type": "str"
    },
    "spi0-apply": {
     "group": "harness",

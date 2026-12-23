@@ -794,6 +794,7 @@ typedef struct SonyA6700CpState {
     bool gap_hs_latch;       /* E9599 cp-hs-latch */
     bool gap_prc_ports;      /* E9599 cp-prc-ports */
     bool vfxmix;             /* cp-vfxmix: VFXMIX units 0xF5540000.. */
+    bool cp_panel;           /* cp-panel: VPH OSD port R5 scanout into scanout-dir */
     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
     bool gap_adc_irq;        /* E9599 cp-adc-irq */
     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
@@ -3679,6 +3680,324 @@ static void cp_vphs_arm(CpVphSync *m, int64_t now)
     timer_mod(m->tick_timer, m->next_ns);
 }
 
+/*
+ * AIC DMA port, as the generic port driver programs it (0xB44680 / 0xB4499A, called from 0xB45370 / 0xB4557A;
+ * the same code serves the VFXMIX ports and the VPH read ports) [O static]:
+ *   +0x00 bit 0 GO/busy, +0x18 bits 9:8 = bits 33:32 of the bus address, +0x20 = start address (bits 31:0),
+ *   +0x24 = bytes per line, +0x28 = gap in bytes added after each line (negative = bottom-up, 0xB94156 flip),
+ *   +0x2c bits 15:0 = lines - 1.
+ * The driver builds start and space from the 64-bit layer address through the four window entries at
+ * 0xCD07E0 [O]: 0x5_xxxxxxxx -> space 1, 0x8_xxxxxxxx -> space 0 (the CP DDR, low 32 bits), 0xFE000000 and
+ * 0xFE800000 (5 MiB each, the loader eSRAM) -> space 3.  Spaces 0 and 3 are CP physical addresses here;
+ * 1 (PCIe side [U]) and 2 (no window) are not modelled and make the access fail by name.
+ */
+typedef struct CpAicPort {
+    uint32_t hi, lo, lb, lines;
+    int32_t gap;
+} CpAicPort;
+
+#define CP_AIC_MAX_LINE_BYTES   (0x800 * 4)     /* 0xB93850: width <= 0x800, at most 32 bpp */
+#define CP_AIC_MAX_LINES        0x438           /* 0xB93850: (height - 1) >> 3 <= 0x86 */
+
+static void cp_aic_port_get(const uint32_t *regs, CpAicPort *o)
+{
+    o->hi = regs[6];
+    o->lo = regs[8];
+    o->lb = regs[9];
+    o->gap = (int32_t)regs[10];
+    o->lines = (regs[11] & 0xFFFF) + 1;
+}
+
+static const char *cp_aic_check(const CpAicPort *p)
+{
+    if (((p->hi >> 8) & 3) != 0 && ((p->hi >> 8) & 3) != 3) {
+        return "AIC address space 1 or 2 is not modelled";
+    }
+    if (!p->lb || p->lb > CP_AIC_MAX_LINE_BYTES || p->lines > CP_AIC_MAX_LINES) {
+        return "line size or count outside the driver limits";
+    }
+    return NULL;
+}
+
+/* Whole plane of a port, line by line, to or from CP physical memory; NULL when it worked, else why. */
+static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
+{
+    const char *why = cp_aic_check(p);
+    int64_t step = (int64_t)p->lb + p->gap;
+
+    if (why) {
+        return why;
+    }
+    for (uint32_t i = 0; i < p->lines; i++) {
+        int64_t pa = (int64_t)p->lo + (int64_t)i * step;
+
+        if (pa < 0 || pa + p->lb > 0x100000000LL ||
+            address_space_rw(&address_space_memory, (hwaddr)pa, MEMTXATTRS_UNSPECIFIED,
+                             buf + (size_t)i * p->lb, p->lb, write) != MEMTX_OK) {
+            return "address is not backed by memory";
+        }
+    }
+    return NULL;
+}
+
+/*
+ * cp-panel=on (default on, section 10 of AGENTS.md; =off is the flag-off control): the panel picture.
+ * The CP firmware programs the VPH OSD read port R5 (0xF42A1480, the OSD reader of output slots 2..6: panel
+ * slot 2, EVF slot 4; E9481 section 3) through the generic AIC port driver [O] and starts it with GO.
+ *   [A] GO latches the port registers (the buffer the CP selected); a GO write with bit 0 clear stops the
+ *       reader and the panel shows nothing.
+ *   [I] the frame sync is the MTG VPH_PNL tick (cp-vph-sync); at each tick the latched buffer is scanned out.
+ *   [A] the OSD plane is 16 bpp, 4-bit R/G/B/A (R in bits 15:12, A in bits 3:0; the layout of the GPE draws and
+ *       of the mixer output); the video planes (R4/R10 YUV) are not modelled, so the OSD is shown over black.
+ * The picture is whatever the latched buffer holds in guest memory: no host drawing, no test pattern, no other
+ * buffer when the port is not armed (the panel is black and says so).  It is written, only when it changed,
+ * to <scanout-dir>/surf0-cNNNN-drawNNNN-WxH-rgba4444.{raw,json} and draws.jsonl, the files the launcher and
+ * the web UI read; the AP's GPE draw tap is a separate debug source.  Without scanout-dir the model is inert.
+ * State is file scope (layout-neutral, section 10): a restored rung shows black until the CP writes GO again.
+ */
+#define CP_PNL_EXT_BASE     0xF42A1000ULL
+#define CP_PNL_R5_WORD      ((0xF42A1480ULL - CP_PNL_EXT_BASE) >> 2)
+#define CP_PNL_KEEP         512         /* newest frames kept in scanout-dir */
+#define CP_PNL_DEFAULT_W    640
+#define CP_PNL_DEFAULT_H    480
+
+static char *cp_scanout_dir;
+
+static struct {
+    bool on;
+    bool latched;
+    CpAicPort latch;
+    uint8_t *raw;                       /* scanned plane */
+    uint8_t *img;                       /* last emitted picture, composited over black */
+    size_t cap;
+    uint32_t w, h;                      /* size of img (0 = nothing emitted) */
+    bool black;                         /* img is the "no buffer" picture */
+    bool failed;                        /* last scan failure, reported once per change */
+    uint64_t emitted, ticks, scans, skipped, latches;
+    FILE *log;
+    int64_t t0_wall_ns;
+    char *stems[CP_PNL_KEEP];
+} cp_pnl;
+
+static void cp_panel_forget_old(void)
+{
+    char *stem = cp_pnl.stems[cp_pnl.emitted % CP_PNL_KEEP];
+
+    if (stem) {
+        g_autofree gchar *raw = g_strdup_printf("%s/%s.raw", cp_scanout_dir, stem);
+        g_autofree gchar *json = g_strdup_printf("%s/%s.json", cp_scanout_dir, stem);
+
+        unlink(json);
+        unlink(raw);
+        g_free(stem);
+        cp_pnl.stems[cp_pnl.emitted % CP_PNL_KEEP] = NULL;
+    }
+}
+
+/* Writes img (w x h, rgba4444) as the next panel picture. why: NULL = a latched buffer, else the black reason. */
+static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
+{
+    size_t bytes = (size_t)w * h * 2;
+    g_autofree gchar *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, cp_pnl.img, bytes);
+    g_autofree gchar *stem = g_strdup_printf("surf0-c%04" PRIu64 "-draw%016" PRIu64 "-%ux%u-rgba4444",
+                                             cp_pnl.emitted, cp_pnl.emitted + 1, w, h);
+    g_autofree gchar *raw_path = g_strdup_printf("%s/%s.raw", cp_scanout_dir, stem);
+    g_autofree gchar *json_path = g_strdup_printf("%s/%s.json", cp_scanout_dir, stem);
+    g_autofree gchar *log_path = NULL;
+    g_autofree gchar *json = NULL;
+    GError *err = NULL;
+    uint64_t nonzero = 0;
+    bool uniform = true;
+    int64_t wall = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - cp_pnl.t0_wall_ns;
+
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        uint16_t v = lduw_le_p(cp_pnl.img + 2 * i);
+
+        if (v & 0xFFF0) {
+            nonzero++;
+        }
+        if (v != lduw_le_p(cp_pnl.img)) {
+            uniform = false;
+        }
+    }
+    cp_panel_forget_old();
+    if (!g_file_set_contents(raw_path, (const gchar *)cp_pnl.img, bytes, &err)) {
+        error_printf("a6700-cp-panel: write failed (%s): %s\n", raw_path, err->message);
+        g_clear_error(&err);
+        return;
+    }
+    json = g_strdup_printf(
+        "{\n"
+        "  \"tool\": \"a6700 cp-panel (VPH OSD port R5 scanout)\",\n"
+        "  \"labels\": [\"the panel picture: the buffer the CP latched in VPH port R5, read from guest memory at the frame sync\", "
+        "\"OSD plane over black, the video plane is not modelled [A]\", \"wall_ns is host time since start, not deterministic\"],\n"
+        "  \"machine\": \"sony-a6700-cp\",\n"
+        "  \"geometry_source\": \"VPH R5 port registers\",\n"
+        "  \"surface_index\": 0,\n"
+        "  \"base_pa\": \"0x%08x\",\n"
+        "  \"width\": %u,\n  \"height\": %u,\n  \"stride_px\": %u,\n  \"bytes_per_pixel\": 2,\n"
+        "  \"format\": \"rgba4444\",\n  \"window_bytes\": %zu,\n"
+        "  \"gpe\": -1,\n  \"draw_count\": %" PRIu64 ",\n  \"capture_index\": %" PRIu64 ",\n"
+        "  \"guest_time_ns\": %" PRId64 ",\n  \"wall_ns\": %" PRId64 ",\n"
+        "  \"no_buffer\": %s,\n  \"no_buffer_reason\": \"%s\",\n"
+        "  \"raw_file\": \"%s.raw\",\n  \"raw_sha256\": \"%s\",\n  \"raw_bytes\": %zu,\n"
+        "  \"analysis\": {\"all_zero\": %s, \"uniform\": %s, \"first_pixel\": \"0x%04x\", "
+        "\"nonzero_pixels\": %" PRIu64 ", \"total_pixels\": %u},\n"
+        "  \"is_content\": %s\n}\n",
+        why ? 0u : cp_pnl.latch.lo, w, h, w, bytes, cp_pnl.emitted + 1, cp_pnl.emitted, now, wall,
+        why ? "true" : "false", why ? why : "", stem, sha, bytes, nonzero ? "false" : "true",
+        uniform ? "true" : "false", lduw_le_p(cp_pnl.img), nonzero, w * h, nonzero ? "true" : "false");
+    if (!g_file_set_contents(json_path, json, -1, &err)) {
+        error_printf("a6700-cp-panel: write failed (%s): %s\n", json_path, err->message);
+        g_clear_error(&err);
+        return;
+    }
+    if (!cp_pnl.log) {
+        log_path = g_strdup_printf("%s/draws.jsonl", cp_scanout_dir);
+        cp_pnl.log = fopen(log_path, "wx");
+    }
+    if (cp_pnl.log) {
+        fprintf(cp_pnl.log,
+                "{\"seq\": %" PRIu64 ", \"gpe\": -1, \"draw_count\": %" PRIu64 ", \"surface\": 0, "
+                "\"base_pa\": \"0x%08x\", \"width\": %u, \"height\": %u, \"op\": \"0x00\", "
+                "\"kind\": \"%s\", \"dst_pa\": \"0x%08x\", \"w\": %u, \"h\": %u, \"clear\": false, "
+                "\"changed\": true, \"all_zero\": %s, \"uniform\": %s, \"nonzero_pixels\": %" PRIu64 ", "
+                "\"sha256\": \"%s\", \"guest_time_ns\": %" PRId64 ", \"wall_ns\": %" PRId64 "}\n",
+                cp_pnl.emitted, cp_pnl.emitted + 1, why ? 0u : cp_pnl.latch.lo, w, h,
+                why ? "panel-black" : "panel-scan", why ? 0u : cp_pnl.latch.lo, w, h,
+                nonzero ? "false" : "true", uniform ? "true" : "false", nonzero, sha, now, wall);
+        fflush(cp_pnl.log);
+    }
+    cp_pnl.stems[cp_pnl.emitted % CP_PNL_KEEP] = g_strdup(stem);
+    if (cp_pnl.emitted < 16 || cp_pnl.emitted % 64 == 0) {
+        error_printf("a6700-cp-panel: picture #%" PRIu64 " %ux%u at %" PRId64 " ns: %s, %" PRIu64
+                     " of %u pixels not black, sha256 %s\n", cp_pnl.emitted + 1, w, h, now,
+                     why ? why : "latched buffer", nonzero, w * h, sha);
+    }
+    cp_pnl.emitted++;
+}
+
+static bool cp_panel_buffers(size_t bytes)
+{
+    if (bytes > cp_pnl.cap) {
+        cp_pnl.raw = g_realloc(cp_pnl.raw, bytes);
+        cp_pnl.img = g_realloc(cp_pnl.img, bytes);
+        cp_pnl.cap = bytes;
+    }
+    return true;
+}
+
+/* The panel shows nothing: one black picture per change of state, with the reason. */
+static void cp_panel_black(const char *why, int64_t now)
+{
+    uint32_t w = cp_pnl.w ? cp_pnl.w : CP_PNL_DEFAULT_W;
+    uint32_t h = cp_pnl.h ? cp_pnl.h : CP_PNL_DEFAULT_H;
+
+    if (cp_pnl.black && cp_pnl.w == w && cp_pnl.h == h) {
+        return;
+    }
+    cp_panel_buffers((size_t)w * h * 2);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        stw_le_p(cp_pnl.img + 2 * i, 0x000F);       /* opaque black */
+    }
+    cp_pnl.w = w;
+    cp_pnl.h = h;
+    cp_pnl.black = true;
+    cp_panel_emit(w, h, why, now);
+}
+
+/* The frame sync (VPH_PNL tick): scan out the buffer the CP latched, when it can have changed. */
+static void cp_panel_frame(int64_t now)
+{
+    const char *why;
+    uint32_t w, h;
+    size_t bytes;
+
+    if (!cp_pnl.on || !cp_scanout_dir) {
+        return;
+    }
+    cp_pnl.ticks++;
+    if (!cp_pnl.latched) {
+        cp_panel_black("VPH OSD port R5 is not armed (the CP selected no buffer)", now);
+        return;
+    }
+    if (cp_pnl.latch.lb & 1) {
+        cp_panel_black("R5 line size is not a whole number of 16-bit pixels", now);
+        return;
+    }
+    w = cp_pnl.latch.lb / 2;
+    h = cp_pnl.latch.lines;
+    bytes = (size_t)cp_pnl.latch.lb * h;
+    if (cp_aic_check(&cp_pnl.latch)) {
+        why = cp_aic_check(&cp_pnl.latch);
+        cp_panel_black(why, now);
+        return;
+    }
+    cp_panel_buffers(bytes);
+    cp_pnl.scans++;
+    why = cp_aic_plane_rw(&cp_pnl.latch, cp_pnl.raw, false);
+    if (why) {
+        cp_panel_black(why, now);
+        return;
+    }
+    {
+        /* OSD over black: c' = c * a / 15 (rounded), opaque */
+        bool same = !cp_pnl.black && cp_pnl.w == w && cp_pnl.h == h;
+        g_autofree uint8_t *out = g_malloc(bytes);
+
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            uint16_t v = lduw_le_p(cp_pnl.raw + 2 * i);
+            unsigned a = v & 15;
+            unsigned r = ((v >> 12) & 15) * a, g = ((v >> 8) & 15) * a, b = ((v >> 4) & 15) * a;
+
+            stw_le_p(out + 2 * i, (uint16_t)((((r + 7) / 15) << 12) | (((g + 7) / 15) << 8) |
+                                             (((b + 7) / 15) << 4) | 15));
+        }
+        if (same && !memcmp(out, cp_pnl.img, bytes)) {
+            cp_pnl.skipped++;
+            return;
+        }
+        memcpy(cp_pnl.img, out, bytes);
+    }
+    cp_pnl.w = w;
+    cp_pnl.h = h;
+    cp_pnl.black = false;
+    cp_panel_emit(w, h, NULL, now);
+}
+
+/* After the store of a VPH extension-window word: GO of port R5 latches the registers, a clear stops it. */
+static void cp_panel_written(const CpRegs *r, hwaddr word)
+{
+    if (!cp_pnl.on || r->base != CP_PNL_EXT_BASE || (word >> 2) != CP_PNL_R5_WORD) {
+        return;
+    }
+    if (!(r->r[CP_PNL_R5_WORD] & 1)) {
+        cp_pnl.latched = false;
+        return;
+    }
+    cp_aic_port_get(&r->r[CP_PNL_R5_WORD], &cp_pnl.latch);
+    cp_pnl.latched = true;
+    cp_pnl.latches++;
+    if (cp_pnl.latches <= 8 || cp_pnl.latches % 100 == 0) {
+        error_printf("a6700-cp-panel: R5 GO #%" PRIu64 " latched space %u addr 0x%08x line %u bytes x %u "
+                     "lines gap %d\n", cp_pnl.latches, (cp_pnl.latch.hi >> 8) & 3, cp_pnl.latch.lo,
+                     cp_pnl.latch.lb, cp_pnl.latch.lines, cp_pnl.latch.gap);
+    }
+}
+
+static void cp_panel_create(void)
+{
+    if (!cp_scanout_dir) {
+        error_printf("sony-a6700-cp: cp-panel=on inert: no scanout-dir, the panel picture is not written\n");
+        return;
+    }
+    cp_pnl.on = true;
+    cp_pnl.t0_wall_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    error_printf("sony-a6700-cp: cp-panel=on: VPH OSD port R5 0xF42A1480 latched at GO, scanned out at the "
+                 "VPH_PNL tick as rgba4444 over black into %s (video plane not modelled [A])\n",
+                 cp_scanout_dir);
+}
+
 static void cp_vphs_tick(void *opaque)
 {
     CpVphSync *m = opaque;
@@ -3700,6 +4019,7 @@ static void cp_vphs_tick(void *opaque)
     if (cp_vph_line) {
         cp_vlf_frame(cp_vph_line, now);     /* E9797: no-op unless cp-vph-line-frame=on */
     }
+    cp_panel_frame(now);                    /* cp-panel: no-op unless the option and scanout-dir are set */
     m->next_ns += m->last_period_ns;
     if (m->next_ns <= now) {
         m->next_ns = now + m->last_period_ns;
@@ -5126,12 +5446,24 @@ static bool cp_gap_write(CpRegs *s, hwaddr word, uint32_t v)
  *       enable 0xB80E84 bit 31, period 0xB80EE4 bits 25:0, the VPH_PNL layout of cp-vph-sync): one
  *       pulse per ((reg & 0x3FFFFFF) + 1) clocks of 54 MHz while bit 31 is set and the period field is
  *       not 0; [A] edge trigger set on the GIC input at run start (as INTID 251), pulse 1 ms.
- * NOT modelled: the mixing arithmetic.  W0 memory is never written, R0/R1 are never read, so the
- * blended plane that the real unit produces does not exist; the driver sees a completed transfer
- * (start, busy, done) only.  Errors, overflow bits, the +0x04 busy and the DMA address windows are
- * not modelled.  The CP-side display path after the done callback (VdfVfxmixCb -> VPH plane update)
- * therefore runs on an unwritten W0 buffer.  State: register words (cp-regs sections) plus the
- * blob "cp-vfxmix" (file-scope model, only with the option on).
+ * Pixels (this model): when the transfer completes (1 ms [A] after the first GO, inside one frame) the
+ * ports that are in GO are read from guest memory and W0 is written; nothing else produces output.
+ *   [O] port geometry: +0x18 bits 9:8 address space, +0x20 start, +0x24 bytes per line, +0x28 gap, +0x2c
+ *       lines - 1 (see CpAicPort); space 0 and 3 are CP physical memory, other spaces fail by name.
+ *   [O] real camera RAM (20261213) for the executor parameter copy and the shadows 0x019C9F48/54: the panel and
+ *       EVF units run effect 0x10000 with R0, R1 and W0 all 640x480, 16 bpp (layer format 2), R0/R1 in CP DDR
+ *       (the two OSD surfaces) and W0 in the loader eSRAM window; shadows +0x1080 = 0x130011, +0x1100 = 0x1020016B.
+ *   [I] +0x1080 bits 2:0 / 6:4 = format code of R0 / R1 (1 = 16 bpp 4:4:4:4), bits 17:16 = format code of W0
+ *       (1 or 3 = the same 16 bpp layout; the real value is 3), from the driver writing them (0xB9342C) beside
+ *       the layer formats; +0x1100 = 0x1020016B is the one mode that the observed state shows (blend of both
+ *       readers); any other value is an undecoded mode.
+ *   [A] pixel = little-endian 16 bit, R 15:12, G 11:8, B 7:4, A 3:0 (the GPE draw layout); R1 is the upper
+ *       layer, straight alpha "over"; one enabled reader is copied.  The meaning of +0x1004, +0x107C and
+ *       +0x10B8 is [U] and has no effect.
+ *   A transfer whose mode, format, geometry or address space is not decoded, or whose memory is not backed,
+ *   is logged once by name, writes nothing, clears GO and sets error bit 1 of the W0 nibble (no done
+ *   interrupt).  A GO without W0 or without a reader stays busy.  The +0x04 busy bit is not modelled.
+ *   State: register words (cp-regs sections) plus the blob "cp-vfxmix"; the plane cache is file scope.
  */
 #define CP_VFX_BASE             0xF5540000ULL
 #define CP_VFX_STRIDE           0x10000ULL
@@ -5192,6 +5524,159 @@ static void cp_vfx_line(CpVfx *m, unsigned n)
     qemu_set_irq(m->done[n], (m->unit[n]->r[0] >> cp_vfx_port[2].shift) & 1);
 }
 
+#define CP_VFX_MODE_WORD        (0x1100 >> 2)
+#define CP_VFX_FMT_WORD         (0x1080 >> 2)
+#define CP_VFX_MODE_BLEND       0x1020016BU     /* [I] observed +0x1100 of the panel/EVF units */
+
+/* Plane cache of the last computed transfer per unit (file scope: not part of the saved blob). */
+static struct {
+    uint8_t *in[2];
+    uint8_t *prev[2];
+    uint8_t *out;
+    size_t cap;
+    CpAicPort key[3];
+    unsigned goes;
+    bool have;
+} cp_vfxm[CP_VFX_N];
+
+static uint64_t cp_vfx_px_done, cp_vfx_px_skipped;
+
+/* Straight-alpha "over" of two 16 bit R4G4B4A4 pixels. */
+static uint16_t cp_vfx_over(uint16_t top, uint16_t bot)
+{
+    unsigned ta = top & 15, ba = bot & 15, ia = 15 - ta;
+    unsigned den = ta * 15 + ba * ia;
+    unsigned c[3];
+
+    if (ta == 15) {
+        return top;
+    }
+    if (!den) {
+        return 0;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned sh = 12 - 4 * i;
+
+        c[i] = (((top >> sh) & 15) * ta * 15 + ((bot >> sh) & 15) * ba * ia + den / 2) / den;
+    }
+    return (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | ((den + 7) / 15));
+}
+
+/* One named log line per distinct refusal (file scope: 32 remembered). */
+static void cp_vfx_refuse(unsigned n, const char *what, uint32_t value)
+{
+    static struct { const char *what; uint32_t value; } seen[32];
+    static unsigned count;
+
+    for (unsigned i = 0; i < count; i++) {
+        if (seen[i].what == what && seen[i].value == value) {
+            return;
+        }
+    }
+    if (count < ARRAY_SIZE(seen)) {
+        seen[count].what = what;
+        seen[count].value = value;
+        count++;
+    }
+    error_printf("a6700-cp-vfxmix: unit %u transfer refused, not decoded: %s 0x%08x (nothing written, "
+                 "W0 error bit set)\n", n, what, value);
+}
+
+/* The mixer's work for unit n with the ports in goes (bit p = port p in GO). NULL = W0 written or unchanged. */
+static const char *cp_vfx_run(CpVfx *m, unsigned n, unsigned goes, uint32_t *value)
+{
+    CpRegs *u = m->unit[n];
+    uint32_t fmt = u->r[CP_VFX_FMT_WORD], mode = u->r[CP_VFX_MODE_WORD];
+    CpAicPort p[3];
+    unsigned readers[2], nr = 0;
+    size_t bytes;
+    const char *why;
+
+    for (unsigned i = 0; i < 3; i++) {
+        cp_aic_port_get(&u->r[cp_vfx_port[i].off >> 2], &p[i]);
+    }
+    *value = mode;
+    if (mode != CP_VFX_MODE_BLEND) {
+        return "mode register +0x1100";
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (goes & (1u << i)) {
+            *value = fmt;
+            if (((fmt >> (4 * i)) & 7) != 1) {
+                return "reader format code in +0x1080";
+            }
+            readers[nr++] = i;
+        }
+    }
+    *value = fmt;
+    if (((fmt >> 16) & 3) != 1 && ((fmt >> 16) & 3) != 3) {
+        return "writer format code in +0x1080";
+    }
+    *value = p[2].lb;
+    if ((p[2].lb & 1) || !p[2].lb) {
+        return "W0 line size";
+    }
+    for (unsigned k = 0; k < nr; k++) {
+        if (p[readers[k]].lb != p[2].lb || p[readers[k]].lines != p[2].lines) {
+            *value = p[readers[k]].lb;
+            return "reader size differs from W0";
+        }
+    }
+    bytes = (size_t)p[2].lb * p[2].lines;
+    if (cp_aic_check(&p[2])) {
+        return cp_aic_check(&p[2]);
+    }
+    if (bytes > cp_vfxm[n].cap) {
+        cp_vfxm[n].in[0] = g_realloc(cp_vfxm[n].in[0], bytes);
+        cp_vfxm[n].in[1] = g_realloc(cp_vfxm[n].in[1], bytes);
+        cp_vfxm[n].prev[0] = g_realloc(cp_vfxm[n].prev[0], bytes);
+        cp_vfxm[n].prev[1] = g_realloc(cp_vfxm[n].prev[1], bytes);
+        cp_vfxm[n].out = g_realloc(cp_vfxm[n].out, bytes);
+        cp_vfxm[n].cap = bytes;
+        cp_vfxm[n].have = false;
+    }
+    for (unsigned k = 0; k < nr; k++) {
+        why = cp_aic_plane_rw(&p[readers[k]], cp_vfxm[n].in[k], false);
+        if (why) {
+            *value = p[readers[k]].lo;
+            return why;
+        }
+    }
+    /* unchanged inputs and geometry: W0 already holds the result, no recompute and no write */
+    if (cp_vfxm[n].have && cp_vfxm[n].goes == goes && !memcmp(cp_vfxm[n].key, p, sizeof(p))) {
+        bool same = true;
+
+        for (unsigned k = 0; k < nr && same; k++) {
+            same = !memcmp(cp_vfxm[n].in[k], cp_vfxm[n].prev[k], bytes);
+        }
+        if (same) {
+            cp_vfx_px_skipped++;
+            return NULL;
+        }
+    }
+    if (nr == 1) {
+        memcpy(cp_vfxm[n].out, cp_vfxm[n].in[0], bytes);
+    } else {
+        for (size_t i = 0; i < bytes; i += 2) {
+            stw_le_p(cp_vfxm[n].out + i, cp_vfx_over(lduw_le_p(cp_vfxm[n].in[1] + i),
+                                                   lduw_le_p(cp_vfxm[n].in[0] + i)));
+        }
+    }
+    why = cp_aic_plane_rw(&p[2], cp_vfxm[n].out, true);
+    if (why) {
+        *value = p[2].lo;
+        return why;
+    }
+    for (unsigned k = 0; k < nr; k++) {
+        memcpy(cp_vfxm[n].prev[k], cp_vfxm[n].in[k], bytes);
+    }
+    memcpy(cp_vfxm[n].key, p, sizeof(p));
+    cp_vfxm[n].goes = goes;
+    cp_vfxm[n].have = true;
+    cp_vfx_px_done++;
+    return NULL;
+}
+
 static void cp_vfx_done(void *opaque)
 {
     CpVfx *m = opaque;
@@ -5199,10 +5684,29 @@ static void cp_vfx_done(void *opaque)
 
     for (n = 0; n < CP_VFX_N; n++) {
         CpRegs *u = m->unit[n];
-        unsigned done = 0;
+        unsigned done = 0, goes = 0;
 
         if (timer_pending(m->busy_timer[n])) {
             continue;
+        }
+        for (unsigned p = 0; p < 3; p++) {
+            goes |= (u->r[cp_vfx_port[p].off >> 2] & 1) << p;
+        }
+        if (!(goes & 4) || !(goes & 3)) {
+            continue;           /* a reader without W0 or W0 without a reader waits for the other port */
+        }
+        {
+            uint32_t value = 0;
+            const char *why = cp_vfx_run(m, n, goes, &value);
+
+            if (why) {
+                cp_vfx_refuse(n, why, value);
+                for (unsigned p = 0; p < 3; p++) {
+                    u->r[cp_vfx_port[p].off >> 2] &= ~1u;
+                }
+                u->r[0] |= 2u << cp_vfx_port[2].shift;      /* [A] W0 nibble bit 1 = error */
+                continue;
+            }
         }
         for (unsigned p = 0; p < 3; p++) {
             uint32_t *w = &u->r[cp_vfx_port[p].off >> 2];
@@ -5216,9 +5720,9 @@ static void cp_vfx_done(void *opaque)
         if (done) {
             m->dones[n]++;
             if (m->dones[n] <= 8 || m->dones[n] % 100 == 0) {
-                error_printf("a6700-cp-vfxmix: unit %u transfer #%u done (%u ports, no pixel "
-                             "data produced) status 0x%08x -> INTID %d\n", n, m->dones[n], done,
-                             u->r[0], CP_VFX_DONE_INTID + n);
+                error_printf("a6700-cp-vfxmix: unit %u transfer #%u done (%u ports, W0 written %" PRIu64
+                             ", unchanged %" PRIu64 ") status 0x%08x -> INTID %d\n", n, m->dones[n], done,
+                             cp_vfx_px_done, cp_vfx_px_skipped, u->r[0], CP_VFX_DONE_INTID + n);
             }
             cp_vfx_line(m, n);
         }
@@ -5323,12 +5827,20 @@ static bool cp_vfx_write(CpRegs *s, hwaddr word, uint32_t v)
             uint32_t old = s->r[word >> 2];
 
             s->r[word >> 2] = v;
-            if ((v & 1) && !(old & 1)) {
-                m->starts[n]++;
-                if (m->starts[n] <= 8 || m->starts[n] % 100 == 0) {
-                    error_printf("a6700-cp-vfxmix: unit %u port %s GO (start #%u, window "
-                                 "+0x%03x = 0x%08x)\n", n, cp_vfx_port[p].name, m->starts[n],
-                                 (unsigned)word + 0x28, s->r[(word + 0x28) >> 2]);
+            if (v & 1) {
+                if (!(old & 1)) {
+                    m->starts[n]++;
+                }
+                if (!(old & 1) && (m->starts[n] <= 12 || m->starts[n] % 100 == 0)) {
+                    CpAicPort g;
+
+                    cp_aic_port_get(&s->r[word >> 2], &g);
+                    error_printf("a6700-cp-vfxmix: unit %u port %s GO (start #%u): space %u addr 0x%08x "
+                                 "line %u bytes x %u lines gap %d; +0x1080 0x%08x +0x1100 0x%08x "
+                                 "+0x1004 0x%08x +0x107c 0x%08x +0x10b8 0x%08x\n", n,
+                                 cp_vfx_port[p].name, m->starts[n], (g.hi >> 8) & 3, g.lo, g.lb, g.lines,
+                                 g.gap, s->r[CP_VFX_FMT_WORD], s->r[CP_VFX_MODE_WORD], s->r[0x1004 >> 2],
+                                 s->r[0x107C >> 2], s->r[0x10B8 >> 2]);
                 }
                 if (!timer_pending(m->busy_timer[n])) {
                     timer_mod(m->busy_timer[n],
@@ -5402,8 +5914,8 @@ static void cp_vfx_create(MemoryRegion *sysmem, CpRegs *pipe, DeviceState *gic)
     qemu_add_vm_change_state_handler(cp_vfx_vm_state, m);
     error_printf("sony-a6700-cp: cp-vfxmix=on: VFXMIX units 0xF5540000/0xF5550000/0xF5560000 "
                  "(8 KiB, ports R0/R1/W0, done INTID 0x76.., sync INTID 0xEF.. from MTG "
-                 "0xF5410940+0x10n at 54 MHz [I]); transfers start, run 1 ms [A] and complete; "
-                 "the mixing result is NOT computed (W0 never written)\n");
+                 "0xF5410940+0x10n at 54 MHz [I]); transfers start, run 1 ms [A], read R0/R1 from guest memory "
+                 "and write W0 (16 bpp R4G4B4A4 blend [A]); undecoded modes/formats are refused by name\n");
 }
 
 /*
@@ -6483,6 +6995,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         }
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
+        cp_panel_written(s, word);  /* cp-panel: no-op unless the option and scanout-dir are set */
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
         cp_adc_written(s, word);    /* E9870: no-op unless cp-adc=on */
         cp_disp_latch_written(s, word); /* E9882: no-op unless cp-disp-latch=on */
@@ -11069,6 +11582,13 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         if (s->vfxmix) {
             cp_vfx_create(sysmem, container_of(pipe_mr, CpRegs, mr), gic);
         }
+        if (s->cp_panel) {
+            if (!s->vph_sync || !s->cp_vph_ext_window) {
+                error_printf("sony-a6700-cp: cp-panel=on inert: needs cp-vph-sync and cp-vph-ext-window\n");
+            } else {
+                cp_panel_create();
+            }
+        }
         if (s->evr_diag_input >= 0 && (!s->vph_sync || !s->evr_diag_period_ns)) {
             error_report("sony-a6700-cp: cp-evr-diag-pulse (DIAGNOSTIC STAND-IN) needs "
                          "cp-vph-sync=on (its status path) and cp-evr-diag-period-ns");
@@ -12461,6 +12981,18 @@ static void cp_set_ospi_model(Object *obj, bool value, Error **errp)
 CP_GAP_PROP(gap_hs_latch, "cp-hs-latch")
 CP_GAP_PROP(gap_prc_ports, "cp-prc-ports")
 CP_GAP_PROP(vfxmix, "cp-vfxmix")
+CP_GAP_PROP(cp_panel, "cp-panel")
+
+static char *cp_get_scanout_dir(Object *obj, Error **errp)
+{
+    return g_strdup(cp_scanout_dir);
+}
+
+static void cp_set_scanout_dir(Object *obj, const char *value, Error **errp)
+{
+    g_free(cp_scanout_dir);
+    cp_scanout_dir = value && *value ? g_strdup(value) : NULL;
+}
 CP_GAP_PROP(gap_scu_cmd, "cp-scu-cmd")
 CP_GAP_PROP(gap_adc_irq, "cp-adc-irq")
 
@@ -13661,6 +14193,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->gap_hs_latch = true;
     SONY_A6700_CP_MACHINE(obj)->gap_prc_ports = true;
     SONY_A6700_CP_MACHINE(obj)->vfxmix = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_panel = true;
     SONY_A6700_CP_MACHINE(obj)->gap_scu_cmd = true;
     SONY_A6700_CP_MACHINE(obj)->gap_adc_irq = true;
     SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
@@ -13934,7 +14467,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-vfxmix",
         "[model] VFXMIX plane mixers 0xF5540000/0xF5550000/0xF5560000: AIC ports R0/R1/W0 with GO/busy, "
         "W1C port status, done INTID 0x76+n, frame sync INTID 0xEF+n from MTG 0xF5410940+0x10n; "
-        "transfers complete but the mixed pixels are not computed; default: on, =off for a control");
+        "transfers read R0/R1 from guest memory and write W0 (16 bpp R4G4B4A4 blend; undecoded modes and "
+        "formats are refused by name); default: on, =off for a control");
+    object_class_property_add_bool(oc, "cp-panel", cp_get_cp_panel, cp_set_cp_panel);
+    object_class_property_set_description(oc, "cp-panel",
+        "[model] panel picture: the buffer the CP latches in VPH OSD port R5 (0xF42A1480) at GO, scanned out at the "
+        "VPH_PNL tick (needs cp-vph-sync, cp-vph-ext-window and scanout-dir) as rgba4444 over black; an unarmed "
+        "port gives a black panel; default: on, =off for a control");
+    object_class_property_add_str(oc, "scanout-dir", cp_get_scanout_dir, cp_set_scanout_dir);
+    object_class_property_set_description(oc, "scanout-dir",
+        "[param] directory of the panel picture files of cp-panel (surf0-*.raw/.json, draws.jsonl); "
+        "default: none (cp-panel inert)");
     object_class_property_add_bool(oc, "cp-scu-cmd", cp_get_gap_scu_cmd, cp_set_gap_scu_cmd);
     object_class_property_set_description(oc, "cp-scu-cmd",
         "[model] E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "
