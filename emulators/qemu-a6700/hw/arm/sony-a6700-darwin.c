@@ -2795,42 +2795,135 @@ static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * [O harness] channels converted before the first exchange: unit 0 ch 0..3, unit 1 ch 4 (the
  * power-switch ladder, comparator CMPCR 0x84, CMPD 0xCF40).  Comparator [I]: CMD1 = 0 fires when
  * value10 < CMPD10, CMD1 = 1 when value10 >= CMPD10; it sets CMPIF, and CMPIF && CMPIE drives
- * NVIC 25 + unit [O handlers 0x5E61 / 0x5ECD].  The scan/priority/overrun interrupts are not
- * modelled: enabling them is a REFUSE.
+ * NVIC 25 + unit [O handlers 0x5E61 / 0x5ECD].
+ *
+ * Scan conversion as a whole [W MP p.287 DRQSEL, p.706 register map, SVD field positions; the analog chapter of the manual is
+ * not in the extracts, so its rules are [I]/[A]].  SSTR starts a round over the SCIS channels in ascending order, one
+ * conversion each; RPT starts the next round until the firmware clears RPT (the round in progress ends) [I]; ADSR.SCS is set
+ * while a scan runs and ADSTP stops it.  The scan FIFO has SFS + 1 stages (SFNS, at most 16 [W DS]); each result is
+ * SD (FDAS: bits 31:20 or 27:16), INVL = 0, RS = 0 (software start, the only start used [I]) and CS.  SCIF is set when the
+ * FIFO reaches its stage count; SFUL is the count == stage count and SEMP count == 0 (SCCR bits 6 and 7, computed); a result
+ * with the FIFO full is lost and sets SOVR (SCCR bit 5, written 0 clears) [A].  SFCLR empties the FIFO and clears SOVR [A].
+ * The scan interrupt is SCIF && SCIE to the NVIC; with DRQSEL bit 5 + unit it goes to the DMAC as IDREQ[5 + unit] instead
+ * [W MP p.283, p.309 "ADCINT bit is 0"]: the request is the FIFO level (count >= stage count) and drops when the FIFO is read
+ * below it; it does not need SCIE [A, the firmware never sets SCIE on the unit 1 DMA scan, 0x616E/0x15ADA].  OVRIE && SOVR
+ * is the overrun interrupt.  Timer start (SHEN) and the priority conversion interrupt (PCIE) are not used by the firmware
+ * [O 0x5D4E, 0x616E] and stay a REFUSE.
+ * [A] A conversion takes 2 us of guest time (the data sheet's 2.0 us at AVCC >= 2.7 V, sampling + 14 compare clocks); the
+ * firmware's ADST/ADCT writes (0x5D2C, 0x5D48, 0x5DAC) are not converted, the manual formula is not in the extracts.  A
+ * non-repeat single-channel scan keeps the old path and completes at once.
+ * Users [O 0x37788 table, 0x5D4E]: unit 0 ch 0 idx 8/9 (repeat, SFS 1 and 3, polled SCIF then 2/4 SCFD reads, 0x13668 and
+ * 0x136AA); unit 1 ch 8 idx 6 (repeat + comparator via 0x616E/0x61C6, DMAC channel 6 collects SCFD hi to 0x20002946, read by
+ * 0x158DC >> 2); all other idx are one channel, SFS 0, polled.  Unit 2 has no user.
  */
-static void adc_update_irq(unsigned u)
-{
-    uint8_t adcr = dw.io[0x27001 + 0x100 * u];
+/* test-block-begin: darwin-adc-scan */
+#define ADC_SCFD_INVL   0x1000u         /* SCFD bit 12: no valid result (empty FIFO) */
 
-    qemu_set_irq(dw.nvic[DW_IRQ_ADC0 + u], (adcr & 0x20) && (adcr & 0x02));
+static unsigned adc_stages(uint8_t sfns)
+{
+    return (sfns & 0xF) + 1;
 }
 
-static void adc_convert(unsigned u)
+static uint32_t adc_result(bool fdas, uint32_t val12, unsigned ch)
+{
+    return (fdas ? val12 << 16 : val12 << 20) | ch;
+}
+
+/* false: the FIFO is full, the result is lost (overrun) */
+static bool adc_fifo_push(uint32_t *fifo, unsigned *n, uint8_t sfns, uint32_t word)
+{
+    if (*n >= adc_stages(sfns)) {
+        return false;
+    }
+    fifo[(*n)++] = word;
+    return true;
+}
+
+/* the scan request level: the count has reached the stage count */
+static bool adc_fifo_level(unsigned n, uint8_t sfns)
+{
+    return n >= adc_stages(sfns);
+}
+
+/* SCCR bits 7 (SEMP) and 6 (SFUL) from the count */
+static uint8_t adc_sccr_flags(unsigned n, uint8_t sfns)
+{
+    return (n == 0 ? 0x80 : 0) | (adc_fifo_level(n, sfns) ? 0x40 : 0);
+}
+
+/* the next channel of SCIS after last (-1: from the start), or -1 at the end of the round */
+static int adc_next_ch(uint32_t scis, int last)
+{
+    for (int c = last + 1; c < 32; c++) {
+        if (scis & (1u << c)) {
+            return c;
+        }
+    }
+    return -1;
+}
+
+/* SCFD +0x0C: lo half (halfword), hi half (halfword, pops), word (pops); false: an access the model does not take */
+static bool adc_scfd_read(uint32_t *fifo, unsigned *n, unsigned r, unsigned size, uint32_t *v)
+{
+    uint32_t head = *n ? fifo[0] : ADC_SCFD_INVL;
+    bool pop = false;
+
+    if (r == 0x0C && size == 2) {
+        *v = head & 0xFFFF;
+    } else if (r == 0x0E && size == 2) {
+        *v = head >> 16;
+        pop = true;
+    } else if (r == 0x0C && size == 4) {
+        *v = head;
+        pop = true;
+    } else {
+        return false;
+    }
+    if (pop && *n) {
+        memmove(fifo, fifo + 1, --*n * sizeof(uint32_t));
+    }
+    return true;
+}
+/* test-block-end: darwin-adc-scan */
+
+static QEMUTimer *dw_adc_timer[2];
+static int dw_adc_last[2];              /* the channel converted last in this round, -1 at the start */
+static bool dw_adc_req[2];              /* the DMAC request level last given */
+
+#define DW_ADC_CONV_NS  2000            /* [A] one conversion, data sheet 2.0 us */
+
+static void adc_update_irq(unsigned u)
 {
     uint32_t base = 0x27000 + 0x100 * u;
-    uint32_t scis = st_get(base + 0x14, 4);
-    uint8_t cmpcr = dw.io[base + 0x24];
-    unsigned ch;
-    int32_t val;
+    uint8_t adcr = dw.io[base + 1], sccr = dw.io[base + 9];
+    bool level = adc_fifo_level(dw.adc_n[u], dw.io[base + 8]);
+    bool routed = st_get(0x31000, 4) & BIT(5 + u);
+    bool req = routed && level;
 
-    if (scis == 0 || (scis & (scis - 1))) {
-        dw_refuse("adc unit %u: scan start with SCIS 0x%08x (one channel modelled)", u, scis);
-        return;
+    qemu_set_irq(dw.nvic[DW_IRQ_ADC0 + u],
+                 ((adcr & 0x20) && (adcr & 0x02)) || (!routed && (adcr & 0x80) && (adcr & 0x08)) ||
+                 ((adcr & 0x01) && (sccr & 0x20)));
+    if (req != dw_adc_req[u]) {
+        dw_adc_req[u] = req;
+        dw_dmac_request(5 + u, req);
+        dw_dmac_service();
     }
-    ch = ctz32(scis);
-    val = dw.adc_val[u][ch];
-    if (val < 0) {
-        dw_refuse("adc unit %u ch %u: conversion without a darwin-adc value (add %u.%u:<12-bit>)",
-                  u, ch, u, ch);
-        return;
+}
+
+static void adc_convert_ch(unsigned u, unsigned ch)
+{
+    uint32_t base = 0x27000 + 0x100 * u;
+    uint8_t cmpcr = dw.io[base + 0x24];
+    int32_t val = dw.adc_val[u][ch];
+
+    if (adc_fifo_push(dw.adc_fifo[u], &dw.adc_n[u], dw.io[base + 8],
+                      adc_result(dw.io[base] & 0x40, val, ch))) {
+        if (adc_fifo_level(dw.adc_n[u], dw.io[base + 8])) {
+            dw.io[base + 1] |= 0x80;                           /* SCIF */
+        }
+    } else {
+        dw.io[base + 9] |= 0x20;                               /* SOVR */
     }
-    if (dw.adc_n[u] >= DW_ADC_FIFO) {
-        dw_refuse("adc unit %u: scan FIFO overflow", u);
-        return;
-    }
-    dw.adc_fifo[u][dw.adc_n[u]++] =
-        ((dw.io[base] & 0x40) ? ((uint32_t)val << 16) : ((uint32_t)val << 20)) | ch;
-    dw.io[base + 1] |= 0x80;                                   /* SCIF */
     if (++dw.adc_convs <= 2 * DW_LOG_MAX) {
         error_printf("sony-a6700-darwin: adc unit %u ch %u converts 0x%03x (FIFO %u, icount %"
                      PRId64 ")\n", u, ch, val, dw.adc_n[u], dw_icount());
@@ -2842,11 +2935,83 @@ static void adc_convert(unsigned u)
         if (fire) {
             dw.io[base + 1] |= 0x20;                           /* CMPIF */
         }
-        error_printf("sony-a6700-darwin: adc unit %u ch %u comparator: value10 0x%x, CMPD10 0x%x, "
-                     "CMD1 %u -> %s\n", u, ch, v10, c10, (cmpcr >> 6) & 1,
-                     fire ? "fires" : "quiet");
+        if (dw.adc_convs <= 2 * DW_LOG_MAX) {
+            error_printf("sony-a6700-darwin: adc unit %u ch %u comparator: value10 0x%x, CMPD10 0x%x, "
+                         "CMD1 %u -> %s\n", u, ch, v10, c10, (cmpcr >> 6) & 1,
+                         fire ? "fires" : "quiet");
+        }
     }
     adc_update_irq(u);
+}
+
+static void adc_scan_end(unsigned u)
+{
+    dw.io[0x27000 + 0x100 * u] &= ~0x01;                       /* ADSR.SCS */
+    dw_adc_last[u] = -1;
+    if (dw_adc_timer[u]) {
+        timer_del(dw_adc_timer[u]);
+    }
+}
+
+/* one conversion of the running scan: the next SCIS channel; the end of a round continues only while RPT is set */
+static void adc_scan_step(void *opaque)
+{
+    unsigned u = (uintptr_t)opaque;
+    uint32_t base = 0x27000 + 0x100 * u;
+    uint32_t scis = st_get(base + 0x10, 2) << 16 | st_get(base + 0x14, 2);
+    int ch = adc_next_ch(scis, dw_adc_last[u]);
+
+    if (ch < 0) {
+        ch = adc_next_ch(scis, -1);
+    }
+    if (ch < 0 || dw.adc_val[u][ch] < 0) {
+        dw_refuse("adc unit %u ch %d: scan conversion without a channel or a darwin-adc value (add %u.%d:<12-bit>)",
+                  u, ch, u, ch);
+        adc_scan_end(u);
+        return;
+    }
+    adc_convert_ch(u, ch);
+    dw_adc_last[u] = ch;
+    if (adc_next_ch(scis, ch) < 0) {
+        dw_adc_last[u] = -1;
+        if (!(dw.io[base + 9] & 0x04)) {
+            adc_scan_end(u);
+            return;
+        }
+    }
+    timer_mod(dw_adc_timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_ADC_CONV_NS);
+}
+
+/* SSTR: a non-repeat single-channel scan converts at once (the path of the polled idx), any other scan runs on guest time */
+static void adc_convert(unsigned u)
+{
+    uint32_t base = 0x27000 + 0x100 * u;
+    uint32_t scis = st_get(base + 0x10, 2) << 16 | st_get(base + 0x14, 2);
+
+    if (dw.io[base] & 0x01) {
+        return;                                                /* a scan is running: SSTR is ignored [I] */
+    }
+    if (scis == 0) {
+        dw_refuse("adc unit %u: scan start with SCIS 0", u);
+        return;
+    }
+    for (int c = adc_next_ch(scis, -1); c >= 0; c = adc_next_ch(scis, c)) {
+        if (dw.adc_val[u][c] < 0) {
+            dw_refuse("adc unit %u ch %d: conversion without a darwin-adc value (add %u.%d:<12-bit>)",
+                      u, c, u, c);
+            return;
+        }
+    }
+    if (!(dw.io[base + 9] & 0x04) && !(scis & (scis - 1))) {
+        adc_convert_ch(u, ctz32(scis));
+        return;
+    }
+    if (!dw_adc_timer[u]) {
+        dw_adc_timer[u] = timer_new_ns(QEMU_CLOCK_VIRTUAL, adc_scan_step, (void *)(uintptr_t)u);
+    }
+    dw.io[base] |= 0x01;                                       /* ADSR.SCS */
+    dw_adc_last[u] = -1;
+    timer_mod(dw_adc_timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_ADC_CONV_NS);
 }
 
 static bool adc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
@@ -2857,29 +3022,20 @@ static bool adc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
         return false;
     }
     if (r >= 0x0C && r < 0x10) {
-        uint32_t head = dw.adc_n[u] ? dw.adc_fifo[u][0] : 0x1000;   /* INVL when empty [I] */
-        bool pop = false;
-
+        /* INVL when empty [I] */
         if (!dw.adc_n[u] && dw.adc_empty_logs < DW_LOG_MAX) {
             dw.adc_empty_logs++;
             error_printf("sony-a6700-darwin: adc unit %u SCFD +0x%x read with an empty FIFO "
                          "(INVL) (icount %" PRId64 ")\n", u, r, dw_icount());
         }
-        if (r == 0x0C && size == 2) {
-            *v = head & 0xFFFF;
-        } else if (r == 0x0E && size == 2) {
-            *v = head >> 16;
-            pop = true;
-        } else if (r == 0x0C && size == 4) {
-            *v = head;
-            pop = true;
-        } else {
+        if (!adc_scfd_read(dw.adc_fifo[u], &dw.adc_n[u], r, size, v)) {
             return false;
         }
-        if (pop && dw.adc_n[u]) {
-            memmove(dw.adc_fifo[u], dw.adc_fifo[u] + 1, --dw.adc_n[u] * sizeof(uint32_t));
-        }
+        adc_update_irq(u);                                     /* the FIFO level may have dropped */
         return true;
+    }
+    if (r <= 9 && r + size > 9) {                              /* SCCR SEMP and SFUL follow the FIFO */
+        dw.io[off - r + 9] = (dw.io[off - r + 9] & 0x3F) | adc_sccr_flags(dw.adc_n[u], dw.io[off - r + 8]);
     }
     *v = st_get(off, size);
     if (r <= 0x3C && r + size > 0x3C) {                         /* ADCEN READY = ENBL */
@@ -2903,16 +3059,27 @@ static bool adc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 
         if (r == 0x01) {
             *p = (*p & b & 0xE0) | (b & 0x1F);
-            if (*p & 0x0D) {
-                dw_refuse("adc unit %u: ADCR 0x%02x enables a scan/priority/overrun interrupt "
+            if (*p & 0x04) {
+                dw_refuse("adc unit %u: ADCR 0x%02x enables the priority conversion interrupt "
                           "(not modelled)", u, *p);
                 return true;
             }
+        } else if (r == 0x00) {
+            if (b & 0x80) {                                    /* ADSTP: forced stop, reads 0 [I] */
+                adc_scan_end(u);
+            }
+            *p = (*p & 0x07) | (b & 0x40);
         } else if (r == 0x09) {
+            *p = (*p & b & 0x20) | (b & 0x0E);                 /* SOVR: write 0 clears; SSTR and SFCLR read 0 [I]: 0x5DF2 writes SCCR back */
             if (b & 0x10) {
                 dw.adc_n[u] = 0;
+                *p &= ~0x20;
             }
-            *p = b & ~0x11;                /* SSTR and SFCLR read 0 [I]: 0x5DF2 writes SCCR back */
+            if (b & 0x02) {
+                dw_refuse("adc unit %u: SCCR 0x%02x starts the scan by the timer (SHEN, not used by the firmware)",
+                          u, b);
+                return true;
+            }
             if (b & 1) {
                 adc_convert(u);
             }
@@ -3902,6 +4069,8 @@ static void dw_drq_changed(void)
     for (unsigned ch = 0; ch < DW_MFS_CH; ch++) {
         dw_mfs_irq(ch);
     }
+    adc_update_irq(0);                                          /* the scan interrupt goes to the NVIC or the DMAC */
+    adc_update_irq(1);
     dw_exti_update();
 }
 
