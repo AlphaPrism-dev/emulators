@@ -3724,6 +3724,7 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
 {
     const char *why = cp_aic_check(p);
     int64_t step = (int64_t)p->lb + p->gap;
+    unsigned space = (p->hi >> 8) & 3;
 
     if (why) {
         return why;
@@ -3731,6 +3732,14 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
     for (uint32_t i = 0; i < p->lines; i++) {
         int64_t pa = (int64_t)p->lo + (int64_t)i * step;
 
+        if (space == 3) {
+            /*
+             * [I] space 3 is the on-chip eSRAM and decodes only address bits 23:0: the mixer W0 port holds
+             * 0xFE8F2000 (window table 0xCD07E0) and the VPH port that scans the same buffer holds 0x008F2000
+             * (bt-display run: both ports, same picture); the memory is the loader window at 0xFE000000.
+             */
+            pa = 0xFE000000LL | (pa & 0x00FFFFFF);
+        }
         if (pa < 0 || pa + p->lb > 0x100000000LL ||
             address_space_rw(&address_space_memory, (hwaddr)pa, MEMTXATTRS_UNSPECIFIED,
                              buf + (size_t)i * p->lb, p->lb, write) != MEMTX_OK) {
