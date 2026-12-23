@@ -37,6 +37,12 @@
  * (the AP at its START, Darwin at the XFER's stamp + offset), so the epoch holds one frame.
  */
 #define A6700_SIO_CUT_NS  250000
+/*
+ * plan AR: the CP's frame (role "cp") is asked for a stop at stamp + T, and the answer comes from Darwin only after it
+ * has run through the frame.  Darwin's cut and the CP's completion lie this much after stamp + T [A], so the stop of
+ * the CP comes first and Darwin's last character event (at stamp + T) has fired when Darwin stops.
+ */
+#define A6700_SIO_SETTLE_NS 64
 typedef void (*A6700SioCutFn)(int64_t ns);
 /* plan U.1 (file scope, set before the device is realized, like spi0-boundary-apply): stamped link and cut hook */
 void a6700_sio_set_boundary_apply(bool on);

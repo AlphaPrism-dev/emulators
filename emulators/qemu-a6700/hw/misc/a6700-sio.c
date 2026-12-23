@@ -52,6 +52,15 @@
  * (logged once).  T goes to Darwin in the stamped XFER, which applies the frame character by character.  A write
  * while the transfer is in flight (bit 29 cleared, or set again) stops the VM: "sio-abort-mid-frame".  =off: T = 0,
  * BUSY clears at the START as in plan U.
+ * plan AR (property role = "cp", the CP's channel 5 at 0xF100A000 towards the same Darwin MFS5): the same registers and
+ * stamped XFER, with the two differences of the CP driver [O cpapp-b.bin 0xBDBD6C / 0xBDBDC8 / 0xBDBD8C].  (1) Bit 29 is
+ * the done latch: it stays set after the end of T until software clears it (the CP's completion test reads it set; the
+ * AP loader polls it until clear, so role "ap" self-clears).  [A] The cause is [U]: no register bit separates the two
+ * drivers.  (2) The answer is not taken at the START: Darwin feeds its MFS5 from the DMAC and answers only after it
+ * has run through the frame, so the START sends the XFER and returns, and the end of T (stamp + T + A6700_SIO_SETTLE_NS)
+ * reads the XFER_RESP; the launcher has run Darwin to that point by then (the CP's cut stop is at stamp + T).
+ * The CP's stop at stamp + T (the end of the frame, with Darwin's at stamp + T + A6700_SIO_SETTLE_NS) is new: the AP's cut is
+ * stamp + A6700_SIO_CUT_NS.  A frame in flight across a boundary asks for its stop again when the machine resumes.
  * Snapshots are blocked while the device exists.
  */
 #include "qemu/osdep.h"
@@ -123,6 +132,10 @@ struct A6700SioState {
     bool done, error;
     bool inflight;              /* plan Y.1: BUSY is held for the frame's duration T (busy_timer pending) */
     QEMUTimer *busy_timer;
+    char *role;                 /* plan AR: "ap" (default) or "cp" */
+    bool cp;                    /* role == "cp": done latch, answer read at the end of T */
+    uint32_t cp_n;              /* cp: bytes of the frame in flight */
+    int64_t cp_end;             /* cp: stamp + T of the frame in flight */
 
     bool connected, hello_ok, failed, nopeer_logged;
     uint32_t seq;
@@ -297,6 +310,31 @@ static bool sio_hello(A6700SioState *s, int64_t deadline)
     return true;
 }
 
+/* The XFER_RESP of the frame in flight: copies the n bytes into the data window and counts the frame. */
+static bool sio_answer(A6700SioState *s, uint32_t n, uint8_t tx0, int64_t deadline)
+{
+    uint8_t body[DW_LINK_MAX_PAYLOAD];
+
+    if (!sio_recv(s, DW_LINK_XFER_RESP, body, 4 + n, deadline)) {
+        return false;
+    }
+    sio_frames_rx++;
+    if (ldl_le_p(body) != s->seq) {
+        sio_fail(s, "XFER_RESP sequence differs from the XFER");
+        return false;
+    }
+    memcpy(s->data, body + 4, n);
+    a6700_sio_count_queue(false);
+    s->xfers++;
+    if (s->logged < SIO_LOG_MAX || s->xfers % 100 == 0) {
+        s->logged++;
+        error_printf("a6700-sio ch%u: XFER #%" PRIu64 " %u bytes: %s byte0 0x%02x, Darwin byte0 "
+                     "0x%02x, Darwin crc field 0x%04x\n", s->ch, s->xfers, n, s->cp ? "CP" : "AP", tx0,
+                     s->data[0], n == 0x80 ? lduw_le_p(s->data + 0x7E) : 0);
+    }
+    return true;
+}
+
 static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t t_ns, int64_t deadline)
 {
     uint8_t body[DW_LINK_MAX_PAYLOAD];
@@ -312,8 +350,9 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t t_ns, int64_t dea
         stq_le_p(body + 4, stamp);
         stl_le_p(body + 12, (uint32_t)t_ns);     /* plan Y.1: T, 0 = one frame at the stamp */
         hdr += DW_LINK_STAMP;
+        s->cp_end = stamp + t_ns;
         if (sio_cut_fn) {
-            sio_cut_fn(stamp + A6700_SIO_CUT_NS);
+            sio_cut_fn(s->cp ? s->cp_end : stamp + A6700_SIO_CUT_NS);   /* plan AR: the CP stops at the end of T */
         }
         a6700_sio_count_queue(true);
     }
@@ -322,24 +361,11 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t t_ns, int64_t dea
         return false;
     }
     sio_frames_tx++;
-    if (!sio_recv(s, DW_LINK_XFER_RESP, body, 4 + n, deadline)) {
-        return false;
+    if (s->cp) {
+        s->cp_n = n;                              /* the answer is read at the end of T (sio_busy_fire) */
+        return true;
     }
-    sio_frames_rx++;
-    if (ldl_le_p(body) != s->seq) {
-        sio_fail(s, "XFER_RESP sequence differs from the XFER");
-        return false;
-    }
-    memcpy(s->data, body + 4, n);
-    a6700_sio_count_queue(false);
-    s->xfers++;
-    if (s->logged < SIO_LOG_MAX || s->xfers % 100 == 0) {
-        s->logged++;
-        error_printf("a6700-sio ch%u: XFER #%" PRIu64 " %u bytes: AP byte0 0x%02x, Darwin byte0 "
-                     "0x%02x, Darwin crc field 0x%04x\n", s->ch, s->xfers, n, tx0, s->data[0],
-                     n == 0x80 ? lduw_le_p(s->data + 0x7E) : 0);
-    }
-    return true;
+    return sio_answer(s, n, tx0, deadline);
 }
 
 /*
@@ -382,6 +408,10 @@ static void sio_start(A6700SioState *s)
         return;
     }
     t_ns = sio_duration_ns(s, n);
+    if (s->cp && !t_ns) {               /* plan AR: the answer needs the frame time (sio-xfer-time) */
+        sio_fail(s, "the CP role needs sio-boundary-apply and sio-xfer-time (the answer comes at the end of T)");
+        return;
+    }
     if (t_ns >= A6700_SIO_CUT_NS) {     /* plan Y.1.2 not implemented: one frame must fit the epoch's cut */
         sio_fail(s, "sio-frame-past-cut: the frame takes longer than the SIO cut (plan Y.1)");
         return;
@@ -395,18 +425,37 @@ static void sio_start(A6700SioState *s)
         return;
     }
     s->inflight = true;
-    timer_mod(s->busy_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + t_ns);
+    timer_mod(s->busy_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + t_ns + (s->cp ? A6700_SIO_SETTLE_NS : 0));
 }
 
-/* plan Y.1: the end of T. BUSY self-clears; the done latch and the IRQ follow (the answer was taken at the START). */
+/*
+ * plan Y.1: the end of T. BUSY self-clears; the done latch and the IRQ follow (the answer was taken at the START).
+ * plan AR (role cp): bit 29 stays set as the latch, and the answer is read now (Darwin has run through the frame).
+ */
 static void sio_busy_fire(void *opaque)
 {
     A6700SioState *s = opaque;
 
     s->inflight = false;
-    s->ctrl &= ~SIO_CTRL_BUSY;
+    if (s->cp) {
+        if (!sio_answer(s, s->cp_n, s->data[0], g_get_monotonic_time() + SIO_WAIT_US)) {
+            return;
+        }
+    } else {
+        s->ctrl &= ~SIO_CTRL_BUSY;
+    }
     s->done = true;
     sio_update_irq(s);
+}
+
+/* plan AR: a frame of the CP in flight across a boundary asks for its stop at the end of T again when the machine resumes */
+static void sio_vm_change(void *opaque, bool running, RunState state)
+{
+    A6700SioState *s = opaque;
+
+    if (running && s->inflight && sio_cut_fn) {
+        sio_cut_fn(s->cp_end);
+    }
 }
 
 static void sio_event(void *opaque, QEMUChrEvent event)
@@ -617,6 +666,14 @@ static void sio_realize(DeviceState *dev, Error **errp)
     /* no read handler: the XFER_RESP is read synchronously in sio_start() (sio_read_exact) */
     qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, sio_event, NULL, s, NULL, true);
     s->busy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sio_busy_fire, s);   /* plan Y.1: BUSY for T */
+    if (s->role && strcmp(s->role, "ap") && strcmp(s->role, "cp")) {
+        error_setg(errp, "a6700-sio: role must be ap or cp");
+        return;
+    }
+    s->cp = s->role && !strcmp(s->role, "cp");
+    if (s->cp) {
+        qemu_add_vm_change_state_handler(sio_vm_change, s);
+    }
     error_setg(&s->blocker, "a6700-sio: the Darwin link state is not migrated");
     migrate_add_blocker(&s->blocker, errp);
 }
@@ -633,6 +690,7 @@ static void sio_init(Object *obj)
 static const Property sio_props[] = {
     DEFINE_PROP_CHR("chardev", A6700SioState, chr),
     DEFINE_PROP_UINT32("ch", A6700SioState, ch, 0),
+    DEFINE_PROP_STRING("role", A6700SioState, role),   /* plan AR: "ap" (default) or "cp" */
 };
 
 static void sio_class_init(ObjectClass *klass, A6700_CLASS_DATA *data)

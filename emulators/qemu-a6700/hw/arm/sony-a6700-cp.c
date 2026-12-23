@@ -4235,6 +4235,12 @@ static void cp_siox_written(const CpRegs *r, hwaddr word)
     }
 }
 
+/* plan AR: the CP's SIO frame asks for a stop at the end of its time T (a min against the epoch's boundary) */
+static void cp_sio_cut_stop(int64_t ns)
+{
+    a6700_timebase_cut(ns);
+}
+
 static void cp_siox_exit(Notifier *n, void *data)
 {
     CpSioX *m = cp_siox;
@@ -5779,6 +5785,14 @@ static bool cp_tlb_retention = true;
  */
 static bool cp_spi0_boundary_apply = true;
 static bool cp_spi0_boundary_explicit;
+/*
+ * cp-sio-link (plan AR, default on; file-scope, layout-neutral): the CP's SIO channel 5 (0xF100A000) is the master of the
+ * link to Darwin's MFS5 (a6700-sio role "cp") instead of the cp-sio-xfer idle fill.  The socket is the harness property
+ * cp-sio-link-chardev; without it, without cp-sio-xfer or without timebase-quantum-ns the default is inert (one line).
+ */
+static bool cp_sio_link = true;
+static bool cp_sio_link_explicit;
+static char *cp_sio_link_chardev;
 /*
  * plan Q (file scope, resolved at init like cp_spi0_boundary_apply; no vmstate).  Q.1 pcie-prsnt-net:
  * the CP's PRSNT net (P0.21) is a LINE frame to the AP.  Q.2 cp-pcie-b-alias: a CPU-only view with the
@@ -10725,6 +10739,38 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         if (s->cp_sio_xfer) {   /* E9865 */
             cp_siox_create(container_of(sio_mr, CpRegs, mr), gic, s->cp_sio_idle);
         }
+        if (cp_sio_link && !(cp_sio_link_chardev && *cp_sio_link_chardev && s->cp_sio_xfer && s->tb.quantum_ns)) {
+            if (cp_sio_link_explicit) {
+                error_report("sony-a6700-cp: cp-sio-link=on needs cp-sio-link-chardev, cp-sio-xfer and "
+                             "timebase-quantum-ns (plan AR)");
+                exit(1);
+            }
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): cp-sio-link\n");
+            cp_sio_link = false;
+        }
+        if (cp_sio_link) {      /* plan AR: channel 5 is the a6700-sio device (role cp) over the window storage */
+            DeviceState *dev = qdev_new(TYPE_A6700_SIO);
+            Chardev *chr = qemu_chr_find(cp_sio_link_chardev);
+
+            if (!chr) {
+                error_report("cp-sio-link-chardev=%s: no chardev with that id", cp_sio_link_chardev);
+                exit(1);
+            }
+            a6700_sio_set_boundary_apply(true);
+            a6700_sio_set_xfer_time(true);
+            a6700_sio_set_cut(cp_sio_cut_stop);
+            qdev_prop_set_uint32(dev, "ch", 5);
+            qdev_prop_set_string(dev, "role", "cp");
+            qdev_prop_set_chr(dev, "chardev", chr);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            memory_region_add_subregion_overlap(sysmem, CP_SIO_BASE + 5 * 0x1000,
+                                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, CP_SIO_INTID0 + 5 - 32));
+            error_printf("sony-a6700-cp: cp-sio-link=on (plan AR): SIO channel 5 at 0x%llx is the master of the Darwin "
+                         "link on chardev '%s', INTID %u\n", (unsigned long long)(CP_SIO_BASE + 5 * 0x1000),
+                         cp_sio_link_chardev, CP_SIO_INTID0 + 5);
+        }
         if (s->cp_sio_peer_bonobo) {   /* E9873 */
             cp_siop_create();
         }
@@ -12103,6 +12149,29 @@ static void cp_set_cp_tlb_retention(Object *obj, bool value, Error **errp)
     cp_tlb_retention = value;
 }
 
+/* plan AR cp-sio-link (file-scope, resolved at init) and its harness socket cp-sio-link-chardev */
+static bool cp_get_sio_link(Object *obj, Error **errp)
+{
+    return cp_sio_link;
+}
+
+static void cp_set_sio_link(Object *obj, bool value, Error **errp)
+{
+    cp_sio_link = value;
+    cp_sio_link_explicit = true;
+}
+
+static char *cp_get_sio_link_chardev(Object *obj, Error **errp)
+{
+    return g_strdup(cp_sio_link_chardev ? cp_sio_link_chardev : "");
+}
+
+static void cp_set_sio_link_chardev(Object *obj, const char *value, Error **errp)
+{
+    g_free(cp_sio_link_chardev);
+    cp_sio_link_chardev = g_strdup(value ? value : "");
+}
+
 /* plan P.1 spi0-boundary-apply (file-scope cp_spi0_boundary_apply, resolved at init) */
 static bool cp_get_spi0_boundary_apply(Object *obj, Error **errp)
 {
@@ -13050,6 +13119,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "them; the divergence of a retained entry from the current tables is logged once per entry. Walks "
         "of AArch32 cores are not retained (the default cp-loader-exec=off path is unaffected). Default "
         "on; =off: QEMU's TLB behaviour (no retained entries)");
+    object_class_property_add_bool(oc, "cp-sio-link", cp_get_sio_link, cp_set_sio_link);
+    object_class_property_set_description(oc, "cp-sio-link",
+        "[model] plan AR: the CP's SIO channel 5 (0xF100A000) is the SIO master of Darwin's MFS5 over a socket "
+        "(a6700-sio role cp: the done latch, the answer at the end of the frame time, the cut stop at stamp + T); "
+        "needs cp-sio-link-chardev, cp-sio-xfer and timebase-quantum-ns (a defaulted option is dropped with one "
+        "line otherwise); default: on; =off: channel 5 keeps the cp-sio-xfer idle fill");
+    object_class_property_add_str(oc, "cp-sio-link-chardev", cp_get_sio_link_chardev, cp_set_sio_link_chardev);
+    object_class_property_set_description(oc, "cp-sio-link-chardev",
+        "[harness] plan AR: chardev id of the CP<->Darwin SIO link (default: empty/off); Darwin's darwin-link-cp "
+        "is the slave end");
     object_class_property_add_bool(oc, "spi0-boundary-apply", cp_get_spi0_boundary_apply,
                                    cp_set_spi0_boundary_apply);
     object_class_property_set_description(oc, "spi0-boundary-apply",

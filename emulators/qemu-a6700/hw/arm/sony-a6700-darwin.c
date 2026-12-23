@@ -56,6 +56,7 @@ typedef struct SonyA6700DarwinState {
     char *link;    /* darwin-link [harness] */
     char *adc;     /* darwin-adc [param] */
     char *pins;    /* darwin-pins [param] */
+    char *link_cp; /* darwin-link-cp [harness], plan AR: the CP's second link */
     A6700Timebase tb;   /* M1 lockstep time base, off by default (timebase-quantum-ns) */
 } SonyA6700DarwinState;
 
@@ -2345,11 +2346,7 @@ typedef struct DwState {
     /* J.1 case counts (XFERs answered with the slave off, with a TX underrun, with an RX overrun) */
     uint64_t off_xfers, under_xfers, ore_xfers;
     /* link */
-    CharBackend chr;
-    bool linked;
-    uint8_t rbuf[DW_LINK_HDR + DW_LINK_MAX_PAYLOAD];
-    unsigned rlen;
-    bool hello_ok, link_dead;
+    bool link_dead;
     uint64_t xfers;
     Error *blocker;
 } DwState;
@@ -2637,10 +2634,12 @@ static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
     return true;
 }
 
+static void dw_drq_changed(void);
 static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 {
     if (o + size <= 4) {                                  /* DRQSEL */
         st_put(off, size, val);
+        dw_drq_changed();
         return true;
     }
     if (o >= 0x0C && o + size <= 0x10) {                  /* IRQCMODE: selects the EXTI lines */
@@ -2973,7 +2972,17 @@ static bool mfs5_slave_on(void)
     return csio_slave_on(&dw_mfs[5].csio);
 }
 
-static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len);
+/* plan AR: one link per master, 0 = the AP's, 1 = the CP's (own socket, read buffer and HELLO) */
+typedef struct DwLink {
+    CharBackend chr;
+    bool linked, hello_ok;
+    uint8_t rbuf[DW_LINK_HDR + DW_LINK_MAX_PAYLOAD];
+    unsigned rlen;
+} DwLink;
+static DwLink dw_lk[2];
+static const char *const dw_master[2] = { "AP", "CP" };
+
+static void dw_link_send(unsigned who, uint8_t type, const uint8_t *body, uint32_t len);
 static void mfs5_update(void);
 static void mfs5_idle_arm(void);
 
@@ -2998,6 +3007,7 @@ typedef struct DwSioRec {
     int64_t stamp;              /* Darwin ns at which the frame starts (character 0) */
     int64_t t_ns;               /* plan Y.1: the frame's duration T (0 = one frame) */
     uint32_t seq, n;
+    unsigned who;               /* plan AR: the master, 0 = AP, 1 = CP (its answer is what the events shift out, sent at the end) */
     unsigned ev;                /* plan Y.2: events done (2 per character, or 1 for a whole frame) */
     bool on;                    /* slave enable at the answer */
     bool chars;                 /* plan Y.2: applied per character (darwin-mfs-fm3 on, T > 0, slave on) */
@@ -3127,7 +3137,9 @@ static void dw_sio_apply(DwSioRec *r)
         return;
     }
     csio_shift(&dw_mfs[5].csio, r->in, r->n, got, &lost, &under);   /* plan X.1: the same shift as the answer */
-    if (on && memcmp(got, r->ans, r->n)) {
+    if (r->who) {
+        memcpy(r->ans, got, r->n);                                  /* plan AR: the CP's answer is this shift */
+    } else if (on && memcmp(got, r->ans, r->n)) {
         char *want = dw_sio_hex(r->ans, r->n), *have = dw_sio_hex(got, r->n);
 
         dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered %s, the TX FIFO "
@@ -3164,6 +3176,14 @@ static void dw_sio_finish(const DwSioRec *r, uint32_t lost, uint32_t under)
     mfs5_update();
     mfs5_idle_arm();
     a6700_sio_count_queue(false);
+    if (r->who) {                       /* plan AR: the CP's answer leaves when the frame has run through */
+        uint8_t body[4 + DW_FIFO];
+
+        stl_le_p(body, r->seq);
+        memcpy(body + 4, r->ans, r->n);
+        dw_link_send(r->who, DW_LINK_XFER_RESP, body, 4 + r->n);
+        a6700_sio_count_frame(true);
+    }
 }
 
 /*
@@ -3184,7 +3204,9 @@ static void dw_sio_char_event(DwSioRec *r)
     if (!(r->ev & 1)) {
         uint8_t got = csio_char_start(&dw_mfs[5].csio, &r->under);
 
-        if (got != r->ans[k]) {
+        if (r->who) {
+            r->ans[k] = got;
+        } else if (got != r->ans[k]) {
             dw_refuse("sio-stale-answer: XFER seq %u (stamp %" PRId64 " ns) answered 0x%02x for character %u, "
                       "the TX FIFO shifted 0x%02x at its start", r->seq, r->stamp, r->ans[k], k, got);
             return;
@@ -3215,7 +3237,7 @@ static void dw_sio_event(DwSioRec *r)
  * plan U.1: a stamped XFER from the AP (dw_link_frame).  Darwin must be paused (a running Darwin is a stop), its
  * clock must not be past the stamp by more than the grain, and no earlier frame may still be held.
  */
-static void dw_sio_receive(uint32_t seq, int64_t stamp, int64_t t_ns, const uint8_t *in, uint32_t n)
+static void dw_sio_receive(unsigned who, uint32_t seq, int64_t stamp, int64_t t_ns, const uint8_t *in, uint32_t n)
 {
     uint8_t body[4 + DW_FIFO];
     DwSioRec *r;
@@ -3246,9 +3268,15 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, int64_t t_ns, const uint
                   "the paused Darwin clock %" PRId64 " ns", seq, stamp, at, now);
         return;
     }
+    if (who && !t_ns) {
+        dw_refuse("link: the CP's XFER seq %u has no frame time T (its answer needs the per-character apply)", seq);
+        return;
+    }
     if (!g_queue_is_empty(&dw_sioq)) {
-        dw_refuse("sio-pending-at-answer: XFER seq %u asks for an answer while an earlier frame is not "
-                  "applied (plan U notes 2)", seq);
+        const DwSioRec *e = g_queue_peek_head(&dw_sioq);
+
+        dw_refuse("sio-pending-at-answer: %s XFER seq %u asks for an answer while an earlier frame (%s seq %u) is "
+                  "not applied (plan U notes 2)", dw_master[who], seq, dw_master[e->who], e->seq);
         return;
     }
     if (at < dw_sio_last_at) {
@@ -3260,10 +3288,11 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, int64_t t_ns, const uint
     r->t_ns = t_ns;
     r->seq = seq;
     r->n = n;
+    r->who = who;
     r->on = mfs5_slave_on();
     r->chars = dw_mfs_fm3 && t_ns > 0 && r->on;   /* plan Y.2: per character; =off or T = 0: one frame at the stamp */
     memcpy(r->in, in, n);
-    {
+    if (!who) {
         DwCsio peek = dw_mfs[5].csio;      /* plan X.1: the answer is the shift of a copy; the apply shifts the real state */
         uint32_t lost = 0, under = 0;
 
@@ -3272,19 +3301,22 @@ static void dw_sio_receive(uint32_t seq, int64_t stamp, int64_t t_ns, const uint
     g_queue_push_tail(&dw_sioq, r);
     dw_sio_last_at = at;
     a6700_sio_count_queue(true);
-    stl_le_p(body, seq);
-    memcpy(body + 4, r->ans, n);
-    dw_link_send(DW_LINK_XFER_RESP, body, 4 + n);
-    a6700_sio_count_frame(true);
+    if (!who) {
+        stl_le_p(body, seq);
+        memcpy(body + 4, r->ans, n);
+        dw_link_send(0, DW_LINK_XFER_RESP, body, 4 + n);
+        a6700_sio_count_frame(true);
+    }
     dw.xfers++;
     if (dw.xfers <= DW_LOG_MAX || dw.xfers % 100 == 0) {
-        error_printf("sony-a6700-darwin: XFER #%" PRIu64 " seq %u, %u bytes, stamp %" PRId64 " ns "
-                     "(Darwin %" PRId64 " ns), T %" PRId64 " ns %s, %s: AP byte0 0x%02x, answer byte0 0x%02x "
-                     "(icount %" PRId64 ")\n", dw.xfers, seq, n, stamp, at, t_ns,
+        error_printf("sony-a6700-darwin: XFER #%" PRIu64 " %s seq %u, %u bytes, stamp %" PRId64 " ns "
+                     "(Darwin %" PRId64 " ns), T %" PRId64 " ns %s, %s: byte0 0x%02x, answer byte0 0x%02x "
+                     "(icount %" PRId64 ")\n", dw.xfers, dw_master[who], seq, n, stamp, at, t_ns,
                      r->chars ? "per character" : "one frame", r->on ? "answered" : "slave off",
-                     in[0], r->ans[0], dw_icount());
+                     in[0], who ? 0 : r->ans[0], dw_icount());
     }
-    a6700_timebase_cut(at + A6700_SIO_CUT_NS);   /* plan U.1.2: the AP's cut, in Darwin's clock */
+    /* plan U.1.2: the AP's cut, in Darwin's clock; plan AR: the CP's is the end of T plus the settle, after the last event */
+    a6700_timebase_cut(who ? at + t_ns + A6700_SIO_SETTLE_NS : at + A6700_SIO_CUT_NS);
     dw_sio_arm();
 }
 
@@ -3329,8 +3361,285 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
                      under ? "received, TX underrun" : "received", in[0], body[4],
                      n == DW_FIFO ? lduw_le_p(body + 4 + 0x7E) : 0, dw_icount());
     }
-    dw_link_send(DW_LINK_XFER_RESP, body, 4 + n);
+    dw_link_send(0, DW_LINK_XFER_RESP, body, 4 + n);
     a6700_sio_count_frame(true);
+}
+
+/* ------------------------------------------------------------------ DMAC (plan AR) */
+
+/*
+ * FM3 DMAC 0x40060000 [W MP ch.9 p.473-483]: DMACR +0x00, channel n at +0x10 + 0x10 * n: DMACA, DMACB, DMACSA, DMACDA.
+ * Driver [O darwin_core.bin]: init 0x62C0 zeroes DMACA of channels 0..7, sets DMACR.DE through the bit-band alias
+ * 0x42C0007C and enables NVIC 38 and 42..45 (0x653C); the setup 0x643E (table of 8 channels at 0x377B8, stride 0x18:
+ * DMACA, DMACB, DMACSA, DMACDA, EB alias, PB alias) checks EB through the alias, then its worker 0x6392 writes DMACSA,
+ * DMACDA, DMACB and, last, DMACA with EB; the handler 0x6500 (NVIC 38) calls 0x64C6 for each of channels 0..3 whose
+ * DMACB has EI/CI and a non-zero SS; 0x64C6 clears SS (bits 18:16) and hands the old SS to the completion callback 0xBA0C.
+ * Interrupt [W MP Table 7-1 p.273-274]: IRQCMODE 1 puts all DMAC channels on IRQ 38 (the firmware's table word at 0x43D4 is
+ * 0x6501 = handler 0x6500 for vector 54 = IRQ 38; the NVIC gets the shared line).  The default-on request path is the
+ * peripheral interrupt signal routed by DRQSEL [W MP p.283-284]: request n = DRQSEL bit n (MFS5 RX bit 22, TX bit 23; the
+ * entry 3 descriptors at 0x39598 select IS 0x36 and 0x37 [O], [I] for the other channels).
+ * Modelled: demand transfer (MS 2) on a hardware request, TW, FS, FD, RC/RS/RD reload, EM, EI/CI, SS, DMACR.DE.  Software
+ * trigger (ST), block and burst transfer and pause (PB, DH) are refused when programmed: no firmware path uses them.
+ */
+#define DW_IRQ_DMAC     38
+/* the bus, the NVIC line and the refusal state of the machine (the unit test of this block stubs them) */
+static bool dw_dmac_bus(bool write, uint32_t addr, uint8_t *buf, unsigned size);
+static void dw_dmac_irq(bool level);
+static bool dw_dmac_refused(void);
+
+/* test-block-begin: darwin-dmac */
+#define DW_DMAC_CH      8
+#define DMA_EB          BIT(31)
+#define DMA_PB          BIT(30)
+#define DMA_ST          BIT(29)
+#define DMB_EM          BIT(0)
+#define DMB_CI          BIT(19)
+#define DMB_EI          BIT(20)
+#define DMB_RD          BIT(21)
+#define DMB_RS          BIT(22)
+#define DMB_RC          BIT(23)
+#define DMB_SS_MASK     0x70000u
+enum { DMA_SS_ADDR = 1, DMA_SS_STOP = 2, DMA_SS_SRC = 3, DMA_SS_DST = 4, DMA_SS_OK = 5 };
+
+typedef struct DwDmacCh {
+    uint32_t a, b, sa, da;
+    uint32_t a0, sa0, da0;      /* the values at enable, for the reload bits */
+} DwDmacCh;
+
+static struct {
+    uint32_t cr;
+    DwDmacCh ch[DW_DMAC_CH];
+    bool busy;
+} dw_dmac;
+static bool dw_drq[32];         /* transfer request lines IDREQ[n] */
+
+static unsigned dmac_ss(const DwDmacCh *c) { return (c->b >> 16) & 7; }
+
+static void dmac_set_ss(DwDmacCh *c, unsigned ss)
+{
+    c->b = (c->b & ~DMB_SS_MASK) | (ss << 16);
+}
+
+static void dmac_update_irq(void)
+{
+    bool irq = false;
+
+    for (unsigned n = 0; n < DW_DMAC_CH; n++) {
+        const DwDmacCh *c = &dw_dmac.ch[n];
+        unsigned ss = dmac_ss(c);
+
+        irq |= (ss == DMA_SS_OK && (c->b & DMB_CI)) || (ss >= DMA_SS_ADDR && ss <= DMA_SS_DST && (c->b & DMB_EI));
+    }
+    dw_dmac_irq(irq);
+}
+
+static bool dmac_active(const DwDmacCh *c)
+{
+    return (c->a & DMA_EB) && !(c->a & DMA_PB) && (dw_dmac.cr & BIT(31));
+}
+
+static void dmac_end(DwDmacCh *c, unsigned ss)
+{
+    dmac_set_ss(c, ss);
+    c->a &= ~DMA_PB;
+    if (ss != DMA_SS_OK || !(c->b & DMB_EM)) {
+        c->a &= ~DMA_EB;
+    }
+    if (ss == DMA_SS_OK) {
+        c->a = (c->a & ~0xF0000u & ~0xFFFFu) | ((c->b & DMB_RC) ? (c->a0 & 0xF0000u) | (c->a0 & 0xFFFFu) : 0);
+        if (c->b & DMB_RS) {
+            c->sa = c->sa0;
+        }
+        if (c->b & DMB_RD) {
+            c->da = c->da0;
+        }
+    }
+}
+
+/* one transfer unit of a channel (demand mode, TW bytes) */
+static void dmac_unit(DwDmacCh *c)
+{
+    unsigned size = 1u << ((c->b >> 26) & 3);
+    uint8_t buf[4];
+
+    if (!dw_dmac_bus(false, c->sa, buf, size)) {
+        dmac_end(c, DMA_SS_SRC);
+        return;
+    }
+    if (!dw_dmac_bus(true, c->da, buf, size)) {
+        dmac_end(c, DMA_SS_DST);
+        return;
+    }
+    if (!(c->b & BIT(25))) {
+        c->sa += size;
+    }
+    if (!(c->b & BIT(24))) {
+        c->da += size;
+    }
+    if (!(c->a & 0xFFFF)) {
+        dmac_end(c, DMA_SS_OK);
+    } else {
+        c->a--;
+    }
+}
+
+/* Runs every enabled channel whose request line is asserted, until no line moves a unit any more. */
+static void dw_dmac_service(void)
+{
+    bool moved;
+
+    if (dw_dmac.busy) {
+        return;
+    }
+    dw_dmac.busy = true;
+    do {
+        moved = false;
+        for (unsigned n = 0; n < DW_DMAC_CH && !dw_dmac_refused(); n++) {
+            DwDmacCh *c = &dw_dmac.ch[n];
+            unsigned is = (c->a >> 23) & 0x3F;
+
+            while (dmac_active(c) && (is & 0x20) && dw_drq[is & 0x1F] && !dw_dmac_refused()) {
+                dmac_unit(c);
+                moved = true;
+            }
+        }
+    } while (moved);
+    dw_dmac.busy = false;
+    dmac_update_irq();
+}
+
+static uint32_t dmac_reg(uint32_t o)
+{
+    unsigned n = (o - 0x10) >> 4;
+
+    if (o < 0x10) {
+        return dw_dmac.cr;
+    }
+    switch (o & 0xC) {
+    case 0x0: return dw_dmac.ch[n].a;
+    case 0x4: return dw_dmac.ch[n].b;
+    case 0x8: return dw_dmac.ch[n].sa;
+    default:  return dw_dmac.ch[n].da;
+    }
+}
+
+static void dmac_write_a(unsigned n, uint32_t v)
+{
+    DwDmacCh *c = &dw_dmac.ch[n];
+    bool was = c->a & DMA_EB;
+
+    if ((v & DMA_EB) && !was) {
+        if (v & DMA_ST) {
+            dw_refuse("dmac: channel %u software trigger (DMACA 0x%x) is not modelled", n, v);
+            return;
+        }
+        if (((c->b >> 28) & 3) != 2) {
+            dw_refuse("dmac: channel %u transfer mode MS %u (DMACB 0x%x) is not modelled, only demand transfer", n,
+                      (c->b >> 28) & 3, c->b);
+            return;
+        }
+        c->a = v;
+        c->a0 = v;
+        c->sa0 = c->sa;
+        c->da0 = c->da;
+    } else if (!(v & DMA_EB) && was) {
+        c->a = v & ~DMA_PB;
+        dmac_end(c, DMA_SS_STOP);
+        c->a = (c->a & ~DMA_EB);
+    } else {
+        if (v & DMA_PB) {
+            dw_refuse("dmac: channel %u pause (DMACA 0x%x) is not modelled", n, v);
+            return;
+        }
+        c->a = v;
+    }
+}
+
+/* register word at the word offset w (0 DMACR, 0x10..0x8F the channels) */
+static uint32_t dmac_read_word(uint32_t w)
+{
+    return dmac_reg(w);
+}
+
+static void dmac_write(uint32_t o, unsigned size, uint32_t val)
+{
+    uint32_t w = o & ~3u, cur, v;
+    unsigned n = (o - 0x10) >> 4;
+
+    cur = dmac_reg(w);
+    v = size == 4 ? val : (cur & ~(((1u << (8 * size)) - 1) << (8 * (o - w)))) | (val << (8 * (o - w)));
+    if (w == 0) {
+        if (v & 0x0F000000) {
+            dw_refuse("dmac: DMACR.DH 0x%x (pause of all channels) is not modelled", v);
+            return;
+        }
+        dw_dmac.cr = v;
+        if (!(v & BIT(31))) {                         /* DE = 0: every enabled channel stops [W MP p.475] */
+            for (n = 0; n < DW_DMAC_CH; n++) {
+                if (dw_dmac.ch[n].a & DMA_EB) {
+                    dmac_end(&dw_dmac.ch[n], DMA_SS_STOP);
+                }
+            }
+        }
+    } else {
+        DwDmacCh *c = &dw_dmac.ch[n];
+
+        switch (w & 0xC) {
+        case 0x0: dmac_write_a(n, v); break;
+        case 0x4: c->b = (v & ~DMB_SS_MASK) | (c->b & v & DMB_SS_MASK); break;     /* SS is R/W0 */
+        case 0x8: c->sa = v; break;
+        default:  c->da = v; break;
+        }
+    }
+    dw_dmac_service();
+}
+/* test-block-end: darwin-dmac */
+
+static bool dw_dmac_bus(bool write, uint32_t addr, uint8_t *buf, unsigned size)
+{
+    MemTxResult r = write ? address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, buf, size)
+                          : address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, buf, size);
+
+    return r == MEMTX_OK;
+}
+
+static void dw_dmac_irq(bool level)
+{
+    qemu_set_irq(dw.nvic[DW_IRQ_DMAC], level);
+}
+
+static bool dw_dmac_refused(void)
+{
+    return dw.refused;
+}
+
+static bool dw_dmac_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    if (o >= 0x10 + 0x10 * DW_DMAC_CH || (o >= 4 && o < 0x10)) {
+        *v = st_get(off, size);
+        return true;
+    }
+    *v = word_part(dmac_read_word(o & ~3u), o & ~3u, o, size);
+    return true;
+}
+
+static bool dw_dmac_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    if (o >= 0x10 + 0x10 * DW_DMAC_CH || (o >= 4 && o < 0x10)) {
+        st_put(off, size, val);
+        return true;
+    }
+    dmac_write(o, size, val);
+    return true;
+}
+
+/* DRQSEL changed: the MFS interrupt signals go to the NVIC or to the DMAC as requests */
+static void dw_mfs_irq(unsigned ch);
+static void dw_drq_changed(void)
+{
+    for (unsigned ch = 0; ch < DW_MFS_CH; ch++) {
+        dw_mfs_irq(ch);
+    }
 }
 
 /*
@@ -3344,13 +3653,21 @@ static void dw_mfs_irq(unsigned ch)
 {
     bool rx, tx;
 
+    uint32_t drq = st_get(0x31000, 4);                          /* DRQSEL: bit 12 + 2 ch RX, 13 + 2 ch TX [W MP p.283] */
+    unsigned rb = 12 + 2 * ch;
+
     mfs_irq_lines(&dw_mfs[ch], &rx, &tx);
+    dw_drq[rb] = rx && (drq & BIT(rb));
+    dw_drq[rb + 1] = tx && (drq & BIT(rb + 1));
+    rx = rx && !(drq & BIT(rb));
+    tx = tx && !(drq & BIT(rb + 1));
     if (dw_mfs_rx_irq[ch] == dw_mfs_tx_irq[ch]) {
         qemu_set_irq(dw.nvic[dw_mfs_rx_irq[ch]], rx || tx);
     } else {
         qemu_set_irq(dw.nvic[dw_mfs_rx_irq[ch]], rx);
         qemu_set_irq(dw.nvic[dw_mfs_tx_irq[ch]], tx);
     }
+    dw_dmac_service();
 }
 
 static void mfs5_update(void)
@@ -3834,13 +4151,6 @@ static bool guard_write(DwBlock *b, uint32_t off, uint32_t o, unsigned size, uin
                          "the transfer never completes [A] (logged once)\n", val);
         }
         break;
-    case BK_DMAC:
-        if (o >= 0x10 && ((o & 0x0F) + size > 3) && (o & 0x0F) <= 3 &&
-            ((val >> (8 * (3 - (o & 0x0F)))) & 0x80)) {
-            dw_refuse("dmac: channel %u enable (DMACA 0x%x) is not modelled", (o - 0x10) >> 4, val);
-            return true;
-        }
-        break;
     case BK_LVD:
         if (o >= 0x800 && o < 0x814) {
             error_printf("sony-a6700-darwin: deep-standby control +0x%x <- 0x%x (icount %" PRId64
@@ -3854,52 +4164,54 @@ static bool guard_write(DwBlock *b, uint32_t off, uint32_t o, unsigned size, uin
 
 /* ------------------------------------------------------------------ AP link (slave side) */
 
-static void dw_link_send(uint8_t type, const uint8_t *body, uint32_t len)
+static void dw_link_send(unsigned who, uint8_t type, const uint8_t *body, uint32_t len)
 {
     uint8_t frame[DW_LINK_HDR + DW_LINK_MAX_PAYLOAD];
 
-    if (!dw.linked) {
-        dw_refuse("link: reply type 0x%02x without a connected AP", type);
+    if (!dw_lk[who].linked) {
+        dw_refuse("link: reply type 0x%02x without a connected %s", type, dw_master[who]);
         return;
     }
     frame[0] = DW_LINK_MAGIC;
     frame[1] = type;
     stw_le_p(frame + 2, len);
     memcpy(frame + DW_LINK_HDR, body, len);
-    if (qemu_chr_fe_write_all(&dw.chr, frame, DW_LINK_HDR + len) != (int)(DW_LINK_HDR + len)) {
+    if (qemu_chr_fe_write_all(&dw_lk[who].chr, frame, DW_LINK_HDR + len) != (int)(DW_LINK_HDR + len)) {
         dw_refuse("link: write of a type 0x%02x frame failed", type);
     }
 }
 
-static void dw_link_frame(uint8_t type, const uint8_t *p, uint32_t len)
+static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t len)
 {
+    DwLink *l = &dw_lk[who];
+
     if (type == DW_LINK_HELLO) {
         uint8_t b[4] = { dw_link_version(), DW_ROLE_DARWIN, 0, 0 };
 
         if (len != 4 || p[0] != dw_link_version() || p[1] != DW_ROLE_AP) {
-            dw_refuse("link: HELLO version/role from the AP side (this side speaks version %u)",
-                      dw_link_version());
+            dw_refuse("link: HELLO version/role from the %s side (this side speaks version %u)",
+                      dw_master[who], dw_link_version());
             return;
         }
-        dw_link_send(DW_LINK_HELLO, b, sizeof(b));
-        dw.hello_ok = true;
-        error_printf("sony-a6700-darwin: AP link open (peer role %u, version %u)\n", p[1], p[0]);
+        dw_link_send(who, DW_LINK_HELLO, b, sizeof(b));
+        l->hello_ok = true;
+        error_printf("sony-a6700-darwin: %s link open (peer role %u, version %u)\n", dw_master[who], p[1], p[0]);
         return;
     }
     if (type == DW_LINK_XFER && dw_sio_bapply) {
         uint32_t hdr = 4 + DW_LINK_STAMP;
 
-        if (!dw.hello_ok || len < hdr + 1 || len - hdr > DW_LINK_MAX_DATA) {
-            dw_refuse("link: stamped XFER out of protocol (hello %d, length %u)", dw.hello_ok, len);
+        if (!l->hello_ok || len < hdr + 1 || len - hdr > DW_LINK_MAX_DATA) {
+            dw_refuse("link: stamped XFER out of protocol (hello %d, length %u)", l->hello_ok, len);
             return;
         }
         a6700_sio_count_frame(false);
-        dw_sio_receive(ldl_le_p(p), (int64_t)ldq_le_p(p + 4), ldl_le_p(p + 12), p + hdr, len - hdr);
+        dw_sio_receive(who, ldl_le_p(p), (int64_t)ldq_le_p(p + 4), ldl_le_p(p + 12), p + hdr, len - hdr);
         return;
     }
-    if (type == DW_LINK_XFER) {
-        if (!dw.hello_ok || len < 5 || len - 4 > DW_LINK_MAX_DATA) {
-            dw_refuse("link: XFER out of protocol (hello %d, length %u)", dw.hello_ok, len);
+    if (type == DW_LINK_XFER && !who) {
+        if (!l->hello_ok || len < 5 || len - 4 > DW_LINK_MAX_DATA) {
+            dw_refuse("link: XFER out of protocol (hello %d, length %u)", l->hello_ok, len);
             return;
         }
         a6700_sio_count_frame(false);
@@ -3907,47 +4219,55 @@ static void dw_link_frame(uint8_t type, const uint8_t *p, uint32_t len)
         return;
     }
     if (type == DW_LINK_ERROR) {
-        dw_refuse("link: AP side reported: %.*s", (int)len, (const char *)p);
+        dw_refuse("link: %s side reported: %.*s", dw_master[who], (int)len, (const char *)p);
         return;
     }
-    dw_refuse("link: unknown frame type 0x%02x", type);
+    dw_refuse("link: unknown frame type 0x%02x from the %s side", type, dw_master[who]);
 }
 
 static int dw_link_can_read(void *opaque)
 {
-    return dw.refused ? 0 : (int)(sizeof(dw.rbuf) - dw.rlen);
+    DwLink *l = opaque;
+
+    return dw.refused ? 0 : (int)(sizeof(l->rbuf) - l->rlen);
 }
 
 static void dw_link_read(void *opaque, const uint8_t *buf, int size)
 {
-    memcpy(dw.rbuf + dw.rlen, buf, size);
-    dw.rlen += size;
-    while (dw.rlen >= DW_LINK_HDR && !dw.refused) {
-        uint32_t len = lduw_le_p(dw.rbuf + 2), total = DW_LINK_HDR + len;
+    DwLink *l = opaque;
+    unsigned who = l - dw_lk;
 
-        if (dw.rbuf[0] != DW_LINK_MAGIC || len > DW_LINK_MAX_PAYLOAD) {
-            dw_refuse("link: bad frame magic 0x%02x or length %u", dw.rbuf[0], len);
+    memcpy(l->rbuf + l->rlen, buf, size);
+    l->rlen += size;
+    while (l->rlen >= DW_LINK_HDR && !dw.refused) {
+        uint32_t len = lduw_le_p(l->rbuf + 2), total = DW_LINK_HDR + len;
+
+        if (l->rbuf[0] != DW_LINK_MAGIC || len > DW_LINK_MAX_PAYLOAD) {
+            dw_refuse("link: bad frame magic 0x%02x or length %u", l->rbuf[0], len);
             return;
         }
-        if (dw.rlen < total) {
+        if (l->rlen < total) {
             return;
         }
-        dw_link_frame(dw.rbuf[1], dw.rbuf + DW_LINK_HDR, len);
-        memmove(dw.rbuf, dw.rbuf + total, dw.rlen - total);
-        dw.rlen -= total;
+        dw_link_frame(who, l->rbuf[1], l->rbuf + DW_LINK_HDR, len);
+        memmove(l->rbuf, l->rbuf + total, l->rlen - total);
+        l->rlen -= total;
     }
 }
 
 static void dw_link_event(void *opaque, QEMUChrEvent event)
 {
+    DwLink *l = opaque;
+    const char *who = dw_master[l - dw_lk];
+
     if (event == CHR_EVENT_OPENED) {
-        dw.linked = true;
-        error_printf("sony-a6700-darwin: AP connected\n");
+        l->linked = true;
+        error_printf("sony-a6700-darwin: %s connected\n", who);
     } else if (event == CHR_EVENT_CLOSED) {
-        dw.linked = false;
-        dw.hello_ok = false;
-        dw.rlen = 0;
-        error_printf("sony-a6700-darwin: AP disconnected after %" PRIu64 " XFERs\n", dw.xfers);
+        l->linked = false;
+        l->hello_ok = false;
+        l->rlen = 0;
+        error_printf("sony-a6700-darwin: %s disconnected after %" PRIu64 " XFERs\n", who, dw.xfers);
     }
 }
 
@@ -4016,6 +4336,7 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_MFS:
     case BK_MFS3:
     case BK_MFS5:   ok = dw_mfs_block_read(b, off, o, size, &v); break;
+    case BK_DMAC:   ok = dw_dmac_read(off, o, size, &v); break;
     default:        v = st_get(off, size); break;
     }
     if (!ok) {
@@ -4064,7 +4385,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_MFS:
     case BK_MFS3:
     case BK_MFS5:   ok = dw_mfs_block_write(b, off, o, size, val); break;
-    case BK_DMAC:
+    case BK_DMAC:   ok = dw_dmac_write(off, o, size, val); break;
     case BK_LVD:    ok = guard_write(b, off, o, size, val); break;
     default:        st_put(off, size, val); break;
     }
@@ -4474,9 +4795,21 @@ static void sony_a6700_darwin_init(MachineState *machine)
                          ms->link, ms->link);
             exit(1);
         }
-        qemu_chr_fe_init(&dw.chr, chr, &error_fatal);
-        qemu_chr_fe_set_handlers(&dw.chr, dw_link_can_read, dw_link_read, dw_link_event, NULL,
-                                 NULL, NULL, true);
+        qemu_chr_fe_init(&dw_lk[0].chr, chr, &error_fatal);
+        qemu_chr_fe_set_handlers(&dw_lk[0].chr, dw_link_can_read, dw_link_read, dw_link_event, NULL,
+                                 &dw_lk[0], NULL, true);
+    }
+    if (ms->link_cp && *ms->link_cp) {
+        Chardev *chr = qemu_chr_find(ms->link_cp);
+
+        if (!chr || !dw_sio_bapply) {
+            error_report("darwin-link-cp=%s: needs a chardev with that id and the stamped link (sio-boundary-apply)",
+                         ms->link_cp);
+            exit(1);
+        }
+        qemu_chr_fe_init(&dw_lk[1].chr, chr, &error_fatal);
+        qemu_chr_fe_set_handlers(&dw_lk[1].chr, dw_link_can_read, dw_link_read, dw_link_event, NULL,
+                                 &dw_lk[1], NULL, true);
     }
     if (dw_mfs3_i2c) {
         dw_i2c.byte_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mfs3_byte_done, NULL);
@@ -4518,6 +4851,7 @@ static void dw_set_##field(Object *obj, const char *value, Error **errp)        
 }
 DW_STR_PROP(image)
 DW_STR_PROP(link)
+DW_STR_PROP(link_cp)
 DW_STR_PROP(adc)
 DW_STR_PROP(pins)
 #undef DW_STR_PROP
@@ -4831,6 +5165,10 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
     object_class_property_set_description(oc, "darwin-image",
                                           "[param] E6700011: darwin_core.bin (0x38320 bytes), "
                                           "mapped at its link base 0x4200 (required)");
+    object_class_property_add_str(oc, "darwin-link-cp", dw_get_link_cp, dw_set_link_cp);
+    object_class_property_set_description(oc, "darwin-link-cp",
+                                          "[harness] plan AR: chardev id of the CP<->Darwin SIO link (default: "
+                                          "empty/off); the CP's cp-sio-link-chardev is the master. Blocks snapshots");
     object_class_property_add_str(oc, "darwin-link", dw_get_link, dw_set_link);
     object_class_property_set_description(oc, "darwin-link",
                                           "[harness] E6700011: chardev id of the AP<->Darwin SIO "

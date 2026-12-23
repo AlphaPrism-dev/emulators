@@ -930,6 +930,14 @@
     "group": "param",
     "type": "uint32"
    },
+   "cp-sio-link": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-sio-link-chardev": {
+    "group": "harness",
+    "type": "str"
+   },
    "cp-sio-peer-bonobo": {
     "group": "stand-in",
     "type": "bool"
@@ -1117,6 +1125,10 @@
     "type": "str"
    },
    "darwin-link": {
+    "group": "harness",
+    "type": "str"
+   },
+   "darwin-link-cp": {
     "group": "harness",
     "type": "str"
    },
