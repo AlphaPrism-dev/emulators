@@ -658,6 +658,15 @@ static const hwaddr cp_isp_camcore[] = {
     0xF3C20000ULL, 0xF3C30000ULL,
 };
 /*
+ * [O] CamCore defect-pixel position memories, the destinations of the DMA330 copy in
+ * HeadDdxSetter::loadDefectPos 0x2684C0 (table 0xD35958: {base, size} per head; run ci-isp2
+ * `UNMAPPED write addr=0xff000000`). Plain RAM-like storage: the copy really writes these words; nothing
+ * consumes them (no sensor stream) [I].
+ */
+static const struct { hwaddr base; uint32_t size; } cp_isp_defect[] = {
+    { 0xFF000000ULL, 0x20000 }, { 0xFF080000ULL, 0x30000 }, { 0xFF0B0000ULL, 0x30000 },
+};
+/*
  * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
  * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
  * Extent [O]: the window descriptor {0xF1280000, 2, 0xF1280000, 0x20000} is written to RAM 0x1ACDC00
@@ -12785,6 +12794,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             /* snapshot id above every base >> 12 value (20 bits) */
             cp_create_regs_at(sysmem, name, cp_isp_camcore[i], CP_ISP_SUB_SIZE, false, 0,
                               0x100000 | (int)(cp_isp_camcore[i] >> 12));
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(cp_isp_defect); i++) {
+            g_autofree char *name = g_strdup_printf("cp-isp-defect%u", i);
+
+            cp_create_regs(sysmem, name, cp_isp_defect[i].base, cp_isp_defect[i].size, false);
         }
         error_printf("sony-a6700-cp: cp-isp=on: image processing register space (7 cores F40..F46, "
                      "resizer units F35B/F35E/F3C9/F3D9/F3E9, F348 pages, CamCore containers) as plain "
