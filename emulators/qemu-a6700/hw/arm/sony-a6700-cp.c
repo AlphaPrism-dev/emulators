@@ -6949,6 +6949,326 @@ static void cp_camcore_written(CpRegs *r, hwaddr word)
     }
 }
 
+/*
+ * cp-slvsec (default on; file-scope cp_slvsec; no struct field, no qdev property change): the SLVS-EC M-PHY of the
+ * image sensor link and its link controller, decoded from CetusSlvsecMphy::{initialize 0x38E3EC, startLane
+ * 0x38EA70, stopLane 0x38EFAC}, CetusSlvsecDriver::{initialize 0x96FE5E, start 0x38DB8C, stop 0x96FECC} and
+ * CetusSlvsecLink::{start 0x38E174, stop 0x38E208, status 0x38E29A}; the full decode is in prism-research
+ * artifacts/a6700-work/cf-slvsec.md and docs/a6700-cp/models/C28-cp-slvsec-mphy.md.
+ *
+ * M-PHY 0xF1248000 (unit 0 = lanes 0..3) and 0xF1248100 (unit 1 = lanes 4..7), pointer table 0xDC7900.  Lane L
+ * (L = 0..7, physical lane = map[L], map from 0xF591C6 = {7,6,5,4,0,1,2,3}) has its four words at
+ * unit + 0x40 + 0x20 * (L & 3) + {0x00, 0x08, 0x0C, 0x10, 0x14}.
+ *   [O] unit +0x08 bit 23 is set at 0x38E49A (after SCU 0xF1388004 = 1, 0xF1388314 = 0x200000 then 0x100000), the
+ *       unit is configured, a delay helper 0x00BD1726 runs, then 0x38E6CE polls +0x08 bit 25 at most 0x2711 times
+ *       per enabled unit (timeout: "initialize:(3)timeout", non-fatal, initialize goes on and returns 0).
+ *   [A] bit 25 (PLL ready) reads 1 when the stored bit 23 is 1, with no delay: no code tests another reading and
+ *       no source names the PLL lock time (the poll has no sleep, the driver delays before it).  It is derived
+ *       from the stored word, so there is no saved state.
+ *   [O] +0xD0 is a command word: the firmware writes lane-nibble groups (<<16, <<12, <<8, <<4, <<0) and then
+ *       waits until the groups it wrote read 0 (startLane (7) at 0x38EC5A: nibble << 12 and << 8, 10001 reads;
+ *       (15) at 0x38EE62: nibble << 4 and nibble, 1000 reads with a 1 delay unit between; stopLane (11) at
+ *       0x38F230: all four groups, 100 reads).  [A] the commands (internal calibration steps) complete at once:
+ *       +0xD0 reads 0.
+ *   [O] startLane (16) polls lane word +0x08 (= unit + 0x48 + 0x20 * (L & 3)) bit 0 up to 0xC351 reads
+ *       ("rx%dvalid timeout", non-fatal).  [I] this is the lane receiver locking to the sensor transmitter, so it
+ *       needs a sensor stream: it stays plain storage (reads 0) and the timeout stays visible.
+ * Link controller 0xF3490000: plain storage; start (0x38E174) writes +0x6D0/+0x6D4 = 1 and waits (200 reads) for
+ * +0x6F0 (+0x6F8) bit 0 and then +0x6F4 (+0x6FC) bit 0; stop (0x38E208) waits for +0x6E0 bit 8 (bit 10) to
+ * clear.  [I] the +0x6F0.. words report a locked link and need the sensor stream: they stay 0 and the start
+ * timeout stays visible.  Reads of the named status words are logged once by name.
+ * Real camera RAM 20261213 [O]: Mphy object at 0x17FB28C: mode 0, lane map 07 06 05 04 00 01 02 03, mInitializedLane
+ * 0xFF, mStartedLane 0xFF (initialize and startLane ran with all eight lanes).
+ */
+#define CP_MPHY_BASE        0xF1248000ULL
+#define CP_MPHY_SIZE        0x200
+#define CP_SLVLINK_BASE     0xF3490000ULL
+#define CP_SLVLINK_SIZE     0x1000
+
+static bool cp_slvsec = true;
+
+enum {
+    CPS_PHY_READY, CPS_PHY_CMD, CPS_LANE_RX, CPS_LINK_BUSY, CPS_LINK_STAT, CPS_NAMES
+};
+static const char *const cp_slvsec_name[CPS_NAMES] = {
+    "MPHY unit +0x008 bit 25 PLL_READY (derived from bit 23) [A]",
+    "MPHY unit +0xD0 CMD_BUSY (commands complete at once, reads 0) [A]",
+    "MPHY lane +0x08 bit 0 RX_VALID (plain storage, needs a sensor stream) [I]",
+    "LINK +0x6E0 STOP_BUSY bits 8/10 (plain storage, reads 0) [I]",
+    "LINK +0x6F0..0x6FC LOCK status (plain storage, needs a sensor stream) [I]",
+};
+static uint64_t cp_slvsec_hits[CPS_NAMES];
+
+static void cp_slvsec_note(unsigned n, hwaddr abs, uint32_t v)
+{
+    if (!cp_slvsec_hits[n]++) {
+        error_printf("a6700-cp-slvsec: first read of %s: 0x%" HWADDR_PRIx " -> 0x%x\n", cp_slvsec_name[n], abs, v);
+    }
+}
+
+static uint32_t cp_slvsec_read(CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_slvsec) {
+        return v;
+    }
+    if (r->base == CP_MPHY_BASE) {
+        unsigned off = word & 0xFF;
+
+        if (off == 0x08) {
+            v = (v & ~BIT(25)) | ((v & BIT(23)) ? BIT(25) : 0);
+            cp_slvsec_note(CPS_PHY_READY, r->base + word, v);
+        } else if (off == 0xD0) {
+            v = 0;
+            cp_slvsec_note(CPS_PHY_CMD, r->base + word, v);
+        } else if (off >= 0x48 && off < 0xC0 && ((off - 0x48) & 0x1F) == 0) {
+            cp_slvsec_note(CPS_LANE_RX, r->base + word, v);
+        }
+    } else if (r->base == CP_SLVLINK_BASE) {
+        if (word == 0x6E0) {
+            cp_slvsec_note(CPS_LINK_BUSY, r->base + word, v);
+        } else if (word >= 0x6F0 && word <= 0x6FC) {
+            cp_slvsec_note(CPS_LINK_STAT, r->base + word, v);
+        }
+    }
+    return v;
+}
+
+static void cp_slvsec_exit(Notifier *n, void *data)
+{
+    unsigned i;
+
+    for (i = 0; i < CPS_NAMES; i++) {
+        error_printf("a6700-cp-slvsec: %" PRIu64 " reads of %s\n", cp_slvsec_hits[i], cp_slvsec_name[i]);
+    }
+}
+
+/*
+ * cp-imager-p2s (default on; file-scope cp_imager_p2s): the sensor control channel, the "P2S" controller of the
+ * CP image-sensor driver (strings "IMG:P2S..."), decoded from the IMX684-class control object
+ * (Camera::Imager::IMX684::C_ImagerCtrl_IMX684, vtable 0xDC7A28; object at 0x17FAD98 in the real RAM), its
+ * P2SController (object + 0xB4) and the register layer 0x970400..0x970900.  Registers (the cp-hs window
+ * 0xF4800000; table 0xDC7908 = {0xF4800300, 0xF4800800, 0xF4800900}, channel 0 only):
+ *   +0x304 bit 0 and +0x308 [2:0]: configuration from table 0x38F6B0 {0,1,1,2,2,3,3}[idx]; idx = ctrl+0x424 - 1
+ *        (write frames idx 3 = 2, read-back frames idx 1 = 1 [I]; real RAM ctrl+0x424 = 4);
+ *   +0x300 bit 0: channel start/arm (0x970792, set before the data is loaded); +0x30C [9:0] := 0 (0x9707A8);
+ *   +0x340..: TX words (0x9707BE, at most 0x403 bytes), copied as stored, byte k = word k/4 >> 8*(k%4);
+ *   +0xA00..: RX words (0x9707E8);
+ *   +0x800: written 3 by 0x970756 (before arming) and mode (3 or 0) by 0x38F798 after the data load; +0x808: a
+ *        register-sync latch in mode 3 (write 1, read back 1, write 0; "P2S reg_sync error" otherwise);
+ *   +0x904 bit 0: write 1 clears the interrupt status; +0x908 bit 0: interrupt enable (0x970802 / 0x97081C);
+ *   interrupt: INTID 0x24 (cpmap slot 36, handler 0x38F75C tail-calls the ISR 0x9705D0, which writes +0x904 and
+ *   sets event flag 0x1E; P2SWaitTransComp 0x38F568 waits for that flag for 2 ticks and otherwise resets the
+ *   controller through 0x9704DA).
+ * Frames [I, from the builders 0x971674 / 0x971730]: elements {0x81, n, addr_hi, addr_lo, data...} with n = bytes
+ * after the n byte, burst elements for consecutive addresses, terminated by a 0 byte.  A read-back element has 4
+ * dummy data bytes per register.  [A] the controller launches the frame at the first +0x800 write after +0x300
+ * bit 0 was set and TX data was loaded, takes 10 us + 1 us per byte, then raises INTID 0x24 (level, gated by
+ * +0x908 bit 0, cleared by +0x904 bit 0) and clears the start bit.
+ * Sensor side [A, never a real sensor value]: a register file of 4096 bytes behind the frame addresses.  A write
+ * element stores its data; a read-back frame (+0x308 [2:0] == 1 [I]) answers each read element with the stored
+ * value of the address, RX wire byte (element offset + 3 + k) (0x97066C shifts the RX by [ctrl+0x428] + 1 = 3
+ * bytes [I]); wire byte j sits in RX word j / 4 at bits 31 - 8 * (j % 4) downwards (the same routine byte-reverses
+ * the words [I]).  A register that was never written reads 0 and is logged by name "SENSOR_REG_0xNNN never
+ * written [U]" (first 32): no chip id, status or calibration value of a real sensor is known, so none is made up.
+ * The sensor start sequence itself is in prism-research artifacts/a6700-work/cf-slvsec.md.
+ */
+#define CP_P2S_BASE         0xF4800000ULL
+#define CP_P2S_INTID        36
+#define CP_P2S_TX           0x340
+#define CP_P2S_RX           0xA00
+#define CP_P2S_MAXB         0x400
+#define CP_P2S_NREG         0x1000
+#define CP_P2S_BASE_NS      10000
+#define CP_P2S_BYTE_NS      1000
+
+static bool cp_imager_p2s = true;
+
+typedef struct CpP2s {
+    uint32_t *r;                /* cp-hs words (keep) */
+    qemu_irq irq;               /* GIC input INTID - 32 (keep) */
+    QEMUTimer *timer;           /* transfer end (keep) */
+    Notifier exit_notifier;     /* keep */
+    bool armed;                 /* +0x300 bit 0 written 1, not yet launched */
+    bool loaded;                /* TX data written since arming */
+    bool busy;                  /* launched, completion pending */
+    bool pending;               /* interrupt status */
+    uint8_t sreg[CP_P2S_NREG];  /* sensor register file */
+    uint8_t svalid[CP_P2S_NREG];
+    uint32_t frames, reads, writes, bytes, bad, unwritten, raised, busy_restart;
+} CpP2s;
+
+static CpP2s *cp_p2s;
+
+static void cp_p2s_line(CpP2s *m)
+{
+    qemu_set_irq(m->irq, m->pending && (m->r[0x908 >> 2] & 1));
+}
+
+static uint8_t cp_p2s_tx_byte(CpP2s *m, unsigned k)
+{
+    return (m->r[(CP_P2S_TX >> 2) + (k >> 2)] >> (8 * (k & 3))) & 0xFF;
+}
+
+static void cp_p2s_rx_put(CpP2s *m, unsigned j, uint8_t b)
+{
+    uint32_t *w = &m->r[(CP_P2S_RX >> 2) + (j >> 2)];
+    unsigned sh = 24 - 8 * (j & 3);
+
+    *w = (*w & ~(0xFFu << sh)) | ((uint32_t)b << sh);
+}
+
+/* Decode the loaded frame; returns its length in bytes. */
+static unsigned cp_p2s_frame(CpP2s *m, bool readback)
+{
+    unsigned pos = 0, i;
+
+    memset(&m->r[CP_P2S_RX >> 2], 0, CP_P2S_MAXB);
+    while (pos + 4 <= CP_P2S_MAXB && cp_p2s_tx_byte(m, pos) != 0) {
+        unsigned n = cp_p2s_tx_byte(m, pos + 1);
+        unsigned addr = (cp_p2s_tx_byte(m, pos + 2) << 8) | cp_p2s_tx_byte(m, pos + 3);
+        unsigned cnt = n >= 2 ? n - 2 : 0;
+
+        if (cp_p2s_tx_byte(m, pos) != 0x81 || n < 3 || pos + 2 + n > CP_P2S_MAXB) {
+            m->bad++;
+            error_printf("a6700-cp-p2s: frame %u: bad element at %u: %02x %02x %02x %02x [U]\n", m->frames, pos,
+                         cp_p2s_tx_byte(m, pos), cp_p2s_tx_byte(m, pos + 1), cp_p2s_tx_byte(m, pos + 2),
+                         cp_p2s_tx_byte(m, pos + 3));
+            return pos;
+        }
+        for (i = 0; i < cnt; i++) {
+            unsigned a = addr + i;
+
+            if (a >= CP_P2S_NREG) {
+                m->bad++;
+                error_printf("a6700-cp-p2s: SENSOR_REG_0x%04x outside the 4 KiB register file [U]\n", a);
+            } else if (readback) {
+                if (!m->svalid[a]) {
+                    if (m->unwritten++ < 32) {
+                        error_printf("a6700-cp-p2s: read of SENSOR_REG_0x%04x never written: reads 0, not a "
+                                     "real sensor value [U]\n", a);
+                    }
+                }
+                cp_p2s_rx_put(m, pos + 3 + i, m->sreg[a]);
+                m->reads++;
+            } else {
+                m->sreg[a] = cp_p2s_tx_byte(m, pos + 4 + i);
+                m->svalid[a] = 1;
+                m->writes++;
+            }
+        }
+        if (m->frames < 64 && addr < CP_P2S_NREG) {
+            error_printf("a6700-cp-p2s: frame %u %s SENSOR_REG_0x%04x x%u\n", m->frames,
+                         readback ? "read" : "write", addr, cnt);
+        }
+        pos += 2 + n;
+    }
+    return pos + 1;
+}
+
+static void cp_p2s_arm_timer(CpP2s *m, unsigned bytes)
+{
+    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_P2S_BASE_NS + (int64_t)bytes * CP_P2S_BYTE_NS);
+}
+
+static void cp_p2s_launch(CpP2s *m)
+{
+    bool readback = (m->r[0x308 >> 2] & 7) == 1;
+    unsigned len;
+
+    if (m->busy) {
+        m->busy_restart++;
+        error_printf("a6700-cp-p2s: launch while a frame is pending: the earlier frame is dropped [U]\n");
+    }
+    len = cp_p2s_frame(m, readback);
+    m->frames++;
+    m->bytes += len;
+    m->armed = false;
+    m->loaded = false;
+    m->busy = true;
+    cp_p2s_arm_timer(m, len);
+}
+
+static void cp_p2s_fire(void *opaque)
+{
+    CpP2s *m = opaque;
+
+    m->busy = false;
+    m->r[0x300 >> 2] &= ~1u;            /* [A] the start bit self-clears at the end of the frame */
+    m->pending = true;
+    m->raised++;
+    cp_p2s_line(m);
+}
+
+static uint32_t cp_p2s_read(CpRegs *r, hwaddr word, uint32_t v)
+{
+    if (!cp_p2s || r->base != CP_P2S_BASE || word != 0x904) {
+        return v;
+    }
+    return cp_p2s->pending ? 1 : 0;
+}
+
+static void cp_p2s_written(CpRegs *r, hwaddr word)
+{
+    CpP2s *m = cp_p2s;
+
+    if (!m || r->base != CP_P2S_BASE) {
+        return;
+    }
+    if (word == 0x300) {
+        if (r->r[word >> 2] & 1) {
+            m->armed = true;
+            m->loaded = false;
+        }
+    } else if (word >= CP_P2S_TX && word < CP_P2S_TX + CP_P2S_MAXB) {
+        if (m->armed) {
+            m->loaded = true;
+        }
+    } else if (word == 0x800) {
+        if (m->armed && m->loaded) {
+            cp_p2s_launch(m);
+        }
+    } else if (word == 0x904) {
+        if (r->r[word >> 2] & 1) {
+            m->pending = false;
+            cp_p2s_line(m);
+        }
+    } else if (word == 0x908) {
+        cp_p2s_line(m);
+    }
+}
+
+static void cp_p2s_exit(Notifier *n, void *data)
+{
+    CpP2s *m = cp_p2s;
+
+    error_printf("a6700-cp-p2s: exit: frames %u (write regs %u, read regs %u, bytes %u, bad %u, unwritten reads %u, "
+                 "dropped %u), interrupts raised %u\n", m->frames, m->writes, m->reads, m->bytes, m->bad,
+                 m->unwritten, m->busy_restart, m->raised);
+}
+
+static void cp_p2s_create(CpRegs *win, DeviceState *gic)
+{
+    CpP2s *m = g_new0(CpP2s, 1);
+    A6700SnapBlob *b;
+
+    m->r = win->r;
+    m->irq = qdev_get_gpio_in(gic, CP_P2S_INTID - 32);
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_p2s_fire, m);
+    b = a6700_snap_register("cp-imager-p2s", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpP2s, r));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpP2s, irq));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpP2s, timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpP2s, exit_notifier));
+    a6700_snap_timer(b, m->timer);
+    cp_p2s = m;
+    m->exit_notifier.notify = cp_p2s_exit;
+    qemu_add_exit_notifier(&m->exit_notifier);
+    error_printf("sony-a6700-cp: cp-imager-p2s=on: sensor control channel 0xF4800300/0x800/0x900 (INTID %d level, "
+                 "frame launch at the +0x800 write after the TX load [A], 10 us + 1 us per byte [A]); sensor side "
+                 "is a 4 KiB register file of what the firmware wrote [A], never-written registers read 0 [U]\n",
+                 CP_P2S_INTID);
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
@@ -6969,6 +7289,8 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_vout_ready_read(s, off & ~3ULL, v);      /* E9883: no-op unless cp-vout-ready=on */
     v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
+    v = cp_slvsec_read(s, off & ~3ULL, v);          /* cp-slvsec: no-op unless on */
+    v = cp_p2s_read(s, off & ~3ULL, v);             /* cp-imager-p2s: no-op unless on */
     if (cp_ddrc_cmd && s->base == A6700_DDRC_BASE) {
         v = a6700_ddrc_cmd_read(&cp_ddrc_cmd_st, s->r, off & ~3ULL, v);   /* plan W.1 */
     }
@@ -7018,6 +7340,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         cp_camcore_written(s, word);    /* plan AG: no-op unless cp-camcore=on (+0x810 bits 0/16) */
+        cp_p2s_written(s, word);        /* cp-imager-p2s: no-op unless on */
         return;
     }
     switch (word & 0xC) {
@@ -12054,7 +12377,24 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     cp_create_regs(sysmem, "cp-dev-f493", 0xF4930000, 0x1000, false);
     /* [A] The same stream-link accessor library continues at +0x4200..+0x4500. */
-    cp_create_regs(sysmem, "cp-hs", 0xF4800000, 0x10000, false);
+    {
+        MemoryRegion *hs_mr = cp_create_regs(sysmem, "cp-hs", 0xF4800000, 0x10000, false);
+
+        if (cp_imager_p2s) {
+            cp_p2s_create(container_of(hs_mr, CpRegs, mr), gic);
+        }
+    }
+    if (cp_slvsec) {
+        static Notifier slvsec_exit;
+
+        cp_create_regs(sysmem, "cp-slvsec-mphy", CP_MPHY_BASE, CP_MPHY_SIZE, false);
+        cp_create_regs(sysmem, "cp-slvsec-link", CP_SLVLINK_BASE, CP_SLVLINK_SIZE, false);
+        slvsec_exit.notify = cp_slvsec_exit;
+        qemu_add_exit_notifier(&slvsec_exit);
+        error_printf("sony-a6700-cp: cp-slvsec=on: SLVS-EC M-PHY 0xF1248000/0xF1248100 (+0x08 bit 25 follows bit 23 "
+                     "[A], +0xD0 commands complete at once [A], lane RX valid stays 0 [I]) and link controller "
+                     "0xF3490000 (plain storage, lock status stays 0 [I])\n");
+    }
     if (s->cp_jpeg) {
         /*
          * E9470 cp-jpeg=on (default off): the five codec units 0xF55A0000 + n * 0x10000
@@ -13592,6 +13932,27 @@ static void cp_set_cp_camcore(Object *obj, bool value, Error **errp)
     cp_camcore = value;
 }
 
+/* cp-slvsec, cp-imager-p2s (default on; file-scope, layout-neutral) */
+static bool cp_get_cp_slvsec(Object *obj, Error **errp)
+{
+    return cp_slvsec;
+}
+
+static void cp_set_cp_slvsec(Object *obj, bool value, Error **errp)
+{
+    cp_slvsec = value;
+}
+
+static bool cp_get_cp_imager_p2s(Object *obj, Error **errp)
+{
+    return cp_imager_p2s;
+}
+
+static void cp_set_cp_imager_p2s(Object *obj, bool value, Error **errp)
+{
+    cp_imager_p2s = value;
+}
+
 /* cp-stp (default on; file-scope cp_stp, plan AJ) */
 static bool cp_get_cp_stp(Object *obj, Error **errp)
 {
@@ -14695,6 +15056,19 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "F3A30000/F3C30000 stores its value with bits 0 and 16 cleared (FUN_00262E34 completes at once). "
         "B+0x1000 of the RdcL0 groups stays with cp-aif-window. Ignores cp-rdcl0-groups (one log line). "
         "=off: these pages stay unmapped (fail-closed, the stop at F3410158). Default on");
+    object_class_property_add_bool(oc, "cp-slvsec", cp_get_cp_slvsec, cp_set_cp_slvsec);
+    object_class_property_set_description(oc, "cp-slvsec",
+        "[model] image sensor link: SLVS-EC M-PHY units 0xF1248000/0xF1248100 (CetusSlvsecMphy 0x38E3EC/0x38EA70/"
+        "0x38EFAC: +0x08 bit 25 PLL ready follows bit 23 [A], +0xD0 lane commands complete at once [A], lane RX "
+        "valid stays 0 until a sensor stream exists [I]) and the link controller page 0xF3490000 (plain storage, "
+        "lock status stays 0 [I]; the start timeout stays visible). =off leaves both unmapped (fail-closed, the stop "
+        "at 0xF1248008). Default on");
+    object_class_property_add_bool(oc, "cp-imager-p2s", cp_get_cp_imager_p2s, cp_set_cp_imager_p2s);
+    object_class_property_set_description(oc, "cp-imager-p2s",
+        "[model] image sensor control channel: the P2S controller in the cp-hs window 0xF4800300/0x800/0x900 "
+        "(INTID 36, frames {0x81, n, addr_hi, addr_lo, data} launched at the +0x800 write after the TX load [A]) "
+        "with a 4 KiB sensor register file of what the firmware wrote [A]; never-written registers read 0 and are "
+        "logged as [U], no sensor value is invented. =off leaves cp-hs plain storage with no interrupt. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
         "[model] plan AJ STP block (PBL STP engine, boot_init_stp, base table 0x119E5A0, E6700045): 7 units at "

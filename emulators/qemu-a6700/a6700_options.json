@@ -798,6 +798,10 @@
     "group": "param",
     "type": "str"
    },
+   "cp-imager-p2s": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-jpeg": {
     "group": "model",
     "type": "bool"
@@ -959,6 +963,10 @@
     "type": "bool"
    },
    "cp-sio-xfer": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-slvsec": {
     "group": "model",
     "type": "bool"
    },
