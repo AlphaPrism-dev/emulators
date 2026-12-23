@@ -124,16 +124,17 @@ class SioPeerBonobo(unittest.TestCase):
 
     def test_status_reply_passes_the_cp_check(self):
         tx = bytes([0x39, 0x07, 0x07, 0x03, 0x4C, 0, 0xFF, 0]) + bytes(32)
-        res, _ = self.run_frames([tx])
-        ok, rx = res[0]
-        self.assertTrue(ok)
-        half = [rx[i] | rx[i + 1] << 8 for i in range(0, 40, 2)]
-        self.assertEqual(rx[2], 7)                                 # 0xA8BFBA: byte 2
-        ck = half[19]
-        for h in half[1:19 - rx[3]]:                               # halfwords 1 .. 18 - byte 3
-            ck ^= h
-        self.assertEqual(ck, 0x0F0F)
-        self.assertEqual(half[2:5], [0, 0, 0])                     # carriage centred
+        tx8 = bytes([0x39, 0x08, 0x08, 0x01]) + bytes(36)
+        res, _ = self.run_frames([tx, tx8])
+        for (ok, rx), kind in zip(res, (7, 8)):                    # 0xA8BFBA, 0xA8C31C: byte 2
+            self.assertTrue(ok)
+            half = [rx[i] | rx[i + 1] << 8 for i in range(0, 40, 2)]
+            self.assertEqual(rx[2], kind)
+            ck = half[19]
+            for h in half[1:19 - rx[3]]:                           # halfwords 1 .. 18 - byte 3
+                ck ^= h
+            self.assertEqual(ck, 0x0F0F)
+            self.assertEqual(half[2:5], [0, 0, 0])                 # carriage centred
 
 
 if __name__ == "__main__":

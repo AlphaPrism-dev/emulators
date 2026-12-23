@@ -4513,10 +4513,10 @@ static void cp_siox_rearm(CpSioX *m)
 }
 
 /*
- * E9873 cp-sio-peer-bonobo=on (stand-in, opt-in, default off; needs cp-sio-xfer=on): a software peer for the
- * CP's Bonobo (Renesas H8 IS/lens MCU) link on SIO channel 4 (0xF1009000).  The peer is NOT firmware-derived
- * hardware: no H8 image is available, so every reply rule below is what the CP's own reply parsers require
- * (notes e9873/bonobo-peer-protocol.md; offline replay of the real 0xA50318 / 0xA50490 code in Unicorn):
+ * E9873 cp-sio-peer-bonobo (model, default on; needs cp-sio-xfer=on): the CP's Bonobo (Renesas H8 IS/lens
+ * MCU) link on SIO channel 4 (0xF1009000).  The H8 is not emulated: every reply rule below is what the CP's
+ * own reply parsers require (notes e9873/bonobo-peer-protocol.md; offline replay of the real 0xA50318 /
+ * 0xA50490 code in Unicorn).  Download:
  *   [O] the CP sends frames 0x11E16E0 -> window B+0x100 (LE words, 0xBDBDFA), completion reads the same bytes
  *       back as RX (0xBDBEB2): full duplex, byte i of the TX frame is replaced by byte i of the reply.
  *   [I] frame kinds (byte 1; byte 0 = 0x39): 0x0E header (8 B), 0x0F data (`39 0F ah al ch cl` + 4*(ch<<8|cl)
@@ -4549,9 +4549,10 @@ static CpSioPeer *cp_siop;
 
 /*
  * Status exchange of the running MCU (40-byte full-duplex frames; TX `39 07 07 <page> <commands>`):
- *   [O] the CP copies a reply only when byte 2 is 7 and, with n = byte 3, the XOR of the LE halfwords
- *       1 .. 18-n, XORed with halfword 19, is 0x0F0F (0xA8BFBA, 0xA8C31C); the validated frame in real
- *       CP RAM has n = 4.
+ *   [O] two exchanges per tick: TX byte 2 is the frame kind, 7 or 8.  The CP accepts a reply only when
+ *       byte 2 is that kind (0xA8BFBA: 7, 0xA8C31C: 8) and, with n = byte 3, the XOR of the LE halfwords
+ *       1 .. 18-n, XORed with halfword 19, is 0x0F0F; in real CP RAM the kind 7 reply has n = 4 and the
+ *       kind 8 reply n = 0.
  *   [O] bytes 4..9 are the two-axis-plus position words the parser 0x40DA90 reads (0xA8D576); the live
  *       camera holds them at -2, -1, -3 with targets 0.
  *   [A] no command field of the TX frame is decoded, so the carriage stays centred (positions 0), and
@@ -4578,9 +4579,11 @@ static void cp_siop_status(uint8_t *w)
         }
         last_cmd = cmd;
     }
+    uint8_t kind = w[2];
+
     memset(w, 0, CP_SIOP_STATUS_LEN);
-    w[2] = 0x07;
-    w[3] = 4;
+    w[2] = kind;                            /* 0xA8BFBA wants 7, 0xA8C31C wants 8 */
+    w[3] = kind == 0x07 ? 4 : 0;
     ck = (w[2] | (w[3] << 8)) ^ 0x0F0F;     /* all other covered halfwords are 0 */
     w[38] = ck & 0xFF;
     w[39] = ck >> 8;
@@ -4846,8 +4849,8 @@ static void cp_siop_create(void)
     cp_siop = p;
     p->exit_notifier.notify = cp_siop_exit;
     qemu_add_exit_notifier(&p->exit_notifier);
-    error_printf("sony-a6700-cp: cp-sio-peer-bonobo=on (E9873, stand-in): SIO channel 4 answers the Bonobo "
-                 "download frames (0x0E header / 0x0F data / 0x0D trailer-command) with the running word sum "
+    error_printf("sony-a6700-cp: cp-sio-peer-bonobo=on (E9873): SIO channel 4 answers the Bonobo "
+                 "status frames and the download frames (0x0E header / 0x0F data / 0x0D trailer-command) with the running word sum "
                  "of the data received in earlier transfers in RX bytes 4,5 and cmd<<4 in byte 3 of 0x0D "
                  "frames [A, rules from the CP parsers 0xA50490/0xA50922, not H8 firmware]; other channels "
                  "and unparsable frames keep the idle fill\n");
