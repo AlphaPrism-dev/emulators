@@ -3959,16 +3959,28 @@ static void cp_yc4_pack(const uint8_t rgb[2][3], uint8_t out[2])
     out[1] |= cp_yc4_clip(8 + (cr * 7 + (cr < 0 ? -32768 : 32768)) / 65536, 15);
 }
 
-static void cp_yc4_rgb(const uint8_t pair[2], unsigned i, uint8_t rgb[3])
+/* Full-range BT.709 [A]; cb and cr are signed around neutral. */
+static void cp_yc_rgb(int y, int cb, int cr, uint8_t rgb[3])
 {
-    int y = (pair[i] >> 4) * 17;
-    int cb = ((pair[0] & 15) - 8) * 128 / 7;
-    int cr = ((pair[1] & 15) - 8) * 128 / 7;
-
     rgb[0] = cp_yc4_clip(y + 403 * cr / 256, 255);
     rgb[1] = cp_yc4_clip(y - (48 * cb + 120 * cr) / 256, 255);
     rgb[2] = cp_yc4_clip(y + 475 * cb / 256, 255);
 }
+
+static void cp_yc4_rgb(const uint8_t pair[2], unsigned i, uint8_t rgb[3])
+{
+    cp_yc_rgb((pair[i] >> 4) * 17, ((pair[0] & 15) - 8) * 128 / 7, ((pair[1] & 15) - 8) * 128 / 7, rgb);
+}
+
+/*
+ * The format the CP last programmed for the R4 plane (the DCD decompressor in front of the port, 0xF42AC000).
+ * [O] compressed: the geometry words +0x24..+0x58 (0xB55080, display message kind 1); plain 4:2:2: the word +0x104
+ * (0xB86AA0, kind 0).  [I] the last of the two selects.  Plain pixels are two bytes, C then Y, as the rc engines
+ * write them.  vid_plain belongs to the frame held in cp_pnl.vid.
+ */
+#define CP_PNL_DCD_GEO      0xF42AC028ULL       /* the plane width */
+#define CP_PNL_DCD_PLAIN    0xF42AC104ULL
+static bool cp_pnl_r4_plain, cp_pnl_vid_plain;
 
 static struct {
     bool on;
@@ -4203,6 +4215,7 @@ static void cp_panel_video_frame(void)
         if (!why) {
             g_free(cp_pnl.vid);
             cp_pnl.vid = g_steal_pointer(&plane);
+            cp_pnl_vid_plain = cp_pnl_r4_plain;
         }
     }
     if (why) {
@@ -4222,7 +4235,8 @@ static void cp_panel_video_frame(void)
     r->r[CP_PNL_R4_WORD] &= ~1u;
     if (cp_pnl.vid_frames++ < 8 || cp_pnl.vid_frames % 100 == 0) {
         error_printf("a6700-cp-panel: R4 frame #%" PRIu64 " space %u addr 0x%08x %u x %u into window %u x %u, "
-                     "GO cleared\n", cp_pnl.vid_frames, (p.hi >> 8) & 3, p.lo, p.lb, p.lines, ww, wh);
+                     "GO cleared (%s)\n", cp_pnl.vid_frames, (p.hi >> 8) & 3, p.lo, p.lb, p.lines, ww, wh,
+                     cp_pnl_vid_plain ? "plain" : "compressed stand-in");
     }
 }
 
@@ -4293,7 +4307,12 @@ static void cp_panel_frame(int64_t now)
                     c[1] = (v >> 8) & 15;
                     c[2] = (v >> 4) & 15;
                 }
-                if (video) {
+                if (video && cp_pnl_vid_plain) {
+                    unsigned px = x * (cp_pnl.vid_w / 2) / w;
+                    const uint8_t *line = cp_pnl.vid + (size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w;
+
+                    cp_yc_rgb(line[2 * px + 1], line[2 * (px & ~1u)] - 128, line[2 * (px | 1u)] - 128, v8);
+                } else if (video) {
                     unsigned px = x * cp_pnl.vid_w / w;     /* one buffer byte per pixel, in pairs */
 
                     cp_yc4_rgb(cp_pnl.vid + (size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w + (px & ~1u),
@@ -4332,6 +4351,11 @@ static void cp_panel_written(CpRegs *r, hwaddr word)
         return;
     }
     cp_pnl.ext = r;
+    if (r->base + word == CP_PNL_DCD_GEO) {
+        cp_pnl_r4_plain = false;
+    } else if (r->base + word == CP_PNL_DCD_PLAIN) {
+        cp_pnl_r4_plain = true;
+    }
     if ((word >> 2) != CP_PNL_R5_WORD) {
         return;
     }
