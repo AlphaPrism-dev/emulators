@@ -3791,7 +3791,8 @@ static void cp_vphs_arm(CpVphSync *m, int64_t now)
  * The driver builds start and space from the 64-bit layer address through the four window entries at
  * 0xCD07E0 [O]: 0x5_xxxxxxxx -> space 1, 0x8_xxxxxxxx -> space 0 (the CP DDR, low 32 bits), 0xFE000000 and
  * 0xFE800000 (5 MiB each, the loader eSRAM) -> space 3.  Spaces 0 and 3 are CP physical addresses here;
- * 1 (PCIe side [U]) and 2 (no window) are not modelled and make the access fail by name.
+ * space 1 is segment 0x5_xxxxxxxx = CP PA 0x80000000 + lo, below 0x7E000000 [O window table 0xCD0960].
+ * 2 (no window) is not modelled and makes the access fail by name.
  */
 typedef struct CpAicPort {
     uint32_t hi, lo, lb, lines;
@@ -3812,8 +3813,8 @@ static void cp_aic_port_get(const uint32_t *regs, CpAicPort *o)
 
 static const char *cp_aic_check(const CpAicPort *p)
 {
-    if (((p->hi >> 8) & 3) != 0 && ((p->hi >> 8) & 3) != 3) {
-        return "AIC address space 1 or 2 is not modelled";
+    if (((p->hi >> 8) & 3) == 2) {
+        return "AIC address space 2 is not modelled";
     }
     if (!p->lb || p->lb > CP_AIC_MAX_LINE_BYTES || p->lines > CP_AIC_MAX_LINES) {
         return "line size or count outside the driver limits";
@@ -3826,6 +3827,9 @@ static int64_t cp_aic_line_pa(const CpAicPort *p, uint32_t i)
 {
     int64_t pa = (int64_t)p->lo + (int64_t)i * ((int64_t)p->lb + p->gap);
 
+    if (((p->hi >> 8) & 3) == 1) {
+        return (pa < 0 || pa + p->lb > 0x7E000000LL) ? -1 : 0x80000000LL + pa;
+    }
     if (((p->hi >> 8) & 3) == 3) {
         /*
          * [I] space 3 is the on-chip eSRAM and decodes only address bits 23:0: the mixer W0 port holds
@@ -7841,8 +7845,8 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
             return "multi-level line geometry (+0x30..+0x44) is not decoded";
         }
     }
-    if (((p.hi >> 8) & 3) != 0 && ((p.hi >> 8) & 3) != 3) {
-        return "AIC address space 1 or 2 is not modelled";
+    if (((p.hi >> 8) & 3) == 2) {
+        return "AIC address space 2 is not modelled";
     }
     if (!p.lo || !p.lb || p.lb > 0x4000 || p.lines > 0x4000) {
         return "address, line size or line count not decodable";
