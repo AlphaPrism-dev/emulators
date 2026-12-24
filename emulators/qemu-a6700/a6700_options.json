@@ -60,6 +60,10 @@
     "group": "harness",
     "type": "str"
    },
+   "bt-hci": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-adf-016a-reply": {
     "group": "stand-in",
     "type": "bool"

@@ -60,6 +60,7 @@
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
+#include "a6700-bcm-bt.h"
 #include "a6700-logrl.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
@@ -21055,6 +21056,19 @@ static void sony_a6700_set_cp_udate(Object *obj, Visitor *v, const char *name,
     ((SonyA6700MachineState *)obj)->cp_udate_ms = value;
 }
 
+/* bt-hci: BCM4339 Bluetooth on uart3 (a6700-bcm-bt.h); file scope keeps the rung layout */
+static bool a6700_bt_hci = true;
+
+static bool sony_a6700_get_bt_hci(Object *obj, Error **errp)
+{
+    return a6700_bt_hci;
+}
+
+static void sony_a6700_set_bt_hci(Object *obj, bool value, Error **errp)
+{
+    a6700_bt_hci = value;
+}
+
 static bool sony_a6700_get_sd_slot(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->sd_slot;
@@ -24851,9 +24865,14 @@ static void sony_a6700_init(MachineState *machine)
     }
 
     for (i = 0; i < A6700_NUM_UARTS; i++) {
+        Chardev *chr = serial_hd(i);
+
+        if (i == 3 && !chr && a6700_bt_hci) {
+            chr = a6700_bt_chardev();
+        }
         pl011_create(A6700_UART0 + i * A6700_UART_STRIDE,
                      qdev_get_gpio_in(gic, A6700_UART_SPI0 + i),
-                     a6700_uart_tap_chardev(&ms->uart_tap, i, serial_hd(i)));
+                     a6700_uart_tap_chardev(&ms->uart_tap, i, chr));
     }
 
     /*
@@ -26125,6 +26144,12 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "00} (EnFlag RM2, rm2 port_state 1) to AP qid "
                                           "0x8028017C (requires cp-peer=on; stage 3; "
                                           "default 0 = off)");
+    object_class_property_add_bool(oc, "bt-hci", sony_a6700_get_bt_hci,
+                                   sony_a6700_set_bt_hci);
+    object_class_property_set_description(oc, "bt-hci",
+                                          "[model] BCM4339 Bluetooth H4 HCI controller on uart3 "
+                                          "(0xF1003000), used when no -serial backs uart3 "
+                                          "(default: on)");
     object_class_property_add_bool(oc, "sd-slot", sony_a6700_get_sd_slot,
                                    sony_a6700_set_sd_slot);
     object_class_property_set_description(oc, "sd-slot",
