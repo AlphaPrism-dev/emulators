@@ -2975,7 +2975,7 @@ static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * per channel), CMPCR +0x24 (7 CMPEN, 6 CMD1, 4:0 channel), CMPD +0x26 (10-bit value in 15:6),
  * ADCEN +0x3C (0 ENBL, 1 READY = ENBL [I], [O] 0x5D32 reads it back after writing 0xA01).
  * [O] 0x5DB2..0x5E22: start only when ADSR bit 0 is clear, set SSTR, poll ADCR SCIF, clear it,
- * read SCFD lo (INVL) and hi, value = hi >> 2 (10 bits).  A conversion completes at once [A] with
+ * read SCFD lo (INVL) and hi, value = hi >> 2 (10 bits).  A conversion returns
  * the darwin-adc value of that unit/channel (12 bits); a channel without a value is a REFUSE.
  * [O harness] channels converted before the first exchange: unit 0 ch 0..3, unit 1 ch 4 (the
  * power-switch ladder, comparator CMPCR 0x84, CMPD 0xCF40).  Comparator [I]: CMD1 = 0 fires when
@@ -2989,9 +2989,11 @@ static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * SD (FDAS: bits 31:20 or 27:16), INVL = 0, RS = 0 (software start, the only start used [I]) and CS.  SCIF is set when the
  * FIFO reaches its stage count; SFUL is the count == stage count and SEMP count == 0 (SCCR bits 6 and 7, computed); a result
  * with the FIFO full is lost and sets SOVR (SCCR bit 5, written 0 clears) [A].  SFCLR empties the FIFO and clears SOVR [A].
- * The scan interrupt is SCIF && SCIE to the NVIC; with DRQSEL bit 5 + unit it goes to the DMAC as IDREQ[5 + unit] instead
- * [W MP p.283, p.309 "ADCINT bit is 0"]: the request is the FIFO level (count >= stage count) and drops when the FIFO is read
- * below it; it does not need SCIE [A, the firmware never sets SCIE on the unit 1 DMA scan, 0x616E/0x15ADA].  OVRIE && SOVR
+ * The scan interrupt signal is SCIF && SCIE; with DRQSEL bit 5 + unit it goes to the DMAC as IDREQ[5 + unit] instead of
+ * the NVIC [W MP p.283, p.309 "ADCINT bit is 0"; FM4 analog macro manual 3.6, the same ADC: DMA needs SCIE = 1].  The
+ * request here is the FIFO level (count >= stage count) while SCIE is set, and drops when the FIFO is read below it.
+ * The unit 1 scan with DMA (0x616E/0x15ADA) sets DRQSEL bit 6 but not SCIE, so it moves nothing and the FIFO is left to
+ * the polled reader of the same channel (0x2AA8C) [I].  OVRIE && SOVR
  * is the overrun interrupt.  The priority conversion interrupt (PCIE) is not used by the firmware [O 0x5D4E, 0x616E] and
  * stays a REFUSE.
  * Priority conversion by software [I FM3; O 0x5FA4..0x6074, used by the shutter-side worker 0x15452 on unit 0 ch 7]:
@@ -3002,8 +3004,7 @@ static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * firmware selects is 0xB (0x60BC in the capture event path, 0x134A8, with Base Timer ch.9 set up next to it) [O]; 0xB = Base
  * Timer ch.9 and the trigger on its underflow are [I]; any other value is a REFUSE.
  * [A] A conversion takes 2 us of guest time (the data sheet's 2.0 us at AVCC >= 2.7 V, sampling + 14 compare clocks); the
- * firmware's ADST/ADCT writes (0x5D2C, 0x5D48, 0x5DAC) are not converted, the manual formula is not in the extracts.  A
- * non-repeat single-channel scan keeps the old path and completes at once.
+ * firmware's ADST/ADCT writes (0x5D2C, 0x5D48, 0x5DAC) are not converted.
  * Users [O 0x37788 table, 0x5D4E]: unit 0 ch 0 idx 8/9 (repeat, SFS 1 and 3, polled SCIF then 2/4 SCFD reads, 0x13668 and
  * 0x136AA); unit 1 ch 8 idx 6 (repeat + comparator via 0x616E/0x61C6, DMAC channel 6 collects SCFD hi to 0x20002946, read by
  * 0x158DC >> 2); all other idx are one channel, SFS 0, polled.  Unit 2 has no user.
@@ -3090,7 +3091,7 @@ static void adc_update_irq(unsigned u)
     uint8_t adcr = dw.io[base + 1], sccr = dw.io[base + 9];
     bool level = adc_fifo_level(dw.adc_n[u], dw.io[base + 8]);
     bool routed = st_get(0x31000, 4) & BIT(5 + u);
-    bool req = routed && level;
+    bool req = routed && level && (adcr & 0x08);                /* the routed signal is SCIF && SCIE */
 
     qemu_set_irq(dw.nvic[DW_IRQ_ADC0 + u],
                  ((adcr & 0x20) && (adcr & 0x02)) || (!routed && (adcr & 0x80) && (adcr & 0x08)) ||
@@ -3196,14 +3197,14 @@ static void adc_scan_step(void *opaque)
     timer_mod(dw_adc_timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_ADC_CONV_NS);
 }
 
-/* SSTR: a non-repeat single-channel scan converts at once (the path of the polled idx), any other scan runs on guest time */
+/* SSTR or a timer trigger: every scan takes its conversion time, ADSR.SCS is set until the round ends */
 static void adc_convert(unsigned u)
 {
     uint32_t base = 0x27000 + 0x100 * u;
     uint32_t scis = st_get(base + 0x10, 2) << 16 | st_get(base + 0x14, 2);
 
     if (dw.io[base] & 0x01) {
-        return;                                                /* a scan is running: SSTR is ignored [I] */
+        adc_scan_end(u);                                       /* SSTR or a trigger restarts a running scan */
     }
     if (scis == 0) {
         dw_refuse("adc unit %u: scan start with SCIS 0", u);
@@ -3215,10 +3216,6 @@ static void adc_convert(unsigned u)
                       u, c, u, c);
             return;
         }
-    }
-    if (!(dw.io[base + 9] & 0x04) && !(scis & (scis - 1))) {
-        adc_convert_ch(u, ctz32(scis));
-        return;
     }
     if (!dw_adc_timer[u]) {
         dw_adc_timer[u] = timer_new_ns(QEMU_CLOCK_VIRTUAL, adc_scan_step, (void *)(uintptr_t)u);
