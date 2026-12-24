@@ -8073,7 +8073,8 @@ static void cp_cev_create(DeviceState *gic)
  *    value 24) [O].  A setter step is that many A/B edges; phase mode 1 counts each edge [I, sibling TPU].
  *  front dial = the FG capture block at 0xF48081E0 channel 0, position +0x08 (low 16 bits) / +0x0C, read by
  *    CBearFgRingDial (0x856F62), key code 0x10000013 [O code, I that this ring is the front dial].  One detent is
- *    4386 counts: (4386*60+128)>>8 = 1028, the value the camera reports per detent [I].
+ *    one count: the ring's configuration in real RAM gives 21 counts per revolution (0x856D26: degrees in 8.8 =
+ *    counts*92160/21 = 4388), and (4388*60+128)>>8 = 1028 is the value the camera reports per detent [O/I].
  *  Direction: positive = counter up = clockwise [A].
  *  touch = controller at 7-bit 0x20 on CP i2c0 (DW_apb_i2c 0xF1012000, INTID 429), INT on P17.20 (active low)
  *    [O CP driver 0x6AD132/0x6ACF30, Backup 0x0101003E, TAR 0x20 in run da-5].
@@ -8099,7 +8100,7 @@ static void cp_cev_create(DeviceState *gic)
 #define CP_EYE_ADDR 0x38
 #define CP_EYE_PS_NEAR 0x0800   /* [A] a covered reading; above 4000 the driver takes it as saturated and rechecks */
 #define CP_TOUCH_FIFO 16
-#define CP_FG_PER_DETENT 4386
+#define CP_FG_PER_DETENT 1
 
 typedef struct CpTouch {
     uint32_t *reg;                  /* the i2c0 window's stored words (saved with the region) */
