@@ -10,6 +10,9 @@
  * The HCI replies are those of the sony-a6400 model (qemu-a6400 cxd90045_bcm4339.c, part 2):
  * standard commands plus the Broadcom firmware-download vendor commands. No radio and no peers.
  * The UART index is inferred from the a6400 (/dev/ttyBT = uart3) and the script's ttyAMA3.
+ *
+ * Opt-in (bt-hci=on): the same chip's Wi-Fi half (SDIO) is not modelled. With Bluetooth answering,
+ * a camera whose stored settings have a network function on loads the WLAN driver and asserts.
  */
 #ifndef A6700_BCM_BT_H
 #define A6700_BCM_BT_H

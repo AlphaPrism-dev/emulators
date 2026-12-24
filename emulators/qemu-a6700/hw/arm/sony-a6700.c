@@ -21056,8 +21056,12 @@ static void sony_a6700_set_cp_udate(Object *obj, Visitor *v, const char *name,
     ((SonyA6700MachineState *)obj)->cp_udate_ms = value;
 }
 
-/* bt-hci: BCM4339 Bluetooth on uart3 (a6700-bcm-bt.h); file scope keeps the rung layout */
-static bool a6700_bt_hci = true;
+/*
+ * bt-hci: BCM4339 Bluetooth on uart3 (a6700-bcm-bt.h); file scope keeps the rung layout.
+ * Off until the Wi-Fi half exists: with it on and stored network settings on, the camera goes on to
+ * load the WLAN driver, which asserts without an SDIO chip and reboots (run po-4).
+ */
+static bool a6700_bt_hci;
 
 static bool sony_a6700_get_bt_hci(Object *obj, Error **errp)
 {
@@ -26149,7 +26153,8 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_set_description(oc, "bt-hci",
                                           "[model] BCM4339 Bluetooth H4 HCI controller on uart3 "
                                           "(0xF1003000), used when no -serial backs uart3 "
-                                          "(default: on)");
+                                          "(default: off, needs airplane mode in the "
+                                          "stored settings: no Wi-Fi model)");
     object_class_property_add_bool(oc, "sd-slot", sony_a6700_get_sd_slot,
                                    sony_a6700_set_sd_slot);
     object_class_property_set_description(oc, "sd-slot",
