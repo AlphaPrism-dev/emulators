@@ -117,7 +117,7 @@ class CpControls(unittest.TestCase):
     def test_idle_levels_set_at_reset_give_no_edge_and_a_press_one(self):
         idle = re.search(r'#define CP_CTL_IDLE_HIGH "([^"]+)"', SRC).group(1)
         pins = sorted(int(x.split(".")[1]) for x in idle.split(",") if x.startswith("17."))
-        self.assertEqual(pins, [6, 9, 10, 12, 13, 14, 18, 20, 23])
+        self.assertEqual(pins, [6, 9, 10, 12, 13, 14, 18, 23])
         # idle levels first, then the firmware configures falling-edge interrupts (LE set, TTS edge, OEMASK set)
         mask = sum(1 << p for p in pins)
         cmds = [f"pin {p} 1" for p in pins] + [f"reg 3 {mask:x}", f"reg 4 {mask:x}"]

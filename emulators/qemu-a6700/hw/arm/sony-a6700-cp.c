@@ -5329,7 +5329,8 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
  * Every pin is a P17 interrupt input of cp-gpioint or a plain port: the level is part of the reset state, so
  * cp-gpioint takes it as its first reference (no edge, no level output until the firmware configures it).
  */
-#define CP_CTL_IDLE_HIGH "17.6,17.9,17.10,17.12,17.13,17.14,17.18,17.20,17.23,7.18,7.20"
+#define CP_CTL_IDLE_HIGH "17.6,17.9,17.10,17.12,17.13,17.14,17.18,17.23,7.18,7.20"
+#define CP_TOUCH_INT_IDLE "17.20,"      /* the touch controller's INT, only with cp-input */
 static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
 
@@ -8085,8 +8086,13 @@ static void cp_cev_create(DeviceState *gic)
  *    ALS_PS_CONTROL 0x42 and reads PS data 0x44/0x45.  Its INT output is P17.23 (EYE_DET), the pin the "eye" key
  *    drives: PS reads 0x0800 while that pin is low and PS_EN (0x41 bit 6) is set, else 0 [A levels; the driver
  *    takes more than 4000 as saturation, O 0x67BCA8].  Every other register reads what was written, else 0 [U].
- *  i2c0 address without a slave: the data command ends in TX_ABRT (source 7B_ADDR_NOACK) and STOP_DET [I, DW
- *    databook].
+ *  i2c0 controller (first 4 KiB of the cp-i2c window; i2c1..i2c4 stay plain storage): programmed registers live in
+ *    the region's snapshotted words.  Modelled as DW_apb_i2c for every target address [I, DW databook]:
+ *    IC_STATUS TFNF/TFE plus RFNE/RFF, IC_ENABLE_STATUS follows IC_ENABLE, TX_EMPTY whenever enabled, the
+ *    interrupt registers and their read-to-clear words; IC_COMP_PARAM_1 0x000F0F00 (16/16 FIFOs) [A].  An
+ *    address without a slave here ends in TX_ABRT (source 7B_ADDR_NOACK) and STOP_DET; whether the camera
+ *    answers the CP's other i2c0 target 0x44 is [U].  FIFO, interrupt latches and touch state are not saved
+ *    (input state) and are cleared with the machine reset.  =off leaves the whole window plain storage.
  */
 /* test-block-begin: cp-input */
 #define CP_TOUCH_ADDR 0x20
@@ -8096,7 +8102,7 @@ static void cp_cev_create(DeviceState *gic)
 #define CP_FG_PER_DETENT 4386
 
 typedef struct CpTouch {
-    uint32_t reg[0x40];             /* DW_apb_i2c i2c0 registers */
+    uint32_t *reg;                  /* the i2c0 window's stored words (saved with the region) */
     uint32_t latched, abrt;
     uint8_t rx[CP_TOUCH_FIFO];
     unsigned nrx;
@@ -8343,6 +8349,16 @@ static uint32_t *cp_dial_tpu_regs[2];       /* TPU units 4 (rear) and 5 (wheel) 
 static qemu_irq cp_touch_i2c_irq;
 static char *cp_input_last[2];
 static uint32_t cp_gpioint_pin, cp_gpioint_seen;    /* port 17 levels, defined with cp-gpioint */
+
+/* Machine reset: controller registers and the input devices' state go back to power-on. */
+static void cp_touch_reset(void *opaque)
+{
+    uint32_t *reg = cp_tc.reg;
+
+    memset(reg, 0, 0x1000);
+    cp_tc = (CpTouch){ .ev = 3, .reg = reg };
+    cp_fg_pos = 0;
+}
 
 static void cp_touch_lines(void)
 {
@@ -13429,10 +13445,14 @@ static void sony_a6700_cp_init_body(MachineState *machine)
      * COMP_TYPE (+0xFC) are IP-configuration constants we do not know and read 0
      * (a real DW I2C has COMP_TYPE 0x44570140; not invented): any code branching
      * on depths/type runs on an invented zero. Transfers, FIFOs and interrupts are
-     * NOT modelled: a poll on TFE/RFNE/ACTIVITY will spin or fail.
+     * NOT modelled here: a poll on TFE/RFNE/ACTIVITY will spin or fail.  cp-input
+     * models i2c0 (transfers, FIFO, INTID 429) over these words: see its comment.
      */
-    cp_create_regs(sysmem, "cp-i2c", 0xF1012000, 5 * 0x1000, false);
+    MemoryRegion *i2c = cp_create_regs(sysmem, "cp-i2c", 0xF1012000, 5 * 0x1000, false);
+
     if (cp_input) {
+        cp_tc.reg = ((CpRegs *)i2c->opaque)->r;
+        qemu_register_reset(cp_touch_reset, NULL);
         cp_touch_i2c_irq = qdev_get_gpio_in(gic, 429 - 32);   /* [O] CP i2c0 INTID 0x1AD */
         error_printf("sony-a6700-cp: cp-input=on: touch controller 0x20 on i2c0 (INT P17.20), dials on TPU 4/5 "
                      "and FG 0xF48081E8 (cp-dial, cp-touch) [O/I/A]\n");
@@ -14039,11 +14059,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
          */
         bool adam_boot = s->adam_stub || cp_adam_model;   /* plan AI: P9.4 = 1 for either Adam */
-        g_autofree char *high = g_strdup_printf("%s%s%s%s%s", adam_boot ? "9.4" : "",
+        g_autofree char *high = g_strdup_printf("%s%s%s%s%s%s", adam_boot ? "9.4" : "",
                                                 adam_boot && cp_lens_detect_open ? "," : "",
                                                 cp_lens_detect_open ?
                                                 CP_LENS_DETECT_RESET_HIGH : "",
                                                 adam_boot || cp_lens_detect_open ? "," : "",
+                                                cp_input ? CP_TOUCH_INT_IDLE : "",
                                                 CP_CTL_IDLE_HIGH);
         if (s->cp_sio_peer_bonobo) {    /* the Bonobo MCU's ready line, see cp_siop_status */
             char *with_bnb = g_strdup_printf("%s%s%s", high, *high ? "," : "", CP_SIOP_READY_PIN);

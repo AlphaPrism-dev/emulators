@@ -26,7 +26,9 @@ int main(void)
     char cmd[64], s[64];
     unsigned a, b;
     int d, n;
+    static uint32_t i2c[0x400];                     /* the window's stored words */
 
+    cp_tc.reg = i2c;
     while (scanf("%63s", cmd) == 1) {
         if (!strcmp(cmd, "tok")) {
             scanf("%63s", s);
