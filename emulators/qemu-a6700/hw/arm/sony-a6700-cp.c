@@ -10925,7 +10925,6 @@ static void cp_sgc_update(CpSgc *m)
     qemu_set_irq(m->irq, ((m->status[0] & m->enable[0]) | (m->status[1] & m->enable[1])) != 0);
 }
 
-/* Group A at a frame start; the timer then ends the readout (group B). */
 /* The generator took the start request. */
 static void cp_sgc_started(void)
 {
@@ -10936,6 +10935,7 @@ static void cp_sgc_started(void)
     }
 }
 
+/* Group A at a frame start; the timer then ends the readout (group B). */
 static void cp_sgc_frame_start(CpSgc *m, int64_t now)
 {
     int64_t still;
@@ -17409,7 +17409,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-timer-irq",
                                           "[model] Raise the PBL timer compare-match IRQ: the "
                                           "a6700-timer compare event on GIC INTIDs 413..428 "
-                                          "(channels 0..3, the image's static INTNO table at "
+                                          "(channels 0..15, the image's static INTNO table at "
                                           "0x00E8CB04) instead of plain storage with no "
                                           "compare event (default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-dma-window", cp_get_dma_window,
