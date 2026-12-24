@@ -685,6 +685,8 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_defect[] = {
  *   - AIF / TDL port pages F300C000, F3021000, F30C0000, F3115000, F35A0000; motion estimation (APL/HME)
  *     units F3850000, F3950000, F3A50000; image ports F43A2000, F43A9000; display monitor ports F4C30000,
  *     F4C48000; image converter DCVP F54C0000. Names [I]; extents are the pages the literals reach [I].
+ *   - F5440000..F5480000: parameter words of five units (0xC03A90..0xC03B2A write +0x110..+0x314) [O addresses,
+ *     I names]. [U] what they start; no completion is raised.
  * Plain storage; no status, interrupt or transfer.
  *
  * On the port page F35A0000, the PRC unit: the stop 0x799EEA writes 0 to +0x100 and loops while +0x110
@@ -701,6 +703,9 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
     { 0xF3850000ULL, 0x2000 }, { 0xF3950000ULL, 0x2000 }, { 0xF3A50000ULL, 0x2000 },
     { 0xF43A2000ULL, 0x1000 }, { 0xF43A9000ULL, 0x2000 }, { 0xF4C30000ULL, 0x4000 },
     { 0xF4C48000ULL, 0x2000 }, { 0xF54C0000ULL, 0x1000 },
+    /* the five SaStartUp / ZmaStartUp parameter units (base table 0xE849F0), written from movie mode on */
+    { 0xF5440000ULL, 0x1000 }, { 0xF5450000ULL, 0x1000 }, { 0xF5460000ULL, 0x1000 },
+    { 0xF5470000ULL, 0x1000 }, { 0xF5480000ULL, 0x1000 },
 };
 #define CP_ISP_PORT_BASE    0xF35A0000ULL
 #define CP_ISP_PORT_STATUS  0x004
