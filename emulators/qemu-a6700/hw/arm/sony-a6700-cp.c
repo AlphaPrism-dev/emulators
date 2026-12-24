@@ -8080,7 +8080,7 @@ static void cp_cev_create(DeviceState *gic)
  *    FocalTech-style map [I]: 0x02 TD_STATUS + two 6-byte
  *    points (XH bits 7:6 event 0 down, 1 up, 2 contact, 3 none; YH bits 7:4 id), 0x91 a counter the driver
  *    wants to change between reads, 0xA5 power mode.  Raw range 720x480; the driver scales to 640x480 [O].
- *    Every other register reads 0 [U].
+ *    Every other register reads 0 [U].  Reset on P11.13; INT pulses once when the controller is ready (below).
  *  eye = proximity sensor at 7-bit 0x38 on i2c0 [O CP driver 0x67AE4A/0x67BB78; real RAM: it selects 0x38 and
  *    counts no transfer errors; I ROHM RPR-0521RS by address and map].  The driver writes MODE_CONTROL 0x41 /
  *    ALS_PS_CONTROL 0x42 and reads PS data 0x44/0x45.  Its INT output is P17.23 (EYE_DET), the pin the "eye" key
@@ -8368,6 +8368,35 @@ static void cp_touch_lines(void)
     if (cp_ctl_gpio) {
         qemu_set_irq(qdev_get_gpio_in(cp_ctl_gpio, 17 * 32 + 20), !cp_tc.int_low);
     }
+}
+
+/*
+ * The driver pulses P11.13 high for 350 ms (Backup 0x00F90A2F/30 = port 11 pin 13; 0x6ACD12, 0x6ACD9E), keeps a
+ * "waiting" flag 0x16E7580 and takes the next INT as "controller ready" without reading a frame (0x1E9BDE);
+ * until then a touch is consumed [O].  So the controller pulses INT once after the release [I]; 100 ms [A].
+ * A pulse still due is not saved (input state).
+ */
+static QEMUTimer *cp_touch_boot_timer;
+static int cp_touch_reset_pin;
+
+static void cp_touch_boot_done(void *opaque)
+{
+    if (!cp_tc.int_low) {
+        cp_tc.int_low = true;
+        cp_touch_lines();
+        cp_tc.int_low = false;
+        cp_touch_lines();
+    }
+}
+
+static void cp_touch_reset_line(void *opaque, int n, int level)
+{
+    if (level) {
+        timer_del(cp_touch_boot_timer);
+    } else if (cp_touch_reset_pin) {
+        timer_mod(cp_touch_boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
+    }
+    cp_touch_reset_pin = level;
 }
 
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
@@ -14087,6 +14116,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
     cp_ctl_gpio = gpio;
+    if (cp_input) {
+        cp_touch_boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_touch_boot_done, NULL);
+        qdev_connect_gpio_out_named(gpio, "out", 11 * 32 + 13,
+                                    qemu_allocate_irq(cp_touch_reset_line, NULL, 0));
+    }
     if (s->cp_gpioint) {
         cp_create_gpioint(sysmem, gpio, gic);
     }
