@@ -2324,7 +2324,8 @@ static bool bt_iosel_nonzero(unsigned o, unsigned size, uint32_t val)
 enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
        BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI, BK_MFS,       /* BK_MFS: MFS ch.1, 2, 4, 6, 7 (plan Z.1) */
        BK_BT,                                           /* BK_BT: Base Timer (plan AQ); base-timer=off: BK_STORE */
-       BK_RTC };                                        /* BK_RTC: the polled RTC bits (plan AS) */
+       BK_RTC,                                          /* BK_RTC: the polled RTC bits (plan AS) */
+       BK_OCU };                                        /* BK_OCU: 32-bit timer and compare; darwin-ocu=off: BK_STORE */
 
 typedef struct DwBlock {
     uint32_t base, size;
@@ -2338,7 +2339,7 @@ static DwBlock dw_blocks[] = {
     { 0x40000000, 0x1000, BK_STORE,  "flash-if" },
     { 0x40010000, 0x1000, BK_CRG,    "crg" },
     { 0x40011000, 0x1000, BK_STORE,  "hw-wdt" },
-    { 0x40023000, 0x1000, BK_STORE,  "blk-23000" },
+    { 0x40023000, 0x1000, BK_OCU,    "frt32-ocu" },
     { 0x40025000, 0x1000, BK_BT,     "base-timer" },
     { 0x40027000, 0x0200, BK_ADC,    "adc" },
     { 0x4002E000, 0x1000, BK_STORE,  "cr-trim" },
@@ -2626,6 +2627,152 @@ static bool irqmon_line(unsigned line, uint32_t *v)
 
 static uint32_t dw_mfs_irqmon(unsigned ch);
 
+/*
+ * darwin-ocu [I], default on: the 32-bit free-run timer with two output compare channels at 0x40023000 [I: the register
+ * layout and bit positions of the FM family's 32-bit FRT and OCU, which the driver 0x1B19C-0x1B4F0 matches]. TCCP +0x00,
+ * TCDT +0x04, TCSA +0x08 (CLK 3:0, SCLR 4, STOP 6), OCCP0/1 +0x14/+0x18, OCS +0x1C (CST 0/1, IOE 4/5, IOP 6/7:
+ * written 0 clears, 1 keeps). The count clock is PCLK 10 MHz [I] / 2^CLK: with CLK = 1 the firmware's 5 ticks per us
+ * (0xAF44) [O]. A compare match sets IOP; IOP and IOE drive NVIC 32, and IRQ032MON bits 0/1 name the channel (handler
+ * 0x1B23B) [O code]. The mechanism sequencer's exposure times run on it.
+ */
+#define DW_OCU_PCLK_NS  100     /* [I] */
+#define DW_OCU_IRQ      32
+static bool dw_ocu_on = true;
+static struct {
+    uint32_t tccp, occp[2], count;      /* count: at base_ns */
+    uint16_t tcsa, ocs;
+    int64_t base_ns;
+} dw_ocu = { .tccp = UINT32_MAX, .tcsa = 0x40 };
+static QEMUTimer *dw_ocu_timer;
+
+/* test-block-begin: darwin-ocu */
+/* ticks from count to the next count == occp, counting up modulo tccp + 1 (a full period when equal now) */
+static uint64_t dw_ocu_delta(uint32_t count, uint32_t occp, uint32_t tccp)
+{
+    uint64_t period = (uint64_t)tccp + 1;
+    uint64_t d = (occp + period - count) % period;
+
+    return d ? d : period;
+}
+/* test-block-end: darwin-ocu */
+
+static int64_t dw_ocu_tick_ns(void)
+{
+    return (int64_t)DW_OCU_PCLK_NS << (dw_ocu.tcsa & 0xF);
+}
+
+static void dw_ocu_line(void)
+{
+    qemu_set_irq(dw.nvic[DW_OCU_IRQ], (dw_ocu.ocs >> 6 & dw_ocu.ocs >> 4 & 3) != 0);
+}
+
+/* advances the count to now and sets IOP for every match passed on the way */
+static void dw_ocu_sync(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t n;
+
+    if (dw_ocu.tcsa & 0x40) {
+        dw_ocu.base_ns = now;
+        return;
+    }
+    n = (now - dw_ocu.base_ns) / dw_ocu_tick_ns();
+    for (unsigned ch = 0; ch < 2; ch++) {
+        if ((dw_ocu.ocs & BIT(ch)) && n >= dw_ocu_delta(dw_ocu.count, dw_ocu.occp[ch], dw_ocu.tccp)) {
+            dw_ocu.ocs |= BIT(6 + ch);
+        }
+    }
+    dw_ocu.count = (dw_ocu.count + n) % ((uint64_t)dw_ocu.tccp + 1);
+    dw_ocu.base_ns += n * dw_ocu_tick_ns();
+}
+
+static void dw_ocu_arm(void)
+{
+    int64_t when = INT64_MAX;
+
+    for (unsigned ch = 0; ch < 2 && !(dw_ocu.tcsa & 0x40); ch++) {
+        if (dw_ocu.ocs & BIT(ch)) {
+            when = MIN(when, dw_ocu.base_ns +
+                       (int64_t)dw_ocu_delta(dw_ocu.count, dw_ocu.occp[ch], dw_ocu.tccp) * dw_ocu_tick_ns());
+        }
+    }
+    if (when == INT64_MAX) {
+        timer_del(dw_ocu_timer);
+    } else {
+        timer_mod(dw_ocu_timer, when);
+    }
+    dw_ocu_line();
+}
+
+static void dw_ocu_fire(void *opaque)
+{
+    dw_ocu_sync();
+    dw_ocu_arm();
+}
+
+static bool dw_ocu_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
+{
+    uint32_t reg = o & ~3u, w;
+
+    if (!dw_ocu_on || o + size > reg + 4) {
+        *v = st_get(off, size);
+        return true;
+    }
+    dw_ocu_sync();
+    dw_ocu_line();
+    switch (reg) {
+    case 0x00: w = dw_ocu.tccp; break;
+    case 0x04: w = dw_ocu.count; break;
+    case 0x08: w = dw_ocu.tcsa; break;
+    case 0x14: w = dw_ocu.occp[0]; break;
+    case 0x18: w = dw_ocu.occp[1]; break;
+    case 0x1C: w = dw_ocu.ocs; break;
+    default: w = st_get(off - o + reg, 4); break;
+    }
+    *v = word_part(w, reg, o, size);
+    return true;
+}
+
+static bool dw_ocu_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
+{
+    uint32_t reg = o & ~3u, sh = 8 * (o - reg), old = 0, mask, w;
+
+    if (!dw_ocu_on || o + size > reg + 4) {
+        st_put(off, size, val);
+        return true;
+    }
+    if (!dw_ocu_timer) {
+        dw_ocu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_ocu_fire, NULL);
+    }
+    dw_ocu_sync();
+    mask = (size == 4 ? 0xFFFFFFFFu : ((1u << (8 * size)) - 1)) << sh;
+    switch (reg) {
+    case 0x00: old = dw_ocu.tccp; break;
+    case 0x04: old = dw_ocu.count; break;
+    case 0x08: old = dw_ocu.tcsa; break;
+    case 0x14: old = dw_ocu.occp[0]; break;
+    case 0x18: old = dw_ocu.occp[1]; break;
+    case 0x1C: old = dw_ocu.ocs; break;
+    default: st_put(off, size, val); return true;
+    }
+    w = (old & ~mask) | ((val << sh) & mask);
+    switch (reg) {
+    case 0x00: dw_ocu.tccp = w; break;
+    case 0x04: dw_ocu.count = w; break;
+    case 0x08:
+        if (w & 0x10) {
+            dw_ocu.count = 0;
+        }
+        dw_ocu.tcsa = w & ~0x10u;
+        break;
+    case 0x14: dw_ocu.occp[0] = w; break;
+    case 0x18: dw_ocu.occp[1] = w; break;
+    case 0x1C: dw_ocu.ocs = (w & ~0xC0u) | (old & w & 0xC0); break;
+    }
+    dw_ocu_arm();
+    return true;
+}
+
 static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 {
     uint32_t wo = o & ~3u;
@@ -2642,6 +2789,10 @@ static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
     }
     if (dw_base_timer && o >= 0x90 && o + size <= 0x94) {      /* plan AQ: IRQ031MON, Base Timer ch0..7 */
         *v = word_part(dw_bt_irq31mon(), 0x90, o, size);
+        return true;
+    }
+    if (dw_ocu_on && o >= 0x94 && o + size <= 0x98) {         /* IRQ032MON, the compare channels */
+        *v = word_part(dw_ocu.ocs >> 6 & dw_ocu.ocs >> 4 & 3, 0x94, o, size);
         return true;
     }
     if (o + size <= 4) {
@@ -3437,6 +3588,10 @@ static void dw_line_reset(void *opaque)
     dw_supply_on = dw_supply_cut = false;
     dw_poff_level = 1;
     dw_shutter_drive = dw_shutter_busy = false;
+    dw_ocu = (typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
+    if (dw_ocu_timer) {
+        timer_del(dw_ocu_timer);
+    }
     if (dw_shutter_timer) {
         timer_del(dw_shutter_timer);
     }
@@ -5407,6 +5562,7 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     case BK_IRQMON: ok = irqmon_read(off, o, size, &v); break;
     case BK_EXTI:   ok = exti_read(off, o, size, &v); break;
     case BK_BT:     ok = dw_bt_read(off, o, size, &v); break;
+    case BK_OCU:    ok = dw_ocu_read(off, o, size, &v); break;
     case BK_GPIO:   ok = gpio_read(off, o, size, &v); break;
     case BK_ADC:    ok = adc_read(off, o, size, &v); break;
     case BK_CRC:    ok = crc_read(off, o, size, &v); break;
@@ -5446,6 +5602,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_IRQMON: ok = irqmon_write(off, o, size, val); break;
     case BK_EXTI:   ok = exti_write(off, o, size, val); break;
     case BK_BT:     ok = dw_bt_write(off, o, size, val); break;
+    case BK_OCU:    ok = dw_ocu_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
                     if (ok && ((o & ~0x608) < 4)) {
                         dw_line_update();       /* plan AV: PFR, DDR or PDOR of port 0 or 2 */
@@ -6242,6 +6399,16 @@ static void dw_set_shutter(Object *obj, bool value, Error **errp)
     dw_shutter_on = value;
 }
 
+static bool dw_get_ocu(Object *obj, Error **errp)
+{
+    return dw_ocu_on;
+}
+
+static void dw_set_ocu(Object *obj, bool value, Error **errp)
+{
+    dw_ocu_on = value;
+}
+
 static bool dw_get_batsim(Object *obj, Error **errp)
 {
     return dw_batsim_on;
@@ -6406,6 +6573,10 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[model] patch 0025: an NVIC level IRQ that returns with its line still high "
                                           "is pending again but an already pending exception of the same priority runs "
                                           "first (MFS5 RX/TX ISR pair); default: on, =off: QEMU's lowest number first");
+    object_class_property_add_bool(oc, "darwin-ocu", dw_get_ocu, dw_set_ocu);
+    object_class_property_set_description(oc, "darwin-ocu",
+                                          "[model] 32-bit free-run timer and output compare at 0x40023000, NVIC 32 "
+                                          "(exposure and mechanism times) (default: on, =off: stored registers)");
     object_class_property_add_bool(oc, "darwin-shutter", dw_get_shutter, dw_set_shutter);
     object_class_property_set_description(oc, "darwin-shutter",
                                           "[model] shutter unit: a rising edge of the drive P66 starts a charge during "

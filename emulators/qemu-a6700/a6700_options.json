@@ -1228,6 +1228,10 @@
     "group": "model",
     "type": "bool"
    },
+   "darwin-ocu": {
+    "group": "model",
+    "type": "bool"
+   },
    "darwin-pd-ccg": {
     "group": "model",
     "type": "bool"
