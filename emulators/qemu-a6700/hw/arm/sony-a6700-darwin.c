@@ -3688,17 +3688,19 @@ static void dw_curtain_update(void)
  * position: P25 (INT01), P26 (INT02) and P60 (INT16).  [O code] the sequencer (object 0x3ADEC, started after an
  * exposure's curtain travel) waits for P25 high, then P26 low and high, then P60 low, stops the motor and waits for
  * P25 low, each with a debounce of 500 us; it reports error 6 when a switch does not change within its time (about
- * 400 ms).  So at the stop position P60 and P25 are both low.  [A] one turn of 60 ms: P25 low in 30..5, P26 low in
- * 15..25, P60 low in 35..45; the rest position is 36 ms and the motor does not coast.
+ * 400 ms).  The position check (0x2838A, codes 0x10..0x12) accepts at rest only P25 low, P26 high, P60 high, so the
+ * motor coasts past the P60 pulse.  [A] one turn of 60 ms: P25 low in 30..5, P26 low in 15..25, P60 low in 35..37;
+ * the rest position is 40 ms; the motor coasts 3 ms.
  */
 /* test-block-begin: darwin-cam */
 #define DW_CAM_TURN_NS  (60 * 1000000LL)    /* [A] */
-#define DW_CAM_REST_NS  (36 * 1000000LL)    /* [A] */
+#define DW_CAM_REST_NS  (40 * 1000000LL)    /* [A] */
+#define DW_CAM_COAST_NS (3 * 1000000LL)     /* [A] */
 
 /* the switch levels (bit 0 P25, 1 P26, 2 P60) at a position, and the time to the next change */
 static unsigned dw_cam_levels(int64_t pos, int64_t *next)
 {
-    static const int ms[] = { 5, 15, 25, 30, 35, 45, 65 };
+    static const int ms[] = { 5, 15, 25, 30, 35, 37, 65 };
     static const uint8_t lv[] = { 6, 7, 5, 7, 6, 2, 6 };    /* the levels before each edge */
     int64_t t = pos % DW_CAM_TURN_NS;
     unsigned i = 0;
@@ -3711,12 +3713,13 @@ static unsigned dw_cam_levels(int64_t pos, int64_t *next)
 }
 /* test-block-end: darwin-cam */
 static int64_t dw_cam_pos = DW_CAM_REST_NS, dw_cam_since = -1;   /* position when stopped; start of the running motor, -1: stopped */
+static int64_t dw_cam_halt = INT64_MAX;          /* when the coasting motor stands; INT64_MAX: driven */
 static QEMUTimer *dw_cam_timer;
 
 static void dw_cam_apply(void *opaque)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next;
-    unsigned lv = dw_cam_levels(dw_cam_pos + (dw_cam_since < 0 ? 0 : now - dw_cam_since), &next);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), t = MIN(now, dw_cam_halt), next;
+    unsigned lv = dw_cam_levels(dw_cam_pos + (dw_cam_since < 0 ? 0 : t - dw_cam_since), &next);
 
     if (!dw_shutter_on) {
         return;
@@ -3725,8 +3728,16 @@ static void dw_cam_apply(void *opaque)
     dw_pin_set(0x2, 0x6, (lv >> 1) & 1);
     dw_pin_set(0x6, 0x0, (lv >> 2) & 1);
     dw_exti_update();
-    if (dw_cam_since >= 0) {
-        timer_mod(dw_cam_timer, now + next);
+    if (dw_cam_since < 0) {
+        return;
+    }
+    if (now >= dw_cam_halt) {
+        dw_cam_pos = (dw_cam_pos + dw_cam_halt - dw_cam_since) % DW_CAM_TURN_NS;
+        dw_cam_since = -1;
+        error_printf("sony-a6700-darwin: shutter cam stands at %" PRId64 " us (icount %" PRId64 ")\n",
+                     dw_cam_pos / 1000, dw_icount());
+    } else {
+        timer_mod(dw_cam_timer, MIN(now + next, dw_cam_halt));
     }
 }
 
@@ -3737,21 +3748,21 @@ static void dw_cam_update(void)
     bool on = dw_out_level(pfr, ddr, pdor, 0) && !dw_out_level(pfr, ddr, pdor, 1);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (!dw_shutter_on || on == (dw_cam_since >= 0)) {
+    if (!dw_shutter_on || on == (dw_cam_since >= 0 && dw_cam_halt == INT64_MAX)) {
         return;
     }
     if (!dw_cam_timer) {
         dw_cam_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_cam_apply, NULL);
     }
     if (on) {
-        dw_cam_since = now;
+        dw_cam_halt = INT64_MAX;
+        if (dw_cam_since < 0) {
+            dw_cam_since = now;
+        }
     } else {
-        dw_cam_pos = (dw_cam_pos + now - dw_cam_since) % DW_CAM_TURN_NS;
-        dw_cam_since = -1;
-        timer_del(dw_cam_timer);
+        dw_cam_halt = now + DW_CAM_COAST_NS;
     }
-    error_printf("sony-a6700-darwin: shutter cam motor %u, position %" PRId64 " us (icount %" PRId64 ")\n", on,
-                 dw_cam_pos / 1000, dw_icount());
+    error_printf("sony-a6700-darwin: shutter cam motor %u (icount %" PRId64 ")\n", on, dw_icount());
     dw_cam_apply(NULL);
 }
 
@@ -3883,6 +3894,7 @@ static void dw_line_reset(void *opaque)
     }
     dw_cam_pos = DW_CAM_REST_NS;
     dw_cam_since = -1;
+    dw_cam_halt = INT64_MAX;
     dw_cam_apply(NULL);
     dw_ocu =(typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
     if (dw_ocu_timer) {
