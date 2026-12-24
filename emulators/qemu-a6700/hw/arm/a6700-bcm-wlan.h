@@ -611,7 +611,7 @@ static void a6700_wl_dev_reset(DeviceState *dev)
 static void a6700_wl_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
-    SDCardClass *sc = SDMMC_COMMON_CLASS(oc);
+    SDCardClass *sc = SD_CARD_CLASS(oc);
 
     dc->realize = a6700_wl_realize;
     device_class_set_legacy_reset(dc, a6700_wl_dev_reset);
