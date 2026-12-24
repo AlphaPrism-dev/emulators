@@ -308,7 +308,8 @@ static unsigned sio_lineq_n;
 static SioStash sio_stash[4];
 static unsigned sio_stash_n;
 static A6700SioLineFn sio_line_fn;
-static bool sio_line_level[2];      /* the last applied level per id (index DW_LINE_P09) */
+static bool sio_line_level[DW_LINE_P24 + 1];    /* the last applied level per id */
+static A6700SioState *sio_cp;                   /* the CP's link, once greeted */
 static uint64_t sio_line_applied;
 
 void a6700_sio_set_line_sink(A6700SioLineFn fn)
@@ -320,6 +321,7 @@ void a6700_sio_redrive_line(void)
 {
     if (sio_line_fn) {
         sio_line_fn(DW_LINE_P09, sio_line_level[DW_LINE_P09]);
+        sio_line_fn(DW_LINE_P24, sio_line_level[DW_LINE_P24]);
     }
 }
 
@@ -327,7 +329,7 @@ static bool sio_line_take(A6700SioState *s, const uint8_t *body, uint32_t len)
 {
     SioLine l;
 
-    if (len != DW_LINE_LEN || body[0] != DW_LINE_P09 || body[1] > 1 || !sio_line_fn) {
+    if (len != DW_LINE_LEN || (body[0] != DW_LINE_P09 && body[0] != DW_LINE_P24) || body[1] > 1 || !sio_line_fn) {
         sio_fail(s, "LINE frame length, id or level");
         return false;
     }
@@ -486,7 +488,9 @@ static bool sio_hello(A6700SioState *s, int64_t deadline)
         return false;
     }
     s->hello_ok = true;
-    if (!s->cp) {
+    if (s->cp) {
+        sio_cp = s;
+    } else {
         sio_ap = s;
     }
     error_printf("a6700-sio ch%u: Darwin link open (peer role %u)\n", s->ch, b[1]);
@@ -504,6 +508,21 @@ void a6700_sio_poff_line(void *opaque, int n, int level)
     stq_le_p(b + 2, stamp);
     error_printf("a6700-sio ch%u: XPWR_OFF line %d at %" PRId64 " ns\n", sio_ap->ch, !!level, stamp);
     if (sio_send(sio_ap, DW_LINK_LINE, b, sizeof(b))) {
+        sio_frames_tx++;            /* the lockstep drift guard waits until Darwin has it */
+    }
+}
+
+void a6700_sio_cap_req_line(void *opaque, int n, int level)
+{
+    uint8_t b[DW_LINE_LEN] = { DW_LINE_CAP_REQ, !!level };
+    int64_t stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!sio_bapply || !sio_cp) {
+        return;
+    }
+    stq_le_p(b + 2, stamp);
+    error_printf("a6700-sio ch%u: CAP_REQ line %d at %" PRId64 " ns\n", sio_cp->ch, !!level, stamp);
+    if (sio_send(sio_cp, DW_LINK_LINE, b, sizeof(b))) {
         sio_frames_tx++;            /* the lockstep drift guard waits until Darwin has it */
     }
 }

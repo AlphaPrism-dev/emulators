@@ -4948,12 +4948,13 @@ static void cp_siox_written(const CpRegs *r, hwaddr word)
     }
 }
 
-/* plan AV: the LINE sink: the external input of port 17 pin 16, which RDATA and the GPIOINT stage both see */
-static qemu_irq cp_link_line_irq;
+/* plan AV: the LINE sink: the external inputs of port 17 pin 16 (Darwin P09; RDATA and the GPIOINT stage both see it)
+ * and of port 5 pin 5 (Darwin P24) */
+static qemu_irq cp_link_line_irq, cp_link_p24_irq;
 
 static void cp_link_line(unsigned id, bool level)
 {
-    qemu_set_irq(cp_link_line_irq, level);
+    qemu_set_irq(id == DW_LINE_P24 ? cp_link_p24_irq : cp_link_line_irq, level);
 }
 
 /* plan AR: the CP's SIO frame asks for a stop at the end of its time T (a min against the epoch's boundary) */
@@ -14244,6 +14245,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (cp_sio_link) {      /* plan AV: Darwin P09 is the input port 0x11 pin 0x10 (G2) */
         cp_link_line_irq = qdev_get_gpio_in(gpio, 17 * 32 + 16);
+        cp_link_p24_irq = qdev_get_gpio_in(gpio, 5 * 32 + 5);
+        qdev_connect_gpio_out_named(gpio, "out", 11 * 32 + 26,
+                                    qemu_allocate_irq(a6700_sio_cap_req_line, NULL, 0));
         a6700_sio_set_line_sink(cp_link_line);
     }
     if (s->spi0_slave) {

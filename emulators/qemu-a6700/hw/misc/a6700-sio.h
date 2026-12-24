@@ -29,7 +29,9 @@
 #define DW_LINK_XFER_RESP  0x11   /* Darwin -> AP: {u32 seq, the n bytes Darwin shifted out} */
 #define DW_LINK_LINE       0x12   /* plan AV, Darwin -> CP: {u8 id, u8 level, u64 stamp}, one per level change of the net (id 1 =
                                      Darwin P09 -> CP port 0x11 pin 0x10), stamp = CP guest ns; the level after the HELLO.
-                                     AP -> Darwin, id 2 = XPWR_OFF (AP GPIO 18.6 -> Darwin P5B), stamp = AP guest ns */
+                                     AP -> Darwin, id 2 = XPWR_OFF (AP GPIO 18.6 -> Darwin P5B), stamp = AP guest ns.
+                                     The capture handshake: id 3 = Darwin P24 -> CP port 5 pin 5 (stamp as id 1), CP ->
+                                     Darwin id 4 = CAP_REQ (CP port 0xB pin 0x1A -> Darwin P29), stamp = CP guest ns */
 #define DW_LINK_ERROR      0x7F   /* text; the receiver applies no further frame */
 #define DW_LINK_MAX_DATA   256
 #define DW_LINK_STAMP      12     /* stamped XFER: u64 stamp and u32 T, after the seq */
@@ -37,6 +39,15 @@
 #define DW_LINE_LEN        10
 #define DW_LINE_P09        1
 #define DW_LINE_XPWR_OFF   2
+#define DW_LINE_P24        3
+#define DW_LINE_CAP_REQ    4
+/*
+ * The CP's capture request, a qemu_irq handler on the CP's GPIO 11.26 drive level.  The CP firmware raises the pin for
+ * CaifCom CAP_REQ (Backup 0x00F90455/56, 0x72E9B4) [O] and Darwin takes a capture event on a high level of P29 (INT05,
+ * armed H level, 0xA5B8) and then drives P24, which the CP reads on 5.5 to stay in that mode (0x731D12, 0x730F22) [O
+ * code]; both wires are [I].
+ */
+void a6700_sio_cap_req_line(void *opaque, int n, int level);
 /*
  * The AP's power-off line, a qemu_irq handler on the AP's GPIO 18.6 drive level.  The kernel's command line names the pin
  * (pm.poff=18,6) and its suspend finisher ends by clearing it (mach-cxd900xx pm_core.c, sleep.S dd_off) [O]; the wire to

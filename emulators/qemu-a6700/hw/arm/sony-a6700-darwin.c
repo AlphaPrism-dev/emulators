@@ -3258,34 +3258,50 @@ static uint8_t dw_link_version(void)
  * the CP as a LINE frame stamped in the CP's clock (Darwin's minus the phase-1 offset), edges unmerged; the level after the
  * HELLO and after a reset goes too.
  */
+/*
+ * Darwin P24 (port 2 pin 4) is the net to the CP's input port 5 pin 5 [I]: the capture event handler raises it before
+ * its sequence (0xA4BC) and lowers it at its end (0xA49C) [O].  Sent like P09.
+ */
 /* test-block-begin: darwin-line */
+static bool dw_out_level(uint32_t pfr, uint32_t ddr, uint32_t pdor, unsigned pin)
+{
+    return !(pfr & BIT(pin)) && (ddr & BIT(pin)) && (pdor & BIT(pin));
+}
+
 static bool dw_p09_level(uint32_t pfr0, uint32_t ddr0, uint32_t pdor0)
 {
-    return !(pfr0 & BIT(9)) && (ddr0 & BIT(9)) && (pdor0 & BIT(9));
+    return dw_out_level(pfr0, ddr0, pdor0, 9);
 }
 /* test-block-end: darwin-line */
 
-static bool dw_line_level;              /* the level last sent (file scope, layout-neutral) */
+static bool dw_line_level, dw_p24_level;    /* the levels last sent (file scope, layout-neutral) */
 
-static void dw_line_send(void)
+static void dw_line_send(unsigned id, bool level)
 {
     uint8_t b[DW_LINE_LEN];
 
-    b[0] = DW_LINE_P09;
-    b[1] = dw_line_level;
+    b[0] = id;
+    b[1] = level;
     stq_le_p(b + 2, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - dw_sio_offset);
     dw_link_send(1, DW_LINK_LINE, b, sizeof(b));
 }
 
-/* A write to PFR0, DDR0 or PDOR0: sends the new level when P09 changed (the CP link must have greeted). */
+/* A write to PFRx, DDRx or PDORx of port 0 or 2: sends a line that changed (the CP link must have greeted). */
 static void dw_line_update(void)
 {
     bool now = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
+    bool p24 = dw_out_level(st_get(0x33008, 4), st_get(0x33208, 4), st_get(0x33408, 4), 4);
 
     if (now != dw_line_level) {
         dw_line_level = now;
         if (dw_lk[1].hello_ok) {
-            dw_line_send();
+            dw_line_send(DW_LINE_P09, now);
+        }
+    }
+    if (p24 != dw_p24_level) {
+        dw_p24_level = p24;
+        if (dw_lk[1].hello_ok) {
+            dw_line_send(DW_LINE_P24, p24);
         }
     }
 }
@@ -3321,8 +3337,10 @@ static void dw_line_reset(void *opaque)
         timer_del(dw_poff_timer);
     }
     dw_line_level = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
+    dw_p24_level = dw_out_level(st_get(0x33008, 4), st_get(0x33208, 4), st_get(0x33408, 4), 4);
     if (dw_lk[1].hello_ok) {
-        dw_line_send();
+        dw_line_send(DW_LINE_P09, dw_line_level);
+        dw_line_send(DW_LINE_P24, dw_p24_level);
     }
 }
 
@@ -3344,6 +3362,26 @@ static void dw_poff_receive(unsigned level, int64_t stamp)
         dw_poff_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_poff_apply, NULL);
     }
     timer_mod(dw_poff_timer, stamp + dw_sio_offset);
+}
+
+/* The CP's CAP_REQ (CP GPIO 11.26) is the net to P29 [I] (a6700-sio.h); INT05 is the firmware's own H-level event. */
+static unsigned dw_capreq_level;
+static QEMUTimer *dw_capreq_timer;
+
+static void dw_capreq_apply(void *opaque)
+{
+    error_printf("sony-a6700-darwin: P29 (CP CAP_REQ) %u (icount %" PRId64 ")\n", dw_capreq_level, dw_icount());
+    dw_pin_set(0x2, 0x9, dw_capreq_level);
+    dw_exti_update();
+}
+
+static void dw_capreq_receive(unsigned level, int64_t stamp)
+{
+    dw_capreq_level = level;
+    if (!dw_capreq_timer) {
+        dw_capreq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_capreq_apply, NULL);
+    }
+    timer_mod(dw_capreq_timer, stamp + dw_sio_offset);
 }
 
 static char *dw_sio_hex(const uint8_t *b, uint32_t n)
@@ -4919,7 +4957,8 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
         l->hello_ok = true;
         error_printf("sony-a6700-darwin: %s link open (peer role %u, version %u)\n", dw_master[who], p[1], p[0]);
         if (who) {
-            dw_line_send();             /* plan AV: the level after the connect */
+            dw_line_send(DW_LINE_P09, dw_line_level);   /* plan AV: the levels after the connect */
+            dw_line_send(DW_LINE_P24, dw_p24_level);
         }
         return;
     }
@@ -4952,6 +4991,15 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
         a6700_sio_count_frame(false);
         a6700_sio_count_frame(true);
         dw_poff_receive(p[1], (int64_t)ldq_le_p(p + 2));
+        return;
+    }
+    if (type == DW_LINK_LINE) {
+        if (!l->hello_ok || len != DW_LINE_LEN || p[0] != DW_LINE_CAP_REQ || p[1] > 1) {
+            dw_refuse("link: LINE from the CP out of protocol (hello %d, length %u)", l->hello_ok, len);
+            return;
+        }
+        a6700_sio_count_frame(false);
+        dw_capreq_receive(p[1], (int64_t)ldq_le_p(p + 2));
         return;
     }
     if (type == DW_LINK_ERROR) {
@@ -5276,8 +5324,8 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_EXTI:   ok = exti_write(off, o, size, val); break;
     case BK_BT:     ok = dw_bt_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
-                    if (ok && ((o < 4) || (o >= 0x200 && o < 0x204) || (o >= 0x400 && o < 0x404))) {
-                        dw_line_update();       /* plan AV: PFR0, DDR0 or PDOR0 */
+                    if (ok && ((o & ~0x608) < 4)) {
+                        dw_line_update();       /* plan AV: PFR, DDR or PDOR of port 0 or 2 */
                     }
                     if (ok && ((o >= 0x18 && o < 0x1C) || (o >= 0x218 && o < 0x21C) || (o >= 0x418 && o < 0x41C))) {
                         dw_supply_update();     /* PFR6, DDR6 or PDOR6 */
