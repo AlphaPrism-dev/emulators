@@ -8163,6 +8163,9 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
  *   [I] GO is cleared only when the CLV stage of the port is started: its +0x70 enable has a PIG bit and, for
  *       L0 / L2, the head run word +0x400 bit 0 is set (0x76CA98 / 0x76CC26).  The L1 start words +0x410 / +0x510 are load requests.
  *   The still raw frame (CamCore0/1 L0, ports ch30/ch31) is delivered by cp-sgc-irq, see there.
+ *   [O] the firmware starts ports (CLV L0 links AIF46/47, CLV L2 AIF50) after the frame's input end event, and in the
+ *       recovery sequence the next setCLV wants them idle one camera V later.  [A] the output of a stage lags its
+ *       input: a port that is busy after the input end is served with the same frame, at 7/8 of the period.
  *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s), 0xF34906D0 bit 0 is set and
  *       the lane enable mask is not empty; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
  *       period/128, period/64, period*3/4 and period*3/4 + period/128 after camera V.
@@ -8434,7 +8437,7 @@ static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
 static int64_t cp_cev_time(const CpCev *m, unsigned step)
 {
     int64_t p = m->period_ns;
-    const int64_t at[] = { p / 128, p / 64, p * 3 / 4, p * 3 / 4 + p / 128 };
+    const int64_t at[] = { p / 128, p / 64, p * 3 / 4, p * 3 / 4 + p / 128, p * 7 / 8 };
 
     return m->vsync_ns + at[step];
 }
@@ -8511,12 +8514,17 @@ static void cp_cev_fire(void *opaque)
             }
         }
         break;
-    default:
+    case 3:
         cp_cev_set(cp_cev_regs[CEV_PIG], CP_CEV_PIG_STAT, CP_CEV_PIG_ENABLE, BIT(29));
+        break;
+    default:                    /* the output of the stages ends: the ports started after the input end */
+        for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
+            cp_cev_port_end(m, i);
+        }
         break;
     }
     cp_cev_lines(m);
-    if (++m->step < 4) {
+    if (++m->step < 5) {
         timer_mod(m->timer, cp_cev_time(m, m->step));
     }
 }
