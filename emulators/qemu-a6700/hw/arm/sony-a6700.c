@@ -1526,6 +1526,7 @@ static void a6700_sd_irq_set(void *opaque, int n, int level)
 #define A6700_AP_BOOTROM_BASE 0xFFFF0000ULL
 #define A6700_AP_BOOTROM_SIZE 0xC000U
 static bool a6700_scu_decode;      /* scu-decode, default on */
+static bool a6700_scu_cmd;         /* scu-cmd, default on */
 /*
  * AP-02 (EMULATOR_BACKLOG 2026-12-13 item 2a, [O] live camera snapshot s1/s9, identical):
  * the 91 non-zero SCU words a running a6700 camera holds below +0x1000 (BOOTMODE +0xF10 is
@@ -2323,6 +2324,23 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         /* [W upstream scu.h:64-65] BOOTMODE is read-only; it keeps its reset word (0, [A]). */
         A6700_LOG_RL("scu-bootmode-w", LOG_UNIMP,
                      "a6700-scu: BOOTMODE +0xF10 is read-only, write 0x%x ignored\n", v);
+        return;
+    }
+    if (s->base == A6700_SCU_BASE && a6700_scu_cmd && word >= 0xF40 && word < 0xF60) {
+        /*
+         * scu-cmd: the AP's clock change command [O upm.ko 0xB018, k_upm_mp_dfs_driver_set_mode]: 0x101 to +0xF50,
+         * +0xF60 bit 8 (busy) clear, the mode to +0xF5C, 1 to +0xF58, then poll until +0xF50 reads 1 in bits 0 and 8.
+         * +0xF50 is write-1-to-clear and the go sets bit 0 at once [A: no duration]; the other words are storage.
+         * Same block as the CP's cp-scu-cmd (there status +0xF48, go +0xF50).
+         */
+        if (word == 0xF50) {
+            s->r[word >> 2] &= ~v;
+        } else {
+            s->r[word >> 2] = v;
+            if (word == 0xF58 && (v & 1)) {
+                s->r[0xF50 >> 2] |= 1;
+            }
+        }
         return;
     }
     if (s->base == A6700_TCA_BASE && a6700_tca_on) {
@@ -6549,6 +6567,7 @@ typedef struct SonyA6700MachineState {
     char *dwc3_hwparams;        /* "" = default; see cxd90045_dwc3.c */
     bool scu_decode;            /* E6700002 default on: per-offset SCU decode (a6700_scu_aliased) */
     bool scu_seed;              /* AP-02 default on: live SCU words (2a) as reset state */
+    bool scu_cmd;               /* default on: the clock change command +0xF40..+0xF5F */
     bool scu_size_2k;           /* AP-02 default on: decode the live DTB window 0x2000 */
     bool pcie_phy_size_256k;    /* AP-15 default on: the live 0x40000 pcie_i PHY window */
     bool pcie_phy_sram_ready;   /* plan E default on: PHY +0x200AC SRAM init status (needs pcie-ep) */
@@ -19957,6 +19976,16 @@ static void sony_a6700_set_scu_seed(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->scu_seed = value;
 }
 
+static bool sony_a6700_get_scu_cmd(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_cmd;
+}
+
+static void sony_a6700_set_scu_cmd(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_cmd = value;
+}
+
 static bool sony_a6700_get_scu_size_2k(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->scu_size_2k;
@@ -21968,6 +21997,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->gpio_key_idle_high = true;
     s->scu_decode = true;      /* E6700002 */
     s->scu_seed = true;        /* AP-02; =off control for the live-word seed */
+    s->scu_cmd = true;
     s->scu_size_2k = true;     /* AP-02; =off restores the legacy 0x1000 decode */
     s->pcie_phy_size_256k = true; /* AP-15; =off restores the legacy 0x4000 page */
     s->tca = true;             /* E6700002 */
@@ -24581,6 +24611,7 @@ static void sony_a6700_init(MachineState *machine)
         }
     }
     a6700_scu_decode = ms->scu_decode;
+    a6700_scu_cmd = ms->scu_cmd;
     a6700_tca_on = ms->tca;
     a6700_xreset_on = ms->xreset_req;
     a6700_gpio_absent_fault = ms->gpio_absent_fault;
@@ -25246,6 +25277,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "live camera snapshot (EMULATOR_BACKLOG 2a; post-boot values, "
                                           "BOOTMODE excluded) into the SCU reset state (default: on; "
                                           "=off restores the all-zero reset words)");
+    object_class_property_add_bool(oc, "scu-cmd",
+                                   sony_a6700_get_scu_cmd,
+                                   sony_a6700_set_scu_cmd);
+    object_class_property_set_description(oc, "scu-cmd",
+                                          "[model] SCU clock change command 0xF1388F40..F5F (upm.ko DFS): +0xF50 "
+                                          "write-1-to-clear status, set by the go write to +0xF58; =off leaves "
+                                          "plain words, upm polls for ever (default: on)");
     object_class_property_add_bool(oc, "scu-size-2k",
                                    sony_a6700_get_scu_size_2k,
                                    sony_a6700_set_scu_size_2k);

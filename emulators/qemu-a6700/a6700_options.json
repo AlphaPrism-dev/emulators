@@ -552,6 +552,10 @@
     "group": "diagnostic",
     "type": "uint32"
    },
+   "scu-cmd": {
+    "group": "model",
+    "type": "bool"
+   },
    "scu-decode": {
     "group": "model",
     "type": "bool"
