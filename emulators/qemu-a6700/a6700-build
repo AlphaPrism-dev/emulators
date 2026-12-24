@@ -18,6 +18,10 @@
 # compiler cache), A6700_CCACHE_DIR (cache directory; default <build root>/ccache).
 set -e
 
+# The same sources give the same binary (the boot checkpoints are bound to its hash): QEMU's decodetree writes its
+# functions in the order of a Python set, which changes per process without a fixed seed.
+export PYTHONHASHSEED=0
+
 REV=""
 while [ $# -gt 0 ]; do
   case "$1" in
