@@ -4326,7 +4326,8 @@ static uint8_t batsim_char(DwBatSim *s, uint8_t tdr, const uint8_t *tab)
 /* test-block-end: darwin-batsim */
 
 static DwBatSim dw_batsim;
-static bool dw_batsim_on = true;            /* darwin-battery-sim [stand-in] */
+/* darwin-battery-sim [stand-in]: off, because the firmware does not accept this pack by itself */
+static bool dw_batsim_on;
 static bool dw_batsim_set;
 
 /* one line for each distinct request, so a run shows what the firmware asked for */
@@ -6153,8 +6154,9 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
     object_class_property_set_description(oc, "darwin-battery-sim",
                                           "[stand-in] simulated power pack without authentication support, not an "
                                           "NP-FZ100, on MFS2: it answers the ordinary requests and truthfully reports "
-                                          "that it does not support authentication; the firmware decides what to do "
-                                          "with it (default: on, =off: no pack; needs darwin-mfs2-wire)");
+                                          "that it does not support authentication. The firmware reads it, does not "
+                                          "certify it and asks the user whether to continue using this battery "
+                                          "(default: off; =on needs darwin-mfs2-wire)");
     object_class_property_add_bool(oc, "darwin-mfs2-wire", dw_get_mfs2_wire, dw_set_mfs2_wire);
     object_class_property_set_description(oc, "darwin-mfs2-wire",
                                           "[stand-in] E6700011 Z.3: MFS2 (ch.2) on the board pins P48 (SIN2) and P49 "
