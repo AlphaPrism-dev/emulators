@@ -56,6 +56,7 @@
 #include "system/block-backend.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
+#include "a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
@@ -75,10 +76,11 @@
  * base, are left as they were.  Pieces are collected up to their newline; the headers above keep the
  * plain error_printf.
  */
-static GString *a6700_eline;
+static char *a6700_eline;           /* the text since the last newline */
 
 static void G_GNUC_PRINTF(1, 2) a6700_error_printf(const char *fmt, ...)
 {
+    g_autoptr(GString) line = g_string_new(a6700_eline);
     va_list ap;
     char *text;
     const char *p, *nl;
@@ -86,18 +88,17 @@ static void G_GNUC_PRINTF(1, 2) a6700_error_printf(const char *fmt, ...)
     va_start(ap, fmt);
     text = g_strdup_vprintf(fmt, ap);
     va_end(ap);
-    if (!a6700_eline) {
-        a6700_eline = g_string_new(NULL);
-    }
     for (p = text; (nl = strchr(p, '\n')) != NULL; p = nl + 1) {
-        g_string_append_len(a6700_eline, p, nl - p);
-        if (a6700_bar.tb && a6700_eline->len && !strstr(a6700_eline->str, " epoch=")) {
-            g_string_append_printf(a6700_eline, " epoch=%" PRIu64, a6700_bar_epoch());
+        g_string_append_len(line, p, nl - p);
+        if (a6700_bar.tb && line->len && !strstr(line->str, " epoch=")) {
+            g_string_append_printf(line, " epoch=%" PRIu64, a6700_bar_epoch());
         }
-        (error_printf)("%s\n", a6700_eline->str);
-        g_string_truncate(a6700_eline, 0);
+        (error_printf)("%s\n", line->str);
+        g_string_truncate(line, 0);
     }
-    g_string_append(a6700_eline, p);
+    g_string_append(line, p);
+    g_free(a6700_eline);
+    a6700_eline = line->len ? a6700_ckpt_strdup(line->str) : NULL;
     g_free(text);
 }
 #define error_printf a6700_error_printf
@@ -735,6 +736,7 @@ typedef struct A6700CryptXts {
 } A6700CryptXts;
 
 static A6700CryptXts a6700_xts;
+static uint8_t a6700_xts_key[64];       /* key of a6700_xts.cipher */
 
 /* STATUS bit 18 is clear while transformed output is unread [O, see the contract comment above]. */
 static bool a6700_xts_output_pending(void)
@@ -850,6 +852,7 @@ static bool a6700_xts_load_key(void)
     for (i = 0; i < sizeof(key); i++) {
         zero &= key[i] == 0;
     }
+    memcpy(a6700_xts_key, key, sizeof(key));
     qcrypto_cipher_free(a6700_xts.cipher);
     a6700_xts.cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_256, QCRYPTO_CIPHER_MODE_XTS,
                                           key, sizeof(key), &err);
@@ -1131,6 +1134,26 @@ static void a6700_spacc_refuse(const char *why)
     error_printf("a6700-spacc: REFUSE %s (job #%" PRIu64 ", CTRL 0x%x); stopping the run\n",
                  why, a6700_spacc.jobs, a6700_spacc.reg[0x4C >> 2]);
     qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_ERROR);
+}
+
+/* Boot checkpoint: the two cipher objects are the C library's; a loaded machine makes them again from their keys. */
+static void a6700_ciphers_rebuild(void)
+{
+    if (a6700_xts.key_loaded) {
+        a6700_xts.cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_256, QCRYPTO_CIPHER_MODE_XTS,
+                                              a6700_xts_key, sizeof(a6700_xts_key), &error_fatal);
+    }
+    if (!buffer_is_zero(a6700_spacc.key, sizeof(a6700_spacc.key))) {
+        a6700_spacc.cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_256, QCRYPTO_CIPHER_MODE_XTS,
+                                                a6700_spacc.key, sizeof(a6700_spacc.key), &error_fatal);
+    }
+}
+
+static void a6700_ciphers_ckpt(void)
+{
+    a6700_ckpt_host(&a6700_xts.cipher, sizeof(a6700_xts.cipher));
+    a6700_ckpt_host(&a6700_spacc.cipher, sizeof(a6700_spacc.cipher));
+    a6700_ckpt_rebuild(a6700_ciphers_rebuild);
 }
 
 static bool a6700_spacc_cipher(const uint8_t *page)
@@ -4424,7 +4447,7 @@ static void a6700_scanout_record(A6700Scanout *tap, int idx, unsigned gpe,
     }
     if (!tap->draw_log) {
         path = g_build_filename(tap->dir, "draws.jsonl", NULL);
-        tap->draw_log = fopen(path, "wx");
+        tap->draw_log = fopen(path, a6700_ckpt_resumed() ? "a" : "wx");
         if (!tap->draw_log) {
             error_printf("a6700-scanout: cannot create %s (%s): draw log "
                          "disabled\n", path, g_strerror(errno));
@@ -21923,6 +21946,8 @@ static void a6700_scanout_start(SonyA6700MachineState *ms, uint64_t ram_size)
 
     tap->enabled = true;
     tap->t0_wall_ns = g_get_monotonic_time() * 1000;
+    a6700_ckpt_host(&tap->t0_wall_ns, sizeof(tap->t0_wall_ns));
+    a6700_ckpt_host(&tap->draw_log, sizeof(tap->draw_log));     /* opened again by the next draw */
     tap->dir = ms->scanout_dir;
     tap->max_frames = ms->scanout_max_frames;
     tap->console = ms->scanout_console;
@@ -25208,6 +25233,7 @@ static void sony_a6700_init(MachineState *machine)
     } else {
         a6700_load_boot(machine);
     }
+    a6700_ciphers_ckpt();
     a6700_timebase_start(&ms->tb, "sony-a6700");
     a6700_runctl_start(&ms->rc, "sony-a6700");
 }

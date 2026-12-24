@@ -373,6 +373,10 @@ static void pfx##_tb_get_vclock(Object *obj, Visitor *v, const char *name,      
     int64_t val = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);                             \
     visit_type_int(v, name, &val, errp);                                             \
 }                                                                                    \
+static void pfx##_tb_set_checkpoint(Object *obj, const char *value, Error **errp)    \
+{                                                                                    \
+    a6700_ckpt_command(obj, value, errp);                                            \
+}                                                                                    \
 static void pfx##_tb_class_props(ObjectClass *oc)                                    \
 {                                                                                    \
     object_class_property_add(oc, "timebase-quantum-ns", "uint64",                   \
@@ -389,6 +393,10 @@ static void pfx##_tb_class_props(ObjectClass *oc)                               
                               pfx##_tb_get_vclock, NULL, NULL, NULL);                \
     object_class_property_set_description(oc, "vclock-ns",                           \
         "Read-only: QEMU_CLOCK_VIRTUAL in ns (the AP/CP skew source)");              \
+    object_class_property_add_str(oc, "checkpoint", NULL, pfx##_tb_set_checkpoint);  \
+    object_class_property_set_description(oc, "checkpoint",                          \
+        "[harness] boot checkpoint, set at run time while paused: base (before the " \
+        "first cont), save:PATH or load:PATH (a6700-ckpt.c)");                       \
     pfx##_bar_class_props(oc);                                                       \
     pfx##_ctl_class_props(oc);                                                       \
 }

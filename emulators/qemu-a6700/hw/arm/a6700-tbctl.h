@@ -18,7 +18,7 @@
  *   C        "R ok"       qmp_cont(), the function behind QMP `cont`
  *
  * A failed request answers "E <message>".  After every stop of a running VM (the transition at which QEMU sends
- * the QMP STOP event) the machine writes "P <epoch> <run state>" from a bottom half on the iohandler context,
+ * the QMP STOP event) the machine writes "P <epoch> <run state>;sio=<tx>/<rx>" (its SIO XFER frame counts) from a bottom half on the iohandler context,
  * the context its requests are served on, so the P leaves after do_vm_stop() has returned (a main-context BH could
  * run inside the drain of do_vm_stop); the launcher expects exactly one P per C and fails closed on any other.  The P/STOP equality
  * holds because the P comes from the vm change state notification of do_vm_stop(); the P-003b barrier
@@ -59,7 +59,9 @@ typedef struct A6700TbCtl {
     size_t rx_len;
 } A6700TbCtl;
 
+A6700_STATE_END        /* the channel belongs to the process, not to a boot checkpoint */
 static A6700TbCtl a6700_tbctl = { .fd = -1 };
+A6700_STATE_BEGIN
 
 static void a6700_tbctl_close(const char *why)
 {
@@ -197,6 +199,7 @@ static void a6700_tbctl_stop_bh(void *opaque)
 {
     Error *err = NULL;
     uint64_t epoch = object_property_get_uint(a6700_tbctl.machine, "timebase-epoch", &err);
+    uint64_t tx, rx;
     char *line;
 
     if (err) {
@@ -204,7 +207,8 @@ static void a6700_tbctl_stop_bh(void *opaque)
         a6700_tbctl_close("no timebase-epoch at a stop");
         return;
     }
-    line = g_strdup_printf("P %" PRIu64 " %s\n", epoch, RunState_str(runstate_get()));
+    a6700_sio_frame_counts(&tx, &rx);
+    line = g_strdup_printf("P %" PRIu64 " %s;sio=%" PRIu64 "/%" PRIu64 "\n", epoch, RunState_str(runstate_get()), tx, rx);
     a6700_tbctl_write(line);
     g_free(line);
 }

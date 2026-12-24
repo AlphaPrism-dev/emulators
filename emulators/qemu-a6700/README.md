@@ -651,6 +651,23 @@ of the camera and not a licence to redistribute Sony's firmware.
 `artifacts/a6700-boot/run_from_snapshot.sh <rundir> <tag> [smp]` resumes via `-loadvm` on a private overlay copy, stops on the crash markers or a UART stall like `run_until_crash.sh`.
 Rebuilding `qemu-system-aarch64` or changing machine flags/SMP invalidates snapshots: re-run `save_snapshot.sh`. Needs `qemu-img` (brew qemu, only for `qemu-img`).
 
+## Boot checkpoint of the ROM power-on (`checkpoint` property)
+
+`hw/arm/a6700-ckpt.c` saves one paused machine to `PATH` and `PATH.ram` and loads it into a fresh process of the same
+binary and options. It is driven only by `a6700 power-on` (prism-research `tools/research/a6700.py`, `--boot auto|real`),
+which owns the key; the write-only machine property takes `base` (before the first `cont`), `save:PATH` and `load:PATH`.
+The continued boot is the uninterrupted one: same icounts, registers, logs and pictures. macOS hosts only (fixed
+addresses through a restart without address randomisation); elsewhere the property refuses and the boot is real.
+
+- State of the machine sources: all their variables and allocations, moved to two address ranges by `hw/arm/a6700-ckpt.h`
+  (include it after QEMU's headers, before the machine's own). A new model or variable needs no list and no vmstate.
+- QEMU's devices: their objects are in the same range, plus their vmstate. Their vmstate alone is not complete: `sdhci`
+  leaves out Host Control 2, and a 32-bit CPU with EL3 loses SCR and one bank of the banked cp15 registers; the CPU
+  registers are therefore stored as they are in memory.
+- A save refuses, with the address, when a changed variable holds a pointer to the process's own heap (`a6700_ckpt_host()`,
+  `a6700_ckpt_strdup()` and the arena versions of the GLib queue, byte array and timer functions are the ways out). A
+  load compares the fresh process with the stored one after machine init before it writes anything.
+
 ## Per-run web UI and live keys (E6700008, interactive, not evidence)
 
 Every `a6700_run` (AP), `a6700_cp_run` (CP) and link-harness co-sim run starts

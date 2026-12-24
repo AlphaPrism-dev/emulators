@@ -37,6 +37,7 @@
 #include "qom/object.h"
 #include "exec/memory.h"
 #include "a6700-ddr.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define A6700_DDR_PHY_CHANNELS  4
 #define A6700_DDR_PHY_CH_SIZE   0x1000

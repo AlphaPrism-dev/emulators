@@ -1,11 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: a6700 <a6700@invalid>
 Date: Mon, 14 Dec 2026 00:00:00 +0000
-Subject: [PATCH 28/28] a6700 build integration
+Subject: [PATCH 30/30] a6700 build integration
 
 ---
  hw/arm/Kconfig                      | 13 +++++++++++++
- hw/arm/meson.build                  | 10 ++++++++++
+ hw/arm/meson.build                  | 11 +++++++++++
  include/exec/address-spaces.h       |  2 ++
  include/exec/memory.h               |  2 ++
  include/hw/boards.h                 |  2 ++
@@ -14,7 +14,7 @@ Subject: [PATCH 28/28] a6700 build integration
  include/hw/qdev-properties-system.h |  2 ++
  include/hw/qdev-properties.h        |  2 ++
  include/hw/sysbus.h                 |  2 ++
- 10 files changed, 39 insertions(+)
+ 10 files changed, 40 insertions(+)
  create mode 100644 include/exec/address-spaces.h
  create mode 100644 include/exec/memory.h
  create mode 100644 include/hw/boards.h
@@ -49,9 +49,10 @@ diff --git a/hw/arm/meson.build b/hw/arm/meson.build
 index 4233a80..c900a22 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
-@@ -1,5 +1,15 @@
+@@ -1,5 +1,16 @@
  arm_common_ss = ss.source_set()
  arm_common_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('virt.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('a6700-ckpt.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))

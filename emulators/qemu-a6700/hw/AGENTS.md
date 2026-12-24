@@ -26,3 +26,6 @@ Applies under `emulators/qemu-a6700/hw/`. It adds to [../AGENTS.md](../AGENTS.md
   it writes (for a timer: `latch + k * interval`, a compare value, not a delay) and which period it expects
   (the timing records in rung RAM, `a6700_ram --words`), and take both from there. A contract error in either
   only shows in the firmware's reaction and costs whole runs (F-196, E9767: `cp-camv-sync` needed three runs).
+- Boot checkpoint: a new `.c` file in `sources.txt` includes `a6700-ckpt.h` after QEMU's headers and before the machine's
+  own. Variables that change at run time must not point to memory GLib or QEMU allocated (`GString`, `GArray`, `FILE`,
+  `g_strdup()`); otherwise the save refuses and names them. Rules: the header's first comment.

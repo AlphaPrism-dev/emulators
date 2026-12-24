@@ -60,6 +60,7 @@
 #include "target/arm/internals.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/multiprocessing.h"
+#include "a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
@@ -4162,7 +4163,7 @@ static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
     }
     if (!cp_pnl.log) {
         log_path = g_strdup_printf("%s/draws.jsonl", cp_scanout_dir);
-        cp_pnl.log = fopen(log_path, "wx");
+        cp_pnl.log = fopen(log_path, a6700_ckpt_resumed() ? "a" : "wx");
     }
     if (cp_pnl.log) {
         fprintf(cp_pnl.log,
@@ -4176,7 +4177,7 @@ static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
                 nonzero ? "false" : "true", uniform ? "true" : "false", nonzero, sha, now, wall);
         fflush(cp_pnl.log);
     }
-    cp_pnl.stems[cp_pnl.emitted % CP_PNL_KEEP] = g_strdup(stem);
+    cp_pnl.stems[cp_pnl.emitted % CP_PNL_KEEP] = a6700_ckpt_strdup(stem);
     if (cp_pnl.emitted < 16 || cp_pnl.emitted % 64 == 0) {
         error_printf("a6700-cp-panel: picture #%" PRIu64 " %ux%u at %" PRId64 " ns: %s, %" PRIu64
                      " of %u pixels not black, sha256 %s\n", cp_pnl.emitted + 1, w, h, now,
@@ -4426,6 +4427,8 @@ static void cp_panel_create(void)
     a6700_snap_register("cp-panel-dcs", 0, &cp_dcs, sizeof(cp_dcs));
     cp_pnl.on = true;
     cp_pnl.t0_wall_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    a6700_ckpt_host(&cp_pnl.t0_wall_ns, sizeof(cp_pnl.t0_wall_ns));
+    a6700_ckpt_host(&cp_pnl.log, sizeof(cp_pnl.log));       /* opened again by the next picture */
     error_printf("sony-a6700-cp: cp-panel=on: VPH OSD port R5 0xF42A1480 latched at GO, scanned out at the "
                  "VPH_PNL tick as rgba4444 into %s; cp-panel-video=%s (R4 0xF42A1400 in colour under the OSD, "
                  "stand-in layout for the compressed YC [A])\n", cp_scanout_dir, cp_panel_video ? "on" : "off");

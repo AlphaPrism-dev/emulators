@@ -47,6 +47,7 @@
 #include "system/reset.h"
 #include "exec/address-spaces.h"
 #include "../misc/a6700-sio.h"
+#include "a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-timebase.h"
 #include "a6700-snap.h"
 

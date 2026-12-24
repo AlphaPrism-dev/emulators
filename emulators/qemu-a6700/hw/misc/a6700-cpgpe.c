@@ -99,6 +99,7 @@
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
 #include "qemu/bswap.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define TYPE_A6700_CPGPE "a6700-cpgpe"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700CpGpeState, A6700_CPGPE)

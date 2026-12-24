@@ -82,6 +82,7 @@
 #include "qom/object.h"
 #include "exec/memory.h"
 #include "target/arm/cpu.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-cpjpeg-dec.h"
 
 #define TYPE_A6700_CPJPEG "a6700-cpjpeg"

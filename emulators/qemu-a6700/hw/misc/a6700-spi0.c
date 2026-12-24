@@ -94,6 +94,7 @@
 #include "io/channel-socket.h"
 #include "chardev/char-socket.h"
 #include "a6700-spi0.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 OBJECT_DECLARE_SIMPLE_TYPE(A6700Spi0State, A6700_SPI0)
 

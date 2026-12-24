@@ -88,6 +88,7 @@
 #include "chardev/char-socket.h"
 #include "system/runstate.h"
 #include "a6700-sio.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 OBJECT_DECLARE_SIMPLE_TYPE(A6700SioState, A6700_SIO)
 
