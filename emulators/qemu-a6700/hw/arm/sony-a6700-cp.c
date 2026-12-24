@@ -3994,9 +3994,12 @@ static struct {
  *       parameter its mode scripts set to 0x00 / 0x40 / 0x80 / 0xC0 (PNL message 3), and DT 0x05
  *       cmds 0x28 / 0x29 / 0x10 / 0x11 (display off / on, sleep in / out).
  *   [W] MIPI DCS: address mode bit 6 reverses the column order, bit 7 the page order.
- *   [I] the panel's columns are the horizontal axis of the 720 x 480 picture.
+ *   [I] the panel's columns run along the vertical axis of the 720 x 480 picture: the selfie
+ *       position turns the side-hinged screen upside down, and the firmware then sends bit 6
+ *       alone, so bit 6 must be top/bottom for the viewer to see an upright (mirrored) picture.
  *   [A] the panel shows pictures until a display-off or sleep-in command arrives.
- * The picture is the one on the glass in its own frame; touch positions stay in that frame.
+ * The picture is the one on the glass in its own frame (the physical turn of the screen is not
+ * applied); touch positions stay in that frame.
  * Long packets, other commands, the transfer status and read-back are not modelled.
  */
 #define CP_PNL_DSI_BASE     0xF1250000ULL
@@ -4293,8 +4296,8 @@ static void cp_panel_frame(int64_t now)
                 for (int i = 0; i < 3; i++) {
                     c[i] = (c[i] * a + (v8[i] * 15 + 127) / 255 * (15 - a) + 7) / 15;
                 }
-                uint32_t gx = cp_dcs.address_mode & 0x40 ? w - 1 - x : x;
-                uint32_t gy = cp_dcs.address_mode & 0x80 ? h - 1 - y : y;
+                uint32_t gx = cp_dcs.address_mode & 0x80 ? w - 1 - x : x;
+                uint32_t gy = cp_dcs.address_mode & 0x40 ? h - 1 - y : y;
 
                 stw_le_p(out + 2 * ((size_t)gy * w + gx),
                          (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
@@ -16599,7 +16602,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-panel-dcs", cp_get_cp_panel_dcs, cp_set_cp_panel_dcs);
     object_class_property_set_description(oc, "cp-panel-dcs",
         "[model] the rear panel obeys the DCS packets sent through 0xF1250000 +0x06C: address mode "
-        "0x36 (bit 6 mirrors columns, bit 7 pages [W]) and display off / sleep in = black picture; "
+        "0x36 (bit 6 flips top/bottom, bit 7 left/right [I]) and display off / sleep in = black picture; "
         "needs cp-panel=on (default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-panel-video", cp_get_cp_panel_video, cp_set_cp_panel_video);
     object_class_property_set_description(oc, "cp-panel-video",

@@ -722,6 +722,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-camv-dmy": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-camv-sync": {
     "group": "model",
     "type": "bool"
@@ -911,6 +915,10 @@
     "type": "bool"
    },
    "cp-panel": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-panel-dcs": {
     "group": "model",
     "type": "bool"
    },
