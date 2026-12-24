@@ -147,21 +147,24 @@ static Notifier a6700_timebase_poll_notifier = { .notify = a6700_timebase_poll_d
  * next boundary; a file-scope cut, not a field, so the snapshot layout is unchanged).  A cut is a stop inside the
  * epoch, not a boundary: the epoch count, the SPI0 boundary note and the outbox flush are left alone (plan U
  * notes 2).  Ignored without a quantum, at or after the next boundary, or at or before the clock.
+ * True when a stop at ns will be made inside this epoch.  Under parallel-time (patch 0021) a cut armed inside an open
+ * round fires at the round's end, at most 10 us late: what waits for the stop must not rely on the cut's exact time.
  */
 static int64_t a6700_timebase_cut_ns;   /* 0 = no cut pending */
 
-static inline void a6700_timebase_cut(int64_t ns)
+static inline bool a6700_timebase_cut(int64_t ns)
 {
     A6700Timebase *tb = a6700_bar.tb;
 
     if (!tb || !tb->quantum_ns || ns >= tb->next_ns || ns <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
-        return;
+        return false;
     }
     if (a6700_timebase_cut_ns && a6700_timebase_cut_ns <= ns) {
-        return;
+        return a6700_timebase_cut_ns == ns;
     }
     a6700_timebase_cut_ns = ns;
     timer_mod(tb->timer, ns);
+    return true;
 }
 
 static void a6700_timebase_fire(void *opaque)

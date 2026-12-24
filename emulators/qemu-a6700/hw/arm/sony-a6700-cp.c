@@ -4958,9 +4958,10 @@ static void cp_link_line(unsigned id, bool level)
 }
 
 /* plan AR: the CP's SIO frame asks for a stop at the end of its time T (a min against the epoch's boundary) */
-static void cp_sio_cut_stop(int64_t ns)
+static bool cp_sio_cut_stop(int64_t ns)
 {
-    a6700_timebase_cut(ns);
+    /* true: the stop is a cut inside the epoch, and so is Darwin's (A6700_SIO_SETTLE_NS later) */
+    return a6700_timebase_cut(ns) && ns + A6700_SIO_SETTLE_NS < ((A6700Timebase *)a6700_bar.tb)->next_ns;
 }
 
 static void cp_siox_exit(Notifier *n, void *data)

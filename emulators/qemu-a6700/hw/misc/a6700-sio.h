@@ -68,7 +68,7 @@ void a6700_sio_poff_line(void *opaque, int n, int level);
  * the CP comes first and Darwin's last character event (at stamp + T) has fired when Darwin stops.
  */
 #define A6700_SIO_SETTLE_NS 64
-typedef void (*A6700SioCutFn)(int64_t ns);
+typedef bool (*A6700SioCutFn)(int64_t ns);     /* true: the stop at ns will be made inside this epoch */
 /* plan U.1 (file scope, set before the device is realized, like spi0-boundary-apply): stamped link and cut hook */
 void a6700_sio_set_boundary_apply(bool on);
 void a6700_sio_set_cut(A6700SioCutFn fn);

@@ -552,6 +552,41 @@ static bool sio_answer(A6700SioState *s, uint32_t n, uint8_t tx0, int64_t deadli
     return true;
 }
 
+/* test-block-begin: sio-cp-stop */
+/*
+ * The CP's frame in flight (one CP link per process; file scope, layout-neutral).  Its answer may be read only after
+ * the CP has stopped at or after the frame's end, because only then does the launcher run Darwin through the frame.
+ * The end-of-T timer alone does not show that: under parallel-time a cut armed inside an open round fires at the round's
+ * end, together with the timer when T ends inside that round, and the read would block the loop that has to stop the CP.
+ */
+static bool sio_cp_inside;      /* the last stop asked for is a cut inside the epoch */
+static bool sio_cp_stopped;     /* the CP has resumed from such a stop: Darwin has run through the frame */
+
+static void sio_cp_ask(int64_t ns)
+{
+    sio_cp_inside = sio_cut_fn(ns);
+}
+
+/*
+ * A resume with a CP frame in flight.  Before end: ask for the stop again (a boundary came first).  At or past end: the
+ * stop was made, unless it was a full boundary at which Darwin has run only up to the frame's end; then one more stop
+ * SETTLE later.  Returns the time of the end-of-T timer, 0 while no stop has been made.
+ */
+static int64_t sio_cp_resume(int64_t now, int64_t end)
+{
+    if (now < end) {
+        sio_cp_ask(end);
+        return 0;
+    }
+    if (!sio_cp_inside && now < end + A6700_SIO_SETTLE_NS) {
+        sio_cp_ask(now + A6700_SIO_SETTLE_NS);
+        return 0;
+    }
+    sio_cp_stopped = true;
+    return MAX(now, end + A6700_SIO_SETTLE_NS);
+}
+/* test-block-end: sio-cp-stop */
+
 static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t t_ns, int64_t deadline)
 {
     uint8_t body[DW_LINK_MAX_PAYLOAD];
@@ -568,8 +603,13 @@ static bool sio_exchange(A6700SioState *s, uint32_t n, int64_t t_ns, int64_t dea
         stl_le_p(body + 12, (uint32_t)t_ns);     /* plan Y.1: T, 0 = one frame at the stamp */
         hdr += DW_LINK_STAMP;
         s->cp_end = stamp + t_ns;
-        if (sio_cut_fn) {
-            sio_cut_fn(s->cp ? s->cp_end : stamp + A6700_SIO_CUT_NS);   /* plan AR: the CP stops at the end of T */
+        if (s->cp) {
+            sio_cp_stopped = !sio_cut_fn;                   /* without a cut hook there is no stop to wait for */
+            if (sio_cut_fn) {
+                sio_cp_ask(s->cp_end);                      /* plan AR: the CP stops at the end of T */
+            }
+        } else if (sio_cut_fn) {
+            sio_cut_fn(stamp + A6700_SIO_CUT_NS);
         }
         a6700_sio_count_queue(true);
     }
@@ -653,6 +693,9 @@ static void sio_busy_fire(void *opaque)
 {
     A6700SioState *s = opaque;
 
+    if (s->cp && !sio_cp_stopped) {
+        return;                     /* the stop is still to come: its resume arms the timer again */
+    }
     s->inflight = false;
     if (s->cp) {
         if (!sio_answer(s, s->cp_n, s->data[0], g_get_monotonic_time() + SIO_WAIT_US)) {
@@ -665,7 +708,7 @@ static void sio_busy_fire(void *opaque)
     sio_update_irq(s);
 }
 
-/* plan AR: a frame of the CP in flight across a boundary asks for its stop at the end of T again when the machine resumes */
+/* plan AR: a resume with a frame in flight: the CP sees whether its stop was made; the AP asks for its cut again */
 static void sio_vm_change(void *opaque, bool running, RunState state)
 {
     A6700SioState *s = opaque;
@@ -675,7 +718,15 @@ static void sio_vm_change(void *opaque, bool running, RunState state)
         sio_line_apply(s);
     }
     if (running && s->inflight && sio_cut_fn) {
-        sio_cut_fn(s->cp_end);
+        if (!s->cp) {
+            sio_cut_fn(s->cp_end);
+        } else if (!sio_cp_stopped) {
+            int64_t at = sio_cp_resume(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), s->cp_end);
+
+            if (at) {
+                timer_mod(s->busy_timer, at);
+            }
+        }
     }
 }
 

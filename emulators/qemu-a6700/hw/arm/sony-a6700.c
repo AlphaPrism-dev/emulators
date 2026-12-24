@@ -22854,9 +22854,9 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
 #define A6700_SIO0_GIC_INPUT 0xE5          /* [O] GPL irqs.h: 261 - 32 */
 
 /* plan U.1.2: the SIO channel's stamped START asks for a stop at the cut (a min against the epoch's boundary) */
-static void a6700_sio_cut_stop(int64_t ns)
+static bool a6700_sio_cut_stop(int64_t ns)
 {
-    a6700_timebase_cut(ns);
+    return a6700_timebase_cut(ns);
 }
 
 static void a6700_create_darwin_sio(DeviceState *gic)
