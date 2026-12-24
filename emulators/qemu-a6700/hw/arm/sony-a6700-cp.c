@@ -7562,8 +7562,10 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
  * samples.  Active area 2072 x 1382 = the geometry of the L0 write ports (+0x24 = 4144 bytes of 16-bit containers,
  * 1382 lines) [I].  CFA order RGGB, 14-bit samples, black level 512 [A]: no sensor register or CamCore setting that
  * fixes them is decoded.  Upper two thirds: 8 colour bars (white, yellow, cyan, green, magenta, red, blue, black);
- * below: a grey ramp, black at the left; a 1-line white frame at the edge; a black "L" in the top left corner.
+ * below: a grey ramp, black at the left; a white frame at the edge, 8 lines wide so it survives the reduction to
+ * the 720 x 480 panel; a black "L" in the top left corner.
  */
+#define CP_SCENE_FRAME  8
 #define CP_SCENE_W      2072
 #define CP_SCENE_H      1382
 #define CP_SCENE_BLACK  512
@@ -7576,7 +7578,8 @@ static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
     bool mark = (x >= 32 && x < 64 && y >= 32 && y < 224) || (x >= 32 && x < 160 && y >= 192 && y < 224);
     unsigned rgb = bar[x * 8 / CP_SCENE_W];
 
-    if (x == 0 || y == 0 || x == CP_SCENE_W - 1 || y == CP_SCENE_H - 1) {
+    if (x < CP_SCENE_FRAME || y < CP_SCENE_FRAME || x >= CP_SCENE_W - CP_SCENE_FRAME ||
+        y >= CP_SCENE_H - CP_SCENE_FRAME) {
         c[0] = c[1] = c[2] = 255;
     } else if (mark) {
         c[0] = c[1] = c[2] = 0;
