@@ -62,6 +62,9 @@ cp "$HERE/hw/misc/a6700-cpjpeg-dec.h" "$SRC/hw/misc/a6700-cpjpeg-dec.h"
 cp "$HERE/hw/misc/a6700-arw2.h" "$SRC/hw/misc/a6700-arw2.h"
 # CP GPE FIFO accounting (E9502); created only with cp-gpe=fifo on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-cpgpe.c" "$SRC/hw/misc/a6700-cpgpe.c"
+# Generic CP lens (cp-lens on sony-a6700-cp, default on).
+cp "$HERE/hw/misc/a6700-lens.c" "$SRC/hw/misc/a6700-lens.c"
+cp "$HERE/hw/misc/a6700-lens.h" "$SRC/hw/misc/a6700-lens.h"
 # SPI0 PL022 with master and slave mode + the AP<->CP SPI0 link (E6700003); created only with
 # spi0-link on sony-a6700 or cp-spi0-slave on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-spi0.c" "$SRC/hw/misc/a6700-spi0.c"
@@ -115,6 +118,7 @@ new = [ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files(
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpjpeg.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-spi0.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-lens.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))"]

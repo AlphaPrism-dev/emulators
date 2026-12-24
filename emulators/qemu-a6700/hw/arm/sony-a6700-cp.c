@@ -65,6 +65,7 @@
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
+#include "../misc/a6700-lens.h"
 #include "a6700-logrl.h"
 #include "a6700-sha.h"
 #include "a6700-snap.h"
@@ -5867,6 +5868,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic, bool dmy)
 #define CP_TOUCH_INT_IDLE "17.20,"      /* the touch controller's INT, only with cp-input */
 static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
+static bool cp_lens;          /* cp-lens: a generic lens on the mount (hw/misc/a6700-lens.c) */
 
 /*
  * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
@@ -15790,11 +15792,14 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
          */
         bool adam_boot = s->adam_stub || cp_adam_model;   /* plan AI: P9.4 = 1 for either Adam */
+        /* a mounted lens holds P17.21 low; it needs the pin interrupts and the DMAC page */
+        bool lens_on = cp_lens && s->cp_gpioint && s->dma330;
+        bool detect_open = cp_lens_detect_open && !lens_on;
         g_autofree char *high = g_strdup_printf("%s%s%s%s%s%s", adam_boot ? "9.4" : "",
-                                                adam_boot && cp_lens_detect_open ? "," : "",
-                                                cp_lens_detect_open ?
+                                                adam_boot && detect_open ? "," : "",
+                                                detect_open ?
                                                 CP_LENS_DETECT_RESET_HIGH : "",
-                                                adam_boot || cp_lens_detect_open ? "," : "",
+                                                adam_boot || detect_open ? "," : "",
                                                 cp_input ? CP_TOUCH_INT_IDLE : "",
                                                 CP_CTL_IDLE_HIGH);
         if (s->cp_sio_peer_bonobo) {    /* the Bonobo MCU's ready line, see cp_siop_status */
@@ -15825,6 +15830,13 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (s->cp_gpioint) {
         cp_create_gpioint(sysmem, gpio, gic);
+    }
+    if (cp_lens) {
+        if (s->cp_gpioint && s->dma330) {
+            a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32));
+        } else {
+            error_printf("sony-a6700-cp: cp-lens inert: needs cp-gpioint and cp-dma330\n");
+        }
     }
     if (cp_sio_link) {      /* plan AV: Darwin P09 is the input port 0x11 pin 0x10 (G2) */
         cp_link_line_irq = qdev_get_gpio_in(gpio, 17 * 32 + 16);
@@ -17585,6 +17597,19 @@ static void cp_set_vph_line_frame(Object *obj, bool value, Error **errp)
  */
 static bool cp_lens_detect_open = true;
 
+/* cp-lens (default on; =off: empty mount): contract in hw/misc/a6700-lens.c */
+static bool cp_lens = true;
+
+static bool cp_get_lens(Object *obj, Error **errp)
+{
+    return cp_lens;
+}
+
+static void cp_set_lens(Object *obj, bool value, Error **errp)
+{
+    cp_lens = value;
+}
+
 static bool cp_get_lens_detect_open(Object *obj, Error **errp)
 {
     return cp_lens_detect_open;
@@ -18549,6 +18574,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "the selected reference advances MTG VFC9 0xF541164C[23:0] "
                                           "by 1 (while VFC_EN bit 9 is set) (default: on, =off "
                                           "for a control)");
+    object_class_property_add_bool(oc, "cp-lens", cp_get_lens, cp_set_lens);
+    object_class_property_set_description(oc, "cp-lens",
+                                          "[model] a generic 35 mm F2.8 lens mounted from power-on: "
+                                          "P17.21, handshake, LIF protocol on the CP UART 0xF1001000 "
+                                          "with DMA (default: on; off = empty mount)");
     object_class_property_add_bool(oc, "cp-lens-detect-open", cp_get_lens_detect_open,
                                    cp_set_lens_detect_open);
     object_class_property_set_description(oc, "cp-lens-detect-open",
