@@ -308,7 +308,7 @@ static unsigned sio_lineq_n;
 static SioStash sio_stash[4];
 static unsigned sio_stash_n;
 static A6700SioLineFn sio_line_fn;
-static bool sio_line_level[DW_LINE_P24 + 1];    /* the last applied level per id */
+static bool sio_line_level[DW_LINE_P1A + 1];    /* the last applied level per id */
 static A6700SioState *sio_cp;                   /* the CP's link, once greeted */
 static uint64_t sio_line_applied;
 
@@ -322,6 +322,7 @@ void a6700_sio_redrive_line(void)
     if (sio_line_fn) {
         sio_line_fn(DW_LINE_P09, sio_line_level[DW_LINE_P09]);
         sio_line_fn(DW_LINE_P24, sio_line_level[DW_LINE_P24]);
+        sio_line_fn(DW_LINE_P1A, sio_line_level[DW_LINE_P1A]);
     }
 }
 
@@ -329,7 +330,8 @@ static bool sio_line_take(A6700SioState *s, const uint8_t *body, uint32_t len)
 {
     SioLine l;
 
-    if (len != DW_LINE_LEN || (body[0] != DW_LINE_P09 && body[0] != DW_LINE_P24) || body[1] > 1 || !sio_line_fn) {
+    if (len != DW_LINE_LEN || (body[0] != DW_LINE_P09 && body[0] != DW_LINE_P24 && body[0] != DW_LINE_P1A) ||
+        body[1] > 1 || !sio_line_fn) {
         sio_fail(s, "LINE frame length, id or level");
         return false;
     }

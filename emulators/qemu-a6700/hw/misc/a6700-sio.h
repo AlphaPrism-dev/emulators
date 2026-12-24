@@ -43,6 +43,10 @@
 #define DW_LINE_P24        3
 #define DW_LINE_CAP_REQ    4
 #define DW_LINE_EXP_READY  5
+/* Darwin P1A -> CP port 0x11 pin 0x0F [I]: the exposure hotline.  Darwin raises P1A once it saw EXP_READY (state 0x0E,
+ * 0x1D74A) and lowers it at the end of the capture (0x1D418) [O]; the CP's ISR 0x72FA1A reads that pin (pair 0x16EF88C
+ * [O real CP RAM]) and runs the CA_BEFORE_EXP callback on a high level, the other one on a low level [O]. */
+#define DW_LINE_P1A        6
 /*
  * The CP's capture request, a qemu_irq handler on the CP's GPIO 11.26 drive level.  The CP firmware raises the pin for
  * CaifCom CAP_REQ (Backup 0x00F90455/56, 0x72E9B4) [O] and Darwin takes a capture event on a high level of P29 (INT05,

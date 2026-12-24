@@ -3095,6 +3095,7 @@ static void adc_update_irq(unsigned u)
     }
 }
 
+/* test-block-begin: darwin-adc-priority */
 static void adc_convert_priority(unsigned u)
 {
     uint32_t base = 0x27000 + 0x100 * u;
@@ -3114,6 +3115,7 @@ static void adc_convert_priority(unsigned u)
         dw.io[base + 1] |= 0x40;                               /* PCIF */
     }
 }
+/* test-block-end: darwin-adc-priority */
 
 static void adc_convert_ch(unsigned u, unsigned ch)
 {
@@ -3525,7 +3527,7 @@ static bool dw_p09_level(uint32_t pfr0, uint32_t ddr0, uint32_t pdor0)
 }
 /* test-block-end: darwin-line */
 
-static bool dw_line_level, dw_p24_level;    /* the levels last sent (file scope, layout-neutral) */
+static bool dw_line_level, dw_p24_level, dw_p1a_level;  /* the levels last sent (file scope, layout-neutral) */
 
 static void dw_line_send(unsigned id, bool level)
 {
@@ -3537,7 +3539,13 @@ static void dw_line_send(unsigned id, bool level)
     dw_link_send(1, DW_LINK_LINE, b, sizeof(b));
 }
 
-/* A write to PFRx, DDRx or PDORx of port 0 or 2: sends a line that changed (the CP link must have greeted). */
+/* Darwin P1A (port 1 pin 10): the exposure hotline, DW_LINE_P1A (a6700-sio.h).  Sent like P09. */
+static bool dw_p1a_now(void)
+{
+    return dw_out_level(st_get(0x33004, 4), st_get(0x33204, 4), st_get(0x33404, 4), 10);
+}
+
+/* A write to PFRx, DDRx or PDORx of port 0, 1 or 2: sends a line that changed (the CP link must have greeted). */
 static void dw_line_update(void)
 {
     bool now = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
@@ -3553,6 +3561,12 @@ static void dw_line_update(void)
         dw_p24_level = p24;
         if (dw_lk[1].hello_ok) {
             dw_line_send(DW_LINE_P24, p24);
+        }
+    }
+    if (dw_p1a_now() != dw_p1a_level) {
+        dw_p1a_level = !dw_p1a_level;
+        if (dw_lk[1].hello_ok) {
+            dw_line_send(DW_LINE_P1A, dw_p1a_level);
         }
     }
 }
@@ -3652,9 +3666,11 @@ static void dw_line_reset(void *opaque)
     }
     dw_line_level = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
     dw_p24_level = dw_out_level(st_get(0x33008, 4), st_get(0x33208, 4), st_get(0x33408, 4), 4);
+    dw_p1a_level = dw_p1a_now();
     if (dw_lk[1].hello_ok) {
         dw_line_send(DW_LINE_P09, dw_line_level);
         dw_line_send(DW_LINE_P24, dw_p24_level);
+        dw_line_send(DW_LINE_P1A, dw_p1a_level);
     }
 }
 
@@ -5288,6 +5304,7 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
         if (who) {
             dw_line_send(DW_LINE_P09, dw_line_level);   /* plan AV: the levels after the connect */
             dw_line_send(DW_LINE_P24, dw_p24_level);
+            dw_line_send(DW_LINE_P1A, dw_p1a_level);
         }
         return;
     }
@@ -5656,7 +5673,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
     case BK_BT:     ok = dw_bt_write(off, o, size, val); break;
     case BK_OCU:    ok = dw_ocu_write(off, o, size, val); break;
     case BK_GPIO:   ok = !(o < 0x340 && o + size > 0x300); if (ok) { st_put(off, size, val); }
-                    if (ok && ((o & ~0x608) < 4)) {
+                    if (ok && ((o & ~0x60C) < 4)) {
                         dw_line_update();       /* plan AV: PFR, DDR or PDOR of port 0 or 2 */
                     }
                     if (ok && ((o >= 0x18 && o < 0x1C) || (o >= 0x218 && o < 0x21C) || (o >= 0x418 && o < 0x41C))) {
