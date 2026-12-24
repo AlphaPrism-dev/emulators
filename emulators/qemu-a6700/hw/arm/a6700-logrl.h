@@ -40,6 +40,12 @@ typedef struct A6700LogRL {
 } A6700LogRL;
 
 static bool a6700_logrl_full;           /* log-level=full */
+
+/*
+ * The DMA330 exec-line limit of hw/dma/pl330.c (patch_pl330_exec_limit.py) is per process: each machine's
+ * log-level setter copies its level there, so log-level=full also writes every `pl330-reg: exec` line.
+ */
+extern bool a6700_pl330_log_full;
 static A6700LogRL *a6700_logrl_head;
 static bool a6700_logrl_registered;
 

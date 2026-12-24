@@ -23,6 +23,7 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/rr-resume.h"
 #include "qemu/error-report.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
@@ -36,6 +37,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/sysbus.h"
+#include "hw/i2c/i2c.h"
 #include "migration/vmstate.h"
 #include "migration/blocker.h"
 #include "migration/qemu-file-types.h"
@@ -58,9 +60,13 @@
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
+#include "a6700-bcm-bt.h"
+#include "a6700-bcm-wlan.h"
 #include "a6700-logrl.h"
 #include "../misc/a6700-spi0.h"
+#include "../misc/a6700-busform.h"
 #include "../misc/a6700-sio.h"
+#include "../misc/a6700-ddr.h"
 
 /*
  * F-130: in a lockstep run every AP machine line written from this file carries the epoch, appended
@@ -198,10 +204,13 @@ static void a6700_load_boot(MachineState *machine)
 
 
 /* arm,pl330 DMA controllers from the device tree: mdma@F1056000 (disabled in the DT, SPI 0x50..)
- * and mdma@F1057000 (enabled, SPI 0x71..0x78). The first interrupt is wired to the abort line and
- * every event line; the real event-to-SPI split of the SoC is not known yet. */
-static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base, unsigned spi0,
-                               bool dmaend_flush)
+ * and mdma@F1057000 (enabled, SPI 0x71..0x78). Event line k is spi0+k. The abort line goes to a
+ * dedicated SPI per the live GICD (2026-12-13 dumps, EMULATOR_BACKLOG AP-04): ISENABLER carries
+ * 112-119 (DMA330 #0 events), 144 (#0 abort), 145-152 (#1 events) and 177 (#1 abort); INTID =
+ * SPI + 32, so the aborts are SPI 0x70 and 0x91. abort_spi = spi0 restores the pre-AP-04 shared
+ * wiring (the pl330-abort-line=off control). */
+static DeviceState *a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
+                                       unsigned spi0, unsigned abort_spi, bool dmaend_flush)
 {
     DeviceState *dev = qdev_new("pl330");
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -233,10 +242,11 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
     object_property_set_link(OBJECT(dev), "memory", OBJECT(dma), &error_abort);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, base);
-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, abort_spi));
     for (i = 0; i < 8; i++) {
         sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
     }
+    return dev;
 }
 
 
@@ -252,7 +262,8 @@ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base,
  *    rule). The +0xF10/+0xF1C/+0xF20 semantics rest on upstream scu.h alone [W]: neither GPL
  *    regs-scu.h nor platform.h names those offsets.
  *  - DDRC(0..3) at 0xF105A000 + 0x1000*n: INTSTAT is DDR_CTL(275) = +0x44C; the mode-register
- *    write (bit 26) and low-power-command (bit 5) completions are reported as done.
+ *    write (bit 26) and low-power-command (bit 5) completions are reported as done (forced, with
+ *    ddrc-cmd=off; plan R.2 ddrc-cmd replaces the forced bits with the command model, see below).
  *  - USB PHY CFGR0 at 0xF1080020: base [O] (GPL cxd-phy.c:295/351-354; [W] upstream usb_phy.h,
  *    same CXD90057); bit 18 SRAM_INIT_DONE, bit 16 SRAM_BYPASS (resets to 1 [W upstream]; the
  *    reset value is switchable, `usbphy-sram-bypass=off` restores the pre-E6700002 zero).
@@ -689,6 +700,16 @@ static A6700CryptWindow *a6700_create_crypt_window(MemoryRegion *sysmem)
  * crypt-emmc.ko or emmc.ko [O-neg, relocations]), a unit
  * that is not a non-zero multiple of 16, a LENGTH that is not a multiple of the unit, a write
  * beyond LENGTH, a key reuse with no key loaded.
+ *
+ * Output status [O] (STATUS +0x04 bit 18): crypt-emmc.ko cryptEmmc_pio_read stops when bit 18 is
+ * set, and the ROM-boot loader's self-test loop (0xFE0536CC..0xFE0537A8, status test at 0xFE05B518)
+ * reads output while bit 18 is clear: a read loop 0xFE053738 pops 4 words per pass and re-tests
+ * bit 18, with no bound of its own. Bit 18 is therefore a FIFO "output empty" flag. A unit that is
+ * transformed becomes output; each of its bytes is popped when the consumer reads it (in place, the
+ * window buffer is the FIFO). Bit 18 is clear while transformed output is unread, else set. The
+ * operation stays alive after its last unit until that output is drained (then it ends) or the next
+ * CTRL write ends it. Bypass operations keep bit 18 set (no transformed output tracked) [A].
+ * With the model off, bit 18 stays forced set as before.
  */
 typedef struct A6700CryptXts {
     uint32_t *regs;             /* the crypt-emmc register words */
@@ -704,8 +725,10 @@ typedef struct A6700CryptXts {
     uint32_t len;
     uint32_t nunits;
     uint32_t done;              /* transformed units of the operation */
+    uint32_t read_bytes;        /* bytes of transformed units the consumer has read */
     uint8_t tweak[16];
     uint8_t *fill;              /* one bit per operation byte */
+    uint8_t *rfill;             /* one bit per operation byte: popped by a read */
     uint32_t *unit_fill;        /* written bytes per unit */
     uint64_t ops;
     uint64_t units;
@@ -713,14 +736,55 @@ typedef struct A6700CryptXts {
 
 static A6700CryptXts a6700_xts;
 
+/* STATUS bit 18 is clear while transformed output is unread [O, see the contract comment above]. */
+static bool a6700_xts_output_pending(void)
+{
+    return a6700_xts.active && !a6700_xts.bypass &&
+           (uint64_t)a6700_xts.done * a6700_xts.unit > a6700_xts.read_bytes;
+}
+
+/*
+ * PL330 #1 peripheral 0 request for the decrypt output (opt-in with crypt-emmc-xts=on,
+ * E6700004; with it off the line is never connected). The step-12 microcode at 0xFE06C728
+ * (run p-261214200946: DMAMOV SAR=0xF8000000, CCR 0x00BE42F9, DMALP x2 { DMAWFP p0; DMALDP;
+ * DMAST }) reads the crypt window right after the decrypt CTRL write. [O] Its instance is #1
+ * (0xF1057000): the DBGINST0 channel byte of that run is 1, and the loader stores the halfword
+ * 0x0101 at 0xFE06B220+0x94 (0xFE057C98), which is mdma table entry 1, whose base the bind
+ * 0xFE056780 writes as 0xF1057000. [O] The microcode waits on p0 of this instance before it reads
+ * the window; [I] p0 is wired to the decrypt output here. Busy (1) while a decrypt op is armed and
+ * its output is not all ready; 0 (QEMU's reset value, request allowed) otherwise, so encrypt,
+ * bypass and idle are unchanged. Before this the DMA copied the window before the SDHCI filled it,
+ * and the -408 FAT_E:PBR check at 0xFE05A504 failed.
+ */
+static qemu_irq a6700_xts_periph_irq;
+
+static bool a6700_xts_decrypt_hold(void)
+{
+    if (!a6700_xts.armed || (a6700_xts.ctrl & (BIT(5) | BIT(3)))) {
+        return false;
+    }
+    return !(a6700_xts.active && a6700_xts.done == a6700_xts.nunits &&
+             a6700_xts_output_pending());
+}
+
+static void a6700_xts_periph_update(void)
+{
+    if (a6700_xts_periph_irq) {
+        qemu_set_irq(a6700_xts_periph_irq, a6700_xts_decrypt_hold());
+    }
+}
+
 static void a6700_xts_end_op(void)
 {
     g_free(a6700_xts.fill);
+    g_free(a6700_xts.rfill);
     g_free(a6700_xts.unit_fill);
     a6700_xts.fill = NULL;
+    a6700_xts.rfill = NULL;
     a6700_xts.unit_fill = NULL;
     a6700_xts.active = false;
     a6700_xts.armed = false;
+    a6700_xts_periph_update();
 }
 
 static void a6700_xts_refuse(const char *why)
@@ -737,15 +801,24 @@ static void a6700_xts_reg_write(hwaddr word, const uint32_t *r)
     if (word != 0x00) {
         return;
     }
-    if (a6700_xts.active && !a6700_xts.bypass) {
+    if (a6700_xts.active && !a6700_xts.bypass &&
+        (a6700_xts.done < a6700_xts.nunits || a6700_xts_output_pending())) {
         A6700_LOG_RL("crypt-xts-abandon", LOG_UNIMP,
                      "a6700-crypt-xts: CTRL <- 0x%x ends op #%" PRIu64 " with %u of %u units "
-                     "transformed\n", r[0], a6700_xts.ops, a6700_xts.done, a6700_xts.nunits);
+                     "transformed, %" PRIu64 " output bytes unread\n", r[0], a6700_xts.ops,
+                     a6700_xts.done, a6700_xts.nunits,
+                     (uint64_t)a6700_xts.done * a6700_xts.unit - a6700_xts.read_bytes);
     }
     a6700_xts_end_op();
     if (r[0] & BIT(0)) {
         a6700_xts.armed = true;
         a6700_xts.ctrl = r[0];
+        if (a6700_xts_decrypt_hold()) {
+            A6700_LOG_RL("crypt-xts-periph-hold", LOG_UNIMP,
+                         "a6700-crypt-xts: CTRL 0x%x arms a decrypt: PL330 #1 peripheral 0 "
+                         "held until its output is ready\n", r[0]);
+        }
+        a6700_xts_periph_update();
     }
 }
 
@@ -839,9 +912,12 @@ static bool a6700_xts_latch(void)
     }
     a6700_xts.nunits = a6700_xts.len / a6700_xts.unit;
     a6700_xts.done = 0;
+    a6700_xts.read_bytes = 0;
     a6700_xts.fill = g_malloc0(a6700_xts.len / 8 + 1);
+    a6700_xts.rfill = g_malloc0(a6700_xts.len / 8 + 1);
     a6700_xts.unit_fill = g_new0(uint32_t, a6700_xts.nunits);
     a6700_xts.active = true;
+    a6700_xts_periph_update();
     if (a6700_xts.ops <= 8 || !(a6700_xts.ops & (a6700_xts.ops - 1))) {
         error_printf("a6700-crypt-xts: op #%" PRIu64 " %s LENGTH 0x%x unit 0x%x tweak "
                      "0x%016" PRIx64 "%016" PRIx64 "%s\n", a6700_xts.ops,
@@ -878,9 +954,9 @@ static void a6700_xts_unit(A6700CryptWindow *w, uint32_t u)
         return;
     }
     a6700_xts.units++;
-    if (++a6700_xts.done == a6700_xts.nunits) {
-        a6700_xts_end_op();
-    }
+    /* the operation stays alive until its output is drained (a6700_xts_window_read) */
+    a6700_xts.done++;
+    a6700_xts_periph_update();
 }
 
 static void a6700_xts_window_write(A6700CryptWindow *w, hwaddr off, unsigned size)
@@ -923,18 +999,40 @@ static void a6700_xts_window_write(A6700CryptWindow *w, hwaddr off, unsigned siz
 
 static void a6700_xts_window_read(hwaddr off, unsigned size)
 {
+    hwaddr b;
     uint32_t u;
 
     if (!a6700_xts.active || a6700_xts.bypass || off >= a6700_xts.len) {
         return;
     }
     u = off / a6700_xts.unit;
+    if (a6700_xts.unit_fill[u] != a6700_xts.unit && !a6700_xts.encrypt) {
+        a6700_xts_refuse("window read before its unit is decrypted");
+        return;
+    }
     if (a6700_xts.unit_fill[u] != a6700_xts.unit) {
         A6700_LOG_RL("crypt-xts-early-r", LOG_UNIMP,
                      "a6700-crypt-xts: op #%" PRIu64 " read +0x%" HWADDR_PRIx " size %u of "
                      "unit %u before it is complete (%u of %u bytes)\n", a6700_xts.ops, off,
                      size, u, a6700_xts.unit_fill[u], a6700_xts.unit);
     }
+    /*
+     * The pop: each read byte of a transformed unit counts once (its own unit decides); bytes of
+     * unfinished units do not count.
+     */
+    for (b = off; b < off + size && b < a6700_xts.len; b++) {
+        u = b / a6700_xts.unit;
+        if (a6700_xts.unit_fill[u] != a6700_xts.unit ||
+            (a6700_xts.rfill[b >> 3] & (1u << (b & 7)))) {
+            continue;
+        }
+        a6700_xts.rfill[b >> 3] |= 1u << (b & 7);
+        a6700_xts.read_bytes++;
+    }
+    if (a6700_xts.done == a6700_xts.nunits && !a6700_xts_output_pending()) {
+        a6700_xts_end_op();
+    }
+    a6700_xts_periph_update();
 }
 
 static void a6700_xts_exit(Notifier *n, void *data)
@@ -1356,18 +1454,21 @@ static void a6700_create_spacc(MemoryRegion *sysmem, bool id, bool engine)
 }
 
 /*
- * E9453 sd-card-detect (opt-in): mcmn_drv.ko card detect for root 0x20 (mmca, bound to
- * /nondev/rm2 by Backup key 0xD9013E = 2) reads the ioremapped word PA 0xF1388F44
- * (mcmnd_insmedia_arch_init) and returns bit 24 raw (FUN_0010ffa0 kind 1, not inverted);
- * the caller maps raw 0 to media code 3 (SD inserted) and raw 1 to 0 (none)
+ * E9453 sd-card-detect (default on, needs sd-slot): mcmn_drv.ko card detect for root 0x20
+ * (mmca, bound to /nondev/rm2 by Backup key 0xD9013E = 2) reads the ioremapped word PA
+ * 0xF1388F44 (mcmnd_insmedia_arch_init) and returns bit 24 raw (FUN_0010ffa0 kind 1, not
+ * inverted); the caller maps raw 0 to media code 3 (SD inserted) and raw 1 to 0 (none)
  * (FUN_001104a8, via case 6 of mcmnd_insmedia_checkinsertedmedia for slot 2 = mmca | 0xb0),
  * so the line is active low.  Write protect for mmca is bit 25 (getwpsw: protected when raw
- * != 0) [O].  With the property the word reads bits 24 and 25 as 0 (inserted, not
- * protected); without it the SCU RAM value (0 unless written, which also reads as
- * inserted).  The first reads are logged.
+ * != 0) [O].  mcmn_drv.ko has no interrupt (no request_irq in its imports): it polls this
+ * word [I].  With the property the word follows the slot's SD bus on every read: bit 24 = 1
+ * while no card is attached (empty slot, or a card removed at run time), 0 while one is;
+ * bit 25 = the card's read-only state.  Without it the SCU RAM value (0 unless written,
+ * which reads as inserted).  The first reads are logged.
  */
 #define A6700_SCU_MEDIA_DETECT 0xF1388F44
 static bool a6700_sd_detect;
+static SDBus *a6700_sd_bus;
 static unsigned a6700_sd_detect_reads;
 
 /* E9453: pass-through of the removable SDHCI interrupt (SPI 180) that logs the first raises. */
@@ -1427,8 +1528,71 @@ static void a6700_sd_irq_set(void *opaque, int n, int level)
 #define A6700_AP_BOOTROM_BASE 0xFFFF0000ULL
 #define A6700_AP_BOOTROM_SIZE 0xC000U
 static bool a6700_scu_decode;      /* scu-decode, default on */
+static bool a6700_scu_cmd;         /* scu-cmd, default on */
+/*
+ * AP-02 (EMULATOR_BACKLOG 2026-12-13 item 2a, [O] live camera snapshot s1/s9, identical):
+ * the 91 non-zero SCU words a running a6700 camera holds below +0x1000 (BOOTMODE +0xF10 is
+ * excluded: the ap-bootmode param owns it). These are POST-BOOT values, not proven power-on
+ * reset values: the clock driver reads the PLL words to compute rates, and on the emulator
+ * those words read zero (G23), so the seed exists to give the guest the same starting state
+ * the live camera shows. [A] Reset-state use; a guest that writes a word before reading it
+ * converges to its own value either way. scu-seed=off is the =off control (section 10).
+ */
+static const struct { uint16_t off; uint32_t val; } a6700_scu_seed[] = {
+    {0x0000, 0x00000FC7U}, {0x0010, 0x030FFFFFU}, {0x0020, 0x00000B0FU},
+    {0x0030, 0x306F010EU}, {0x0040, 0x013FFFFFU}, {0x0050, 0x000007C7U},
+    {0x0060, 0x0071EFFBU}, {0x0070, 0x01800001U}, {0x0080, 0x0000003EU},
+    {0x0100, 0x00176B00U}, {0x0104, 0x03006200U}, {0x0108, 0x01017F00U},
+    {0x010C, 0x0000000FU}, {0x0110, 0x00000007U}, {0x0114, 0x00000007U},
+    {0x0118, 0x00000025U}, {0x011C, 0x0000005FU}, {0x0120, 0x00002DE1U},
+    {0x0124, 0x00002DE1U}, {0x0128, 0x00002E65U}, {0x0200, 0x00000010U},
+    {0x0210, 0x1E000000U}, {0x0220, 0x00000111U}, {0x0240, 0x00000010U},
+    {0x0300, 0x01001FC0U}, {0x0310, 0x00077770U}, {0x0330, 0x0000003CU},
+    {0x0400, 0x00000401U}, {0x0410, 0x0007E000U}, {0x0430, 0x167AF030U},
+    {0x0440, 0x3FFFFFFFU}, {0x0450, 0x00000038U}, {0x04A0, 0x00000003U},
+    {0x04B0, 0x0000000FU}, {0x04E0, 0x00000001U}, {0x0500, 0x00000718U},
+    {0x0510, 0x167AF030U}, {0x0520, 0x3FFFFFFFU}, {0x05B0, 0x000007FEU},
+    {0x05F0, 0x000004B0U}, {0x0600, 0x00010000U}, {0x0780, 0x001FF3BEU},
+    {0x0790, 0x07FBEC1FU}, {0x07A0, 0x00000718U}, {0x07B0, 0x3B85FC00U},
+    {0x07C0, 0x1FB840F0U}, {0x07E0, 0x00000047U}, {0x07F0, 0x0000000FU},
+    {0x0800, 0x0000000FU}, {0x0840, 0x0000000FU}, {0x0850, 0x0000000FU},
+    {0x0860, 0x000003FCU}, {0x0870, 0x000002FFU}, {0x0880, 0x000002FFU},
+    {0x0890, 0x0000001FU}, {0x08A0, 0x0000001FU}, {0x08B0, 0x001DFAFBU},
+    {0x08C0, 0x07FFE080U}, {0x08D0, 0x0001E718U}, {0x08E0, 0x2381CC00U},
+    {0x08F0, 0x07690000U}, {0x0910, 0x00000044U}, {0x0920, 0x0000000FU},
+    {0x0930, 0x0000000FU}, {0x0970, 0x0000000FU}, {0x0980, 0x0000000FU},
+    {0x09A0, 0x000002FFU}, {0x09B0, 0x000002FFU}, {0x09C0, 0x0000001FU},
+    {0x09D0, 0x0000001FU}, {0x09E0, 0x004FFFFFU}, {0x09F0, 0x07FFE1FFU},
+    {0x0A00, 0x001FFF18U}, {0x0A10, 0x20000C00U}, {0x0A20, 0x3FFFFFFFU},
+    {0x0A40, 0x00000001U}, {0x0A50, 0x0000000FU}, {0x0A60, 0x0000000FU},
+    {0x0A70, 0x0000000FU}, {0x0A80, 0x00000003U}, {0x0A90, 0x00000003U},
+    {0x0AA0, 0x0000000FU}, {0x0AB0, 0x0000000FU}, {0x0B10, 0x00000720U},
+    {0x0F1C, 0x00000001U}, {0x0F40, 0x00000800U}, {0x0F44, 0x0C010000U},
+    {0x0F48, 0x00000005U}, {0x0F54, 0x00000101U}, {0x0F64, 0x00000001U},
+    {0x0F6C, 0x00000001U},
+};
 static bool a6700_tca_on;          /* tca, default on */
 static bool a6700_xreset_on;       /* xreset-req, default on */
+static bool a6700_gpio_absent_fault; /* gpio-absent-fault, default on (AP-03, 2026-12-13 live dumps) */
+static bool a6700_gpio_seed_live;   /* gpio-seed-live, default on (AP-13, 2026-12-13 udm_gpio snapshot) */
+static bool a6700_gpio_rom_reset;   /* gpio-rom-reset, default on (plan N; inert without gpio-seed-live) */
+static bool a6700_gpio_rom_boot;    /* ap-rom-boot copy for the GPIO reset (plan N, file scope) */
+/*
+ * AP-01 (pcie-iatu-unrolled, default on): the live camera reads DBI +0x900..0xFFF as
+ * 0xFFFFFFFF (except +0xB40=0x1, +0xB44=0xD2; EMULATOR_BACKLOG appendix 4a), which makes
+ * dw_pcie_setup_rc set iatu_unroll_enabled and program the unrolled ATU block at
+ * ctrlreg+0x300000 = 0xF7300000 instead of the classic +0x900 viewport. a6700_pcie_iatu
+ * is that window's storage (created only with pcie-ep=on); file-scope so the machine
+ * layout stays neutral (same rule as a6700_darwin_link).
+ */
+static bool a6700_pcie_iatu_unrolled;
+static bool a6700_pcie_rc_caps_live; /* AP-07: live RC cap chain + link preloads (pcie-ep only) */
+static struct A6700Regs *a6700_pcie_iatu;
+static bool a6700_pcie_ob_aperture; /* plan I: outbound aperture, needs pcie-ep and pcie-iatu-unrolled */
+static bool a6700_pcie_mem_link;    /* plan Q.3 (file scope, layout-neutral): MEM regions go to the CP */
+static bool a6700_pcie_mem_cp_map;  /* AA.3 pcie-mem-cp-map (file scope): bus 0x8_ is CP PA too, like 0xB_ */
+static bool a6700_pciedma_dw;       /* AA.3 pciedma-dw (file scope): DW eDMA v0 register model */
+static bool a6700_pcie_mem_window_seen; /* plan Q.3 mem_window: an enabled MEM outbound region was seen */
 static bool a6700_xreset_pending;  /* a reset request is in flight; cleared by the GPIO reset */
 static bool a6700_timer_count_reset = true; /* timer-count-reset, default on (E6700005 control) */
 /* E6700003 spi0-link (opt-in): the AP SPI0 master; SCU +0xF1C/+0xF20 writes are forwarded */
@@ -1439,6 +1603,79 @@ static DeviceState *a6700_spi0_dev;
  * (AGENTS.md section 10).
  */
 static char *a6700_darwin_link;
+
+/*
+ * DDR-PHY (ddr-phy, default on; sony_a6700_init copies the state field here): the DDRC latches of
+ * the regs write hook below. File-scope, so the latch rules add no struct field to the DDRC block.
+ */
+static bool a6700_ddr_latches;
+
+/*
+ * plan R.2 ddrc-cmd (AP DDRC only; default on, =off keeps the forced bits below and plain storage).
+ * Registers from the GPL regs-ddrc.h (drivers/udif/mach-cxd900xx/include/mach/regs-ddrc.h) [O names,
+ * bit positions]: WRMODE +0x2C4 (EXEC bit 25, CS_ALL bit 24, SINGLE bit 23, CS bit 8, MR bits 7:0),
+ * MRSINGLE0 +0x314 bits 7:0 (CS0), MRSINGLE1 +0x334 bits 23:16 (CS1), INTSTAT +0x44C (WRMODE bit 26,
+ * LPCMD_DONE bit 5), INTACK +0x454 (write 1 to clear), LPCMD +0x248 (command bits 14:8), LPSTATE_CS0
+ * +0x270 bits 30:24 and LPSTATE_CS1 +0x274 bits 6:0 (LPSTATE_IDLE 0x40 [O name]); START is DDRC+0x000
+ * bit 0 of each channel. Channel n is at +0x1000*n of the block.
+ *
+ * INTSTAT today (before ddrc-cmd): a6700_regs_word ORs bits 26 and 5 over the storage on every read
+ * (the canned reply that runs whether or not ddr-phy is on), and a6700-ddr.c latches bit 4 per channel
+ * and bit 23 on channel 0 into the storage (ddr-phy). With ddrc-cmd on the latches and the storage stay
+ * as they are; bit 26 is set only after a WRMODE EXEC has completed and has not been acked (bit 5: see
+ * plan R2 below). INTACK clears only the latched bit 26 when the written value has it set, so the
+ * group-D write 0x800000 cannot clear a pending completion.
+ *
+ * T_MRW = 10 ns [O LPDDR4 tMRW = max(10 nCK, 10 ns); 10 nCK is below 10 ns at this clock] on
+ * QEMU_CLOCK_VIRTUAL; completion is compared on each INTSTAT read (no timer). The state is file scope
+ * (no machine field) and is saved by a top-level vmstate section that is needed only when the option
+ * is on and the state is not the reset state.
+ *
+ * plan R2 (same option; supersedes the R LPSTATE and bit 5 rules above, GPL audit in the A19 model):
+ *  - LPCMD +0x248 command field bits 14:8, decoded per regs-ddrc.h [O: LPCMD_ENTER bit 0, LPCMD_EXIT
+ *    bit 1, state bits 4:2 with LPCMD_SREF = 4 << 2, gating MCKG bit 5 and MCCKG bit 6]. ENTER with SREF
+ *    (any gating) puts both chip selects of the channel into the SREF state and latches INTSTAT bit 5
+ *    at once (no datasheet or GPL timing is known [A]). Any other command (EXIT, DPD, unknown) is logged
+ *    once per channel and leaves the state unchanged.
+ *  - LPSTATE_CS0 (+0x270 bits 30:24) and LPSTATE_CS1 (+0x274 bits 6:0) are read-only: a read returns the
+ *    model state, not the stored bits. 0 before START; IDLE 0x40 after START [I: the GPL issue_lp_cmd
+ *    waits for it before a command]; SREF 0x44 after ENTER+SREF [A: IDLE valid bit | state code SREF = 4;
+ *    the real value is [U], an Open item]. The other bits of those words keep their storage.
+ *  - INTACK +0x454 writes 1 to clear: bit 26 (WRMODE) and bit 5 (LPCMD done), each only when the written
+ *    value has the bit set. The R INTSTAT diagnostic is gone: bit 5 is now a real latch.
+ *  - LPCMD readback and LP_AUTO_ENTRY_EN are plain storage [I: no automatic entry is modelled].
+ */
+static bool a6700_ddrc_cmd_on;      /* ddrc-cmd, set at init from the machine option */
+static A6700DdrcCmdState a6700_ddrc_cmd_st;     /* the AP instance (a6700-ddr.h, plan W.1) */
+
+static const VMStateDescription vmstate_a6700_ddrc_cmd_ch = {
+    .name = "a6700-ddrc-cmd-ch",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(mrw_pending, A6700DdrcCmdCh),
+        VMSTATE_INT64(mrw_deadline, A6700DdrcCmdCh),
+        VMSTATE_BOOL(mrw_done, A6700DdrcCmdCh),
+        VMSTATE_UINT8_ARRAY(mr_num, A6700DdrcCmdCh, 2),
+        VMSTATE_UINT8_ARRAY(mr_val, A6700DdrcCmdCh, 2),
+        VMSTATE_BOOL(lp_cmd, A6700DdrcCmdCh),
+        VMSTATE_BOOL_ARRAY_V(sref, A6700DdrcCmdCh, 2, 2),
+        VMSTATE_BOOL_V(lp_done, A6700DdrcCmdCh, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_a6700_ddrc_cmd = {
+    .name = "a6700-ddrc-cmd",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .needed = a6700_ddrc_cmd_dirty,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(ch, A6700DdrcCmdState, A6700_DDRC_CMD_NCH, 2,
+                             vmstate_a6700_ddrc_cmd_ch, A6700DdrcCmdCh),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static bool a6700_scu_aliased(hwaddr word)
 {
@@ -1460,27 +1697,69 @@ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
     hwaddr abs = s->base + off;
 
     if (abs >= 0xF105A000 && abs < 0xF105E000 && (abs & 0xFFF) == 0x44C) {
-        v |= BIT(26) | BIT(5);
+        if (a6700_ddrc_cmd_on) {
+            v = a6700_ddrc_cmd_intstat(&a6700_ddrc_cmd_st, v, (abs - 0xF105A000) >> 12);   /* plan R.2 */
+        } else {
+            v |= BIT(26) | BIT(5);
+        }
+    }
+    if (a6700_ddrc_cmd_on && abs >= 0xF105A000 && abs < 0xF105E000 &&
+        ((abs & 0xFFF) == 0x270 || (abs & 0xFFF) == 0x274)) {
+        v = a6700_ddrc_cmd_lpstate(&a6700_ddrc_cmd_st, s->r, (abs - 0xF105A000) >> 12, off & 0xFFF, v);   /* plan R.2 */
     }
     if (abs == 0xF1080020) {
         v |= BIT(18);
     }
-    if (abs == A6700_SCU_MEDIA_DETECT && a6700_sd_detect) {
+    if (abs == A6700_SCU_MEDIA_DETECT && a6700_sd_detect && a6700_sd_bus) {
+        bool in = sdbus_get_inserted(a6700_sd_bus);
+
         v &= ~(BIT(24) | BIT(25));
+        if (!in) {
+            v |= BIT(24);
+        } else if (sdbus_get_readonly(a6700_sd_bus)) {
+            v |= BIT(25);
+        }
         a6700_sd_detect_reads++;
         if (a6700_sd_detect_reads <= 4 ||
             !(a6700_sd_detect_reads & (a6700_sd_detect_reads - 1))) {
             qemu_log_mask(LOG_UNIMP, "a6700-sd: card detect word 0xF1388F44 read #%u -> "
-                          "0x%08x (bit 24 = 0: SD inserted, bit 25 = 0: not protected)\n",
-                          a6700_sd_detect_reads, v);
+                          "0x%08x (card %s)\n", a6700_sd_detect_reads, v,
+                          in ? "inserted" : "absent");
         }
+    }
+    if (a6700_pcie_iatu_unrolled && abs >= 0xF7000900 && abs < 0xF7001000) {
+        /*
+         * AP-01: the live camera's DBI +0x900..0xFFC reads all ones except +0xB40/+0xB44
+         * (appendix 4a). dw_pcie_setup_rc derives iatu_unroll_enabled from +0x900 ==
+         * 0xffffffff (vmlinux 0x8570-0x8580); with the override the guest programs the
+         * unrolled block at 0xF7300000 like the camera, and the EP config matching in
+         * a6700_pcie_ep_owns follows the unrolled slot 1 instead of the viewport.
+         */
+        if (abs == 0xF7000B40ULL) {
+            return 0x1;
+        }
+        if (abs == 0xF7000B44ULL) {
+            return 0xD2;
+        }
+        return 0xFFFFFFFF;
     }
     if (abs == A6700_CRYPT_EMMC_BASE + 4) {
         /*
          * crypt-emmc.ko status: it requires bits 18 and 20 set after programming the
          * key block and bit 0 (busy) clear. Ready bits only; no AES-XTS is performed.
+         * Bit 1: the ROM-boot loader's setKey (0xFE053574 -> 0xFE05B4F0) and its operation
+         * builder (0xFE04D768) return error 8 when bit 1 is clear, where crypt-emmc.ko's
+         * cryptEmmc_setKey returns the same 8 when bit 0 is set [O, E6700004]; bit 1 is read
+         * as the idle/ready complement of bit 0 (busy) [I]. crypt-emmc.ko never tests bit 1.
+         * Bit 18 (output empty) is computed per read with the XTS model on (see
+         * a6700_xts_output_pending); with it off it stays forced set.
          */
-        v = (v & ~BIT(0)) | BIT(18) | BIT(20);
+        v = (v & ~BIT(0)) | BIT(1) | BIT(20);
+        if (!a6700_xts_on || !a6700_xts_output_pending()) {
+            v |= BIT(18);
+        } else {
+            v &= ~BIT(18);
+        }
     }
     if (abs >= 0xF1388100 && abs < 0xF1388120 && (v & BIT(27))) {
         /*
@@ -1878,6 +2157,15 @@ static void a6700_uart_boot_create(const char *id)
                  "CARRIER 1\n", id);
 }
 
+/*
+ * crypt-emmc +0x40..+0x7C hold the key words (E6700004 a6700_xts_load_key): the register logs
+ * print "<key word>" for them, never the value; only SHA-256 fingerprints of the key are logged.
+ */
+static bool a6700_crypt_key_word(hwaddr off)
+{
+    return (off & ~3ULL) >= 0x40 && (off & ~3ULL) <= 0x7C;
+}
+
 static uint64_t a6700_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700Regs *s = opaque;
@@ -1887,7 +2175,10 @@ static uint64_t a6700_regs_read(void *opaque, hwaddr off, unsigned size)
         v = (v & ~1U) | a6700_ub_level();   /* E6700010 ap-uart-boot: BOOTMODE bit 0 */
     }
 
-    if (s->base == A6700_CRYPT_EMMC_BASE) {
+    if (s->base == A6700_CRYPT_EMMC_BASE && a6700_crypt_key_word(off)) {
+        A6700_LOG_RL("crypt-emmc-read", LOG_UNIMP, "a6700-crypt-emmc: read  +0x%x -> <key word>\n",
+                     (unsigned)off);
+    } else if (s->base == A6700_CRYPT_EMMC_BASE) {
         A6700_LOG_RL("crypt-emmc-read", LOG_UNIMP, "a6700-crypt-emmc: read  +0x%x -> 0x%x\n",
                      (unsigned)off, v);
     }
@@ -1901,7 +2192,10 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
     hwaddr word = off & ~3ULL;
     uint32_t v = (uint32_t)val;
 
-    if (s->base == A6700_CRYPT_EMMC_BASE) {
+    if (s->base == A6700_CRYPT_EMMC_BASE && a6700_crypt_key_word(off)) {
+        A6700_LOG_RL("crypt-emmc-write", LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- <key word>\n",
+                     (unsigned)off);
+    } else if (s->base == A6700_CRYPT_EMMC_BASE) {
         A6700_LOG_RL("crypt-emmc-write", LOG_UNIMP, "a6700-crypt-emmc: write +0x%x <- 0x%x\n",
                      (unsigned)off, v);
     }
@@ -2034,6 +2328,26 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
                      "a6700-scu: BOOTMODE +0xF10 is read-only, write 0x%x ignored\n", v);
         return;
     }
+    if (s->base == A6700_SCU_BASE && a6700_scu_cmd && word >= 0xF40 && word < 0xF60) {
+        /*
+         * scu-cmd: the AP's clock change command [O upm.ko 0xB018, k_upm_mp_dfs_driver_set_mode]: 0x101 to +0xF50,
+         * +0xF60 bit 8 (busy) clear, the mode to +0xF5C, 1 to +0xF58, then poll until +0xF50 reads 1 in bits 0 and 8.
+         * +0xF50 is write-1-to-clear and the go sets bit 0 at once [A: no duration]; the other words of
+         * +0xF40..+0xF5F are storage. +0xF60 is the current mode (status; 0 = full speed, also the reset value
+         * and the live snapshot's). Same block as the CP's cp-scu-cmd (there status +0xF48, go +0xF50).
+         */
+        if (word == 0xF50) {
+            s->r[word >> 2] &= ~v;
+        } else {
+            s->r[word >> 2] = v;
+            if (word == 0xF58 && (v & 1)) {
+                s->r[0xF50 >> 2] |= 1;
+                /* [I] +0xF60 then reports the new mode: upm.ko compares the whole word with the mode it asked for. */
+                s->r[0xF60 >> 2] = s->r[0xF5C >> 2] & 0xFF;
+            }
+        }
+        return;
+    }
     if (s->base == A6700_TCA_BASE && a6700_tca_on) {
         /*
          * TCA (Type-C alt-mode) block, DWC3 base + 0x10000 [O GPL cxd-phy.c:20-45 and upstream
@@ -2077,6 +2391,15 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         }
     } else {
         s->r[word >> 2] = v;
+    }
+    if (a6700_ddr_latches && s->base == A6700_DDRC_BASE) {
+        a6700_ddrc_latch_write(s->r, word);     /* ddr-phy: DDRC +0x44C latches (a6700-ddr.c) */
+    }
+    if (a6700_ddrc_cmd_on && s->base == A6700_DDRC_BASE) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t lane = (uint32_t)(MAKE_64BIT_MASK(0, size * 8) << shift);
+
+        a6700_ddrc_cmd_write(&a6700_ddrc_cmd_st, s->r, word, ((uint32_t)val << shift) & lane);   /* plan R.2 */
     }
     if (s->base == A6700_SCU_BASE && a6700_spi0_dev && (word == 0xF1C || word == 0xF20)) {
         /*
@@ -2242,6 +2565,7 @@ typedef struct A6700Scanout {
     FILE *draw_log;
     bool draw_log_failed;
     uint64_t draw_log_lines;
+    int64_t t0_wall_ns;         /* host monotonic ns at a6700_scanout_start (wall_ns origin, log-only) */
     char last_sha[A6700_SCANOUT_MAX_SURFACES][65];
 } A6700Scanout;
 
@@ -3995,7 +4319,8 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         "  \"tool\": \"a6700-scanout tap (E9271, design E9253)\",\n"
         "  \"labels\": [\n"
         "    \"diagnostic draw-destination tap, not a panel or scanout model\",\n"
-        "    \"pixels are guest DRAM bytes written by the model's execution of the guest GPE command\"\n"
+        "    \"pixels are guest DRAM bytes written by the model's execution of the guest GPE command\",\n"
+        "    \"wall_ns is host monotonic time since the tap was set up (microsecond resolution); not deterministic, not guest timing\"\n"
         "  ],\n"
         "  \"machine\": \"sony-a6700\",\n"
         "  \"geometry_source\": \"%s\",\n"
@@ -4012,6 +4337,7 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         "  \"draws_on_surface\": %" PRIu64 ",\n"
         "  \"capture_index\": %" PRIu64 ",\n"
         "  \"guest_time_ns\": %" PRId64 ",\n"
+        "  \"wall_ns\": %" PRId64 ",\n"
         "  \"trigger\": {\"op\": \"0x%02x\", \"kind\": \"%s\", "
         "\"dst_pa\": \"0x%08x\", \"w\": %u, \"h\": %u, \"dstride\": %u, "
         "\"sstride\": %u, \"src_pa\": \"0x%08x\"},\n"
@@ -4029,7 +4355,7 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         tap->fixed ? "operator[A] fixed window" : "guest draw descriptor",
         idx, surf->base, surf->width, surf->height, surf->stride_px, surf->bpp,
         fmt, surf->bytes, gpe, draw_count, surf->draws, tap->capture_index,
-        now_ns, op, kind, dst, w, h, dstride, sstride, src, raw_name, sha,
+        now_ns, g_get_monotonic_time() * 1000 - tap->t0_wall_ns, op, kind, dst, w, h, dstride, sstride, src, raw_name, sha,
         surf->bytes, a6700_scanout_json_bool(all_zero),
         a6700_scanout_json_bool(uniform), surf->bpp * 2, first, nonzero,
         (uint64_t)surf->width * surf->height,
@@ -4126,12 +4452,13 @@ static void a6700_scanout_record(A6700Scanout *tap, int idx, unsigned gpe,
             "\"dst_pa\": \"0x%08x\", \"w\": %u, \"h\": %u, \"clear\": %s, "
             "\"changed\": %s, \"all_zero\": %s, \"uniform\": %s, "
             "\"nonzero_pixels\": %" PRIu64 ", \"sha256\": \"%s\", "
-            "\"guest_time_ns\": %" PRId64 "}\n",
+            "\"guest_time_ns\": %" PRId64 ", \"wall_ns\": %" PRId64 "}\n",
             tap->draw_log_lines, gpe, draw_count, idx, surf->base, surf->width,
             surf->height, op, kind, dst, w, h, a6700_scanout_json_bool(clear),
             a6700_scanout_json_bool(changed), a6700_scanout_json_bool(all_zero),
             a6700_scanout_json_bool(uniform), nonzero, sha,
-            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+            g_get_monotonic_time() * 1000 - tap->t0_wall_ns);
     fflush(tap->draw_log);
     tap->draw_log_lines++;
 }
@@ -4354,8 +4681,8 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
  * guest writes 0x11 from hwtimer_sync_timers and 1 from hwtimer_intr). Writes to +0x8 store
  * the compare value. The +0x14 capture value is not modelled.
  *
- * The compare match / interrupt contract is opt-in (`-machine sony-a6700,hwtimer-irq=on`)
- * because it adds events to the default baseline:
+ * The compare match / interrupt contract is default on (hwtimer-irq; `=off` for a control,
+ * E9605 owner decision 2026-12-08) -- it adds compare-match events to the baseline:
  *  - hwtimer_on writes compare = expire, then ctrl = 0x1132 (START|0x100|0x20|0x10|IRQ|1 MHz).
  *    hwtimer_intr afterwards writes ctrl = 0x1032, i.e. the same value without 0x100. Bit 8
  *    is the one-shot compare arm: setting it arms the comparator, a match clears the arm and
@@ -4846,7 +5173,7 @@ static uint64_t a6700_adc_read(void *opaque, hwaddr off, unsigned size)
     bool upper;
     uint16_t v;
 
-    if (n >= A6700_ADC_NCH || size != 2 || (reg & 1) ||
+    if (n >= A6700_ADC_NCH || (size != 2 && size != 4) || (reg & (size - 1)) ||
         reg >= A6700_ADC_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: read +0x%" HWADDR_PRIx
                       " size %u out of range\n", off, size);
@@ -4882,11 +5209,16 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
     bool upper;
     uint16_t v = (uint16_t)val;
 
-    if (n >= A6700_ADC_NCH || size != 2 || (reg & 1) ||
+    if (n >= A6700_ADC_NCH || (size != 2 && size != 4) || (reg & (size - 1)) ||
         reg >= A6700_ADC_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc: write +0x%" HWADDR_PRIx
                       " size %u out of range\n", off, size);
         return;
+    }
+    if (size == 4 && (val >> 16)) {
+        A6700_LOG_RL("pbl-adc-upper", LOG_GUEST_ERROR, "a6700-pbl-adc%u: word write +0x%x "
+                     "upper half 0x%x ignored (RAZ/WI)\n", n, (unsigned)reg,
+                     (unsigned)(val >> 16));
     }
     if (a6700_adc_is_result(reg, &port, &upper)) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-pbl-adc%u: result +0x%x is "
@@ -4935,16 +5267,22 @@ static void a6700_adc_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
  * av-cam accesses every result with a 16-bit load at +0x14 + 4*port
  * (input-path-static.md section 2.1: ldrh [base + unit<<12 + port*4 + 0x14]).
  * Each result is the low half of its own 32-bit slot, so one 32-bit word never
- * carries two ports.  The region therefore accepts 16-bit accesses only: a
- * 4-byte access is rejected instead of combining two ports.  A 32-bit read of
- * one result slot would be result[port] | 0 << 16.
+ * carries two ports.  The control registers sit at the same 4-byte stride (+0x00,
+ * +0x04, +0x08, +0x0C, +0x10).  The ROM-boot loader's PBL ADC routine 0xFE050854
+ * (step 18 "Init Pwr2nd") uses 32-bit accesses: str wzr,[+0x08] at 0xFE0508D4,
+ * ldr w [+0x10], str w [+0x0C] [O]; rejecting them raised a synchronous external
+ * abort at EL3 and the loader's fatal -307 (run h-gates).  So the block is read as a
+ * 32-bit-slot peripheral with 16-bit registers in the low half [I]: a word access at
+ * a 4-byte-aligned offset reaches that register, its upper half reads 0 and ignores
+ * writes (logged).  16-bit accesses are unchanged; a result slot reads
+ * result[port] | 0 << 16 as a word.
  */
 static const MemoryRegionOps a6700_adc_ops = {
     .read = a6700_adc_read,
     .write = a6700_adc_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 2, .max_access_size = 2 },
-    .impl = { .min_access_size = 2, .max_access_size = 2 },
+    .valid = { .min_access_size = 2, .max_access_size = 4 },
+    .impl = { .min_access_size = 2, .max_access_size = 4 },
 };
 
 static void a6700_adc_reset(DeviceState *dev)
@@ -5474,6 +5812,14 @@ static void a6700_gpio_update_irq(A6700GpioState *s)
  */
 static qemu_irq a6700_gpio_drive_line[A6700_GPIO_NPORT * A6700_GPIO_NPIN];
 static uint32_t a6700_gpio_drive_last[A6700_GPIO_NPORT];
+/*
+ * plan R.1 PRSNT net (CP P0.21, one named "prsnt" output): not the drive level above (that idles 1).
+ * The net is WDATA when DIR is set and 0 otherwise [A: board pull-down]; it starts at 0 like an
+ * undriven pin, so the first change is the CP's drive of its endpoint-ready level.
+ */
+#define A6700_PRSNT_CP_PIN 21
+static qemu_irq a6700_gpio_prsnt_line;
+static uint32_t a6700_gpio_prsnt_last;
 
 static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
 {
@@ -5485,6 +5831,14 @@ static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
     for (b = 0; changed; b++, changed >>= 1) {
         if (changed & 1) {
             qemu_set_irq(a6700_gpio_drive_line[p * A6700_GPIO_NPIN + b], (now >> b) & 1);
+        }
+    }
+    if (p == 0) {
+        uint32_t prsnt = ((s->out[0] & s->dir[0]) >> A6700_PRSNT_CP_PIN) & 1;
+
+        if (prsnt != a6700_gpio_prsnt_last) {
+            a6700_gpio_prsnt_last = prsnt;
+            qemu_set_irq(a6700_gpio_prsnt_line, prsnt);
         }
     }
 }
@@ -5503,6 +5857,59 @@ static void a6700_gpio_update(A6700GpioState *s, unsigned p, uint32_t out_before
         }
     }
     a6700_gpio_update_irq(s);
+}
+
+/*
+ * plan N (gpio-rom-reset, default on): observability of the seven pad pins whose seeded level
+ * changes on the ROM path (table above a6700_gpio_reset). Bit b of a port is pin b. One line per
+ * pin and reset, and only while the pin's DIR is clear: an RDATA read of an output is its latch.
+ * File scope (one a6700-gpio per machine): no struct field and no vmstate change.
+ */
+static const uint32_t a6700_gpio_rom_pins[A6700_GPIO_NPORT] = {
+    [5] = 0x00000090, [7] = 0x00000080, [11] = 0x00000002, [18] = 0x00000901,
+};
+static uint32_t a6700_gpio_rom_logged[A6700_GPIO_NPORT];
+
+static uint64_t a6700_gpio_guest_pc(void)
+{
+    CPUState *cs = current_cpu;
+    CPUARMState *env;
+    uint64_t pc, data[8];   /* >= TARGET_INSN_START_WORDS (3 on ARM) */
+
+    if (!cs || !object_dynamic_cast(OBJECT(cs), TYPE_ARM_CPU)) {
+        return 0;
+    }
+    env = cpu_env(cs);
+    pc = env->pc;
+    if (cs->mem_io_pc && cpu_unwind_state_data(cs, cs->mem_io_pc, data)) {
+        pc = data[0];
+        if (pc < 0x1000) {   /* CF_PCREL: page offset only */
+            pc |= env->pc & ~0xfffULL;
+        }
+    }
+    return pc;
+}
+
+static void a6700_gpio_rom_read_log(A6700GpioState *s, unsigned p, uint32_t v)
+{
+    uint32_t todo = a6700_gpio_rom_pins[p] & ~s->dir[p] & ~a6700_gpio_rom_logged[p];
+    unsigned b;
+
+    for (b = 0; todo; b++, todo >>= 1) {
+        if (!(todo & 1)) {
+            continue;
+        }
+        a6700_gpio_rom_logged[p] |= 1u << b;
+        if (p == 18 && s->p18_latch_rdata && ((s->p18_bell_mask >> b) & 1)) {
+            error_printf("gpio-rom-reset: P%u.%u RDATA is the cp-link-bell latch (p18-latch-rdata), "
+                         "not the pad level: %u (pc~0x%016" PRIx64 ")\n",
+                         p, b, (v >> b) & 1, a6700_gpio_guest_pc());
+        } else {
+            error_printf("gpio-rom-reset [A] pad level read: P%u.%u [%s] DIR=0 RDATA=%u "
+                         "(pc~0x%016" PRIx64 ")\n", p, b, (p == 18 && b == 8) ? "I" : "A",
+                         (v >> b) & 1, a6700_gpio_guest_pc());
+        }
+    }
 }
 
 static uint64_t a6700_gpio_read(void *opaque, hwaddr off, unsigned size)
@@ -5529,6 +5936,9 @@ static uint64_t a6700_gpio_read(void *opaque, hwaddr off, unsigned size)
              * external input (0) and the driver would only ever SET.
              */
             v = (v & ~s->p18_bell_mask) | (s->out[p] & s->p18_bell_mask);
+        }
+        if (a6700_gpio_rom_reset) {
+            a6700_gpio_rom_read_log(s, p, v);
         }
 
         /*
@@ -5635,11 +6045,44 @@ static void a6700_gpio_write(void *opaque, hwaddr off, uint64_t val,
      */
 }
 
+/*
+ * AP-03 (2026-12-13 live dumps, EMULATOR_BACKLOG): the camera has 15 GPIO ports
+ * (0-8, 10-13, 17, 18; /proc/udm/gpio in hwinv2/drv/udm_gpio). An access to ports 9, 14, 15 or
+ * 16 SIGBUSes on the real camera (0-byte raw dumps under hw3/; hw3/pmr_path.txt is the reader
+ * used). Refusing them here turns a guest access into an external abort, as on the camera;
+ * gpio-absent-fault=off restores the old silent latch ports (=off control). The log array is
+ * function-static and layout-neutral (AGENTS section 10, E9771).
+ */
+static bool a6700_gpio_accepts(void *opaque, hwaddr off, unsigned size,
+                               bool is_write, MemTxAttrs attrs)
+{
+    static const uint8_t absent[] = { 9, 14, 15, 16 };
+    static bool logged[4];
+    unsigned p = off / A6700_GPIO_STRIDE;
+    unsigned i;
+
+    if (!a6700_gpio_absent_fault || p >= A6700_GPIO_NPORT) {
+        return true;
+    }
+    for (i = 0; i < ARRAY_SIZE(absent); i++) {
+        if (absent[i] == p) {
+            if (!logged[i]) {
+                logged[i] = true;
+                qemu_log_mask(LOG_UNIMP, "a6700-gpio%u: port absent on the camera, "
+                              "access refused as a bus error\n", p);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 static const MemoryRegionOps a6700_gpio_ops = {
     .read = a6700_gpio_read,
     .write = a6700_gpio_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 4, .max_access_size = 4,
+               .accepts = a6700_gpio_accepts },
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
@@ -5653,24 +6096,114 @@ static void a6700_gpio_set_ext(void *opaque, int line, int level)
     a6700_gpio_update(s, p, s->out[p]);
 }
 
+/*
+ * AP-13 (gpio-seed-live, default on): the 2026-12-13 udm_gpio snapshot
+ * (EMULATOR_BACKLOG appendix 5a) gives DIR/RDATA/IEN/PORT/WDATA for the 15 ports
+ * the camera lists (0-8, 10-13, 17, 18).  Ports 9, 14, 15 and 16 SIGBUS on the
+ * live reader and keep the reset defaults.  Seeded at reset so the guest reads the
+ * live port configuration instead of all-zero latches: dir <- DIR, ien <- IEN,
+ * out <- WDATA, OR-ed with the reset-high key-idle bits.  func (PORT) is
+ * deliberately not seeded: the guest muxes the pins during boot.
+ *
+ * Port 17 (INT_PORT) is seeded for DIR/IEN/WDATA only - NOT RDATA/ext.  Its RDATA
+ * (0x007EA76E) carries the error/abort interrupt input lines the kernel cmdline
+ * names (error.abt_i0=17,5; error.alg_i=17,17).  This model's GPIO IRQ is the raw
+ * port-17 pin level (a6700_gpio_update_irq) with no status/clear register, so a
+ * seeded-high abort input latches the guest abort/remote handler ("REMOTE Exception
+ * detected:irq93" -> tmonitor_stop) and the guest cannot deassert it: it stalls at
+ * ~0.8 s guest whether the SPI is level (permanent pending) or edge (one spurious
+ * exception edge).  Leaving port-17 ext at the reset-high state keeps those inputs
+ * low - the =off path proves that state boots clean past 0.8 s.  The driven WDATA
+ * output lines (port-17 pins 0/6/13) still seed and are marked edge in the GIC
+ * (a6700_gic_spi_targets); see the comment there.
+ */
+static const uint32_t a6700_gpio_seed_dir[A6700_GPIO_NPORT] = {
+    [0] = 0x00000280, [5] = 0x00000090, [7] = 0x00000080, [8] = 0x00000401,
+    [10] = 0x00000100, [11] = 0x00000007, [13] = 0x0000000e,
+    [17] = 0x00012041, [18] = 0x00000b41,
+};
+static const uint32_t a6700_gpio_seed_ien[A6700_GPIO_NPORT] = {
+    [0] = 0x000001ff, [1] = 0x000fffff, [2] = 0x0000000d, [3] = 0x00003dbd,
+    [4] = 0x00000fff, [5] = 0x000000ff, [6] = 0x0000000f, [7] = 0x000003ff,
+    [8] = 0x000003fe, [10] = 0x000003ff, [11] = 0x00000003, [12] = 0x00000007,
+    [13] = 0x0000000d, [17] = 0x03fffffe, [18] = 0x00000fbf,
+};
+static const uint32_t a6700_gpio_seed_out[A6700_GPIO_NPORT] = {
+    [4] = 0x00000004, [5] = 0x00000090, [7] = 0x00000080,
+    [11] = 0x00000002, [17] = 0x00002041, [18] = 0x00000941,
+};
+static const uint32_t a6700_gpio_seed_ext[A6700_GPIO_NPORT] = {
+    [0] = 0x00000073, [2] = 0x00000001, [3] = 0x00003d3d, [4] = 0x0000000d,
+    [5] = 0x00000090, [7] = 0x00000080, [8] = 0x00000200, [10] = 0x000002ff,
+    [11] = 0x00000002, [13] = 0x00000001, [18] = 0x0000093b,
+    /* [17] deliberately omitted: port-17 RDATA holds the error/abort interrupt
+     * input lines (error.abt_i0=17,5 etc.); seeding them high stalls the guest
+     * abort handler this raw-level model cannot deassert.  See the AP-13 block. */
+};
+
+/*
+ * plan N (gpio-rom-reset, default on; inert without gpio-seed-live). The gate trace (build
+ * 6ed46cf) shows the ROM-path loader reading P18.8 through RDATA (0xFE05228C, Backup
+ * 0xF909D7/D8 -> map A: DIR clear, INEN set, RDATA = 0x97B). That bit sets UPDATE_MIRA, and the
+ * predicate 0xFE0519FC then returns 1, so the CP-push steps ("ld mini-ldr.bin", "snd bin BootRom")
+ * are skipped. The seed above was taken from a RUNNING camera, so the ROM path starts the block
+ * from the state the loader would have left, not from that snapshot:
+ *
+ * (a) Pad input level, identical on every boot path (board wiring): ext = (seed ext & ~seed DIR)
+ *     | ext_reset. Only pins that were INPUTS in the live snapshot keep their observed level [O
+ *     runtime, I power-on]; pins that were outputs read their reset level. The seven pins that
+ *     change, each with its own basis label:
+ *       P5.4, P5.7, P7.7, P11.1   [A] undriven AP output pad, board level unknown -> 0
+ *       P18.0, P18.11             [A] same -> 0
+ *       P18.8                     [I] the camera boots the CP through the loader push, which needs
+ *                                     UPDATE_MIRA = 0 (predicate 0xFE0519FC) -> 0
+ *     Port 18 ext becomes 0x07A (reset bit 6 kept). Port 17 ext stays unseeded.
+ * (b) Register state the loader programs (DIR/INEN/PORTSEL/WDATA): only when ap-rom-boot (the loader
+ *     runs, as on the camera) dir, ien, func and out are 0, the hardware reset of the GPL
+ *     gpio-sn register set [I]; the seed stood in for what the loader would have set up. The
+ *     preload path (no loader) keeps the seeded dir/ien/out. On the ROM path this also drops the
+ *     port-17 WDATA output seed (pins 0/6/13, the edge-marked GIC lines); the loader and kernel
+ *     drive those pins.
+ * Observability: a6700_gpio_rom_read_log() logs once per pin and reset any RDATA read of the pins
+ * above while DIR = 0 ("gpio-rom-reset [A] pad level read"); a cp-link-bell latch on P18.8/9 is
+ * logged as the latch instead.
+ */
 static void a6700_gpio_reset(DeviceState *dev)
 {
     A6700GpioState *s = A6700_GPIO(dev);
-    unsigned i;
+    unsigned i, p;
 
-    memset(s->dir, 0, sizeof(s->dir));
-    memset(s->ien, 0, sizeof(s->ien));
-    memset(s->func, 0, sizeof(s->func));
-    memset(s->out, 0, sizeof(s->out));
+    if (a6700_gpio_seed_live) {
+        bool rom = a6700_gpio_rom_reset && a6700_gpio_rom_boot;
+
+        for (p = 0; p < A6700_GPIO_NPORT; p++) {
+            uint32_t ext = a6700_gpio_seed_ext[p];
+
+            if (a6700_gpio_rom_reset) {
+                ext &= ~a6700_gpio_seed_dir[p];   /* plan N (a): outputs read their reset level */
+            }
+            s->dir[p] = rom ? 0 : a6700_gpio_seed_dir[p];
+            s->ien[p] = rom ? 0 : a6700_gpio_seed_ien[p];
+            s->func[p] = 0;
+            s->out[p] = rom ? 0 : a6700_gpio_seed_out[p];
+            s->ext[p] = ext | s->ext_reset[p];
+        }
+    } else {
+        memset(s->dir, 0, sizeof(s->dir));
+        memset(s->ien, 0, sizeof(s->ien));
+        memset(s->func, 0, sizeof(s->func));
+        memset(s->out, 0, sizeof(s->out));
+        memcpy(s->ext, s->ext_reset, sizeof(s->ext));
+    }
     memset(s->rdata_logged, 0, sizeof(s->rdata_logged));
+    memset(a6700_gpio_rom_logged, 0, sizeof(a6700_gpio_rom_logged));
     s->doorbell_logged = false;
     a6700_xreset_pending = false;
-    memcpy(s->ext, s->ext_reset, sizeof(s->ext));
     for (i = 0; i < A6700_GPIO_NPORT * A6700_GPIO_NPIN; i++) {
         qemu_set_irq(s->out_line[i], 0);
     }
     for (i = 0; i < A6700_GPIO_NPORT; i++) {
-        a6700_gpio_drive_update(s, i);  /* DIR reset to 0: every pin undriven (high) */
+        a6700_gpio_drive_update(s, i);  /* refresh the named out/drive lines for the reset state */
     }
     a6700_gpio_update_irq(s);
 }
@@ -5719,6 +6252,7 @@ static void a6700_gpio_init(Object *obj)
     memset(a6700_gpio_drive_last, 0xFF, sizeof(a6700_gpio_drive_last));
     qdev_init_gpio_out_named(DEVICE(obj), a6700_gpio_drive_line, "drive",
                              A6700_GPIO_NPORT * A6700_GPIO_NPIN);
+    qdev_init_gpio_out_named(DEVICE(obj), &a6700_gpio_prsnt_line, "prsnt", 1);
 }
 
 static const VMStateDescription vmstate_a6700_gpio = {
@@ -5917,10 +6451,12 @@ static void a6700_emmc_vm_state(void *opaque, bool running, RunState state)
 }
 
 /*
- * The camera's kernel never writes the GIC ITARGETSR of SPIs (the bootloader leaves them routed
- * to CPU0), but QEMU's multi-CPU GIC resets them to 0, so SPIs such as the eMMC SDHCI never
- * reach any CPU (observed: "gic_set_irq irq 208 ... target 0x0"). Route all SPIs to CPU0 once the
- * machine starts (after the device reset).
+ * QEMU's multi-CPU GIC resets the SPI ITARGETSR to 0, so SPIs such as the eMMC SDHCI never
+ * reach any CPU (observed: "gic_set_irq irq 208 ... target 0x0"). The handoff below routes the
+ * SPIs once the machine starts (after the device reset): per the live GICD ITARGETSR with
+ * gic-live-targets=on (AP-05), all to CPU0 with =off. The old comment here claimed the camera
+ * kernel never writes ITARGETSR; the 2026-12-13 live dump shows the enabled SPIs routed to
+ * CPU1/2/3 (appendix 3a).
  *
  * P4 (E9396): only at the FIRST transition to running of a machine's life.  Earlier code did
  * it at every one, so a cont after a pause or a -loadvm overwrote whatever ITARGETSR state the
@@ -5941,6 +6477,34 @@ static const VMStateDescription vmstate_a6700_gic_handoff = {
     }
 };
 
+/*
+ * AP-05 (gic-live-targets, default on): the live GICD ITARGETSR (appendix 3a,
+ * 2026-12-13 mmio_gicd_f13a1000.bin) routes the enabled SPIs across the four
+ * CPUs - CPU1 for 34-39, 41-57, 61-65, 67, 233; CPU2 for 183, 234; CPU3 for
+ * 198, 235; CPU0 for the rest of the enabled set (91-93, 99-100, 103, 105,
+ * 112-119, 144-152, 177, 200, 202, 204, 206, 208, 210, 212, 220, 224-229,
+ * 232, 248-249, 253, 264). SPIs the dump does not list keep the CPU0 handoff
+ * default (the dump lists targets for enabled SPIs only). =off restores the
+ * pre-AP-05 blanket CPU0 loop. The old comment above claimed the camera kernel
+ * never writes ITARGETSR; the live dump shows it does.
+ */
+static bool a6700_gic_live_targets; /* gic-live-targets, default on (AP-05) */
+
+static uint8_t a6700_gic_live_target(unsigned intid)
+{
+    if ((intid >= 34 && intid <= 39) || (intid >= 41 && intid <= 57) ||
+        (intid >= 61 && intid <= 65) || intid == 67 || intid == 233) {
+        return 2;     /* CPU1 */
+    }
+    if (intid == 183 || intid == 234) {
+        return 4;     /* CPU2 */
+    }
+    if (intid == 198 || intid == 235) {
+        return 8;     /* CPU3 */
+    }
+    return 1;         /* CPU0 (listed or unlisted) */
+}
+
 static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
 {
     A6700GicHandoff *h = opaque;
@@ -5951,7 +6515,31 @@ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
     }
     h->done = true;
     for (i = GIC_INTERNAL; i < A6700_NUM_IRQS; i++) {
-        h->gic->irq_target[i] = 1;
+        h->gic->irq_target[i] = a6700_gic_live_targets ?
+            a6700_gic_live_target(i) : 1;
+    }
+    if (a6700_gpio_seed_live) {
+        /*
+         * AP-13: the gpio-seed-live seed drives the port-17 WDATA output lines high
+         * (pins 0/6/13 -> INTID 88/94/101).  A level-triggered SPI held high is
+         * permanently pending in the QEMU GIC (gic_test_pending ORs the level back in
+         * for non-edge lines), so after every EOI it re-fires and storms.  Mark the
+         * GPIO SPIs the live GICD ICFGR lists as edge (appendix 3a: 88-92, 94,
+         * 96-111, 218-219).  INTID 93 and 95 stay level exactly as the live ICFGR
+         * has them: port-17 RDATA is not seeded (see the AP-13 block above), so the
+         * abort input 93 (error.abt_i0=17,5) reads low and never fires; marking it
+         * edge instead gave the guest abort handler one spurious exception edge.
+         */
+        static const uint16_t gpio_edge_irqs[] = {
+            88, 89, 90, 91, 92, 94,
+            96, 97, 98, 99, 100, 101, 102, 103, 104,
+            105, 106, 107, 108, 109, 110, 111, 218, 219,
+        };
+        unsigned e;
+
+        for (e = 0; e < G_N_ELEMENTS(gpio_edge_irqs); e++) {
+            h->gic->irq_state[gpio_edge_irqs[e]].edge_trigger = true;
+        }
     }
 }
 
@@ -5983,9 +6571,33 @@ typedef struct SonyA6700MachineState {
     bool dwc3_gadget;           /* default off: no CXD90045 DWC3 device */
     char *dwc3_hwparams;        /* "" = default; see cxd90045_dwc3.c */
     bool scu_decode;            /* E6700002 default on: per-offset SCU decode (a6700_scu_aliased) */
+    bool scu_seed;              /* AP-02 default on: live SCU words (2a) as reset state */
+    bool scu_cmd;               /* default on: the clock change command +0xF40..+0xF5F */
+    bool scu_size_2k;           /* AP-02 default on: decode the live DTB window 0x2000 */
+    bool pcie_phy_size_256k;    /* AP-15 default on: the live 0x40000 pcie_i PHY window */
+    bool pcie_phy_sram_ready;   /* plan E default on: PHY +0x200AC SRAM init status (needs pcie-ep) */
     bool tca;                   /* E6700002 default on: TCA block 0xF10D0000 with ACK latch */
     bool xreset_req;            /* E6700002 default on: GPIO P0.9 XRESET_REQ -> guest reset */
+    bool gpio_absent_fault;     /* AP-03 default on: ports 9/14/15/16 refuse access (camera bus error) */
+    bool gpio_seed_live;        /* AP-13 default on: seed the 15 live GPIO ports + mark the port-17 SPIs edge */
+    bool gpio_rom_reset;        /* plan N default on: ROM-path GPIO reset + pad levels (needs gpio-seed-live) */
+    bool spi0_boundary_apply;   /* plan P.1 default on: paused-time SPI0 link (needs spi0-link and timebase-quantum-ns) */
+    bool pcie_iatu_unrolled;    /* AP-01 default on: unrolled iATU at 0xF7300000, DBI +0x900 reads ones */
+    bool pcie_rc_caps_live;     /* AP-07 default on: live RC cap chain + link in the DBI */
+    bool pcie_ep_caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin) */
+    bool pcie_ob_aperture;      /* plan I default on: outbound window 0xD8000000 follows the iATU regions */
+    bool pcie_prsnt_net;        /* plan Q.1 default on: CP PRSNT net on AP P17.7 (needs spi0-boundary-apply) */
+    bool pcie_mem_link;         /* plan Q.3 default on: MEM outbound region to the CP (needs the aperture, the link) */
+    bool sio_boundary_apply;    /* plan U.1 default on: stamped SIO link, paused-time (needs darwin-link and timebase-quantum-ns) */
+    bool sio_xfer_time;         /* plan Y.1 default on: AP SIO BUSY for the frame time (needs darwin-link and sio-boundary-apply) */
+    bool ddrc_cmd;              /* plan R.2 default on: command-driven AP DDRC (WRMODE, INTSTAT, LPSTATE) */
+    bool ap_dram_lo_alias;      /* plan L default on: the AP cores see DRAM at its 32-bit bus address (CPU view) */
     bool timer_count_reset;     /* E6700005 default on: timer +0x4 bit 4 resets the counter without hwtimer-irq */
+    bool gic_live_targets;      /* AP-05 default on: SPI targets as the live GICD ITARGETSR */
+    bool i2c_designware;        /* AP-09 default on: two DW_apb_i2c masters at 0xF1012000/0xF1013000 */
+    bool ap_ccg_hpi;            /* plan AE default on: CCG HPI target at i2c0 0x08 (needs i2c-designware) */
+    bool parallel_time;         /* plan AF default on: per-vCPU clocks in a round-robin round (patch_rr_parallel_time.py) */
+    bool ddr_phy;               /* DDR-PHY default on: DDRC latches, PHY 0xF105E000 and eFuse 0xF13B8000 */
     bool usbphy_sram_bypass;    /* E6700005 default on: 0xF1080020 resets with SRAM_BYPASS (bit 16) */
     char *ap_bootrom;           /* E6700002 [param]: 48 KiB AP mask ROM file, "" = zero window */
     char *spi0_link;            /* E6700003 [harness]: chardev id of the SPI0 link; "" = off */
@@ -5995,6 +6607,8 @@ typedef struct SonyA6700MachineState {
     bool emmc_rom_warm;         /* E6700004 opt-in: with ap-rom-boot the card starts asleep */
     uint32_t ap_bootmode;       /* E6700004 [param]: SCU BOOTMODE +0xF10 strap word, 0 = default */
     uint32_t emmc_boot_size;    /* E6700004 [param]: eMMC boot0/boot1 size in the drive head, 0 = none */
+    uint32_t emmc_rpmb_size;    /* plan C [param]: eMMC RPMB partition bytes after the user area, 0 = none */
+    bool emmc_live_regs;        /* plan C [stand-in]: live Samsung eMMC CID/CSD/EXT_CSD (sd a6700-real-geometry) */
     bool crypt_emmc_xts;        /* E6700004 opt-in: AES-XTS in the 0xF8000000 crypt window */
     bool spacc_id;              /* E6700004 opt-in: SPAcc 0xF7FC0000 ID/CONFIG words [W] */
     bool spacc_engine;          /* E6700010 opt-in: SPAcc job engine (ROM boot0 decrypt) */
@@ -6004,6 +6618,7 @@ typedef struct SonyA6700MachineState {
     bool usb_phy_cr;            /* E6700004 opt-in: USB3 PHY CR space 0xF10A0000 as plain storage */
     bool ldec;                  /* default off: no a6700-ldec device (E9421) */
     bool pl330_dmaend_flush;    /* E9441 opt-in: PL330 DMAEND flushes the MFIFO (TRM) */
+    bool pl330_abort_line;      /* AP-04 default on: PL330 aborts on dedicated SPI 0x70/0x91 */
     bool cp_stub;
     bool pcie_ep;
     bool pciedma;
@@ -6027,11 +6642,14 @@ typedef struct SonyA6700MachineState {
     bool cp_link_bell_ch1_pin;  /* E9580: a BELL for channel 1 pulses P17.3 (INTID 91) */
     bool cp_link_bell_line;     /* E9864: a post-handshake channel-0 BELL is one P17.4 edge */
     bool cp_link_icdt_dma;      /* E9594: AP bank-A q=5 list data is written into CP DRAM over the link */
+    bool pciedma_dw;            /* AA.3: DW eDMA v0 register model (default on; =off is the GPL-only model) */
+    bool pcie_mem_cp_map;       /* AA.3: bus 0x8_ and 0xB_ are CP PA on the MEM route (default on; =off: 0xB_ only) */
     bool cp_link_serve_pull;    /* M6a: answer CP READ_REQ AP_DRAM of own request slots (E9422 4) */
     bool cp_link_serve_pull_split; /* E9465: also 0xFF9..0x1000 slots, served in 0xFF8 chunks */
     bool cp_link_pull_slots;    /* E9877: slot-keyed fallback table for the pull validator */
     bool cp_link_snap;          /* E9413: pair snapshots of a quiescent link (no blocker) */
     uint32_t defon_explicit;    /* E9605: A6700_DEFON_* bits the command line set explicitly */
+    uint64_t defon2_explicit;   /* 2026-12-13 owner decision: A6700_DEFON2_* bits set explicitly */
     DeviceState *gpio_dev;
     DeviceState *adc_dev;       /* adc-complete device, for ap-keys */
     char *ap_keys;              /* E9448 ap-keys: hardware key-level schedule file */
@@ -6145,7 +6763,7 @@ typedef struct SonyA6700MachineState {
  * messages into the AP's real page (slots, tail words, flags; never the AP's
  * head words or its +0x1CE0/+0x1CE4/+0x3CE0/+0x3CE4 words).
  *
- * Stage gate (runtime property cp-peer-stage, default 2):
+ * Stage gate (runtime property cp-peer-stage, default 3 since 2026-12-13):
  *   1  redirect + absorb, nothing is acked
  *   2  + acks for the allow-listed async upm requests (upm-cp-messages-contract)
  *       and the decoded fire-and-forget classes (E9216 allow-list rows)
@@ -6165,7 +6783,7 @@ typedef struct SonyA6700MachineState {
  *      and with cp-dmatx the bank-A queue-5 OSD data transfer that
  *      follows the resolve (E9249).
  */
-#define A6700_CP_PEER_STAGE_DEFAULT 2
+#define A6700_CP_PEER_STAGE_DEFAULT 3 /* 2026-12-13: the frontier stage is the default */
 
 #define A6700_CP_RING_N         62
 #define A6700_CP_PAGE_SIZE      0x20000U
@@ -7304,6 +7922,47 @@ static bool a6700_cp_peer_put(A6700CpStub *s, uint64_t page, uint32_t woff,
     address_space_rw(s->as, page + woff, MEMTXATTRS_UNSPECIFIED,
                      (void *)buf, len, true);
     return true;
+}
+
+/*
+ * plan AM reverse link (a6700-spi0.c): one CP store or load at its bus address 0x8_xxxxxxxx, which is AP PA
+ * 0x4_xxxxxxxx [I, E9240 2.1].  A store into an AP ring page must not overlap the AP-owned head, const and
+ * index words (ownership rule, E9240 5.4).  Any other high word is refused by the SPI0 side with its source and pc.
+ */
+static const char *a6700_spi0_rev_check(void *opaque, uint64_t bus, uint32_t len, bool write, uint64_t *pa)
+{
+    unsigned pg = 0, pg_end = 0;
+    uint32_t woff = 0, woff_end = 0;
+    bool in_start, in_end;
+
+    (void)opaque;
+    if (!a6700_busform_to_ap(false, bus, len, pa)) {      /* plan AO: the shared reverse form, whole range */
+        return "bus address is outside the reverse rule (0x8_xxxxxxxx)";
+    }
+    if (!write || !len) {
+        return NULL;
+    }
+    in_start = a6700_cp_page_of(*pa, &pg, &woff);
+    in_end = a6700_cp_page_of(*pa + len - 1, &pg_end, &woff_end);
+    if (!in_start && !in_end) {
+        return NULL;                        /* plain AP DRAM outside the ring pages */
+    }
+    if (!in_start || !in_end || pg != pg_end || woff + len > A6700_CP_PAGE_SIZE) {
+        return "store crosses an AP ring page";
+    }
+    /*
+     * Ownership rule only (E9240 5.4): each side owns the head, const and index words of its own page, and the
+     * peer never writes them. In each window (base 0 and 0x2000), those are +0x0 (head), +0x1CE0 (const) and
+     * +0x1CE4 (index). Any other store into the page (descriptors, tail, flag, payload) is a normal DMA write. The
+     * stub's slot/tail allow-list is a stand-in rule and does not apply here.
+     */
+    static const uint32_t owned[] = { 0x0000, 0x1CE0, 0x1CE4, 0x2000, 0x3CE0, 0x3CE4 };
+    for (unsigned i = 0; i < ARRAY_SIZE(owned); i++) {
+        if (woff < owned[i] + 4 && owned[i] < woff + len) {
+            return "store to an AP-owned ring word (head, const or index; E9240 5.4)";
+        }
+    }
+    return NULL;
 }
 
 static bool a6700_cp_peer_put32(A6700CpStub *s, uint64_t page, uint32_t woff,
@@ -13474,6 +14133,11 @@ static void a6700_cp_stub_tick(void *opaque)
 #define A6700_PCIE_I_ATU_TARGET   0x918   /* [O] 0x603c: bus<<24|dev<<19|fn<<16 */
 #define A6700_PCIE_I_ATU_TARGET_HI 0x91C  /* [O] 0x6050: upper target */
 #define A6700_PCIE_I_DBI_LINKUP  0x72C    /* [O] dw_pcie_link_up fallback word */
+/* plan I: outbound CPU window (loader region 0 base [O]) and the unrolled regions behind it. */
+#define A6700_PCIE_I_OB_BASE     0xD8000000ULL  /* [O] 0xFE05EA40 base, 0xFE05F284 aperture */
+#define A6700_PCIE_I_OB_SIZE     0x08000000     /* 0xD8000000..0xDFFFFFFF [O] */
+#define A6700_PCIE_I_ATU_SLOTS   32             /* 16 KiB unrolled block / 0x200 per slot [I] */
+#define A6700_PCIE_I_ATU_SLOT    0x200          /* OB at slot+0x000, IB at slot+0x100 (AP-01) */
 
 /*
  * Endpoint config space, dwords 0x00..0x3F plus one PCIe capability at 0x40
@@ -13494,7 +14158,10 @@ static void a6700_cp_stub_tick(void *opaque)
  * read_link_speed (vmlinux 0xffffff800839d080) reads LNKSTA (cap+0x12);
  * aspmd writes LNKCTL (cap+0x10) with the RC value; change_link_speed
  * (0xffffff800839d108) writes LNKCTL2 (cap+0x30) target speed and LNKCTL
- * bit 5. Values below are [I] from the RC's own link cap/status
+ * bit 5. AP-08 (pcie-ep-caps-live, default on) moves the cap base to 0x70
+ * as the live cpcfg.bin has it, which also puts LNKCTL2 at cap+0x30 as the
+ * E9259 evidence says; =off keeps the pre-AP-08 cap at 0x40 (LNKCTL2 at
+ * cap+0x2C). Values below are [I] from the RC's own link cap/status
  * (0x00100011 / 0x2011: 2.5 GT/s x1, DLL active); ASPM support is not
  * claimed because no local source shows the endpoint's ASPM bits.
  */
@@ -13632,16 +14299,36 @@ typedef struct A6700PcieEp {
     A6700Regs *dbi;     /* DBI storage, for the iATU window shadow */
     A6700PciePhy *phy;  /* the one link this endpoint lives on */
     bool link_gen3;     /* opt-in pcie-link-gen3: LNKCAP max 8 GT/s, LNKSTA CLS mirrors dbi */
+    bool caps_live;     /* AP-08 default on: live endpoint cap chain (cpcfg.bin); =off: pre-AP-08 */
     uint32_t unowned;   /* config accesses that are not 0000:01:00.0 */
     uint32_t unimpl_reads;
     uint32_t unimpl_writes;
-    uint16_t dev_ctl;    /* 0x48 low half, RW */
-    uint16_t dev_status; /* 0x48 high half, RW1C bits 0..3 */
-    uint16_t lnk_ctl;    /* 0x50 low half, RW bits 0..11 */
-    uint16_t dev_ctl2;   /* 0x64 low half, RW */
-    uint16_t lnk_ctl2;   /* 0x6C low half, RW (target link speed) */
+    uint16_t dev_ctl;    /* 0x78 low half (=off: 0x48), RW */
+    uint16_t dev_status; /* 0x78 high half (=off: 0x48), RW1C bits 0..3 */
+    uint16_t lnk_ctl;    /* 0x80 low half (=off: 0x50), RW bits 0..11 */
+    uint16_t dev_ctl2;   /* 0x98 low half (=off: 0x64), RW */
+    uint16_t lnk_ctl2;   /* 0xA0 low half (=off: 0x6C), RW (target link speed) */
     bool lnk_ctl_logged;
 } A6700PcieEp;
+
+/*
+ * plan AO (G9): the endpoint header words the guest writes, with pcie-ep-caps-live (the cpcfg.bin layout); =off keeps the
+ * read-only header.  [O E6700013] command 0x0406 after the kernel's enumeration; BAR2 (0x18) reads 0x00000004, a 64-bit
+ * memory BAR with BAR3 as its upper half, and the kernel prints `reg 0x18: [mem 0x00000000-0xfffffffff 64bit]` and
+ * `BAR 2: assigned [mem 0x0-0xfffffffff 64bit]`.  A 64 GiB BAR [I size from that line] has no address bits in its low
+ * dword, so the all-ones sizing write reads back 0x00000004 / 0xFFFFFFF0 (bits [63:36] are the writable ones); the
+ * assigned address is stored.  Command RW bits [I PCIe EP header]: memory, bus master, parity response, SERR, INTx
+ * disable.  MSI control (cap 0x50 [O]): enable and multiple-message-enable are stored; no vector is raised.
+ * File scope (layout-neutral).
+ */
+#define A6700_PCIE_EP_CMD_RW   0x0546
+#define A6700_PCIE_EP_MSI_RW   0x0071
+static uint16_t a6700_pcie_ep_cmd;
+static uint8_t a6700_pcie_ep_cls;                   /* 0x0C [7:0] cache line size */
+static uint8_t a6700_pcie_ep_iline = 0xFF;          /* 0x3C [7:0] interrupt line (live 0xFF: unassigned) */
+static uint32_t a6700_pcie_ep_bar2_hi;              /* 0x1C, BAR2's upper half */
+static uint16_t a6700_pcie_ep_msi_ctl;
+static bool a6700_pcie_ep_msi_logged;
 
 /*
  * LNKSTA as the endpoint reports it. The link is either trained (L0) or in
@@ -13658,6 +14345,10 @@ static uint16_t a6700_pcie_ep_lnksta(A6700PcieEp *s)
 {
     uint16_t cls = 1;
 
+    if (s->caps_live) {
+        /* AP-08: the live endpoint LnkSta is 0x1041 - x4, 2.5 GT/s [O cpcfg] */
+        return (s->phy && !s->phy->l0) ? 0x0800 : 0x1041;
+    }
     if (s->link_gen3 && s->dbi) {
         cls = (s->dbi->r[0x80 / 4] >> 16) & 0xF;
     }
@@ -13666,6 +14357,59 @@ static uint16_t a6700_pcie_ep_lnksta(A6700PcieEp *s)
 
 static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
 {
+    if (s->caps_live) {
+        /*
+         * AP-08 (ram-20261213/ftp/cpcfg.bin, live 2026-12-13): the endpoint
+         * cap chain as the camera has it - PM 0x40 -> MSI 0x50 -> PCIe 0x70
+         * -> MSI-X 0xB0, extended AER 0x100 -> VC 0x148 -> DSN 0x178 ->
+         * 0x188 -> 0x198 -> 0x1B8 -> L1SS 0x1C0 -> VSEC 0x1D0. The PCIe-cap
+         * fields the model owns stay dynamic (DevCtl/Status 0x78, LnkCtl
+         * 0x80, DevCtl2 0x98, LnkCtl2 0xA0); every other word is the live
+         * dump (words the dump shows zero read 0). The pre-AP-08 layout had
+         * the PCIe cap at 0x40 with a shifted +0x20.. register map.
+         */
+        switch (reg) {
+        case 0x40: return 0x5FC35001;   /* PM cap: id 0x01, next 0x50 [O] */
+        case 0x44: return 0x00000008;   /* PM cap: PMC [O] */
+        case 0x50: return 0x01807005 | ((uint32_t)a6700_pcie_ep_msi_ctl << 16);   /* MSI cap: id 0x05, next 0x70 [O] */
+        case 0x70: return 0x0002B010;   /* PCIe cap: id 0x10, next 0xB0, v2, endpoint [O] */
+        case 0x74: return 0x00C08FE1;   /* device capabilities [O] */
+        case 0x78: return ((uint32_t)s->dev_status << 16) | s->dev_ctl;
+        case 0x7C: return 0x00466C43;   /* link cap: 8 GT/s x4 [O] */
+        case 0x80: return ((uint32_t)a6700_pcie_ep_lnksta(s) << 16) | s->lnk_ctl;
+        case 0x94: return 0x0008081F;   /* device capabilities 2 [O] */
+        case 0x98: return s->dev_ctl2;  /* device control 2 (live baseline 0x00000400, RW) */
+        case 0x9C: return 0x0000000E;   /* link capabilities 2 [O] */
+        case 0xA0: return s->lnk_ctl2;  /* link control 2 (live baseline 0x0003, RW) */
+        case 0xB0: return 0x00200011;   /* MSI-X cap: id 0x11, next 0x00 [O] */
+        case 0xB8: return 0x00001800;   /* MSI-X PBA region [O] */
+        case 0x100: return 0x14820001;  /* AER ext cap, next 0x148 [O] */
+        case 0x108: return 0x00400000;  /* AER uncorrectable mask [O] */
+        case 0x10C: return 0x00462030;  /* AER uncorrectable severity [O] */
+        case 0x114: return 0x0000E000;  /* AER correctable mask [O] */
+        case 0x118: return 0x000000A0;  /* AER correctable severity [O] */
+        case 0x148: return 0x17810002;  /* VC ext cap, next 0x178 [O] */
+        case 0x14C: return 0x00000001;  /* VC arbitration burst [O] */
+        case 0x15C: return 0x800000FF;  /* VC resource ... [O] */
+        case 0x178: return 0x18810003;  /* DSN ext cap, next 0x188 [O] */
+        case 0x188: return 0x19810004;  /* ext cap 0x004, next 0x198 [O] */
+        case 0x190: return 0x00038000;  /* [O] */
+        case 0x194: return 0x00000001;  /* [O] */
+        case 0x198: return 0x1B810019;  /* ext cap 0x019, next 0x1B8 [O] */
+        case 0x1A4: return 0x7F007F00;  /* [O] */
+        case 0x1A8: return 0x7F007F00;  /* [O] */
+        case 0x1B8: return 0x1C010018;  /* ext cap 0x018, next 0x1C0 [O] */
+        case 0x1C0: return 0x1D01001E;  /* L1SS ext cap 0x01E, next 0x1D0 [O] */
+        case 0x1C4: return 0x00280A1F;  /* L1SS ... [O] */
+        case 0x1C8: return 0x4019000F;  /* [O] */
+        case 0x1CC: return 0x00000028;  /* [O] */
+        case 0x1D0: return 0x0001000B;  /* VSEC ext cap, next 0x000 [O] */
+        case 0x1D4: return 0x10040002;  /* VSEC vendor header [O] */
+        case 0x1E0: return 0x00000100;  /* [O] */
+        case 0x1E4: return 0x000003E8;  /* [O] */
+        default: return 0;
+        }
+    }
     switch (reg) {
     case 0x40:  /* PCIe capabilities: id 0x10, next 0, version 2, endpoint */
         return 0x00020010;
@@ -13694,6 +14438,47 @@ static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
         return s->lnk_ctl2;
     }
     return 0;
+}
+
+/* The header dword at d (0..0x3C).  Without pcie-ep-caps-live the words are the constant table. */
+static uint32_t a6700_pcie_ep_hdr_read(A6700PcieEp *s, hwaddr d)
+{
+    uint32_t v = a6700_pcie_ep_cfg[d >> 2];
+
+    if (s->caps_live) {
+        /* AP-08 (cpcfg.bin): class 0x100000, BAR2 64-bit type, 0x3C = 0xFF [O]; the rest keeps the =off values. */
+        switch (d) {
+        case 0x04: v |= a6700_pcie_ep_cmd; break;
+        case 0x08: v = 0x10000000; break;
+        case 0x0C: v |= a6700_pcie_ep_cls; break;
+        case 0x18: v = 0x00000004; break;
+        case 0x1C: v = a6700_pcie_ep_bar2_hi; break;
+        case 0x3C: v = a6700_pcie_ep_iline; break;
+        default: break;
+        }
+    }
+    return v;
+}
+
+/*
+ * plan AO (G9): a header write.  Stored: the command RW bits, the cache line size, BAR2's upper half (bits [63:36]) and
+ * the interrupt line.  Everything else (ids, class, BAR2's low dword and the other BARs, ROM base, capability pointer,
+ * status) is read-only; the status error bits are never set here, so no RW1C is modelled.
+ */
+static void a6700_pcie_ep_hdr_write(A6700PcieEp *s, hwaddr reg, uint64_t val, unsigned size)
+{
+    hwaddr d = reg & ~3ULL;
+    unsigned shift = (reg & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+    uint32_t nv = (a6700_pcie_ep_hdr_read(s, d) & ~mask) | (((uint32_t)val << shift) & mask);
+
+    switch (d) {
+    case 0x04: a6700_pcie_ep_cmd = nv & A6700_PCIE_EP_CMD_RW; break;
+    case 0x0C: a6700_pcie_ep_cls = nv & 0xFF; break;
+    case 0x1C: a6700_pcie_ep_bar2_hi = nv & 0xFFFFFFF0u; break;
+    case 0x3C: a6700_pcie_ep_iline = nv & 0xFF; break;
+    default: break;
+    }
 }
 
 /*
@@ -13731,8 +14516,11 @@ static uint32_t a6700_pcie_ep_cap_read(A6700PcieEp *s, hwaddr reg)
  *  0x608c..0x60b4 5x read of 0x908, bit 31 = accepted
  * The other ATU block (0x60e0: 0x300000 + index*0x200) is only used when
  * pci->iatu_unroll_enabled is set, which dw_pcie_setup_rc derives from
- * DBI+0x900 reading 0xffffffff (0x8570-0x8580); the storage here reads 0,
- * so the DBI window above is what the guest programs.
+ * DBI+0x900 reading 0xffffffff (0x8570-0x8580). AP-01 (pcie-iatu-unrolled, default
+ * on): the live camera's +0x900..0xFFF reads all ones, so the guest takes the
+ * unrolled path at 0xF7300000 and a6700_pcie_ep_owns matches unrolled slot 1;
+ * =off restores the pre-AP-01 behaviour where the storage at +0x900 reads 0 and
+ * the guest programs the DBI viewport window above.
  *
  * dw_pcie_host_init splits the DT "config" reg (0xDFFC0000+0x20000) in half:
  * cfg0_base 0xDFFC0000 and cfg1_base 0xDFFD0000 (0x7ad0-0x7b20).
@@ -13748,6 +14536,38 @@ static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
 
     if (!s->dbi) {
         return false;
+    }
+    if (a6700_pcie_iatu_unrolled && a6700_pcie_iatu) {
+        /*
+         * AP-01 unrolled matching: the guest programs the CFG0 region into unrolled
+         * slot 1 (0xF7300200; live dump: CTRL1 0x4, enabled, base 0xDFFC0000, target
+         * 0x01000000) and reprograms its base to 0xDFFD0000 for a deeper-bus type-5
+         * access, exactly as the viewport path switched type/base per access. Match
+         * on enable + target + base; the slot position carries the region index, so
+         * CTRL1 needs no decode.
+         */
+        A6700Regs *itu = a6700_pcie_iatu;
+        uint32_t ctrl2 = a6700_regs_word(itu, 0x204);
+        uint32_t base_lo = a6700_regs_word(itu, 0x208);
+        uint32_t base_hi = a6700_regs_word(itu, 0x20C);
+        uint32_t tgt_lo = a6700_regs_word(itu, 0x214);
+        uint32_t tgt_hi = a6700_regs_word(itu, 0x218);
+        hwaddr uwhere;
+
+        if (!(ctrl2 & BIT(31)) || tgt_lo != 0x01000000 || tgt_hi != 0 || base_hi != 0) {
+            return false;
+        }
+        if (base_lo == (uint32_t)A6700_PCIE_I_CFG_BASE) {
+            uwhere = off;
+        } else if (base_lo == (uint32_t)(A6700_PCIE_I_CFG_BASE + A6700_PCIE_I_CFG_HALF)) {
+            if (off < A6700_PCIE_I_CFG_HALF) {
+                return false;
+            }
+            uwhere = off - A6700_PCIE_I_CFG_HALF;
+        } else {
+            return false;
+        }
+        return uwhere < 0x1000;
     }
     viewport = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_VIEWPORT);
     type     = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TYPE);
@@ -13787,90 +14607,98 @@ static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
     return where < 0x1000;
 }
 
+/*
+ * Endpoint register service of 0000:01:00.0 (plan I split). reg is the 0..0xFFF config
+ * offset of the one function. Two paths reach it: the 0xDFFC0000 window after
+ * a6700_pcie_ep_owns, and the outbound aperture after its iATU route. The first access
+ * here latches the link (linkup_seen) for both, as the window path did before the split.
+ */
+static uint64_t a6700_pcie_ep_read_reg(A6700PcieEp *s, hwaddr reg, unsigned size)
+{
+    uint32_t v = 0;
+
+    /*
+     * The first owned config access is the guest's own proof that the
+     * link is trained: it reaches a device behind 0000:01:00.0.  On this
+     * kernel a dev-0 scan is not gated by dw_pcie_link_up (vmlinux
+     * 0xffffff80082c74b0 returns valid for dev 0), and the guest never
+     * samples PHY+0x201B8 or DBI+0x72C, so this is the training-complete
+     * event the model can observe.  LTSSM becomes L0 here, not at reset.
+     */
+    if (s->phy && !s->phy->linkup_seen) {
+        s->phy->linkup_seen = true;
+        a6700_pcie_phy_update(s->phy);
+    }
+    if (reg < 0x40) {
+        v = a6700_pcie_ep_hdr_read(s, reg & ~3ULL);
+    } else if (reg < 0x200) {
+        v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
+    } else {
+        /*
+         * Fail closed: a config dword the model does not decode reads 0
+         * and is logged once (then every 1000th), so a driver poking an
+         * undecoded register cannot hide behind a silent zero.
+         */
+        s->unimpl_reads++;
+        if (s->unimpl_reads == 1 || s->unimpl_reads % 1000 == 0) {
+            error_printf("a6700-pcie-ep: undecoded config read +0x%x "
+                         "(count %u); reads 0\n",
+                         (unsigned)reg, s->unimpl_reads);
+        }
+    }
+    return (v >> ((reg & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
 static uint64_t a6700_pcie_cfg_read(void *opaque, hwaddr off, unsigned size)
 {
     A6700PcieEp *s = opaque;
-    hwaddr reg = off & 0xFFF;
-    uint32_t v = 0;
 
     if (a6700_pcie_ep_owns(s, off)) {
-        /*
-         * The first owned config access is the guest's own proof that the
-         * link is trained: it reaches a device behind 0000:01:00.0.  On this
-         * kernel a dev-0 scan is not gated by dw_pcie_link_up (vmlinux
-         * 0xffffff80082c74b0 returns valid for dev 0), and the guest never
-         * samples PHY+0x201B8 or DBI+0x72C, so this is the training-complete
-         * event the model can observe.  LTSSM becomes L0 here, not at reset.
-         */
-        if (s->phy && !s->phy->linkup_seen) {
-            s->phy->linkup_seen = true;
-            a6700_pcie_phy_update(s->phy);
-        }
-        if (reg < 0x40) {
-            v = a6700_pcie_ep_cfg[reg >> 2];
-        } else if (reg < 0x70) {
-            v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
-        } else {
-            /*
-             * Fail closed: a config dword the model does not decode reads 0
-             * and is logged once (then every 1000th), so a driver poking an
-             * undecoded register cannot hide behind a silent zero.
-             */
-            s->unimpl_reads++;
-            if (s->unimpl_reads == 1 || s->unimpl_reads % 1000 == 0) {
-                error_printf("a6700-pcie-ep: undecoded config read +0x%x "
-                             "(count %u); reads 0\n",
-                             (unsigned)reg, s->unimpl_reads);
-            }
-        }
-    } else {
-        /*
-         * [O] Fail closed and stay visible: log the first access that the ATU
-         * does not attribute to 0000:01:00.0, then every 1000th, so a scan
-         * that keeps probing empty slots cannot hide behind one line.
-         */
-        s->unowned++;
-        if (s->unowned == 1 || s->unowned % 1000 == 0) {
-            error_printf("a6700-pcie-ep: config read +0x%x is no modelled "
-                         "device (count %u); reads 0\n",
-                         (unsigned)off, s->unowned);
-        }
+        return a6700_pcie_ep_read_reg(s, off & 0xFFF, size);
     }
-    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+    /*
+     * [O] Fail closed and stay visible: log the first access that the ATU
+     * does not attribute to 0000:01:00.0, then every 1000th, so a scan
+     * that keeps probing empty slots cannot hide behind one line.
+     */
+    s->unowned++;
+    if (s->unowned == 1 || s->unowned % 1000 == 0) {
+        error_printf("a6700-pcie-ep: config read +0x%x is no modelled "
+                     "device (count %u); reads 0\n",
+                     (unsigned)off, s->unowned);
+    }
+    return 0;
 }
 
-static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
-                                 unsigned size)
+/* Endpoint register write of 0000:01:00.0 (plan I split); reg as in a6700_pcie_ep_read_reg. */
+static void a6700_pcie_ep_write_reg(A6700PcieEp *s, hwaddr reg, uint64_t val,
+                                    unsigned size)
 {
-    A6700PcieEp *s = opaque;
-    hwaddr reg = off & 0xFFF;
-
-    if (!a6700_pcie_ep_owns(s, off)) {
-        s->unowned++;
-        if (s->unowned == 1 || s->unowned % 1000 == 0) {
-            error_printf("a6700-pcie-ep: config write +0x%x is no modelled "
-                         "device (count %u); ignored\n",
-                         (unsigned)off, s->unowned);
-        }
-        return;
-    }
     if (reg < 0x40) {
-        /* Header/BAR words are read-only: no BAR is claimed. */
+        if (s->caps_live) {
+            a6700_pcie_ep_hdr_write(s, reg, val, size);
+        }
+        /* =off: header/BAR words are read-only, no BAR is claimed. */
         return;
     }
-    if (reg < 0x70) {
+    if (reg < 0x200) {
         uint32_t old = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
-        unsigned shift = (off & 3) * 8;
+        unsigned shift = (reg & 3) * 8;
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
         uint32_t nv = (old & ~mask) | (((uint32_t)val << shift) & mask);
+        /* AP-08: the PCIe cap base moves 0x40 -> 0x70 with the live chain;
+         * =off keeps the pre-AP-08 offsets. */
+        uint32_t devctl_reg = s->caps_live ? 0x78 : 0x48;
+        uint32_t lnkctl_reg = s->caps_live ? 0x80 : 0x50;
+        uint32_t devctl2_reg = s->caps_live ? 0x98 : 0x64;
+        uint32_t lnkctl2_reg = s->caps_live ? 0xA0 : 0x6C;
+        uint32_t r = reg & ~3ULL;
 
-        switch (reg & ~3ULL) {
-        case 0x48:
+        if (r == devctl_reg) {
             /* Device control RW; device status bits 0..3 are RW1C, rest RO. */
             s->dev_ctl = nv & 0xFFFF;
             s->dev_status &= ~((nv >> 16) & 0xF);
-            break;
-        case 0x50:
+        } else if (r == lnkctl_reg) {
             /*
              * Link control: bits 0..11 RW, bits 15:12 reserved. Bit 5
              * (retrain) is a command, not state: it clears itself.
@@ -13883,12 +14711,10 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
                              s->lnk_ctl & BIT(0) ? 1 : 0,
                              s->lnk_ctl & BIT(1) ? 1 : 0);
             }
-            break;
-        case 0x64:
+        } else if (r == devctl2_reg) {
             /* Device control 2 RW; device status 2 RO. */
             s->dev_ctl2 = nv & 0xFFFF;
-            break;
-        case 0x6C:
+        } else if (r == lnkctl2_reg) {
             /*
              * Link control 2 RW. Target link speed (bits 3:0) is stored; the
              * link does not change speed, so a caller asking for more than
@@ -13896,15 +14722,21 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
              * a fabricated faster link.
              */
             s->lnk_ctl2 = nv & 0xFFFF;
-            break;
-        default:
+        } else if (s->caps_live && r == 0x50) {
+            /* plan AO (G9): MSI control (cap 0x50 [O]) is stored; no vector is raised, and the first write says so. */
+            a6700_pcie_ep_msi_ctl = (nv >> 16) & A6700_PCIE_EP_MSI_RW;
+            if (!a6700_pcie_ep_msi_logged) {
+                a6700_pcie_ep_msi_logged = true;
+                error_printf("a6700-pcie-ep: MSI control <- 0x%04x (enable %u): stored; the endpoint raises no "
+                             "vector\n", a6700_pcie_ep_msi_ctl, a6700_pcie_ep_msi_ctl & 1);
+            }
+        } else {
             s->unimpl_writes++;
             if (s->unimpl_writes == 1 || s->unimpl_writes % 1000 == 0) {
                 error_printf("a6700-pcie-ep: undecoded config write +0x%x <- "
                              "0x%x (count %u); ignored\n",
-                             (unsigned)(reg & ~3ULL), nv, s->unimpl_writes);
+                             (unsigned)r, nv, s->unimpl_writes);
             }
-            break;
         }
         return;
     }
@@ -13916,9 +14748,235 @@ static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
     }
 }
 
+static void a6700_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    A6700PcieEp *s = opaque;
+
+    if (!a6700_pcie_ep_owns(s, off)) {
+        s->unowned++;
+        if (s->unowned == 1 || s->unowned % 1000 == 0) {
+            error_printf("a6700-pcie-ep: config write +0x%x is no modelled "
+                         "device (count %u); ignored\n",
+                         (unsigned)off, s->unowned);
+        }
+        return;
+    }
+    a6700_pcie_ep_write_reg(s, off & 0xFFF, val, size);
+}
+
 static const MemoryRegionOps a6700_pcie_cfg_ops = {
     .read = a6700_pcie_cfg_read,
     .write = a6700_pcie_cfg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan I, outbound aperture (pcie-ob-aperture, default on; needs pcie-ep and
+ * pcie-iatu-unrolled). The loader's PCIe poll (ROM path, driver 0xFE05DF8C, state 9
+ * at 0xFE05F8F4) programs outbound region 0 of the unrolled block to CTRL1 4, CTRL2
+ * 0x80000000, base 0xD8000000, limit 0xDFFFFFFF, target 0x01000000 (bus 1, dev 0,
+ * fn 0), then reads the type-0 header through 0xD8000000 (0xFE05EA40, 0xFE05F284,
+ * 0xFE05F218 [O]). Before that nothing decodes 0xD8000000 and the read is an
+ * external abort.
+ *
+ * Routing follows a DesignWare outbound ATU [I]: the lowest-index ENABLED region
+ * (CTRL2 bit 31) with base <= A <= limit wins, and its target is target + (A - base).
+ * A CFG0 (type 4) or CFG1 (type 5) TLP with t[15:12] clear reaches 01:00.0 through the
+ * endpoint body (bus t[31:24], dev t[23:19], fn t[18:16]). Unsupported requests read
+ * all ones and drop writes [I]: any other BDF, t[15:12] set, or a MEM or other
+ * non-config type (1556:1100 has no BAR, E6700013). No enabled region matches: the
+ * access fails with MEMTX_DECODE_ERROR, the abort as before. Untouched slots only
+ * preload the 0xFFFF limit-lo reset word and are not enabled, so they never match.
+ *
+ * 32 regions: the 16 KiB unrolled block at 0x200 per slot [I]; the loader uses 0..7.
+ * The window sits at priority -1001, below the -1000 that create_unimplemented_device
+ * gives the log-only 0xDFFC0000 and 0xDFFE0000 backings, so the 0xDFFE0000 range keeps
+ * its behaviour; the 0xDFFC0000 window (priority 1) overlays this aperture as before.
+ */
+enum {
+    A6700_OB_NO_MATCH,     /* no enabled region claims the address: decode error */
+    A6700_OB_UR,           /* unsupported request: reads all ones, writes dropped */
+    A6700_OB_EP,           /* 01:00.0 config register, served by the endpoint body */
+    A6700_OB_MEM,          /* plan Q.3: MEM to the CP over the SPI0 link (pcie-mem-link) */
+};
+
+/*
+ * plan AO (G4, G11, G12): the AP -> CP bus forms of the MEM route, one decision for the GPL slot's peer side, the DW
+ * eDMA destination and the outbound aperture (the table is in a6700-busform.h).  Besides the link gate, this adds the
+ * first-use log: one line per (user class, direction, bank, high word), so the forms the firmware really emits show
+ * in the log (the window table's hardware role is [I]).  A refusal is named by the caller.  File scope: the machine
+ * layout stays neutral.
+ */
+static uint16_t a6700_bus_seen[A6700_BUS_CLASSES][2][3];   /* [class][load][bank, 2 = none]: bitmask of high words */
+
+/* The decision alone, no log: DW chunks translate their slice again, the whole element passed the route check. */
+static bool a6700_bus_form(unsigned cls, uint64_t bus, uint64_t len, uint32_t *cp_pa)
+{
+    return a6700_pcie_mem_link && a6700_spi0_dev &&
+           a6700_busform_to_cp(cls, a6700_pcie_mem_cp_map, bus, len, cp_pa);
+}
+
+static bool a6700_bus_to_cp(unsigned cls, bool load, unsigned bank, uint64_t bus, uint64_t len, uint32_t *cp_pa)
+{
+    static const char *const names[A6700_BUS_CLASSES] = { "gpl", "dw", "ob" };
+    unsigned hi = bus >> 32;
+
+    if (!a6700_bus_form(cls, bus, len, cp_pa)) {
+        return false;
+    }
+    if (hi < 16 && !(a6700_bus_seen[cls][load][bank] & BIT(hi))) {
+        a6700_bus_seen[cls][load][bank] |= BIT(hi);
+        error_printf("a6700-pcie-bus: first %s %s%s with bus high word 0x%x: bus 0x%" PRIx64 " len 0x%" PRIx64
+                     " -> CP PA 0x%08x\n", names[cls], load ? "load" : "store",
+                     bank == 0 ? " bank A" : bank == 1 ? " bank B" : "", hi, bus, len, *cp_pa);
+    }
+    return true;
+}
+
+/*
+ * plan Q.3 (pcie-mem-link): a MEM region (iATU type 0) whose bus address is 0xB_0000_0000..0xB_FFFF_FFFF
+ * reaches the CP at its local address (bus & 0xFFFFFFFF) [I, plan Q.2 alias]; any other bus address
+ * stays an unsupported request as before (plan AO: the forms a6700_bus_to_cp maps for the OB class).
+ * Loads and stores go through the SPI0 link (a6700-spi0.c).
+ */
+static bool a6700_pcie_mem_window_scan(void)
+{
+    A6700Regs *itu = a6700_pcie_iatu;
+    unsigned r;
+
+    if (!itu) {
+        return a6700_pcie_mem_window_seen;
+    }
+    for (r = 0; r < A6700_PCIE_I_ATU_SLOTS; r++) {
+        hwaddr slot = r * A6700_PCIE_I_ATU_SLOT;
+
+        if ((a6700_regs_word(itu, slot + 0x04) & BIT(31)) &&
+            (a6700_regs_word(itu, slot) & 0x1F) == 0) {
+            a6700_pcie_mem_window_seen = true;
+        }
+    }
+    return a6700_pcie_mem_window_seen;
+}
+
+/* log-once state of the unsupported-request classes (file-scope, layout-neutral) */
+static bool a6700_pcie_ob_ur_type_logged;
+static bool a6700_pcie_ob_ur_reg_logged;
+static uint32_t a6700_pcie_ob_ur_bdf_logged[0x10000 / 32];
+
+static int a6700_pcie_ob_route(hwaddr a, unsigned size, bool load, hwaddr *reg)
+{
+    A6700Regs *itu = a6700_pcie_iatu;
+    unsigned r;
+
+    for (r = 0; r < A6700_PCIE_I_ATU_SLOTS; r++) {
+        hwaddr slot = r * A6700_PCIE_I_ATU_SLOT;
+        uint64_t base, limit, t;
+        uint32_t type, bdf, cp;
+
+        if (!(a6700_regs_word(itu, slot + 0x04) & BIT(31))) {
+            continue;
+        }
+        base = a6700_regs_word(itu, slot + 0x08) |
+               (uint64_t)a6700_regs_word(itu, slot + 0x0C) << 32;
+        limit = a6700_regs_word(itu, slot + 0x10) |
+                (uint64_t)a6700_regs_word(itu, slot + 0x20) << 32;
+        if (a < base || a > limit) {
+            continue;
+        }
+        t = (a - base) + (a6700_regs_word(itu, slot + 0x14) |
+                          (uint64_t)a6700_regs_word(itu, slot + 0x18) << 32);
+        type = a6700_regs_word(itu, slot) & 0x1F;
+        if (type == 0 && a6700_bus_to_cp(A6700_BUS_OB, load, 2, t, size, &cp)) {
+            /* plan Q.3: bus 0xB_xxxxxxxx = CP local xxxxxxxx; AA.2 (F1): bus 0x8_xxxxxxxx; plan AO: 0x5_ (G4/G12) */
+            *reg = cp;
+            return A6700_OB_MEM;
+        }
+        if (type != 4 && type != 5) {
+            if (!a6700_pcie_ob_ur_type_logged) {
+                a6700_pcie_ob_ur_type_logged = true;
+                error_printf("a6700-pcie-ob: region %u type %u at 0x%llx target 0x%llx: unsupported "
+                             "request (all ones, logged once)\n", r, type,
+                             (unsigned long long)a, (unsigned long long)t);
+            }
+            return A6700_OB_UR;
+        }
+        if ((t >> 12) & 0xF) {
+            if (!a6700_pcie_ob_ur_reg_logged) {
+                a6700_pcie_ob_ur_reg_logged = true;
+                error_printf("a6700-pcie-ob: region %u target 0x%llx has register bits "
+                             "above 0xFFF: unsupported request (all ones, logged once)\n",
+                             r, (unsigned long long)t);
+            }
+            return A6700_OB_UR;
+        }
+        bdf = (t >> 16) & 0xFFFF;               /* bus << 8 | dev << 3 | fn */
+        if (bdf != 0x0100) {
+            if (!(a6700_pcie_ob_ur_bdf_logged[bdf / 32] & BIT(bdf % 32))) {
+                a6700_pcie_ob_ur_bdf_logged[bdf / 32] |= BIT(bdf % 32);
+                error_printf("a6700-pcie-ob: CFG to %02x:%02x.%u: unsupported request "
+                             "(all ones, logged once per BDF)\n",
+                             bdf >> 8, (bdf >> 3) & 0x1F, bdf & 7);
+            }
+            return A6700_OB_UR;
+        }
+        *reg = t & 0xFFF;
+        return A6700_OB_EP;
+    }
+    return A6700_OB_NO_MATCH;
+}
+
+static MemTxResult a6700_pcie_ob_read(void *opaque, hwaddr off, uint64_t *data,
+                                      unsigned size, MemTxAttrs attrs)
+{
+    A6700PcieEp *s = opaque;
+    hwaddr reg = 0;
+
+    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, size, true, &reg)) {
+    case A6700_OB_EP:
+        *data = a6700_pcie_ep_read_reg(s, reg, size);
+        return MEMTX_OK;
+    case A6700_OB_MEM:
+        /* plan Q.3: synchronous load, the paused CP answers; a failure stops the VM (no value) */
+        if (!a6700_spi0_mem_read(a6700_spi0_dev, reg, size, data)) {
+            *data = 0;
+            return MEMTX_ERROR;
+        }
+        return MEMTX_OK;
+    case A6700_OB_UR:
+        *data = MAKE_64BIT_MASK(0, size * 8);
+        return MEMTX_OK;
+    default:
+        *data = 0;
+        return MEMTX_DECODE_ERROR;
+    }
+}
+
+static MemTxResult a6700_pcie_ob_write(void *opaque, hwaddr off, uint64_t data,
+                                       unsigned size, MemTxAttrs attrs)
+{
+    A6700PcieEp *s = opaque;
+    hwaddr reg = 0;
+
+    switch (a6700_pcie_ob_route(A6700_PCIE_I_OB_BASE + off, size, false, &reg)) {
+    case A6700_OB_EP:
+        a6700_pcie_ep_write_reg(s, reg, data, size);
+        return MEMTX_OK;
+    case A6700_OB_MEM:
+        /* plan Q.3: posted; queued and sent at the AP stop (never during the epoch) */
+        return a6700_spi0_mem_write(a6700_spi0_dev, reg, data, size) ? MEMTX_OK : MEMTX_ERROR;
+    case A6700_OB_UR:
+        return MEMTX_OK;                        /* dropped */
+    default:
+        return MEMTX_DECODE_ERROR;
+    }
+}
+
+static const MemoryRegionOps a6700_pcie_ob_ops = {
+    .read_with_attrs = a6700_pcie_ob_read,
+    .write_with_attrs = a6700_pcie_ob_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
     .impl = { .min_access_size = 1, .max_access_size = 4 },
@@ -13938,7 +14996,16 @@ static const MemoryRegionOps a6700_pcie_cfg_ops = {
  * logged once (then every 1000th) so an undecoded access stays visible.
  */
 #define A6700_PCIE_I_PHY_BASE    0xF11E0000ULL  /* PHY 0xF11C0000 + 0x20000 [O] */
-#define A6700_PCIE_I_PHY_SIZE    0x4000        /* covers +0x20264 and +0x20268 */
+/*
+ * AP-15: size 0x40000 = the live pcie_i PHY window size (hwmap_live.md G04, window
+ * 0xF11C0000 + 0x40000), same base decode.  Covers +0x20264 and +0x20268 (live
+ * offsets, = 0xF11C0000-relative).  The tail 0xF1200000..0xF121FFFF overshoots
+ * into the next live PHY window (0xF1200000 + 0x40000, G03): reads there answer 0
+ * with the capped undecoded-read log and writes are dropped, like the catch-all;
+ * no driver touches them today (backlog impact: none expected on today's path).
+ * =off (pcie-phy-size-256k=off) restores the legacy 0x4000 page.
+ */
+#define A6700_PCIE_I_PHY_SIZE    0x40000
 #define A6700_PCIE_I_PHY_LTSSM_EN 0x1AC        /* +0x201AC, bit 2 enable [O] */
 #define A6700_PCIE_I_PHY_LINKUP  0x1B8         /* +0x201B8, bit 1 = link up [O] */
 #define A6700_PCIE_I_PHY_LTSSM   0x268         /* +0x20268, [20:15] state [O] */
@@ -13946,6 +15013,44 @@ static const MemoryRegionOps a6700_pcie_cfg_ops = {
 /* +0x20264 bit 5: aspmd sets it before the L0 wait, clears it after [O E9285] */
 #define A6700_PCIE_I_PHY_ASPM    0x264
 #define A6700_PCIE_LTSSM_L0      0x11u         /* [O] dw_pcie_lanes_dynamic_change */
+
+/*
+ * plan E pcie-phy-sram-ready (default on; a defaulted option is dropped with one line when pcie-ep=off):
+ * the SRAM firmware-load status word at +0x200AC [O: the ROM-boot loader polls bit 2 at
+ * 0xFE05EDC8/0xFE05EDCC and writes bits 0..1]. Bits 0..1 are plain storage; bit 2 is read-only and
+ * computed on each read; other bits are RAZ/WI. File-scope state, so the device struct gains no field
+ * (AGENTS.md section 10).
+ */
+#define A6700_PCIE_I_PHY_SRAM    0xAC           /* +0x200AC [O plan E] */
+static bool a6700_pcie_phy_sram_ready;          /* sony_a6700_init copies the state field here */
+static uint32_t a6700_pcie_phy_sram_ctl;        /* +0x200AC bits 0..1 storage */
+static A6700Regs *a6700_scu_regs;               /* SCU storage that bit 2 reads (set in sony_a6700_init) */
+static bool a6700_pcie_phy_sram_wr_logged;
+static bool a6700_pcie_phy_sram_razwi_logged;
+static bool a6700_pcie_phy_sram_done_logged;
+
+static uint32_t a6700_pcie_phy_sram_word(void)
+{
+    /*
+     * [A] bit 2 (SRAM init done) = ((SCU DATA 0x310 & 0xF) == 0), coupled to SCU 0x310, not gating on
+     * today's path (the seeded 0x310 already has the nibble clear). [I] the low nibble of the
+     * {DATA 0x310, SET 0x314, CLR 0x318} group is the PHY reset set that the loader clears with CLR
+     * 0x318 (8, then 0xF) [O]; the done sample follows the release with no delay [A]. The word comes
+     * from a6700_regs_word, the storage the SCU read path returns. Without SCU storage bit 2 reads 0
+     * (fail-closed: the loader spins).
+     */
+    uint32_t done = 0;
+
+    if (a6700_scu_regs && (a6700_regs_word(a6700_scu_regs, 0x310) & 0xF) == 0) {
+        done = BIT(2);
+    }
+    if (done && !a6700_pcie_phy_sram_done_logged) {
+        a6700_pcie_phy_sram_done_logged = true;
+        error_printf("a6700-pcie-phy: SRAM init done +0x200AC bit 2 = 1 (coupled to SCU 0x310, not "
+                     "gating on today's path (the seeded 0x310 already has the nibble clear))\n");
+    }
+    return (a6700_pcie_phy_sram_ctl & 0x3) | done;
+}
 
 static uint32_t a6700_pcie_phy_word(A6700PciePhy *s, hwaddr reg)
 {
@@ -13975,6 +15080,8 @@ static uint32_t a6700_pcie_phy_word(A6700PciePhy *s, hwaddr reg)
                          A6700_PCIE_I_PHY_ASPM, s->aspm_ctrl);
         }
         return s->aspm_ctrl;
+    case A6700_PCIE_I_PHY_SRAM:
+        return a6700_pcie_phy_sram_word();
     }
     return 0;
 }
@@ -13989,7 +15096,8 @@ static uint64_t a6700_pcie_phy_read(void *opaque, hwaddr off, unsigned size)
         reg != A6700_PCIE_I_PHY_LINKUP &&
         reg != A6700_PCIE_I_PHY_LTSSM &&
         reg != A6700_PCIE_I_PHY_PERST &&
-        reg != A6700_PCIE_I_PHY_ASPM) {
+        reg != A6700_PCIE_I_PHY_ASPM &&
+        !(reg == A6700_PCIE_I_PHY_SRAM && a6700_pcie_phy_sram_ready)) {
         s->unknown_reads++;
         if (s->unknown_reads == 1 || s->unknown_reads % 1000 == 0) {
             error_printf("a6700-pcie-phy: undecoded read +0x%x (count %u); "
@@ -14010,6 +15118,20 @@ static void a6700_pcie_phy_write(void *opaque, hwaddr off, uint64_t val,
     uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
     uint32_t v = ((uint32_t)val << shift) & mask;
 
+    if (reg == A6700_PCIE_I_PHY_SRAM && a6700_pcie_phy_sram_ready) {
+        a6700_pcie_phy_sram_ctl = (a6700_pcie_phy_sram_ctl & ~(mask & 0x3)) | (v & 0x3);
+        if (!a6700_pcie_phy_sram_wr_logged) {
+            a6700_pcie_phy_sram_wr_logged = true;
+            error_printf("a6700-pcie-phy: SRAM ctl +0x200AC <- 0x%08x (bits 0..1 stored, bit 2 "
+                         "read-only)\n", v);
+        }
+        if ((v & ~0x7u) && !a6700_pcie_phy_sram_razwi_logged) {
+            a6700_pcie_phy_sram_razwi_logged = true;
+            error_printf("a6700-pcie-phy: SRAM ctl +0x200AC bits 3..31 are RAZ/WI, write 0x%08x "
+                         "ignored there\n", v);
+        }
+        return;
+    }
     switch (reg) {
     case A6700_PCIE_I_PHY_LTSSM_EN:
         s->ltssm_ctrl = (s->ltssm_ctrl & ~mask) | v;
@@ -14060,7 +15182,8 @@ static const MemoryRegionOps a6700_pcie_phy_ops = {
 };
 
 static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
-                                 bool link_gen3)
+                                 bool link_gen3, bool iatu_unrolled,
+                                 bool ep_caps_live, bool phy_size_256k)
 {
     A6700PcieEp *s = g_new0(A6700PcieEp, 1);
     A6700PciePhy *phy = g_new0(A6700PciePhy, 1);
@@ -14071,6 +15194,7 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
     dbi->pcie_rtsta_w1c = rtsta_w1c;   /* opt-in, default off */
     dbi->pcie_link_gen3 = link_gen3;   /* opt-in, default off */
     s->link_gen3 = link_gen3;
+    s->caps_live = ep_caps_live;       /* AP-08; =off restores the pre-AP-08 cap model */
 
     /*
      * Preload only what the guest never writes. The guest itself writes
@@ -14081,12 +15205,80 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
      */
     dbi->r[0x04 / 4] = 0x00100000;      /* status: capabilities list [O] */
     dbi->r[0x0C / 4] = 0x00010000;      /* header type 1: PCI-PCI bridge [O a7c:1412] */
-    dbi->r[0x34 / 4] = 0x70;            /* capabilities pointer [O a7c:1413] */
-    dbi->r[0x70 / 4] = 0x01420010;      /* PCIe cap v2, root port [O a7c:1423] */
-    dbi->r[0x74 / 4] = 0x00008000;      /* device cap: role-based err report [O a7c:1434] */
-    /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435]; pcie-link-gen3 max 8 GT/s [A] */
-    dbi->r[0x7C / 4] = link_gen3 ? 0x00100013 : 0x00100011;
-    dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    if (a6700_pcie_rc_caps_live) {
+        /*
+         * AP-07 (appendix 4a, live 2026-12-13 mmio_pcie_i_dbi_f7000000.bin): the cap
+         * pointer moves to the PM cap and the chain reads PM 0x40 -> MSI 0x50 ->
+         * PCIe 0x70 -> MSI-X 0xB0, with the extended caps AER 0x100 -> VC 0x148 ->
+         * DSN 0x178 -> 0x188 -> SPCIE 0x198 -> L1SS 0x1C0 -> VSEC 0x1D0 (the LTR
+         * header at 0x1B8 is not linked). Link: LnkCap 8 GT/s x4, LnkSta x4
+         * 2.5 GT/s DLL active. Words the guest writes at runtime keep storage
+         * semantics: 0x078 DevCtl/DevStatus, the LnkCtl half of 0x080 (ASPM),
+         * the status interrupt bits. Vendor words 0x80C/0x820/0x824 stay [U].
+         */
+        dbi->r[0x34 / 4] = 0x40;            /* capabilities pointer [O 4a] */
+        dbi->r[0x40 / 4] = 0x5FC35001;      /* PM cap: ID 0x01, next 0x50 [O 4a] */
+        dbi->r[0x44 / 4] = 0x00000008;      /* PM cap: PMC [O 4a] */
+        dbi->r[0x50 / 4] = 0x01807005;      /* MSI cap: ID 0x05, next 0x70 [O 4a] */
+        dbi->r[0x70 / 4] = 0x0142B010;      /* PCIe cap v2, root port, next 0xB0 [O 4a] */
+        dbi->r[0x74 / 4] = 0x00008021;      /* device cap [O 4a] */
+        dbi->r[0x7C / 4] = 0x007A6C43;      /* link cap: 8 GT/s x4 [O 4a] */
+        dbi->r[0x80 / 4] = 0xF0410000;      /* link status: x4 2.5 GT/s, DLL active [O 4a] */
+        dbi->r[0xB0 / 4] = 0x00200011;      /* MSI-X cap: ID 0x11, next 0x00 [O 4a] */
+        dbi->r[0xB8 / 4] = 0x00001800;      /* MSI-X PBA region [O 4a] */
+        dbi->r[0x100 / 4] = 0x14820001;     /* AER ext cap, next 0x148 [O 4a] */
+        dbi->r[0x148 / 4] = 0x17810002;     /* VC ext cap, next 0x178 [O 4a] */
+        dbi->r[0x178 / 4] = 0x18810003;     /* DSN ext cap, next 0x188 [O 4a] */
+        dbi->r[0x188 / 4] = 0x19810004;     /* ext cap 0x004, next 0x198 [O 4a] */
+        dbi->r[0x198 / 4] = 0x1C010019;     /* ext cap 0x019, next 0x1C0 [O 4a] */
+        dbi->r[0x1C0 / 4] = 0x1D01001E;     /* L1SS ext cap 0x01E, next 0x1D0 [O 4a] */
+        dbi->r[0x1D0 / 4] = 0x0001000B;     /* VSEC ext cap 0x00B, next 0x000 [O 4a] */
+        dbi->r[0x1D4 / 4] = 0x10040002;     /* VSEC vendor header [O 4a] */
+    } else {
+        dbi->r[0x34 / 4] = 0x70;            /* capabilities pointer [O a7c:1413] */
+        dbi->r[0x70 / 4] = 0x01420010;      /* PCIe cap v2, root port [O a7c:1423] */
+        dbi->r[0x74 / 4] = 0x00008000;      /* device cap: role-based err report [O a7c:1434] */
+        /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435]; pcie-link-gen3 max 8 GT/s [A] */
+        dbi->r[0x7C / 4] = link_gen3 ? 0x00100013 : 0x00100011;
+        dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
+    }
+    /* AP-01 (appendix 4a): the live DBI holds 0x1 at +0xB40 and 0xD2 at +0xB44; the
+     * pcie-iatu-unrolled read override also serves these two words in +0x900..0xFFF. */
+    dbi->r[0xB40 / 4] = 0x1;
+    dbi->r[0xB44 / 4] = 0xD2;
+    if (iatu_unrolled) {
+        /*
+         * AP-01: the unrolled iATU window at ctrlreg+0x300000 (0xF7300000), 16 KiB,
+         * 0x200 per slot with OB at slot+0x000 and IB at slot+0x100. Plain storage;
+         * the 26 non-zero words of the 2026-12-13 live dump (appendix 4b) are
+         * preloaded so the window matches the camera byte for byte until the guest
+         * programs it. Register layout from the dump: +0x00 CTRL1, +0x04 CTRL2,
+         * +0x08/+0x0C base lo/hi, +0x10 limit lo, +0x14/+0x18 target lo/hi; untouched
+         * slots read 0 except their LIMIT words, which the live hardware shows as
+         * 0xFFFF (reset pattern of this controller, not a programmed value).
+         */
+        static const struct { uint16_t off; uint32_t val; } iatu_preload[] = {
+            {0x004, 0x80000000U}, {0x008, 0xDFFE0000U}, {0x010, 0xDFFEFFFFU},
+            {0x014, 0xDFFE0000U}, {0x110, 0x0000FFFFU},
+            {0x200, 0x00000004U}, {0x204, 0x80000000U}, {0x208, 0xDFFC0000U},
+            {0x210, 0xDFFCFFFFU}, {0x214, 0x01000000U},
+            {0x308, 0xD8000000U}, {0x310, 0xDFFFFFFFU}, {0x314, 0x00100000U},
+            {0x318, 0x00000008U},
+            {0x410, 0x0000FFFFU}, {0x510, 0x0000FFFFU}, {0x610, 0x0000FFFFU},
+            {0x710, 0x0000FFFFU}, {0x810, 0x0000FFFFU}, {0x910, 0x0000FFFFU},
+            {0xA10, 0x0000FFFFU}, {0xB10, 0x0000FFFFU}, {0xC10, 0x0000FFFFU},
+            {0xD10, 0x0000FFFFU}, {0xE10, 0x0000FFFFU}, {0xF10, 0x0000FFFFU},
+        };
+
+        a6700_pcie_iatu = a6700_create_regs(sysmem, "a6700-pcie-i-iatu", 0xF7300000,
+                                            0x4000, false);
+        for (size_t i = 0; i < G_N_ELEMENTS(iatu_preload); i++) {
+            a6700_pcie_iatu->r[iatu_preload[i].off >> 2] = iatu_preload[i].val;
+        }
+        error_printf("a6700-pcie-ep: pcie-iatu-unrolled: unrolled iATU storage at "
+                     "0xF7300000 +0x4000, %u live words preloaded (AP-01)\n",
+                     (unsigned)G_N_ELEMENTS(iatu_preload));
+    }
     /*
      * Link-up gates bus-1 config: dw_pcie_valid_config refuses every bus other
      * than the root bus while the link is down (vmlinux 0xffffff80082c74b0 ->
@@ -14119,11 +15311,27 @@ static void a6700_create_pcie_ep(MemoryRegion *sysmem, bool rtsta_w1c,
                           "a6700-pcie-i-cfg", A6700_PCIE_I_CFG_SIZE);
     memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_CFG_BASE,
                                         &s->mr, 1);
+    if (iatu_unrolled && a6700_pcie_ob_aperture) {
+        /*
+         * plan I: priority -1001 is below create_unimplemented_device's -1000, so the
+         * 0xDFFE0000 range and the log-only backings keep their priority; the
+         * 0xDFFC0000 window (priority 1) overlays this aperture as before.
+         */
+        MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(mr, NULL, &a6700_pcie_ob_ops, s,
+                              "a6700-pcie-i-ob", A6700_PCIE_I_OB_SIZE);
+        memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_OB_BASE, mr, -1001);
+        error_printf("a6700-pcie-ob: pcie-ob-aperture: 0xD8000000 +0x8000000 routes "
+                     "%u unrolled outbound regions (plan I)\n",
+                     (unsigned)A6700_PCIE_I_ATU_SLOTS);
+    }
     {
         MemoryRegion *mr = g_new(MemoryRegion, 1);
 
         memory_region_init_io(mr, NULL, &a6700_pcie_phy_ops, phy,
-                              "a6700-pcie-i-phy", A6700_PCIE_I_PHY_SIZE);
+                              "a6700-pcie-i-phy",
+                              phy_size_256k ? A6700_PCIE_I_PHY_SIZE : 0x4000);
         memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_PHY_BASE,
                                             mr, 1);
     }
@@ -14318,6 +15526,91 @@ static struct {
     uint64_t bytes;
     QEMUTimer *timer;
 } a6700_icdt;
+
+/*
+ * AA.1 pciedma-dw (default on; =off keeps the GPL-only model above).  The Synopsys DesignWare eDMA v0
+ * register file in its unrolled layout, as the AP loader drives it (init 0xFE05E7EC, submit
+ * 0xFE05E768).  DMA_CTRL 0x008 = 0x00080008: 8 write and 8 read channels [O: GPL PCIDMA_CH_MAX = 8,
+ * I: silicon count].  Channel block: write ch q at 0x200 + 0x200 q, read ch q at +0x100 (GPL regs.h).
+ * CH_CONTROL1 bits: CB 0, TCB 1, LLP 2, LIE 3, RIE 4, CS [6:5] (1 running, 3 stopped [O GPL regs.h]),
+ * CCS 8, LLE 9.  LLE 0 is one SAR -> DAR transfer of TRANSFER_SIZE bytes; LLE 1 walks the upstream
+ * linked list at LLP.  The GPL slot encodings (0x008, and 0x300/0x308 list) keep the code above.
+ * Channel blocks above the 0x1000 snapshot window live in a file-scope subregion (layout-neutral).
+ * Timing [A]: the payload rate of a 2.5 GT/s x1 link after 8b/10b is 250 MB/s; one constant.
+ */
+#define A6700_DW_CTRL            0x008
+#define A6700_DW_CTRL_VALUE      0x00080008u
+#define A6700_DW_ERR_A           0x05C   /* write-engine error latch, bit q [I] */
+#define A6700_DW_ERR_B           0x0B4   /* read-engine error latch, bit q [I] */
+#define A6700_DW_CH_SIZE         0x08
+#define A6700_DW_CH_SAR          0x0C    /* lo, hi at +0x10 */
+#define A6700_DW_CH_DAR          0x14    /* lo, hi at +0x18 */
+#define A6700_DW_CH_LLP          0x1C    /* lo, hi at +0x20 */
+#define A6700_DW_CB              BIT(0)
+#define A6700_DW_TCB             BIT(1)
+#define A6700_DW_LLP             BIT(2)
+#define A6700_DW_LIE             BIT(3)
+#define A6700_DW_RIE             BIT(4)
+#define A6700_DW_CS_MASK        (3u << 5)
+#define A6700_DW_CS_RUN         (1u << 5)
+#define A6700_DW_CS_STOP        (3u << 5)
+#define A6700_DW_CCS             BIT(8)
+#define A6700_DW_LLE             BIT(9)
+#define A6700_DW_HI_BASE         0x1000  /* wr ch 7 at 0x1000, rd ch 7 at 0x1100 */
+#define A6700_DW_HI_SIZE         0x200
+#define A6700_DW_RATE_BPS        A6700_PCIE_RATE_BPS   /* [A] 250 MB/s payload, one constant (a6700-spi0.h; the CP DMAC retry shares it) */
+#define A6700_DW_CHUNK           0x1000
+#define A6700_DW_LL_MAX          256            /* elements per doorbell (bounded walk) */
+#define A6700_DW_ELEM            0x18           /* data element: control, size, SAR, DAR [I upstream] */
+#define A6700_DW_LINK            0x10           /* link element: control, reserved, LLP [I upstream] */
+enum {
+    A6700_DW_WHY_ZERO,
+    A6700_DW_WHY_BUSY,
+    A6700_DW_WHY_SRC,
+    A6700_DW_WHY_DST,
+    A6700_DW_WHY_LIST,
+    A6700_DW_WHY_COUNT
+};
+static const char *const a6700_dw_why_name[A6700_DW_WHY_COUNT] = {
+    "zero-length single block",
+    "doorbell while the channel is in flight",
+    "source outside AP DRAM",
+    "destination neither AP DRAM nor a CP address on the MEM route",
+    "linked list outside AP DRAM, too long or without an owned data element",
+};
+static uint32_t a6700_dw_hi[A6700_DW_HI_SIZE / 4];   /* channel blocks at 0x1000.. (file scope) */
+static uint32_t a6700_dw_noirq[2];      /* done bits latched without LIE: status only, no INTID 198 */
+static uint32_t a6700_dw_err[2];        /* per-channel error latch (0x05C / 0x0B4), cleared by its ack */
+static uint32_t a6700_dw_why_logged;    /* log once per refusal class */
+static bool a6700_dw_rie_logged;        /* RIE is stored, not modelled: logged once */
+static bool a6700_dw_stop_logged;       /* doorbell bits above [2:0] are stored, not modelled: once */
+static MemoryRegion a6700_dw_hi_mr;
+static A6700Pciedma *a6700_dw_dev;
+static unsigned a6700_dw_inflight;      /* transfers in flight (blocks pair snapshots, F3c) */
+typedef struct A6700DwXfer {
+    bool active, lie;
+    unsigned bank, q;
+    hwaddr base;                        /* CH_CONTROL1 of the channel */
+    QEMUTimer *timer;
+} A6700DwXfer;
+static A6700DwXfer a6700_dw_xfer[2][8];
+/*
+ * plan AO (G6): the transfer in flight on (bank, q) is a GPL slot (a6700_pciedma_walk), not a DW channel doorbell.  The
+ * GPL slot and the DW channel are the same register block, so both share xfer, run, timer and the busy rule; only the
+ * peer side (by bank, not by address) and the completion (a6700_pciedma_complete, no CH_CONTROL1 write) differ.
+ */
+static bool a6700_dw_gpl[2][8];
+/* the elements the engine owned at the doorbell, and the chunk cursor (new structs: layout-neutral) */
+typedef struct A6700DwElem {
+    uint64_t src, dst;
+    uint32_t size;
+} A6700DwElem;
+typedef struct A6700DwRun {
+    unsigned n, idx;                    /* data elements, current element */
+    uint32_t off;                       /* bytes of elem[idx] already handed out */
+    A6700DwElem elem[A6700_DW_LL_MAX];
+} A6700DwRun;
+static A6700DwRun a6700_dw_run[2][8];
 
 static bool a6700_pciedma_in_ram(A6700Pciedma *s, uint64_t pa, uint32_t len)
 {
@@ -14541,7 +15834,8 @@ static void a6700_pciedma_update_irq(A6700Pciedma *s)
 
     if (s->irq_mask_on) {
         /* E9417 #2 [O GPL pcie_dma.c]: line = status & ~INTMASK, per bank */
-        pend = (s->status[0] & ~s->mask[0]) | (s->status[1] & ~s->mask[1]);
+        pend = (s->status[0] & ~s->mask[0] & ~a6700_dw_noirq[0]) |
+               (s->status[1] & ~s->mask[1] & ~a6700_dw_noirq[1]);
         if (pend && s->irq_raise_logged < 16) {
             s->irq_raise_logged++;
             error_printf("a6700-pciedma: INTID 198 asserted (irq-mask: status "
@@ -14660,29 +15954,38 @@ static void a6700_pciedma_bad(A6700Pciedma *s, const char *what, uint64_t a,
     }
 }
 
-/* Returns true when the segment was copied, false when it was rejected. */
-static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind,
-                                  uint32_t len, uint64_t src, uint64_t dst)
+/*
+ * [O] Positive gate marker: the first segment the transport really moved says the ring DMA path is live, which the
+ * refusal lines cannot show.
+ */
+static void a6700_pciedma_first_copy(A6700Pciedma *s, unsigned q, uint32_t len, uint64_t src, uint64_t dst)
 {
-    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
-        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
-        return false;
-    }
-    if (len > A6700_PCIEDMA_MAX_COPY || !a6700_pciedma_in_ram(s, src, len) ||
-        !a6700_pciedma_in_ram(s, dst, len)) {
-        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
-        return false;
-    }
-    a6700_pciedma_copy(src, dst, len);
-    /*
-     * [O] Positive gate marker: the first segment the transport really moved
-     * says the ring DMA path is live, which the refusal lines cannot show.
-     */
     if (!s->copy_logged) {
         s->copy_logged = true;
         error_printf("a6700-pciedma: first copy q=%u len=%u src=%" PRIx64
                      " dst=%" PRIx64 "\n", q, len, src, dst);
     }
+}
+
+/*
+ * One GPL slot segment between two AP DRAM ranges, the default branch without the link (as before plan AM).  With the
+ * link up (pcie-mem-link) the slot goes to a6700_pciedma_walk instead, which routes by bank.  Returns true when the
+ * segment was copied, false when it was rejected.
+ */
+static bool a6700_pciedma_segment(A6700Pciedma *s, unsigned q, uint32_t kind, uint32_t len, uint64_t src,
+                                  uint64_t dst)
+{
+    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
+        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
+        return false;
+    }
+    if (len > A6700_PCIEDMA_MAX_COPY || !a6700_pciedma_in_ram(s, dst, len) ||
+        !a6700_pciedma_in_ram(s, src, len)) {
+        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
+        return false;
+    }
+    a6700_pciedma_copy(src, dst, len);
+    a6700_pciedma_first_copy(s, q, len, src, dst);
     return true;
 }
 
@@ -16490,6 +17793,9 @@ static const char *a6700_link_quiescent(A6700LinkChardev *l)
     if (a6700_icdt.active) {
         return "an icdt-dma list is still leaving over the link";
     }
+    if (a6700_dw_inflight) {
+        return "a DW eDMA transfer is still in flight (AA.1, F3c)";
+    }
     return NULL;
 }
 
@@ -17350,11 +18656,516 @@ refuse:
     a6700_pciedma_complete(s, 1, BIT(16 + q));
 }
 
+/* AA.1: a word of the register file, or of the file-scope subregion above the snapshot window */
+static uint32_t *a6700_dw_ptr(A6700Pciedma *s, hwaddr off)
+{
+    if (off < A6700_PCIEDMA_SIZE) {
+        return &s->r[off >> 2];
+    }
+    return &a6700_dw_hi[(off - A6700_DW_HI_BASE) >> 2];
+}
+
+static uint64_t a6700_dw_reg64(A6700Pciedma *s, hwaddr off)
+{
+    return ((uint64_t)*a6700_dw_ptr(s, off + 4) << 32) | *a6700_dw_ptr(s, off);
+}
+
+/*
+ * Routing of one data element, checked at the doorbell so nothing is refused half-way.  AP DRAM is
+ * local.  A bus address 0xB_xxxxxxxx, or 0x8_xxxxxxxx with pcie-mem-cp-map (F1), is CP local xxxxxxxx, and plan AO
+ * adds 0x5_xxxxxxxx = CP 0x80000000 + xxxxxxxx (G4), on the MEM route (a6700_bus_to_cp, class DW, the whole element).
+ */
+static bool a6700_dw_route(A6700Pciedma *s, unsigned bank, uint64_t src, uint64_t dst, uint32_t len,
+                           unsigned *why)
+{
+    uint32_t cp;
+
+    if (!a6700_pciedma_in_ram(s, src, len)) {
+        *why = A6700_DW_WHY_SRC;
+        return false;
+    }
+    if (a6700_pciedma_in_ram(s, dst, len)) {
+        return true;
+    }
+    if (!a6700_bus_to_cp(A6700_BUS_DW, false, bank, dst, len, &cp)) {
+        *why = A6700_DW_WHY_DST;
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Posted stores of one chunk into CP local memory at pa, in the same queue and order as the iATU CPU
+ * stores (F3b).  The 8/4/2/1 split is needed because ldn_le_p takes only those sizes.
+ */
+static bool a6700_dw_store(uint32_t pa, const uint8_t *buf, uint32_t n)
+{
+    uint32_t i = 0;
+
+    while (i < n) {
+        uint32_t r = n - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+
+        if (!a6700_spi0_mem_write(a6700_spi0_dev, pa + i, ldn_le_p(buf + i, m), m)) {
+            return false;
+        }
+        i += m;
+    }
+    return true;
+}
+
+/*
+ * Hands out the next chunk (at most A6700_DW_CHUNK bytes) of the transfer: AP DRAM is copied locally,
+ * a MEM-route destination is queued as posted stores.  Called at the doorbell and then by the timer,
+ * one chunk per tick at A6700_DW_RATE_BPS, so the MEM queue sees a bounded amount at a time.
+ * plan AO (G6): a GPL slot (gpl) takes its peer side from the bank, as the walker validated it: bank A posts the AP DRAM
+ * source to the CP destination (class GPL), bank B loads the CP source into AP DRAM in one A6700_SPI0_MEM_RD_MAX frame
+ * (A6700_DW_CHUNK is that size).  A UR answer or a refused store ends the transfer with the error bit.
+ */
+static bool a6700_dw_chunk(A6700Pciedma *s, A6700DwRun *r, unsigned bank, bool gpl, uint32_t *n_out)
+{
+    A6700DwElem *e = &r->elem[r->idx];
+    uint32_t n = MIN(e->size - r->off, (uint32_t)A6700_DW_CHUNK);
+    uint64_t src = e->src + r->off, dst = e->dst + r->off;
+    uint8_t buf[A6700_DW_CHUNK];
+    uint32_t cp;
+
+    if (gpl && bank == 1) {
+        int rc;
+
+        if (!a6700_bus_form(A6700_BUS_GPL, src, n, &cp)) {
+            return false;
+        }
+        rc = a6700_spi0_mem_read_buf(a6700_spi0_dev, cp, n, buf);
+        if (rc != A6700_SPI0_RD_OK) {
+            if (rc == A6700_SPI0_RD_UR) {
+                a6700_pciedma_bad(s, "bank B source load was answered UR (the CP address is not RAM)", src, dst, n);
+            }
+            return false;
+        }
+        address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
+    } else {
+        address_space_rw(&address_space_memory, src, MEMTXATTRS_UNSPECIFIED, buf, n, false);
+        if (!gpl && a6700_pciedma_in_ram(s, dst, n)) {
+            address_space_rw(&address_space_memory, dst, MEMTXATTRS_UNSPECIFIED, buf, n, true);
+        } else if (!a6700_bus_form(gpl ? A6700_BUS_GPL : A6700_BUS_DW, dst, n, &cp) || !a6700_dw_store(cp, buf, n)) {
+            return false;
+        }
+    }
+    r->off += n;
+    if (r->off == e->size) {
+        r->idx++;
+        r->off = 0;
+    }
+    *n_out = n;
+    return true;
+}
+
+/*
+ * Upstream linked list (register facts, dw-edma v0): an element is owned while its CB bit equals the
+ * channel's CCS; a link element (LLP) with TCB toggles CCS and continues at its LLP address; a data
+ * element (control, size, SAR, DAR) is one transfer and the walk goes on to the next 0x18 bytes.  The
+ * first element that is not owned ends the list.  The walk runs once, at the doorbell: the owned data
+ * elements are recorded in the transfer, and the position where the walk stopped is written back to
+ * the channel's LLP register (upstream reads its current element from llp.lsb), so the next doorbell
+ * resumes there.
+ */
+static bool a6700_dw_collect(A6700Pciedma *s, A6700DwRun *r, unsigned bank, hwaddr base, uint32_t *ccs_out,
+                             uint64_t *stop, bool *lie_out, unsigned *why)
+{
+    uint64_t p = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
+    uint32_t ccs = *a6700_dw_ptr(s, base) & A6700_DW_CCS;
+    unsigned n = 0, elems = 0;
+    bool lie = false;
+
+    for (;;) {
+        uint32_t c, size;
+        uint64_t src, dst;
+
+        if (++elems > A6700_DW_LL_MAX || !a6700_pciedma_in_ram(s, p, A6700_DW_LINK)) {
+            *why = A6700_DW_WHY_LIST;
+            return false;
+        }
+        c = a6700_pciedma_ld32(p);
+        if (!!(c & A6700_DW_CB) != !!ccs) {
+            break;
+        }
+        if (c & A6700_DW_LLP) {
+            if (c & A6700_DW_TCB) {
+                ccs ^= A6700_DW_CCS;
+            }
+            p = a6700_pciedma_ld64(p + 8);
+            continue;
+        }
+        if (!a6700_pciedma_in_ram(s, p, A6700_DW_ELEM)) {
+            *why = A6700_DW_WHY_LIST;
+            return false;
+        }
+        size = a6700_pciedma_ld32(p + 4);
+        src = a6700_pciedma_ld64(p + 8);
+        dst = a6700_pciedma_ld64(p + 0x10);
+        if (!size || !a6700_dw_route(s, bank, src, dst, size, why)) {
+            if (!size) {
+                *why = A6700_DW_WHY_LIST;
+            }
+            return false;
+        }
+        r->elem[n].src = src;
+        r->elem[n].dst = dst;
+        r->elem[n].size = size;
+        if (c & A6700_DW_LIE) {
+            lie = true;
+        }
+        n++;
+        p += A6700_DW_ELEM;
+    }
+    if (!n) {
+        *why = A6700_DW_WHY_LIST;
+        return false;
+    }
+    r->n = n;
+    r->idx = 0;
+    r->off = 0;
+    *ccs_out = ccs;
+    *stop = p;
+    *lie_out = lie;
+    return true;
+}
+
+/*
+ * Completion (F2b, F3b): CS becomes 3 (stopped) after done or abort.  An abort raises the line at once.
+ * A done bit raises INTID 198 only with LIE; without it the status bit is latched but not the line.
+ */
+static void a6700_dw_finish(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base,
+                            bool lie, bool ok)
+{
+    uint32_t *ctl = a6700_dw_ptr(s, base);
+    uint32_t bits = ok ? BIT(q) : BIT(16 + q);
+
+    *ctl = (*ctl & ~A6700_DW_CS_MASK) | A6700_DW_CS_STOP;
+    if (!ok) {
+        a6700_dw_err[bank] |= BIT(q);
+    }
+    if (lie || !ok) {
+        a6700_dw_noirq[bank] &= ~BIT(q);
+        a6700_pciedma_complete(s, bank, bits);
+        return;
+    }
+    bits = a6700_pciedma_strict_filter(s, bank, bits);
+    if (bits) {
+        s->status[bank] |= bits;
+        a6700_dw_noirq[bank] |= bits;
+        a6700_pciedma_update_irq(s);
+    }
+}
+
+static void a6700_dw_refuse(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base,
+                            unsigned why)
+{
+    if (!(a6700_dw_why_logged & BIT(why))) {
+        a6700_dw_why_logged |= BIT(why);
+        error_printf("a6700-pciedma-dw: bank %c ch %u refused: %s (error bit %u, "
+                     "logged once per class)\n", bank ? 'B' : 'A', q,
+                     a6700_dw_why_name[why], 16 + q);
+    }
+    a6700_dw_finish(s, bank, q, base, false, false);
+}
+
+/*
+ * [A] The modelled time, in QEMU_CLOCK_VIRTUAL, is the payload at A6700_DW_RATE_BPS.  Each chunk is
+ * handed out at its tick and the next tick comes after that chunk's own time; the done bit is set
+ * only after the last chunk has been handed out and its time has passed.
+ */
+static void a6700_dw_step(A6700Pciedma *s, A6700DwXfer *x)
+{
+    A6700DwRun *r = &a6700_dw_run[x->bank][x->q];
+    bool gpl = a6700_dw_gpl[x->bank][x->q];
+    uint32_t n = 0;
+
+    if (r->idx == r->n) {
+        x->active = false;
+        a6700_dw_inflight--;
+        if (gpl) {
+            a6700_pciedma_complete(s, x->bank, BIT(x->q));      /* after the last chunk, as before */
+        } else {
+            a6700_dw_finish(s, x->bank, x->q, x->base, x->lie, true);
+        }
+        return;
+    }
+    n = MIN(r->elem[r->idx].size - r->off, (uint32_t)A6700_DW_CHUNK);
+    /* a chunk that becomes posted stores needs queue room: a GPL bank A always, a DW element unless AP DRAM */
+    if ((gpl ? x->bank == 0 : !a6700_pciedma_in_ram(s, r->elem[r->idx].dst + r->off, n)) &&
+        a6700_spi0_mem_free() < DIV_ROUND_UP(n, A6700_SPI0_MEM_REC_BYTES)) {
+        /* back-pressure: a PCIe credit stall; posted writes never fail [O PCIe flow control] */
+        timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)(n * 1000000000ULL / A6700_DW_RATE_BPS));
+        return;
+    }
+    if (!a6700_dw_chunk(s, r, x->bank, gpl, &n)) {
+        x->active = false;
+        a6700_dw_inflight--;
+        if (gpl) {
+            a6700_pciedma_complete(s, x->bank, BIT(16 + x->q));
+        } else {
+            a6700_dw_refuse(s, x->bank, x->q, x->base, A6700_DW_WHY_DST);
+        }
+        return;
+    }
+    timer_mod(x->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (int64_t)(n * 1000000000ULL / A6700_DW_RATE_BPS));
+}
+
+static void a6700_dw_fire(void *opaque)
+{
+    A6700DwXfer *x = opaque;
+
+    a6700_dw_step(a6700_dw_dev, x);
+}
+
+/* Starts the validated run of (bank, q): the first chunk now, the rest from the timer (DW channel or GPL slot). */
+static void a6700_dw_go(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base, bool lie, bool gpl)
+{
+    A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+
+    a6700_dw_gpl[bank][q] = gpl;
+    x->active = true;
+    x->lie = lie;
+    x->bank = bank;
+    x->q = q;
+    x->base = base;
+    a6700_dw_inflight++;
+    if (!x->timer) {
+        x->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_dw_fire, x);
+    }
+    a6700_dw_step(s, x);
+}
+
+/* AA.1: a doorbell on a non-GPL control word. LLE 0 is one block, LLE 1 walks the linked list. */
+static void a6700_dw_start(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
+{
+    A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+    A6700DwRun *r = &a6700_dw_run[bank][q];
+    uint32_t *ctl = a6700_dw_ptr(s, base);
+    uint32_t c = *ctl;
+    unsigned why = A6700_DW_WHY_ZERO;
+    bool lie = false;
+
+    if ((c & A6700_DW_RIE) && !a6700_dw_rie_logged) {
+        a6700_dw_rie_logged = true;
+        error_printf("a6700-pciedma-dw: RIE (remote interrupt) stored in CH_CONTROL1 "
+                     "bank %c ch %u; the remote target is not modelled (logged once)\n",
+                     bank ? 'B' : 'A', q);
+    }
+    if (x->active) {
+        /*
+         * [I] A doorbell on a busy channel is logged once and ignored: no status bit and no error
+         * latch, so the running transfer keeps its outstanding flag and its done bit.
+         */
+        if (!(a6700_dw_why_logged & BIT(A6700_DW_WHY_BUSY))) {
+            a6700_dw_why_logged |= BIT(A6700_DW_WHY_BUSY);
+            error_printf("a6700-pciedma-dw: bank %c ch %u doorbell ignored: %s (logged once)\n",
+                         bank ? 'B' : 'A', q, a6700_dw_why_name[A6700_DW_WHY_BUSY]);
+        }
+        return;
+    }
+    *ctl = (c & ~A6700_DW_CS_MASK) | A6700_DW_CS_RUN;
+    if (!(c & A6700_DW_LLE)) {
+        uint32_t size = *a6700_dw_ptr(s, base + A6700_DW_CH_SIZE);
+        uint64_t src = a6700_dw_reg64(s, base + A6700_DW_CH_SAR);
+        uint64_t dst = a6700_dw_reg64(s, base + A6700_DW_CH_DAR);
+
+        if (!size) {
+            /* [I] a zero-length single block is refused, not completed: nothing to move, no done bit */
+            a6700_dw_refuse(s, bank, q, base, A6700_DW_WHY_ZERO);
+            return;
+        }
+        if (!a6700_dw_route(s, bank, src, dst, size, &why)) {
+            a6700_dw_refuse(s, bank, q, base, why);
+            return;
+        }
+        r->n = 1;
+        r->idx = 0;
+        r->off = 0;
+        r->elem[0].src = src;
+        r->elem[0].dst = dst;
+        r->elem[0].size = size;
+        lie = c & A6700_DW_LIE;
+    } else {
+        uint32_t ccs;
+        uint64_t stop;
+
+        if (!a6700_dw_collect(s, r, bank, base, &ccs, &stop, &lie, &why)) {
+            a6700_dw_refuse(s, bank, q, base, why);
+            return;
+        }
+        /* the stop position: the next doorbell resumes at this element (upstream llp.lsb) */
+        *ctl = (*ctl & ~A6700_DW_CCS) | ccs;
+        *a6700_dw_ptr(s, base + A6700_DW_CH_LLP) = (uint32_t)stop;
+        *a6700_dw_ptr(s, base + A6700_DW_CH_LLP + 4) = (uint32_t)(stop >> 32);
+    }
+    a6700_dw_go(s, bank, q, base, lie, false);
+}
+
+static uint64_t a6700_dw_hi_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v = off + 4 <= A6700_DW_HI_SIZE ? a6700_dw_hi[off >> 2] : 0;
+
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a6700_dw_hi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+
+    if (off + 4 <= A6700_DW_HI_SIZE) {
+        a6700_dw_hi[off >> 2] = (a6700_dw_hi[off >> 2] & ~mask) |
+                                (((uint32_t)val << shift) & mask);
+    }
+}
+
+static const MemoryRegionOps a6700_dw_hi_ops = {
+    .read = a6700_dw_hi_read,
+    .write = a6700_dw_hi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan AO (G1, G3, G8, G6): one GPL slot of the link-up default branch (no cp-peer, no cp-link), parse, validate, then
+ * run.  LL is decided by ctrl1 & 0x200 (LLE): a list (0x300, LIE masked) of up to A6700_PCIEDMA_WALK_MAX entries, or
+ * else a single block when the slot's size is not 0 (the plain copy 0x008 that backup, ulogio, upm and /dev/pcidma
+ * issue).  The bank decides the peer side: bank A's destination and bank B's source are CP bus addresses
+ * (a6700_bus_to_cp, class GPL), the other side is AP DRAM.  Every entry is validated (kind, peer form, ranges) and the
+ * list must end in a kind-6 terminator before any byte moves; otherwise the error bit is set and nothing is copied.
+ * The slot words are read through a6700_dw_ptr, which also serves the queue-7 slots above the 0x1000 register window
+ * [O E9249 2.5].
+ * The validated entries run through the DW eDMA's timed chunk engine (a6700_dw_go): A6700_DW_CHUNK bytes per tick at
+ * A6700_DW_RATE_BPS [A], bank A as posted stores (retried a tick later while the queue lacks room, so the queue is
+ * never overrun), bank B as one A6700_SPI0_MEM_RD_MAX load per chunk.  The done bit and INTID 198 come after the last
+ * chunk; a UR answer or a refused store ends the run with the error bit.
+ * A doorbell on a (bank, q) whose previous transfer still runs is refused: same channel registers as the DW eDMA, so
+ * the DW rule [I] holds (logged, no work, no status bit, the running transfer untouched).  The GPL driver's own
+ * behaviour for it is [U]: it serialises submits per queue.
+ */
+#define A6700_PCIEDMA_WALK_MAX ((0x1000 - 0x70) / A6700_PCIEDMA_LIST_ENTRY)   /* Icdt node page, list at +0x70 [O E9249 2.6] */
+
+enum { A6700_WALK_REFUSED, A6700_WALK_STARTED, A6700_WALK_BUSY };
+static bool a6700_pciedma_mem_logged;   /* the first walked slot is logged once */
+
+static bool a6700_pciedma_seg_check(A6700Pciedma *s, unsigned bank, uint32_t kind, uint32_t len, uint64_t src,
+                                    uint64_t dst)
+{
+    uint64_t peer = bank ? src : dst, local = bank ? dst : src;
+    uint32_t cp;
+
+    if (kind != A6700_PCIEDMA_KIND_COPY && kind != A6700_PCIEDMA_KIND_CONST) {
+        a6700_pciedma_bad(s, "unknown segment kind", src, dst, len);
+        return false;
+    }
+    if (!a6700_bus_to_cp(A6700_BUS_GPL, bank == 1, bank, peer, len, &cp)) {
+        a6700_pciedma_bad(s, bank ? "bank B source is not a mapped peer bus address"
+                                  : "bank A destination is not a mapped peer bus address", src, dst, len);
+        return false;
+    }
+    if (!a6700_pciedma_in_ram(s, local, len)) {
+        a6700_pciedma_bad(s, "segment outside guest DRAM", src, dst, len);
+        return false;
+    }
+    return true;
+}
+
+static int a6700_pciedma_walk(A6700Pciedma *s, unsigned bank, unsigned q, hwaddr base)
+{
+    uint32_t cmd = *a6700_dw_ptr(s, base) & ~BIT(3);    /* [O] the completion handler owns and clears bit 3 */
+    A6700DwXfer *x = &a6700_dw_xfer[bank][q];
+    A6700DwRun *r = &a6700_dw_run[bank][q];
+    unsigned n = 0, i;
+
+    QEMU_BUILD_BUG_ON(A6700_PCIEDMA_WALK_MAX > A6700_DW_LL_MAX);
+    if (x->active) {
+        if (!(a6700_dw_why_logged & BIT(A6700_DW_WHY_BUSY))) {
+            a6700_dw_why_logged |= BIT(A6700_DW_WHY_BUSY);
+            error_printf("a6700-pciedma: GPL doorbell bank %c q=%u refused: %s (no work, no status bit, the running "
+                         "transfer is untouched; logged once)\n", bank ? 'B' : 'A', q,
+                         a6700_dw_why_name[A6700_DW_WHY_BUSY]);
+        }
+        return A6700_WALK_BUSY;
+    }
+    if (cmd & A6700_DW_LLE) {
+        uint64_t list = a6700_dw_reg64(s, base + A6700_DW_CH_LLP);
+        bool end = false;
+
+        if (cmd != A6700_PCIEDMA_CMD_LIST) {
+            a6700_pciedma_bad(s, "unknown slot command", 0, 0, cmd);
+            return A6700_WALK_REFUSED;
+        }
+        for (i = 0; i < A6700_PCIEDMA_WALK_MAX; i++) {
+            uint64_t e = list + (uint64_t)i * A6700_PCIEDMA_LIST_ENTRY;
+            uint32_t len;
+
+            if (!a6700_pciedma_in_ram(s, e, A6700_PCIEDMA_LIST_ENTRY)) {
+                a6700_pciedma_bad(s, "command list outside guest DRAM", list, 0, 0);
+                return A6700_WALK_REFUSED;
+            }
+            if (a6700_pciedma_ld32(e) == A6700_PCIEDMA_KIND_END) {
+                end = true;
+                break;
+            }
+            len = a6700_pciedma_ld32(e + 0x04);
+            if (!a6700_pciedma_seg_check(s, bank, a6700_pciedma_ld32(e), len, a6700_pciedma_ld64(e + 0x08),
+                                         a6700_pciedma_ld64(e + 0x10))) {
+                return A6700_WALK_REFUSED;
+            }
+            if (len) {                                  /* a zero-length entry moves nothing */
+                r->elem[n].src = a6700_pciedma_ld64(e + 0x08);
+                r->elem[n].dst = a6700_pciedma_ld64(e + 0x10);
+                r->elem[n].size = len;
+                n++;
+            }
+        }
+        if (!end) {
+            a6700_pciedma_bad(s, "command list has no kind-6 terminator within the node page", list, 0, 0);
+            return A6700_WALK_REFUSED;
+        }
+    } else {
+        uint32_t len = *a6700_dw_ptr(s, base + A6700_DW_CH_SIZE);
+        uint64_t src = a6700_dw_reg64(s, base + A6700_DW_CH_SAR), dst = a6700_dw_reg64(s, base + A6700_DW_CH_DAR);
+
+        if (cmd != 0 || !len) {
+            a6700_pciedma_bad(s, cmd ? "unknown slot command" : "zero-length copy", 0, 0, cmd ? cmd : len);
+            return A6700_WALK_REFUSED;
+        }
+        if (!a6700_pciedma_seg_check(s, bank, A6700_PCIEDMA_KIND_COPY, len, src, dst)) {
+            return A6700_WALK_REFUSED;
+        }
+        r->elem[0].src = src;
+        r->elem[0].dst = dst;
+        r->elem[0].size = len;
+        n = 1;
+    }
+    r->n = n;
+    r->idx = 0;
+    r->off = 0;
+    a6700_dw_go(s, bank, q, base, false, true);         /* the first chunk moves now */
+    if (r->idx || r->off) {                             /* bytes moved */
+        if (!a6700_pciedma_mem_logged) {
+            a6700_pciedma_mem_logged = true;
+            error_printf("a6700-pciedma: plan AM route q=%u %u segment(s), first len=%u src=%" PRIx64 " dst=%" PRIx64
+                         " (%s over the MEM link, timed)\n", q, n, r->elem[0].size, r->elem[0].src, r->elem[0].dst,
+                         bank ? "loads" : "posted stores");
+        }
+        a6700_pciedma_first_copy(s, q, r->elem[0].size, r->elem[0].src, r->elem[0].dst);
+    }
+    return A6700_WALK_STARTED;
+}
+
 static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
 {
     hwaddr base;
     uint32_t cmd;
     bool ok = true;
+    bool walk = !s->peer && !s->link && a6700_pcie_mem_link && a6700_spi0_dev;   /* plan AO: the link-up walker */
 
     if (q > 7) {
         /* [O] contract §4: the issue value is the queue index 0..7. */
@@ -17367,7 +19178,7 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
     }
     if (s->strict) {
         /* E9417 #3: accepted doorbell (q <= 7): one completion is now owed */
-        if ((s->outstanding[0] | s->outstanding[1]) & BIT(q)) {
+        if (s->outstanding[bank] & BIT(q)) {
             error_printf("a6700-pciedma: doorbell bank %c q=%u while q "
                          "outstanding (A 0x%02x B 0x%02x)\n", bank ? 'B' : 'A',
                          q, s->outstanding[0], s->outstanding[1]);
@@ -17375,8 +19186,18 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
         s->outstanding[bank] |= BIT(q);
     }
     base = bank ? A6700_PCIEDMA_SLOT_B(q) : A6700_PCIEDMA_SLOT_A(q);
-    if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE) {
-        /* Slot RAM beyond the modelled 0x1000 window is not decoded. */
+    if (a6700_pciedma_dw) {
+        /* AA.1: every control word that is not a GPL slot command is a DW eDMA channel doorbell */
+        uint32_t raw = *a6700_dw_ptr(s, base);
+
+        if (raw != A6700_PCIEDMA_CMD_COPY &&
+            (raw & ~BIT(3)) != A6700_PCIEDMA_CMD_LIST) {
+            a6700_dw_start(s, bank, q, base);
+            return;
+        }
+    }
+    if (base + A6700_PCIEDMA_SLOT_WORDS * 4 > A6700_PCIEDMA_SIZE && !(walk && a6700_pciedma_dw)) {
+        /* Slot RAM beyond the modelled 0x1000 window is not decoded (the queue-7 slots only for the walker, G8). */
         a6700_pciedma_bad(s, "slot outside the modelled register window",
                           base, 0, 0);
         a6700_pciedma_complete(s, bank, BIT(16 + q));
@@ -17388,6 +19209,12 @@ static void a6700_pciedma_issue(A6700Pciedma *s, unsigned bank, uint32_t q)
         ok = a6700_pciedma_peer_issue(s, bank, q, base, cmd);
     } else if (s->link) {
         ok = a6700_pciedma_link_issue(s, bank, q, base, cmd);
+    } else if (walk) {
+        /* plan AO (G6): a started slot completes from the engine after its last chunk, a busy one has no status */
+        if (a6700_pciedma_walk(s, bank, q, base) != A6700_WALK_REFUSED) {
+            return;
+        }
+        ok = false;
     } else if (cmd == A6700_PCIEDMA_CMD_COPY) {
         uint32_t len = a6700_pciedma_word(s, base + 0x08);
         uint64_t src = a6700_pciedma_reg64(s, base + 0x0C);
@@ -17506,8 +19333,14 @@ static uint64_t a6700_pciedma_read(void *opaque, hwaddr off, unsigned size)
                word == A6700_PCIEDMA_ARM_A || word == A6700_PCIEDMA_ARM_B ||
                (word >= A6700_PCIEDMA_SLOT_A(0) && word < A6700_PCIEDMA_SIZE)) {
         v = a6700_pciedma_word(s, word);
+    } else if (a6700_pciedma_dw && word == A6700_DW_CTRL) {
+        v = A6700_DW_CTRL_VALUE;                /* AA.1: NUM_WR_CH [3:0], NUM_RD_CH [19:16] */
+    } else if (a6700_pciedma_dw && word == A6700_DW_ERR_A) {
+        v = a6700_dw_err[0];
+    } else if (a6700_pciedma_dw && word == A6700_DW_ERR_B) {
+        v = a6700_dw_err[1];
     }
-    /* Everything else, including the 0x05C/0x0B4/0x0B8 error detail, reads 0. */
+    /* Everything else, including the 0x0B8 error detail, reads 0. */
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -17559,14 +19392,27 @@ static void a6700_pciedma_write(void *opaque, hwaddr off, uint64_t val,
                          word == A6700_PCIEDMA_ISSUE_B ? 'B' : 'A',
                          (unsigned)(v & 0xff), s->issue_count);
         }
-        a6700_pciedma_issue(s, word == A6700_PCIEDMA_ISSUE_B, v);
+        if (a6700_pciedma_dw && (v & ~7u)) {
+            /* AA.1 (F2c): only the channel in [2:0] is modelled; a stop or other high bit is logged once, nothing issued */
+            if (!a6700_dw_stop_logged) {
+                a6700_dw_stop_logged = true;
+                error_printf("a6700-pciedma-dw: doorbell 0x%x: bits above [2:0] are stored, "
+                             "not modelled, nothing issued (logged once)\n", v);
+            }
+        } else {
+            a6700_pciedma_issue(s, word == A6700_PCIEDMA_ISSUE_B, v);
+        }
     } else if (word == A6700_PCIEDMA_ACK_A) {
         s->status[0] &= ~v;
         s->irq_pending[0] &= ~v;
+        a6700_dw_noirq[0] &= ~v;
+        a6700_dw_err[0] &= ~(v >> 16);
         a6700_pciedma_update_irq(s);
     } else if (word == A6700_PCIEDMA_ACK_B) {
         s->status[1] &= ~v;
         s->irq_pending[1] &= ~v;
+        a6700_dw_noirq[1] &= ~v;
+        a6700_dw_err[1] &= ~(v >> 16);
         a6700_pciedma_update_irq(s);
     } else if (word == A6700_PCIEDMA_STATUS_A || word == A6700_PCIEDMA_STATUS_B) {
         /* status is read-only */
@@ -17634,6 +19480,14 @@ static A6700Pciedma *a6700_create_pciedma(MemoryRegion *sysmem, DeviceState *gic
     memory_region_init_io(&s->mr, NULL, &a6700_pciedma_ops, s,
                           "a6700-pciedma", A6700_PCIEDMA_SIZE);
     memory_region_add_subregion_overlap(sysmem, A6700_PCIEDMA_BASE, &s->mr, 2);
+    if (a6700_pciedma_dw) {
+        /* AA.1: channel blocks above the 0x1000 window (wr ch 7, rd ch 7); file scope, not in the snapshot */
+        memory_region_init_io(&a6700_dw_hi_mr, NULL, &a6700_dw_hi_ops, s,
+                              "a6700-pciedma-dw", A6700_DW_HI_SIZE);
+        memory_region_add_subregion_overlap(sysmem, A6700_PCIEDMA_BASE + A6700_DW_HI_BASE,
+                                            &a6700_dw_hi_mr, 2);
+        a6700_dw_dev = s;
+    }
     {
         /* P4 snapshot state (E9396): registers, slot RAM, latches, pull table */
         A6700SnapBlob *b = a6700_snap_register("a6700-pciedma", 0, s, sizeof(*s));
@@ -17675,6 +19529,61 @@ enum {
     A6700_DEFON_PULL_SLOTS = 1u << 13,      /* E9877 */
     A6700_DEFON_XRESET_REQ = 1u << 14,      /* E6700005: xreset-req needs gpio-model */
 };
+#define A6700_DEFON2_CP_STUB (1ull << 0)
+#define A6700_DEFON2_CP_PEER (1ull << 1)
+#define A6700_DEFON2_DISPLAY_SCANOUT (1ull << 2)
+#define A6700_DEFON2_PCIE_RTSTA_W1C (1ull << 3)
+#define A6700_DEFON2_PCIE_LINK_GEN3 (1ull << 4)
+#define A6700_DEFON2_CP_OPT_REPLY (1ull << 5)
+#define A6700_DEFON2_CP_CAPID_REPLY (1ull << 6)
+#define A6700_DEFON2_CP_CAPIDTBL_REPLY (1ull << 7)
+#define A6700_DEFON2_CP_SEQ_REPLY (1ull << 8)
+#define A6700_DEFON2_CP_DMM_REPLY (1ull << 9)
+#define A6700_DEFON2_CP_OSD_REPLY (1ull << 10)
+#define A6700_DEFON2_CP_ICDT_REPLY (1ull << 11)
+#define A6700_DEFON2_CP_ADF_016A_REPLY (1ull << 12)
+#define A6700_DEFON2_CP_DMATX (1ull << 13)
+#define A6700_DEFON2_CP_ADF_ASYNC (1ull << 14)
+#define A6700_DEFON2_CP_IMG_SET_ACK (1ull << 15)
+#define A6700_DEFON2_CP_ADF_STATUS_REPLY (1ull << 16)
+#define A6700_DEFON2_CP_ADF_ST5 (1ull << 17)
+#define A6700_DEFON2_CP_ADF_ST6 (1ull << 18)
+#define A6700_DEFON2_CP_ADF_ST7 (1ull << 19)
+#define A6700_DEFON2_CP_ADF_SVC909C (1ull << 20)
+#define A6700_DEFON2_CP_ADF_SVC909A (1ull << 21)
+#define A6700_DEFON2_CP_ADF_SVC9284 (1ull << 22)
+#define A6700_DEFON2_CP_ADF_SVC9004 (1ull << 23)
+#define A6700_DEFON2_CP_ADF_IMG401C (1ull << 24)
+#define A6700_DEFON2_CP_ADF_IMG404E (1ull << 25)
+#define A6700_DEFON2_CP_ADF_IMG4043 (1ull << 26)
+#define A6700_DEFON2_CP_ADF_IMG4070 (1ull << 27)
+#define A6700_DEFON2_CP_ADF_IMG4028 (1ull << 28)
+#define A6700_DEFON2_CP_ADF_IMG409C (1ull << 29)
+#define A6700_DEFON2_CP_ADF_SVC9004_4037 (1ull << 30)
+#define A6700_DEFON2_CP_ADF_IMG4022 (1ull << 31)
+#define A6700_DEFON2_CP_ADF_IMG4023 (1ull << 32)
+#define A6700_DEFON2_CP_ADF_IMG4084 (1ull << 33)
+#define A6700_DEFON2_CP_ADF_IMG40FB (1ull << 34)
+#define A6700_DEFON2_CP_ADF_SVC909A_0127 (1ull << 35)
+#define A6700_DEFON2_CP_ADF_SVC0330 (1ull << 36)
+#define A6700_DEFON2_CP_VDF_TIMECODE (1ull << 37)
+#define A6700_DEFON2_GPIO_ABSENT_FAULT (1ull << 38)
+#define A6700_DEFON2_PCIE_IATU_UNROLLED (1ull << 39)
+#define A6700_DEFON2_PCIE_RC_CAPS_LIVE (1ull << 40)
+#define A6700_DEFON2_PCIE_EP_CAPS_LIVE (1ull << 41)
+#define A6700_DEFON2_GPIO_SEED_LIVE (1ull << 42)
+#define A6700_DEFON2_PCIE_PHY_SRAM_READY (1ull << 43)
+#define A6700_DEFON2_PCIE_OB_APERTURE (1ull << 44)
+#define A6700_DEFON2_GPIO_ROM_RESET (1ull << 45)
+#define A6700_DEFON2_SPI0_BOUNDARY_APPLY (1ull << 46)
+#define A6700_DEFON2_PCIE_PRSNT_NET (1ull << 47)
+#define A6700_DEFON2_PCIE_MEM_LINK (1ull << 48)
+#define A6700_DEFON2_SIO_BOUNDARY_APPLY (1ull << 49)
+#define A6700_DEFON2_SIO_XFER_TIME (1ull << 50)
+#define A6700_DEFON2_PCIEDMA_DW (1ull << 51)       /* AA.3 */
+#define A6700_DEFON2_PCIE_MEM_CP_MAP (1ull << 52)  /* AA.3 */
+#define A6700_DEFON2_AP_CCG_HPI (1ull << 53)       /* plan AE */
+#define A6700_DEFON2_SD_CARD_DETECT (1ull << 54)   /* E9453: SCU media word follows the slot, needs sd-slot */
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
 {
@@ -17719,6 +19628,82 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      "gpe-draw-spc");
     A6700_DEFON_DROP(!ms->gpio_model, xreset_req, A6700_DEFON_XRESET_REQ,
                      "xreset-req");
+#define A6700_DEFON2_DROP(cond, flag, bit, name)                             \
+    do {                                                                     \
+        if ((cond) && ms->flag && !(ms->defon2_explicit & (bit))) {          \
+            ms->flag = false;                                                \
+            g_string_append(inert, " " name);                                \
+        }                                                                    \
+    } while (0)
+    A6700_DEFON2_DROP(ms->ap_rom_boot, cp_stub, A6700_DEFON2_CP_STUB, "cp-stub");
+    A6700_DEFON2_DROP(link || ms->ap_rom_boot || !(ms->cp_stub && ms->pciedma && ms->pcie_ep), cp_peer, A6700_DEFON2_CP_PEER, "cp-peer");
+    A6700_DEFON2_DROP(!(ms->scanout_dir && *ms->scanout_dir), display_scanout, A6700_DEFON2_DISPLAY_SCANOUT, "display-scanout");
+    A6700_DEFON2_DROP(link, pcie_rtsta_w1c, A6700_DEFON2_PCIE_RTSTA_W1C, "pcie-rtsta-w1c");
+    A6700_DEFON2_DROP(link, pcie_link_gen3, A6700_DEFON2_PCIE_LINK_GEN3, "pcie-link-gen3");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_opt_reply, A6700_DEFON2_CP_OPT_REPLY, "cp-opt-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_capid_reply, A6700_DEFON2_CP_CAPID_REPLY, "cp-capid-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_capidtbl_reply, A6700_DEFON2_CP_CAPIDTBL_REPLY, "cp-capidtbl-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_seq_reply, A6700_DEFON2_CP_SEQ_REPLY, "cp-seq-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_dmm_reply, A6700_DEFON2_CP_DMM_REPLY, "cp-dmm-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_osd_reply, A6700_DEFON2_CP_OSD_REPLY, "cp-osd-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_icdt_reply, A6700_DEFON2_CP_ICDT_REPLY, "cp-icdt-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf016a_reply, A6700_DEFON2_CP_ADF_016A_REPLY, "cp-adf-016a-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_dmatx, A6700_DEFON2_CP_DMATX, "cp-dmatx");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_async, A6700_DEFON2_CP_ADF_ASYNC, "cp-adf-async");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_img_set_ack, A6700_DEFON2_CP_IMG_SET_ACK, "cp-img-set-ack");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_status_reply, A6700_DEFON2_CP_ADF_STATUS_REPLY, "cp-adf-status-reply");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_st5, A6700_DEFON2_CP_ADF_ST5, "cp-adf-st5");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_st6, A6700_DEFON2_CP_ADF_ST6, "cp-adf-st6");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_st7, A6700_DEFON2_CP_ADF_ST7, "cp-adf-st7");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909c, A6700_DEFON2_CP_ADF_SVC909C, "cp-adf-svc909c");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909a, A6700_DEFON2_CP_ADF_SVC909A, "cp-adf-svc909a");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc9284, A6700_DEFON2_CP_ADF_SVC9284, "cp-adf-svc9284");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc9004, A6700_DEFON2_CP_ADF_SVC9004, "cp-adf-svc9004");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img401c, A6700_DEFON2_CP_ADF_IMG401C, "cp-adf-img401c");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img404e, A6700_DEFON2_CP_ADF_IMG404E, "cp-adf-img404e");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4043, A6700_DEFON2_CP_ADF_IMG4043, "cp-adf-img4043");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4070, A6700_DEFON2_CP_ADF_IMG4070, "cp-adf-img4070");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4028, A6700_DEFON2_CP_ADF_IMG4028, "cp-adf-img4028");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img409c, A6700_DEFON2_CP_ADF_IMG409C, "cp-adf-img409c");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc9004_4037, A6700_DEFON2_CP_ADF_SVC9004_4037, "cp-adf-svc9004-4037");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4022, A6700_DEFON2_CP_ADF_IMG4022, "cp-adf-img4022");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4023, A6700_DEFON2_CP_ADF_IMG4023, "cp-adf-img4023");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img4084, A6700_DEFON2_CP_ADF_IMG4084, "cp-adf-img4084");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_img40fb, A6700_DEFON2_CP_ADF_IMG40FB, "cp-adf-img40fb");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc909a_0127, A6700_DEFON2_CP_ADF_SVC909A_0127, "cp-adf-svc909a-0127");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_adf_svc0330, A6700_DEFON2_CP_ADF_SVC0330, "cp-adf-svc0330");
+    A6700_DEFON2_DROP(!ms->cp_peer, cp_vdf_timecode, A6700_DEFON2_CP_VDF_TIMECODE, "cp-vdf-timecode");
+    A6700_DEFON2_DROP(!ms->gpio_model, gpio_absent_fault, A6700_DEFON2_GPIO_ABSENT_FAULT,
+                     "gpio-absent-fault");
+    A6700_DEFON2_DROP(!ms->gpio_model, gpio_seed_live, A6700_DEFON2_GPIO_SEED_LIVE,
+                     "gpio-seed-live");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_iatu_unrolled, A6700_DEFON2_PCIE_IATU_UNROLLED,
+                     "pcie-iatu-unrolled");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_rc_caps_live, A6700_DEFON2_PCIE_RC_CAPS_LIVE,
+                     "pcie-rc-caps-live");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_ep_caps_live, A6700_DEFON2_PCIE_EP_CAPS_LIVE,
+                     "pcie-ep-caps-live");
+    A6700_DEFON2_DROP(!ms->pcie_ep, pcie_phy_sram_ready, A6700_DEFON2_PCIE_PHY_SRAM_READY,
+                     "pcie-phy-sram-ready");
+    A6700_DEFON2_DROP(!(ms->pcie_ep && ms->pcie_iatu_unrolled), pcie_ob_aperture, A6700_DEFON2_PCIE_OB_APERTURE,
+                     "pcie-ob-aperture");
+    A6700_DEFON2_DROP(!ms->gpio_seed_live, gpio_rom_reset, A6700_DEFON2_GPIO_ROM_RESET,
+                     "gpio-rom-reset");
+    A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->tb.quantum_ns, spi0_boundary_apply, A6700_DEFON2_SPI0_BOUNDARY_APPLY,
+                     "spi0-boundary-apply");
+    A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->spi0_boundary_apply || !ms->gpio_model, pcie_prsnt_net, A6700_DEFON2_PCIE_PRSNT_NET,
+                     "pcie-prsnt-net");
+    A6700_DEFON2_DROP(!(ms->spi0_link && *ms->spi0_link) || !ms->spi0_boundary_apply || !ms->pcie_ob_aperture, pcie_mem_link, A6700_DEFON2_PCIE_MEM_LINK,
+                     "pcie-mem-link");
+    A6700_DEFON2_DROP(!(ms->pcie_ep && ms->pciedma), pciedma_dw, A6700_DEFON2_PCIEDMA_DW, "pciedma-dw");
+    A6700_DEFON2_DROP(!ms->pcie_mem_link, pcie_mem_cp_map, A6700_DEFON2_PCIE_MEM_CP_MAP, "pcie-mem-cp-map");
+    A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->tb.quantum_ns, sio_boundary_apply, A6700_DEFON2_SIO_BOUNDARY_APPLY,
+                     "sio-boundary-apply");
+    A6700_DEFON2_DROP(!(a6700_darwin_link && *a6700_darwin_link) || !ms->sio_boundary_apply, sio_xfer_time, A6700_DEFON2_SIO_XFER_TIME,
+                     "sio-xfer-time");
+    A6700_DEFON2_DROP(!ms->i2c_designware, ap_ccg_hpi, A6700_DEFON2_AP_CCG_HPI, "ap-ccg-hpi");
+    A6700_DEFON2_DROP(!ms->sd_slot, sd_card_detect, A6700_DEFON2_SD_CARD_DETECT, "sd-card-detect");
+#undef A6700_DEFON2_DROP
 #undef A6700_DEFON_DROP
     if (inert->len) {
         error_printf("a6700: default-on options inert (prerequisite absent, "
@@ -17986,6 +19971,46 @@ static void sony_a6700_set_scu_decode(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->scu_decode = value;
 }
 
+static bool sony_a6700_get_scu_seed(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_seed;
+}
+
+static void sony_a6700_set_scu_seed(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_seed = value;
+}
+
+static bool sony_a6700_get_scu_cmd(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_cmd;
+}
+
+static void sony_a6700_set_scu_cmd(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_cmd = value;
+}
+
+static bool sony_a6700_get_scu_size_2k(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->scu_size_2k;
+}
+
+static void sony_a6700_set_scu_size_2k(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->scu_size_2k = value;
+}
+
+static bool sony_a6700_get_pcie_phy_size_256k(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_phy_size_256k;
+}
+
+static void sony_a6700_set_pcie_phy_size_256k(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_phy_size_256k = value;
+}
+
 static bool sony_a6700_get_tca(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->tca;
@@ -18007,6 +20032,220 @@ static void sony_a6700_set_xreset_req(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->defon_explicit |= A6700_DEFON_XRESET_REQ;
 }
 
+static bool sony_a6700_get_gpio_absent_fault(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gpio_absent_fault;
+}
+
+static void sony_a6700_set_gpio_absent_fault(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gpio_absent_fault = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ABSENT_FAULT;
+}
+
+static bool sony_a6700_get_gpio_seed_live(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gpio_seed_live;
+}
+
+static void sony_a6700_set_gpio_seed_live(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gpio_seed_live = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_SEED_LIVE;
+}
+
+static bool sony_a6700_get_pcie_iatu_unrolled(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_iatu_unrolled;
+}
+
+static void sony_a6700_set_pcie_iatu_unrolled(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_iatu_unrolled = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_IATU_UNROLLED;
+}
+
+static bool sony_a6700_get_pcie_rc_caps_live(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_rc_caps_live;
+}
+
+static void sony_a6700_set_pcie_rc_caps_live(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_rc_caps_live = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_RC_CAPS_LIVE;
+}
+
+static bool sony_a6700_get_pcie_ep_caps_live(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_ep_caps_live;
+}
+
+static void sony_a6700_set_pcie_ep_caps_live(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_ep_caps_live = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_EP_CAPS_LIVE;
+}
+
+static bool sony_a6700_get_pcie_phy_sram_ready(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_phy_sram_ready;
+}
+
+static void sony_a6700_set_pcie_phy_sram_ready(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_phy_sram_ready = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_PHY_SRAM_READY;
+}
+
+static bool sony_a6700_get_pcie_ob_aperture(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_ob_aperture;
+}
+
+static void sony_a6700_set_pcie_ob_aperture(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_ob_aperture = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_OB_APERTURE;
+}
+
+static bool sony_a6700_get_ap_dram_lo_alias(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ap_dram_lo_alias;
+}
+
+static void sony_a6700_set_ap_dram_lo_alias(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ap_dram_lo_alias = value;
+}
+
+static bool sony_a6700_get_gpio_rom_reset(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gpio_rom_reset;
+}
+
+static void sony_a6700_set_gpio_rom_reset(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gpio_rom_reset = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_GPIO_ROM_RESET;
+}
+
+static bool sony_a6700_get_spi0_boundary_apply(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->spi0_boundary_apply;
+}
+
+static void sony_a6700_set_spi0_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->spi0_boundary_apply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SPI0_BOUNDARY_APPLY;
+}
+
+/* plan Q.1 pcie-prsnt-net and plan Q.3 pcie-mem-link (default on, dropped with one line when inert) */
+static bool sony_a6700_get_pcie_prsnt_net(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_prsnt_net;
+}
+
+static void sony_a6700_set_pcie_prsnt_net(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_prsnt_net = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_PRSNT_NET;
+}
+
+static bool sony_a6700_get_pcie_mem_link(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_mem_link;
+}
+
+static void sony_a6700_set_pcie_mem_link(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_mem_link = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_LINK;
+}
+
+/* AA.3 pciedma-dw (default on) */
+static bool sony_a6700_get_pciedma_dw(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pciedma_dw;
+}
+
+static void sony_a6700_set_pciedma_dw(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pciedma_dw = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIEDMA_DW;
+}
+
+/* AA.3 pcie-mem-cp-map (default on) */
+static bool sony_a6700_get_pcie_mem_cp_map(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pcie_mem_cp_map;
+}
+
+static void sony_a6700_set_pcie_mem_cp_map(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pcie_mem_cp_map = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_MEM_CP_MAP;
+}
+
+/* plan U.1 sio-boundary-apply (default on, needs darwin-link and timebase-quantum-ns) */
+static bool sony_a6700_get_sio_boundary_apply(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->sio_boundary_apply;
+}
+
+static void sony_a6700_set_sio_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->sio_boundary_apply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SIO_BOUNDARY_APPLY;
+}
+
+/* plan Y.1 sio-xfer-time (default on, needs darwin-link and sio-boundary-apply) */
+static bool sony_a6700_get_sio_xfer_time(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->sio_xfer_time;
+}
+
+static void sony_a6700_set_sio_xfer_time(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->sio_xfer_time = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SIO_XFER_TIME;
+}
+
+/* plan R.2 ddrc-cmd (default on, no prerequisite): read the value; the set is an explicit choice */
+static bool sony_a6700_get_ddrc_cmd(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ddrc_cmd;
+}
+
+static void sony_a6700_set_ddrc_cmd(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ddrc_cmd = value;
+}
+
+/* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
+static bool sony_a6700_get_spi0_apply(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void sony_a6700_set_spi0_apply(Object *obj, bool value, Error **errp)
+{
+    const char *why;
+
+    if (!value) {
+        return;
+    }
+    if (!a6700_spi0_dev) {
+        error_setg(errp, "spi0-apply: no SPI0 link on this machine (spi0-link)");
+        return;
+    }
+    why = a6700_spi0_apply(a6700_spi0_dev);
+    if (why) {
+        error_setg(errp, "spi0-apply: %s", why);
+    }
+}
+
 static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->timer_count_reset;
@@ -18015,6 +20254,57 @@ static bool sony_a6700_get_timer_count_reset(Object *obj, Error **errp)
 static void sony_a6700_set_timer_count_reset(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->timer_count_reset = value;
+}
+
+static bool sony_a6700_get_gic_live_targets(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->gic_live_targets;
+}
+
+static void sony_a6700_set_gic_live_targets(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->gic_live_targets = value;
+}
+
+static bool sony_a6700_get_i2c_designware(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->i2c_designware;
+}
+
+static void sony_a6700_set_i2c_designware(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->i2c_designware = value;
+}
+
+static bool sony_a6700_get_parallel_time(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->parallel_time;
+}
+
+static void sony_a6700_set_parallel_time(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->parallel_time = value;
+}
+
+static bool sony_a6700_get_ap_ccg_hpi(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ap_ccg_hpi;
+}
+
+static void sony_a6700_set_ap_ccg_hpi(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ap_ccg_hpi = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_AP_CCG_HPI;
+}
+
+static bool sony_a6700_get_ddr_phy(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->ddr_phy;
+}
+
+static void sony_a6700_set_ddr_phy(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->ddr_phy = value;
 }
 
 static bool sony_a6700_get_usbphy_sram_bypass(Object *obj, Error **errp)
@@ -18098,6 +20388,36 @@ static void sony_a6700_set_emmc_boot_size(Object *obj, Visitor *v, const char *n
         return;
     }
     ((SonyA6700MachineState *)obj)->emmc_boot_size = value;
+}
+
+/* plan C: emmc-rpmb-size (uint32, 0 = none) and emmc-live-regs (bool, default off) */
+static void sony_a6700_get_emmc_rpmb_size(Object *obj, Visitor *v, const char *name,
+                                          void *opaque, Error **errp)
+{
+    uint32_t value = ((SonyA6700MachineState *)obj)->emmc_rpmb_size;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void sony_a6700_set_emmc_rpmb_size(Object *obj, Visitor *v, const char *name,
+                                          void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    ((SonyA6700MachineState *)obj)->emmc_rpmb_size = value;
+}
+
+static bool sony_a6700_get_emmc_live_regs(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->emmc_live_regs;
+}
+
+static void sony_a6700_set_emmc_live_regs(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->emmc_live_regs = value;
 }
 
 static bool sony_a6700_get_crypt_emmc_xts(Object *obj, Error **errp)
@@ -18186,6 +20506,7 @@ static void sony_a6700_set_cp_stub(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_stub = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_STUB;
 }
 
 static bool sony_a6700_get_crypt_window_wait(Object *obj, Error **errp)
@@ -18229,6 +20550,7 @@ static void sony_a6700_set_pcie_rtsta_w1c(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->pcie_rtsta_w1c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_RTSTA_W1C;
 }
 
 static void sony_a6700_get_ap_send_trace_dst(Object *obj, Visitor *v,
@@ -18303,6 +20625,7 @@ static void sony_a6700_set_pcie_link_gen3(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->pcie_link_gen3 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_PCIE_LINK_GEN3;
 }
 
 static bool sony_a6700_get_pciedma(Object *obj, Error **errp)
@@ -18455,7 +20778,17 @@ static char *sony_a6700_get_cp_link_status(Object *obj, Error **errp)
 /* E9880: the whole boundary sample in one qom-get (a6700-timebase.h). */
 static char *sony_a6700_get_timebase_boundary(Object *obj, Error **errp)
 {
-    return a6700_timebase_boundary_json(sony_a6700_get_cp_link_status(obj, errp));
+    char *extra = NULL;
+
+    if (a6700_pcie_mem_link && a6700_spi0_dev) {
+        /* plan Q.3: "pcie_mem" {wr_tx, rd} and "mem_window" (latched: an enabled MEM region was seen) */
+        char *mem = a6700_spi0_mem_json(a6700_spi0_dev);
+
+        extra = g_strdup_printf(",%s,\"mem_window\":%s", mem,
+                                a6700_pcie_mem_window_scan() ? "true" : "false");
+        g_free(mem);
+    }
+    return a6700_timebase_boundary_json_x(sony_a6700_get_cp_link_status(obj, errp), extra);
 }
 
 static bool sony_a6700_get_cp_link_pull(Object *obj, Error **errp)
@@ -18564,6 +20897,7 @@ static void sony_a6700_set_cp_peer(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_peer = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_PEER;
 }
 
 static void sony_a6700_get_cp_peer_stage(Object *obj, Visitor *v,
@@ -18606,6 +20940,7 @@ static void sony_a6700_set_cp_dmm_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_dmm_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_DMM_REPLY;
 }
 
 static bool sony_a6700_get_cp_opt_reply(Object *obj, Error **errp)
@@ -18620,6 +20955,7 @@ static void sony_a6700_set_cp_opt_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_opt_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_OPT_REPLY;
 }
 
 static bool sony_a6700_get_cp_capid_reply(Object *obj, Error **errp)
@@ -18634,6 +20970,7 @@ static void sony_a6700_set_cp_capid_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_capid_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_CAPID_REPLY;
 }
 
 static bool sony_a6700_get_cp_capidtbl_reply(Object *obj, Error **errp)
@@ -18649,6 +20986,7 @@ static void sony_a6700_set_cp_capidtbl_reply(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_capidtbl_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_CAPIDTBL_REPLY;
 }
 
 static bool sony_a6700_get_cp_seq_reply(Object *obj, Error **errp)
@@ -18663,6 +21001,7 @@ static void sony_a6700_set_cp_seq_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_seq_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_SEQ_REPLY;
 }
 
 static bool sony_a6700_get_cp_osd_reply(Object *obj, Error **errp)
@@ -18677,6 +21016,7 @@ static void sony_a6700_set_cp_osd_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_osd_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_OSD_REPLY;
 }
 
 static void sony_a6700_get_cp_front_media(Object *obj, Visitor *v, const char *name,
@@ -18717,6 +21057,68 @@ static void sony_a6700_set_cp_udate(Object *obj, Visitor *v, const char *name,
     ((SonyA6700MachineState *)obj)->cp_udate_ms = value;
 }
 
+/*
+ * bt-hci: BCM4339 Bluetooth on uart3 (a6700-bcm-bt.h); file scope keeps the rung layout.
+ */
+static bool a6700_bt_hci = true;
+
+static bool sony_a6700_get_bt_hci(Object *obj, Error **errp)
+{
+    return a6700_bt_hci;
+}
+
+static void sony_a6700_set_bt_hci(Object *obj, bool value, Error **errp)
+{
+    a6700_bt_hci = value;
+}
+
+/*
+ * bcm-wlan: the chip's Wi-Fi half as an SDIO card on the MMC2 host (a6700-bcm-wlan.h).  The host is
+ * QEMU's SDHCI, which has no card interrupt: its output passes a6700_wlan_sdhci_irq, which keeps
+ * NORINTSTS.CARD_INT at the card's level and raises SPI 178 for it (every SDHCI status or enable
+ * write ends in that call).
+ */
+static bool a6700_bcm_wlan = true;
+static SDHCIState *a6700_wlan_host;
+static qemu_irq a6700_wlan_irq_out;
+static bool a6700_wlan_card_int, a6700_wlan_host_int;
+
+static void a6700_wlan_irq_update(void)
+{
+    SDHCIState *h = a6700_wlan_host;
+    const uint16_t card = 0x0100;           /* NORINTSTS CARD_INT */
+
+    if (a6700_wlan_card_int && (h->norintstsen & card)) {
+        h->norintsts |= card;
+    } else {
+        h->norintsts &= ~card;
+    }
+    qemu_set_irq(a6700_wlan_irq_out,
+                 a6700_wlan_host_int || (h->norintsts & h->norintsigen & card));
+}
+
+static void a6700_wlan_sdhci_irq(void *opaque, int n, int level)
+{
+    a6700_wlan_host_int = level;
+    a6700_wlan_irq_update();
+}
+
+static void a6700_wlan_card_irq(bool level)
+{
+    a6700_wlan_card_int = level;
+    a6700_wlan_irq_update();
+}
+
+static bool sony_a6700_get_bcm_wlan(Object *obj, Error **errp)
+{
+    return a6700_bcm_wlan;
+}
+
+static void sony_a6700_set_bcm_wlan(Object *obj, bool value, Error **errp)
+{
+    a6700_bcm_wlan = value;
+}
+
 static bool sony_a6700_get_sd_slot(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->sd_slot;
@@ -18735,6 +21137,7 @@ static bool sony_a6700_get_sd_card_detect(Object *obj, Error **errp)
 static void sony_a6700_set_sd_card_detect(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->sd_card_detect = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_SD_CARD_DETECT;
 }
 
 static bool sony_a6700_get_cp_front_key(Object *obj, Error **errp)
@@ -18759,6 +21162,7 @@ static void sony_a6700_set_cp_icdt_reply(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_icdt_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ICDT_REPLY;
 }
 
 static bool sony_a6700_get_cp_adf016a_reply(Object *obj, Error **errp)
@@ -18774,6 +21178,7 @@ static void sony_a6700_set_cp_adf016a_reply(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf016a_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_016A_REPLY;
 }
 
 static bool sony_a6700_get_cp_adf_async(Object *obj, Error **errp)
@@ -18788,6 +21193,7 @@ static void sony_a6700_set_cp_adf_async(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_async = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ASYNC;
 }
 
 static bool sony_a6700_get_cp_img_set_ack(Object *obj, Error **errp)
@@ -18803,6 +21209,7 @@ static void sony_a6700_set_cp_img_set_ack(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_img_set_ack = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_IMG_SET_ACK;
 }
 
 static bool sony_a6700_get_cp_img_set_dispres0(Object *obj, Error **errp)
@@ -18833,6 +21240,7 @@ static void sony_a6700_set_cp_adf_img401c(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img401c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG401C;
 }
 
 static bool sony_a6700_get_cp_adf_img404e(Object *obj, Error **errp)
@@ -18848,6 +21256,7 @@ static void sony_a6700_set_cp_adf_img404e(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img404e = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG404E;
 }
 
 static bool sony_a6700_get_cp_adf_img4043(Object *obj, Error **errp)
@@ -18863,6 +21272,7 @@ static void sony_a6700_set_cp_adf_img4043(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4043 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4043;
 }
 
 static bool sony_a6700_get_cp_adf_img4070(Object *obj, Error **errp)
@@ -18878,6 +21288,7 @@ static void sony_a6700_set_cp_adf_img4070(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4070 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4070;
 }
 
 static bool sony_a6700_get_cp_adf_img4028(Object *obj, Error **errp)
@@ -18893,6 +21304,7 @@ static void sony_a6700_set_cp_adf_img4028(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4028 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4028;
 }
 
 static bool sony_a6700_get_cp_adf_img409c(Object *obj, Error **errp)
@@ -18908,6 +21320,7 @@ static void sony_a6700_set_cp_adf_img409c(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img409c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG409C;
 }
 
 static bool sony_a6700_get_cp_adf_img4022(Object *obj, Error **errp)
@@ -18923,6 +21336,7 @@ static void sony_a6700_set_cp_adf_img4022(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4022 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4022;
 }
 
 static bool sony_a6700_get_cp_adf_img4023(Object *obj, Error **errp)
@@ -18938,6 +21352,7 @@ static void sony_a6700_set_cp_adf_img4023(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4023 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4023;
 }
 
 static bool sony_a6700_get_cp_adf_img4084(Object *obj, Error **errp)
@@ -18953,6 +21368,7 @@ static void sony_a6700_set_cp_adf_img4084(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img4084 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG4084;
 }
 
 static bool sony_a6700_get_cp_adf_svc909a_0127(Object *obj, Error **errp)
@@ -18968,6 +21384,7 @@ static void sony_a6700_set_cp_adf_svc909a_0127(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc909a_0127 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC909A_0127;
 }
 
 static bool sony_a6700_get_cp_adf_img40fb(Object *obj, Error **errp)
@@ -18983,6 +21400,7 @@ static void sony_a6700_set_cp_adf_img40fb(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_img40fb = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_IMG40FB;
 }
 
 static bool sony_a6700_get_cp_adf_status_reply(Object *obj, Error **errp)
@@ -18998,6 +21416,7 @@ static void sony_a6700_set_cp_adf_status_reply(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_status_reply = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_STATUS_REPLY;
 }
 
 /* E9298: the three per-row opt-ins (ST5 0x0429, ST6 0x0500, ST7 0x0147). */
@@ -19028,6 +21447,7 @@ static void sony_a6700_set_cp_adf_st5(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_st5 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ST5;
 }
 
 static bool sony_a6700_get_cp_adf_st6(Object *obj, Error **errp)
@@ -19042,6 +21462,7 @@ static void sony_a6700_set_cp_adf_st6(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_st6 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ST6;
 }
 
 static bool sony_a6700_get_cp_adf_st7(Object *obj, Error **errp)
@@ -19056,6 +21477,7 @@ static void sony_a6700_set_cp_adf_st7(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_st7 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_ST7;
 }
 
 static bool sony_a6700_get_cp_adf_svc909c(Object *obj, Error **errp)
@@ -19070,6 +21492,7 @@ static void sony_a6700_set_cp_adf_svc909c(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc909c = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC909C;
 }
 
 static bool sony_a6700_get_cp_adf_svc909a(Object *obj, Error **errp)
@@ -19084,6 +21507,7 @@ static void sony_a6700_set_cp_adf_svc909a(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc909a = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC909A;
 }
 
 static bool sony_a6700_get_cp_adf_svc9284(Object *obj, Error **errp)
@@ -19098,6 +21522,7 @@ static void sony_a6700_set_cp_adf_svc9284(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc9284 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC9284;
 }
 
 static bool sony_a6700_get_cp_vdf_timecode(Object *obj, Error **errp)
@@ -19113,6 +21538,7 @@ static void sony_a6700_set_cp_vdf_timecode(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_vdf_timecode = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_VDF_TIMECODE;
 }
 
 static bool sony_a6700_get_cp_adf_svc0330(Object *obj, Error **errp)
@@ -19127,6 +21553,7 @@ static void sony_a6700_set_cp_adf_svc0330(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc0330 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC0330;
 }
 
 static bool sony_a6700_get_cp_adf_so10(Object *obj, Error **errp)
@@ -19181,6 +21608,16 @@ static bool sony_a6700_get_pl330_dmaend_flush(Object *obj, Error **errp)
 static void sony_a6700_set_pl330_dmaend_flush(Object *obj, bool value, Error **errp)
 {
     ((SonyA6700MachineState *)obj)->pl330_dmaend_flush = value;
+}
+
+static bool sony_a6700_get_pl330_abort_line(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->pl330_abort_line;
+}
+
+static void sony_a6700_set_pl330_abort_line(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->pl330_abort_line = value;
 }
 
 static bool sony_a6700_get_cp_seq_probe_zero_sync(Object *obj, Error **errp)
@@ -19249,6 +21686,7 @@ static void sony_a6700_set_cp_adf_svc9004(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc9004 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC9004;
 }
 
 static bool sony_a6700_get_cp_adf_svc9004_4037(Object *obj, Error **errp)
@@ -19264,6 +21702,7 @@ static void sony_a6700_set_cp_adf_svc9004_4037(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_adf_svc9004_4037 = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_ADF_SVC9004_4037;
 }
 
 static bool sony_a6700_get_cp_adf_vdf020b(Object *obj, Error **errp)
@@ -19293,6 +21732,7 @@ static void sony_a6700_set_cp_dmatx(Object *obj, bool value, Error **errp)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->cp_dmatx = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_CP_DMATX;
 }
 
 static bool sony_a6700_get_display_scanout(Object *obj, Error **errp)
@@ -19308,6 +21748,7 @@ static void sony_a6700_set_display_scanout(Object *obj, bool value,
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     s->display_scanout = value;
+    ((SonyA6700MachineState *)obj)->defon2_explicit |= A6700_DEFON2_DISPLAY_SCANOUT;
 }
 
 static char *sony_a6700_get_scanout_dir(Object *obj, Error **errp)
@@ -19481,6 +21922,7 @@ static void a6700_scanout_start(SonyA6700MachineState *ms, uint64_t ram_size)
     A6700Scanout *tap = &ms->scanout;
 
     tap->enabled = true;
+    tap->t0_wall_ns = g_get_monotonic_time() * 1000;
     tap->dir = ms->scanout_dir;
     tap->max_frames = ms->scanout_max_frames;
     tap->console = ms->scanout_console;
@@ -19544,6 +21986,7 @@ static void sony_a6700_set_log_level(Object *obj, const char *value, Error **err
     if (!a6700_logrl_parse(value, &a6700_logrl_full)) {
         error_setg(errp, "log-level must be full or summary, got '%s'", value);
     }
+    a6700_pl330_log_full = a6700_logrl_full;    /* the DMA330 exec lines (patch_pl330_exec_limit.py) */
 }
 
 static void sony_a6700_instance_init(Object *obj)
@@ -19551,6 +21994,45 @@ static void sony_a6700_instance_init(Object *obj)
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
 
     a6700_runctl_init_defaults(&s->rc);
+    /* 2026-12-13 owner decision: every frontier option is default-on; inert without prerequisite (a6700_defon_resolve) */
+    s->cp_stub = true;
+    s->cp_peer = true;
+    s->display_scanout = true;
+    s->pcie_rtsta_w1c = true;
+    s->pcie_link_gen3 = true;
+    s->cp_opt_reply = true;
+    s->cp_capid_reply = true;
+    s->cp_capidtbl_reply = true;
+    s->cp_seq_reply = true;
+    s->cp_dmm_reply = true;
+    s->cp_osd_reply = true;
+    s->cp_icdt_reply = true;
+    s->cp_adf016a_reply = true;
+    s->cp_dmatx = true;
+    s->cp_adf_async = true;
+    s->cp_img_set_ack = true;
+    s->cp_adf_status_reply = true;
+    s->cp_adf_st5 = true;
+    s->cp_adf_st6 = true;
+    s->cp_adf_st7 = true;
+    s->cp_adf_svc909c = true;
+    s->cp_adf_svc909a = true;
+    s->cp_adf_svc9284 = true;
+    s->cp_adf_svc9004 = true;
+    s->cp_adf_img401c = true;
+    s->cp_adf_img404e = true;
+    s->cp_adf_img4043 = true;
+    s->cp_adf_img4070 = true;
+    s->cp_adf_img4028 = true;
+    s->cp_adf_img409c = true;
+    s->cp_adf_svc9004_4037 = true;
+    s->cp_adf_img4022 = true;
+    s->cp_adf_img4023 = true;
+    s->cp_adf_img4084 = true;
+    s->cp_adf_img40fb = true;
+    s->cp_adf_svc909a_0127 = true;
+    s->cp_adf_svc0330 = true;
+    s->cp_vdf_timecode = true;
     s->adc_released = A6700_ADC_RELEASED;
     s->cp_osd_bound = A6700_CP_OSD_BOUND;
     s->scanout_max_frames = A6700_SCANOUT_FRAMES_DEFAULT;
@@ -19562,7 +22044,7 @@ static void sony_a6700_instance_init(Object *obj)
      * for flag-off controls).  Stand-ins (cp-stub, cp-peer and every cp-*-reply
      * row, cp-front-key, cp-udate, cp-front-media), debug (ap-send-trace*,
      * display-scanout), alternatives and host-input options (ap-keys,
-     * dwc3-gadget, sd-slot, sd-card-detect, pcie-rtsta-w1c, pcie-link-gen3,
+     * dwc3-gadget, pcie-rtsta-w1c, pcie-link-gen3,
      * cp-link-snap) keep their off defaults.
      * E9846 (owner authorization 2026-12-12: no owner gates for a6700):
      * gpe-draw-spc promotes from the E9444/E9445 libgpe.so decode to a
@@ -19581,13 +22063,42 @@ static void sony_a6700_instance_init(Object *obj)
     s->gpio_model = true;
     s->gpio_key_idle_high = true;
     s->scu_decode = true;      /* E6700002 */
+    s->scu_seed = true;        /* AP-02; =off control for the live-word seed */
+    s->scu_cmd = true;
+    s->scu_size_2k = true;     /* AP-02; =off restores the legacy 0x1000 decode */
+    s->pcie_phy_size_256k = true; /* AP-15; =off restores the legacy 0x4000 page */
     s->tca = true;             /* E6700002 */
     s->xreset_req = true;      /* E6700002; drops (one line) when gpio-model=off */
+    s->gpio_absent_fault = true; /* AP-03; drops (one line) when gpio-model=off */
+    s->gpio_seed_live = true;   /* AP-13; drops (one line) when gpio-model=off */
+    s->pcie_iatu_unrolled = true; /* AP-01; drops (one line) when pcie-ep=off */
+    s->pcie_rc_caps_live = true; /* AP-07; drops (one line) when pcie-ep=off */
+    s->pcie_ep_caps_live = true; /* AP-08; drops (one line) when pcie-ep=off */
+    s->pcie_phy_sram_ready = true; /* plan E; drops (one line) when pcie-ep=off */
+    s->pcie_ob_aperture = true;    /* plan I; drops (one line) when pcie-ep or pcie-iatu-unrolled is off */
+    s->ap_dram_lo_alias = true;    /* plan L; =off leaves PA 0.. unassigned for the AP cores */
+    s->gpio_rom_reset = true;      /* plan N; drops (one line) when gpio-seed-live=off */
+    s->spi0_boundary_apply = true; /* plan P.1; drops (one line) without spi0-link or timebase-quantum-ns */
+    s->pcie_prsnt_net = true;      /* plan Q.1; drops (one line) without the link, boundary-apply or gpio-model */
+    s->pcie_mem_link = true;       /* plan Q.3; drops (one line) without the link, boundary-apply or the aperture */
+    s->pciedma_dw = true;          /* AA.1; drops (one line) without pcie-ep and pciedma */
+    s->pcie_mem_cp_map = true;     /* AA.2; drops (one line) without pcie-mem-link */
+    s->sio_boundary_apply = true;  /* plan U.1; drops (one line) without darwin-link or timebase-quantum-ns */
+    s->sio_xfer_time = true;       /* plan Y.1; drops (one line) without darwin-link or sio-boundary-apply */
+    s->ddrc_cmd = true;            /* plan R.2; no prerequisite (the DDRC block is always mapped); =off keeps the forced bits */
     s->timer_count_reset = true;   /* E6700002 change, =off control E6700005 */
+    s->gic_live_targets = true;    /* AP-05; =off restores the blanket CPU0 routing */
+    s->i2c_designware = true;      /* AP-09; =off leaves 0xF1012000/0xF1013000 in the catch-all */
+    s->ap_ccg_hpi = true;          /* plan AE; drops (one line) without i2c-designware */
+    s->sd_slot = true;             /* E9453: the SD controller always exists; =off leaves 0xF10D2000 unmapped */
+    s->sd_card_detect = true;      /* E9453: SCU media word follows the slot; drops (one line) without sd-slot */
+    s->parallel_time = true;       /* plan AF; =off: the upstream shared clock */
+    s->ddr_phy = true;             /* DDR-PHY; =off leaves 0xF105E000/0xF13B8000 in the catch-all, no latches */
     s->usbphy_sram_bypass = true;  /* E6700002 change, =off control E6700005 */
     s->crypt_window_wait = true;
     s->ldec = true;
     s->pl330_dmaend_flush = true;
+    s->pl330_abort_line = true;   /* AP-04; =off restores the abort shared with event 0 */
     s->pcie_ep = true;
     s->pciedma = true;
     s->pciedma_irq_mask = true;
@@ -20319,6 +22830,8 @@ static int a6700_parse_pin(const char *opt, const char *v)
 
 #define A6700_SPI0_BASE      0xF1017000ULL
 #define A6700_SPI0_GIC_INPUT 0xC1          /* [O] DTB interrupts = <0 0xC1 4>: SPI 193 */
+/* plan R.1: the AP GPIO input of the PRSNT net, port 17 bit 7 (P17.7, [O] Backup 0xF909AD/AE). */
+#define A6700_PRSNT_GPIO_LINE (A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 7)
 
 static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
 {
@@ -20356,7 +22869,38 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
          */
         qdev_connect_gpio_out_named(dev, "line-out", 0, qdev_get_gpio_in(ms->gpio_dev, ack));
     }
+    if (ms->pcie_prsnt_net) {
+        /*
+         * plan R.1 (pcie-prsnt-net, default on): the CP's PRSNT net enters AP GPIO P17.7 as its pad
+         * input, without an inverter [A: board pull-down]; the pin reads 0 until the CP drives P0.21
+         * high after its Init-Dev success. Port 17 bit 7 is also the raw level of GIC INTID 95 in
+         * this model (a6700_gpio_update_irq): a real consequence of the pin, not changed.
+         */
+        qdev_connect_gpio_out_named(dev, "prsnt-out", 0,
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_PRSNT_GPIO_LINE));
+    }
     a6700_spi0_dev = dev;
+    a6700_spi0_set_rev_check(dev, a6700_spi0_rev_check, NULL);     /* plan AM: CP -> AP stores and loads */
+    if (ms->pcie_mem_link && !(ms->cp_link && *ms->cp_link) && ms->gpio_dev) {
+        /*
+         * plan AM doorbell lines (the AP-CP board link, E9240 1.3-1.4, E9864 H7 [A]): each level change of
+         * AP P18.9 / P18.8 is one 0-1-0 pulse on CP INTID 290 / 289 (the CP's GIC input); each level change of
+         * CP P18.3 / P18.2 is one pulse on AP P17.4 (INTID 92) / P17.3 (INTID 91).  The AP latch is read back
+         * (RDATA = driven level, as the pcie-if read-and-invert needs), with no cp-link chardev (cp-link-bell is
+         * inert on this path).
+         */
+        qdev_connect_gpio_out_named(ms->gpio_dev, "out", 18 * A6700_GPIO_NPIN + 9,
+                                    qdev_get_gpio_in_named(dev, "bell-in", 0));
+        qdev_connect_gpio_out_named(ms->gpio_dev, "out", 18 * A6700_GPIO_NPIN + 8,
+                                    qdev_get_gpio_in_named(dev, "bell-in", 1));
+        qdev_connect_gpio_out_named(dev, "bell-out", 2,
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 4));
+        qdev_connect_gpio_out_named(dev, "bell-out", 3,
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_GPIO_INT_PORT * A6700_GPIO_NPIN + 3));
+        A6700_GPIO(ms->gpio_dev)->p18_latch_rdata = true;
+        error_printf("a6700-spi0: plan AM doorbell lines on: AP P18.9 -> CP INTID 290, P18.8 -> INTID 289; "
+                     "CP P18.3 -> AP P17.4 (INTID 92), P18.2 -> P17.3 (INTID 91) [A wire]\n");
+    }
     error_printf("a6700-spi0: AP SPI0 master (PL022) at 0x%llx on chardev '%s', IRQ SPI %u; "
                  "REQ %s, ACK %s; SCU +0xF1C/+0xF20 writes forwarded (E6700003)\n",
                  (unsigned long long)A6700_SPI0_BASE, ms->spi0_link, A6700_SPI0_GIC_INPUT,
@@ -20372,6 +22916,12 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
  */
 #define A6700_SIO0_BASE      0xF1005000ULL
 #define A6700_SIO0_GIC_INPUT 0xE5          /* [O] GPL irqs.h: 261 - 32 */
+
+/* plan U.1.2: the SIO channel's stamped START asks for a stop at the cut (a min against the epoch's boundary) */
+static bool a6700_sio_cut_stop(int64_t ns)
+{
+    return a6700_timebase_cut(ns);
+}
 
 static void a6700_create_darwin_sio(DeviceState *gic)
 {
@@ -20393,11 +22943,557 @@ static void a6700_create_darwin_sio(DeviceState *gic)
                  a6700_darwin_link, A6700_SIO0_GIC_INPUT);
 }
 
+/*
+ * AP-09 (2026-12-13): Synopsys DesignWare DW_apb_i2c master controllers.
+ *
+ * [O] DTB cxd90057.dtb: i2c0 @0xF1012000 "snps,designware-i2c" interrupts <0 0xd8 4>,
+ * i2c1 @0xF1013000 interrupts <0 0xd9 4>, both 400 kHz (clock-frequency 0x61a80). The DTB
+ * lists no i2c children, so no client probes from the DT. The boot-path client is usb_beets
+ * (AP-09 plan AE: one transfer to 0x08 on i2c0, the CCG HPI DEVICE_MODE read, ap-ccg-hpi).
+ * [O] the a6700 kernel numbers GIC IRQs as INTID = DT_SPI + 32 (serial@f1000000 DT SPI 0xda
+ * -> "irq = 250"), so the guest requests INTID 248 (i2c0) / 249 (i2c1) = GIC inputs 216/217;
+ * that matches the live camera (hw3/irq_dirs.txt "248 f1012000.i2c0" / "249 f1013000.i2c1").
+ * The earlier scoping note assuming the standard INTID = SPI + 16 binding (232/233) was wrong:
+ * 232..235 are the PBL hwtimer INTIDs (A6700_TIMER_SPI0), so wiring the I2C there would collide.
+ *
+ * [O] register map + semantics from the DW_apb_i2c family as encoded in the upstream linux
+ * drivers/i2c/busses/i2c-designware-*.{c,h} + include/linux/designware_i2c.h (the guest driver
+ * symbols i2c_dw_init/probe/xfer/isr/read_comp_param match). The component gate reads
+ * IC_COMP_TYPE (0xFC): the a6700 i2c_dw_init accepts 0x40015744 / 0x00000140 / 0x44570140
+ * ("DW"+0x0140, DW_IC_COMP_TYPE_VALUE); anything else logs "Unknown Synopsys component type".
+ *
+ * [O] the guest driver contract is the GPL driver artifacts/sony-gpl/ilce-6700-v200/src/linux-kernel/
+ * drivers/i2c/busses/i2c-designware-core.c (i2c_dw_xfer_init, i2c_dw_xfer_msg, i2c_dw_isr) and
+ * i2c-designware-platdrv.c (FIFO depth = COMP_PARAM_1 field + 1). The model meets it: IC_ENABLE reads
+ * back (the ISR returns IRQ_NONE while it reads 0, which left the line unhandled); DATA_CMD bit 8 is
+ * read, bit 9 STOP, bit 10 RESTART; the RX FIFO, RXFLR, RX_FULL and the IC_CLR_* reads follow the ISR.
+ *
+ * [A] master: a DATA_CMD write runs the command at once (bus timing and SCL counts not modelled), so
+ * the TX FIFO is always empty and TX_EMPTY is level while enabled. An address NACK raises TX_ABRT with
+ * IC_TX_ABRT_SOURCE ABRT_7B_ADDR_NOACK (bit 0); a data NACK ABRT_TXDATA_NOACK (bit 3). The abort
+ * latches TX_ABRT and STOP_DET, and the rest of the command block is dropped until IC_CLR_INTR or
+ * IC_CLR_TX_ABRT. The other event bits latch until their IC_CLR_* read.
+ *
+ * [A] slaves: the CCG HPI target at 0x08 (a6700-ccg-hpi, ap-ccg-hpi, on i2c0 only). Every other
+ * address NACKs. Not modelled: SCL/SDA stuck-at-low recovery, slave mode, 10-bit addressing,
+ * IC_ENABLE.ABORT, bus timing and SCL counts.
+ *
+ * Default ON (i2c-designware); =off leaves 0xF1012000/0xF1013000 in the a6700-soc catch-all.
+ */
+#define TYPE_A6700_I2C "a6700-i2c"
+OBJECT_DECLARE_SIMPLE_TYPE(A6700I2cState, A6700_I2C)
+
+#define A6700_I2C_COMP_TYPE     0x44570140u  /* [O] DW_IC_COMP_TYPE_VALUE "DW" + 0x0140 */
+#define A6700_I2C_COMP_PARAM_1  0x000F0F00u  /* [A] TX/RX FIFO depth-1 = 0x0F (16/16), fast mode; live value unknown */
+#define A6700_I2C_COMP_VERSION  0x3131312Au  /* [A] v1.11* ("111*"); live value unknown */
+#define A6700_I2C_FIFO_DEPTH    16
+
+struct A6700I2cState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    qemu_irq irq;
+    uint32_t reg[0x40];        /* simple store/return registers, offset/4 = 0..0x3F (0x00..0xFC) */
+    uint32_t latched;          /* latched event interrupt bits (TX_ABRT, STOP_DET, ...) */
+    uint32_t tx_abrt_source;
+    bool enabled;
+    bool aborted;              /* TX_ABRT raised, waiting for the guest to clear it */
+    uint32_t base;
+};
+
+/* The master's transfer state. It is kept outside A6700I2cState, whose layout the rungs pin (F-206): index 0 is i2c0
+ * (0xF1012000), index 1 is i2c1 (0xF1013000). */
+typedef struct A6700I2cXfer {
+    I2CBus *bus;               /* the controller's bus; the CCG HPI target sits on i2c0 */
+    uint8_t rx_fifo[A6700_I2C_FIFO_DEPTH];
+    unsigned rx_count;
+    bool in_xfer;              /* a START is open on the bus (no STOP yet) */
+    bool is_recv;              /* direction of the open transfer */
+} A6700I2cXfer;
+static A6700I2cXfer a6700_i2c_xfer[2];
+
+/* s->base is set at creation: 0xF1012000 (i2c0) or 0xF1013000 (i2c1) */
+static A6700I2cXfer *a6700_i2c_xfer_of(A6700I2cState *s)
+{
+    return &a6700_i2c_xfer[(s->base >> 12) & 1];
+}
+
+static uint32_t a6700_i2c_raw_status(A6700I2cState *s)
+{
+    uint32_t raw = s->latched;
+    if (s->enabled) {
+        raw |= 1u << 4;        /* TX_EMPTY: TXFLR (0) <= IC_TX_TL; commands run in the DATA_CMD write */
+    }
+    if (a6700_i2c_xfer_of(s)->rx_count > (s->reg[0x38 >> 2] & 0xFF)) {
+        raw |= 1u << 2;        /* RX_FULL: RXFLR > IC_RX_TL */
+    }
+    return raw;
+}
+
+static void a6700_i2c_update_irq(A6700I2cState *s)
+{
+    int level = (int)((a6700_i2c_raw_status(s) & s->reg[0x30 >> 2]) != 0);
+    qemu_set_irq(s->irq, level);
+}
+
+/* a NACK or other abort: TX_ABRT with the source bit, then STOP_DET (the master STOPs after the abort); the command
+ * block is dropped until the guest clears TX_ABRT */
+static void a6700_i2c_abort(A6700I2cState *s, uint32_t source)
+{
+    A6700I2cXfer *x = a6700_i2c_xfer_of(s);
+
+    s->latched |= (1u << 6) | (1u << 9);    /* TX_ABRT, STOP_DET */
+    s->tx_abrt_source |= source;
+    s->aborted = true;
+    i2c_end_transfer(x->bus);
+    x->in_xfer = false;
+}
+
+/* IC_DATA_CMD write: bit 8 read, bit 9 STOP, bit 10 RESTART; the command runs now (bus timing not modelled [A]) */
+static void a6700_i2c_data_cmd(A6700I2cState *s, uint32_t cmd)
+{
+    A6700I2cXfer *x = a6700_i2c_xfer_of(s);
+    bool is_recv = ((cmd >> 8) & 1) != 0;
+
+    if (!s->enabled || s->aborted) {
+        return;
+    }
+    if (!x->in_xfer || ((cmd >> 10) & 1) || is_recv != x->is_recv) {
+        if (i2c_start_transfer(x->bus, s->reg[0x04 >> 2] & 0x7F, is_recv) != 0) {
+            a6700_i2c_abort(s, 1u << 0);    /* ABRT_7B_ADDR_NOACK */
+            return;
+        }
+        x->in_xfer = true;
+        x->is_recv = is_recv;
+        s->latched |= (1u << 10) | (1u << 8);  /* START_DET, ACTIVITY */
+    }
+    if (is_recv) {
+        uint8_t byte = i2c_recv(x->bus);
+
+        if (x->rx_count < A6700_I2C_FIFO_DEPTH) {
+            x->rx_fifo[x->rx_count++] = byte;
+        } else {
+            s->latched |= 1u << 1;          /* RX_OVER: the byte is dropped */
+        }
+    } else if (i2c_send(x->bus, cmd & 0xFF) != 0) {
+        a6700_i2c_abort(s, 1u << 3);        /* ABRT_TXDATA_NOACK */
+        return;
+    }
+    if ((cmd >> 9) & 1) {
+        i2c_end_transfer(x->bus);
+        x->in_xfer = false;
+        s->latched |= 1u << 9;              /* STOP_DET */
+    }
+}
+
+/* IC_DATA_CMD read: pop the RX FIFO; an empty FIFO latches RX_UNDER and reads 0 */
+static uint32_t a6700_i2c_rx_pop(A6700I2cState *s)
+{
+    A6700I2cXfer *x = a6700_i2c_xfer_of(s);
+    uint32_t byte = 0;
+
+    if (x->rx_count == 0) {
+        s->latched |= 1u << 0;              /* RX_UNDER */
+    } else {
+        byte = x->rx_fifo[0];
+        x->rx_count--;
+        memmove(x->rx_fifo, x->rx_fifo + 1, x->rx_count);
+    }
+    a6700_i2c_update_irq(s);
+    return byte;
+}
+
+static uint64_t a6700_i2c_read(void *opaque, hwaddr off, unsigned size)
+{
+    A6700I2cState *s = opaque;
+    off &= ~3ull;
+    switch (off) {
+    case 0x10: return a6700_i2c_rx_pop(s);                          /* IC_DATA_CMD */
+    case 0x2C: return a6700_i2c_raw_status(s) & s->reg[0x30 >> 2];  /* IC_INTR_STAT */
+    case 0x34: return a6700_i2c_raw_status(s);                      /* IC_RAW_INTR_STAT */
+    case 0x70: /* IC_STATUS: TFNF, TFE, RFNE and RFF from the RX count; ACTIVITY 0 (idle between commands) */
+        return (1u << 1) | (1u << 2) | (a6700_i2c_xfer_of(s)->rx_count ? 1u << 3 : 0) |
+               (a6700_i2c_xfer_of(s)->rx_count == A6700_I2C_FIFO_DEPTH ? 1u << 4 : 0);
+    case 0x74: return 0;                                            /* IC_TXFLR: TX FIFO empty */
+    case 0x78: return a6700_i2c_xfer_of(s)->rx_count;               /* IC_RXFLR */
+    case 0x80: return s->tx_abrt_source;                            /* IC_TX_ABRT_SOURCE */
+    case 0x9C: return s->enabled ? 1u : 0u;                         /* IC_ENABLE_STATUS */
+    case 0xF4: return A6700_I2C_COMP_PARAM_1;
+    case 0xF8: return A6700_I2C_COMP_VERSION;
+    case 0xFC: return A6700_I2C_COMP_TYPE;
+    case 0x40: /* IC_CLR_INTR: every latched bit and TX_ABRT with its source [I, DW databook] */
+        s->latched = 0;
+        s->aborted = false;
+        s->tx_abrt_source = 0;
+        a6700_i2c_update_irq(s);
+        return 0;
+    case 0x44: s->latched &= ~(1u << 0); a6700_i2c_update_irq(s); return 0;  /* CLR_RX_UNDER */
+    case 0x48: s->latched &= ~(1u << 1); a6700_i2c_update_irq(s); return 0;  /* CLR_RX_OVER */
+    case 0x4C: s->latched &= ~(1u << 3); a6700_i2c_update_irq(s); return 0;  /* CLR_TX_OVER */
+    case 0x50: s->latched &= ~(1u << 5); a6700_i2c_update_irq(s); return 0;  /* CLR_RD_REQ */
+    case 0x54: s->latched &= ~(1u << 6); s->aborted = false;
+               s->tx_abrt_source = 0; a6700_i2c_update_irq(s); return 0;     /* CLR_TX_ABRT */
+    case 0x58: s->latched &= ~(1u << 7); a6700_i2c_update_irq(s); return 0;  /* CLR_RX_DONE */
+    case 0x5C: s->latched &= ~(1u << 8); a6700_i2c_update_irq(s); return 0;  /* CLR_ACTIVITY */
+    case 0x60: s->latched &= ~(1u << 9); a6700_i2c_update_irq(s); return 0;  /* CLR_STOP_DET */
+    case 0x64: s->latched &= ~(1u << 10); a6700_i2c_update_irq(s); return 0; /* CLR_START_DET */
+    case 0x68: s->latched &= ~(1u << 11); a6700_i2c_update_irq(s); return 0; /* CLR_GEN_CALL */
+    default:   return s->reg[off >> 2];
+    }
+}
+
+static void a6700_i2c_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A6700I2cState *s = opaque;
+    off &= ~3ull;
+    switch (off) {
+    case 0x10: /* IC_DATA_CMD */
+        a6700_i2c_data_cmd(s, (uint32_t)val);
+        a6700_i2c_update_irq(s);
+        return;
+    case 0x6C: /* IC_ENABLE: read back as written (bit 0 enables); a disable flushes the FIFOs and ends the transfer */
+        s->reg[off >> 2] = (uint32_t)val;
+        s->enabled = (val & 1) != 0;
+        if (!s->enabled) {
+            i2c_end_transfer(a6700_i2c_xfer_of(s)->bus);
+            a6700_i2c_xfer_of(s)->in_xfer = false;
+            a6700_i2c_xfer_of(s)->rx_count = 0;
+            s->latched = 0;
+            s->aborted = false;
+            s->tx_abrt_source = 0;
+        }
+        a6700_i2c_update_irq(s);
+        return;
+    case 0x30: /* IC_INTR_MASK */
+        s->reg[off >> 2] = (uint32_t)val;
+        a6700_i2c_update_irq(s);
+        return;
+    default:
+        s->reg[off >> 2] = (uint32_t)val;
+        return;
+    }
+}
+
+static const MemoryRegionOps a6700_i2c_ops = {
+    .read = a6700_i2c_read,
+    .write = a6700_i2c_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+static void a6700_i2c_reset(DeviceState *d)
+{
+    A6700I2cState *s = A6700_I2C(d);
+    memset(s->reg, 0, sizeof(s->reg));
+    s->latched = 0;
+    s->tx_abrt_source = 0;
+    s->enabled = false;
+    s->aborted = false;
+    i2c_end_transfer(a6700_i2c_xfer_of(s)->bus);
+    a6700_i2c_xfer_of(s)->in_xfer = false;
+    a6700_i2c_xfer_of(s)->is_recv = false;
+    a6700_i2c_xfer_of(s)->rx_count = 0;
+    a6700_i2c_update_irq(s);
+}
+
+static void a6700_i2c_realize(DeviceState *dev, Error **errp)
+{
+    A6700I2cState *s = A6700_I2C(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    memory_region_init_io(&s->iomem, OBJECT(s), &a6700_i2c_ops, s, "a6700-i2c", 0x1000);
+    sysbus_init_mmio(sbd, &s->iomem);
+    sysbus_init_irq(sbd, &s->irq);
+    a6700_i2c_xfer_of(s)->bus = i2c_init_bus(dev, "i2c");
+}
+
+static void a6700_i2c_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    dc->realize = a6700_i2c_realize;
+    device_class_set_legacy_reset(dc, a6700_i2c_reset);
+    dc->desc = "Sony a6700 Synopsys DW_apb_i2c master (AP-09)";
+}
+
+static const TypeInfo a6700_i2c_info = {
+    .name = TYPE_A6700_I2C,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A6700I2cState),
+    .class_init = a6700_i2c_class_init,
+};
+
+static void a6700_i2c_register(void)
+{
+    type_register_static(&a6700_i2c_info);
+}
+
+type_init(a6700_i2c_register);
+
+/*
+ * eMMC SDHCI vendor word +0xF8 (0xF10D60F8), the register of the existing eMMC controller model; no option of its own.
+ * [O emmc.ko text 0x1dd8..0x1de8] init reads it once and keeps bit 2 in [host+0x7c]; [O 0x3e00..0x3e2c] the clock
+ * code does a read-modify-write of this word that sets or clears bit 2 to follow [host+0x7c] and keeps every other bit.
+ * [O set_host_params, bi-emmc-usb.md A.1] with [host+0x7c] set the driver skips the per-request clock-enable wait (5 SD clocks,
+ * a jiffy-granular spin: 709 calls in run bd-ap). Bit 2 = "SD clock free-running" [I]; the real camera's remount time
+ * (1.4 ms per FAT partition, hw3 dmesg) fits only the skip [I]. The live value of the word is [U] (no SDHCI dump
+ * has +0xF8). Reset value 0x4 [I]; a write stores the word, so the driver's read-modify-write is idempotent.
+ * File scope, no vmstate (E9771).
+ */
+static uint32_t a6700_emmc_vendor_f8 = 0x4;
+
+static uint64_t a6700_emmc_vendor_read(void *opaque, hwaddr off, unsigned size)
+{
+    return (a6700_emmc_vendor_f8 >> (8 * off)) & MAKE_64BIT_MASK(0, 8 * size);
+}
+
+static void a6700_emmc_vendor_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    uint32_t mask = (uint32_t)(MAKE_64BIT_MASK(0, 8 * size) << (8 * off));
+
+    a6700_emmc_vendor_f8 = (a6700_emmc_vendor_f8 & ~mask) | (((uint32_t)val << (8 * off)) & mask);
+}
+
+/* Byte and halfword accesses work as they did in the SDHCI region this word sits in. */
+static const MemoryRegionOps a6700_emmc_vendor_ops = {
+    .read = a6700_emmc_vendor_read,
+    .write = a6700_emmc_vendor_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * AP-09 plan AE: CCG HPI target at i2c0 0x08 (ap-ccg-hpi, default ON; =off leaves 0x08 unpopulated, so it NACKs).
+ * [I] the same HPI semantics as the Darwin model (sony-a6700-darwin.c, dw_ccg_*; X11): a 16-bit address, low byte
+ * first; the address count resets on START_SEND; reads use the current address; both auto-increment. Three sections
+ * x 16 parts x 256 bytes, as in Darwin; sections 3..15 read 0 and drop writes [A].
+ * [U] the same chip as Darwin's CCG, or a second one. This is a separate instance: the AP runs in its own QEMU
+ * process, so the two register files cannot be shared without a new link.
+ * [A] reset: DEVICE_MODE (0x0000) = 0x01, FW1 (the driver accepts 0..2; FW1 vs FW2 [U]); everything else 0.
+ * No partner attached [A]: the only event is RESET_COMPLETE.
+ * Pins [O Backup map A, cp_volume lookup; usb_beets.ko 0x96dc..0x9744, 0x9b20..0x9b94]: 0xF908AD/AE = 0x11/0x0D
+ * = P17.13 (the driver writes 0 in suspend and 1 in resume, then calls request_threaded_irq, rising edge) and
+ * 0xF908AF/B0 = 0x11/0x0F = P17.15 (INT; INTID 88 + 15 = 103, the "Beets" line of the real /proc/interrupts [O]).
+ * [I] P17.13 is the chip's reset/enable input, high = running: a falling edge resets the chip (registers to the
+ * reset values, INT low) and a rising edge starts its boot. After the boot time [A] the chip reports
+ * RESET_COMPLETE [O code 0x80, as the Darwin model]: RESPONSE (0x7E) = 0x80 and INTR bit 0 set. INT (P17.15) is high
+ * while INTR != 0 [I: the request is rising edge]; the INTR write-1-to-clear lowers it. Nothing else raises INT. With
+ * gpio-model off there is no pin to wire: the chip answers on the bus but raises no event (one log line).
+ */
+#define TYPE_A6700_CCG_HPI "a6700-ccg-hpi"
+#define A6700_CCG_HPI_SECTIONS 3
+#define A6700_CCG_HPI_INTR     0x06     /* [O] CY_HPI_DEV_REG_INTR_ADDR: write-1-to-clear */
+#define A6700_CCG_HPI_RESP     0x7E     /* [O] CY_HPI_DEV_REG_RESPONSE */
+#define A6700_CCG_HPI_RESET_COMPLETE 0x80   /* [O] response code, as DW_CCG_RESET in the Darwin model */
+#define A6700_CCG_HPI_BOOT_NS  20000000LL   /* [A] time from the reset release to RESET_COMPLETE */
+#define A6700_CCG_XRES_LINE    (17 * 32 + 13)   /* [O] Backup 0xF908AD/AE: port 17, bit 13 */
+#define A6700_CCG_INT_LINE     (17 * 32 + 15)   /* [O] Backup 0xF908AF/B0: port 17, bit 15 */
+
+/* test-block-begin: ap-ccg-hpi */
+typedef struct A6700CcgHpiState {
+    I2CSlave parent_obj;
+    uint8_t mem[A6700_CCG_HPI_SECTIONS][16][256];
+    uint16_t addr;
+    unsigned an;                       /* address bytes received in this transfer */
+} A6700CcgHpiState;
+
+/* the registers the master cannot change: the same set as dw_ccg_ro in sony-a6700-darwin.c */
+static bool a6700_ccg_hpi_ro(unsigned sec, unsigned part, unsigned off)
+{
+    if (sec == 0) {
+        return part == 0 && (off == 0x00 || off == 0x02 || off == 0x03 ||
+                             off == A6700_CCG_HPI_RESP || off == A6700_CCG_HPI_RESP + 1);
+    }
+    return part == 4 || part == 5 || (part == 0 && ((off >= 0x08 && off <= 0x0D) || (off >= 0x10 && off <= 0x17)));
+}
+
+static void a6700_ccg_hpi_put(A6700CcgHpiState *s, uint16_t a, uint8_t b)
+{
+    unsigned sec = a >> 12, part = (a >> 8) & 0xF, off = a & 0xFF;
+
+    if (sec >= A6700_CCG_HPI_SECTIONS || a6700_ccg_hpi_ro(sec, part, off)) {
+        return;
+    }
+    if (a == A6700_CCG_HPI_INTR) {     /* write-1-to-clear */
+        s->mem[0][0][off] &= (uint8_t)~b;
+        return;
+    }
+    s->mem[sec][part][off] = b;
+}
+
+static uint8_t a6700_ccg_hpi_get(A6700CcgHpiState *s, uint16_t a)
+{
+    unsigned sec = a >> 12, part = (a >> 8) & 0xF;
+
+    return sec < A6700_CCG_HPI_SECTIONS ? s->mem[sec][part][a & 0xFF] : 0;
+}
+
+static void a6700_ccg_hpi_reset_regs(A6700CcgHpiState *s)
+{
+    memset(s->mem, 0, sizeof(s->mem));
+    s->addr = 0;
+    s->an = 0;
+    s->mem[0][0][0x00] = 0x01;         /* DEVICE_MODE: FW1 [A] */
+}
+
+/* INT (P17.15) is high while any INTR bit is set [I] */
+static bool a6700_ccg_hpi_int_level(const A6700CcgHpiState *s)
+{
+    return s->mem[0][0][A6700_CCG_HPI_INTR] != 0;
+}
+
+/* the chip finished its boot: RESET_COMPLETE in RESPONSE and INTR bit 0 [O code 0x80; the Darwin model] */
+static void a6700_ccg_hpi_reset_complete(A6700CcgHpiState *s)
+{
+    s->mem[0][0][A6700_CCG_HPI_RESP] = A6700_CCG_HPI_RESET_COMPLETE;
+    s->mem[0][0][A6700_CCG_HPI_INTR] |= 0x01;
+}
+/* test-block-end: ap-ccg-hpi */
+
+OBJECT_DECLARE_SIMPLE_TYPE(A6700CcgHpiState, A6700_CCG_HPI)
+
+/*
+ * File scope, no struct field (E9771): the INT output to P17.15 and the boot timer. One CCG per machine.
+ */
+static qemu_irq a6700_ccg_hpi_int_out;
+static QEMUTimer *a6700_ccg_hpi_boot_timer;
+static uint8_t a6700_ccg_hpi_boot_blob;
+
+static void a6700_ccg_hpi_int_update(A6700CcgHpiState *s)
+{
+    qemu_set_irq(a6700_ccg_hpi_int_out, a6700_ccg_hpi_int_level(s));
+}
+
+/* the chip's reset: registers to their reset values, no pending boot, INT low */
+static void a6700_ccg_hpi_chip_reset(A6700CcgHpiState *s)
+{
+    timer_del(a6700_ccg_hpi_boot_timer);
+    a6700_ccg_hpi_reset_regs(s);
+    a6700_ccg_hpi_int_update(s);
+}
+
+static void a6700_ccg_hpi_reset(DeviceState *d)
+{
+    a6700_ccg_hpi_chip_reset(A6700_CCG_HPI(d));
+}
+
+static void a6700_ccg_hpi_boot_done(void *opaque)
+{
+    A6700CcgHpiState *s = opaque;
+
+    a6700_ccg_hpi_reset_complete(s);
+    a6700_ccg_hpi_int_update(s);
+}
+
+/* P17.13 (Backup 0xF908AD/AE): low resets the chip, high releases it and starts its boot [I] */
+static void a6700_ccg_hpi_xres(void *opaque, int n, int level)
+{
+    A6700CcgHpiState *s = opaque;
+
+    if (!level) {
+        a6700_ccg_hpi_chip_reset(s);
+    } else if (!timer_pending(a6700_ccg_hpi_boot_timer)) {
+        timer_mod(a6700_ccg_hpi_boot_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A6700_CCG_HPI_BOOT_NS);
+    }
+}
+
+static void a6700_ccg_hpi_instance_init(Object *obj)
+{
+    A6700CcgHpiState *s = A6700_CCG_HPI(obj);
+
+    qdev_init_gpio_in_named(DEVICE(obj), a6700_ccg_hpi_xres, "xres", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &a6700_ccg_hpi_int_out, "int", 1);
+    a6700_ccg_hpi_boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_ccg_hpi_boot_done, s);
+    /* the blob carries only the pending boot timer (no struct bytes of its own) */
+    a6700_snap_timer(a6700_snap_register("a6700-ccg-hpi-boot", 0, &a6700_ccg_hpi_boot_blob,
+                                         sizeof(a6700_ccg_hpi_boot_blob)), a6700_ccg_hpi_boot_timer);
+}
+
+static int a6700_ccg_hpi_event(I2CSlave *i2c, enum i2c_event event)
+{
+    A6700CcgHpiState *s = A6700_CCG_HPI(i2c);
+
+    if (event == I2C_START_SEND || event == I2C_FINISH) {
+        s->an = 0;
+    }
+    return 0;
+}
+
+static int a6700_ccg_hpi_send(I2CSlave *i2c, uint8_t data)
+{
+    A6700CcgHpiState *s = A6700_CCG_HPI(i2c);
+
+    if (s->an == 0) {
+        s->addr = data;
+        s->an = 1;
+    } else if (s->an == 1) {
+        s->addr |= (uint16_t)(data << 8);
+        s->an = 2;
+    } else {
+        a6700_ccg_hpi_put(s, s->addr++, data);
+        a6700_ccg_hpi_int_update(s);
+    }
+    return 0;
+}
+
+static uint8_t a6700_ccg_hpi_recv(I2CSlave *i2c)
+{
+    A6700CcgHpiState *s = A6700_CCG_HPI(i2c);
+
+    return a6700_ccg_hpi_get(s, s->addr++);
+}
+
+static void a6700_ccg_hpi_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
+
+    sc->event = a6700_ccg_hpi_event;
+    sc->send = a6700_ccg_hpi_send;
+    sc->recv = a6700_ccg_hpi_recv;
+    device_class_set_legacy_reset(dc, a6700_ccg_hpi_reset);
+    dc->desc = "Sony a6700 CCG HPI target at i2c0 0x08 (AP-09 plan AE)";
+}
+
+static const TypeInfo a6700_ccg_hpi_info = {
+    .name = TYPE_A6700_CCG_HPI,
+    .parent = TYPE_I2C_SLAVE,
+    .instance_size = sizeof(A6700CcgHpiState),
+    .instance_init = a6700_ccg_hpi_instance_init,
+    .class_init = a6700_ccg_hpi_class_init,
+};
+
+static void a6700_ccg_hpi_register(void)
+{
+    type_register_static(&a6700_ccg_hpi_info);
+}
+
+type_init(a6700_ccg_hpi_register);
+
+/* returns the controller's bus, the bus the slaves of this controller are put on */
+static I2CBus *a6700_create_i2c(DeviceState *gic, uint32_t base, unsigned gic_input)
+{
+    DeviceState *dev = qdev_new(TYPE_A6700_I2C);
+
+    A6700_I2C(dev)->base = base;            /* before realize: selects the transfer state */
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, base, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, gic_input));
+    error_printf("a6700-i2c: DW_apb_i2c master at 0x%llx, IRQ SPI %u (INTID %u) (AP-09)\n",
+                 (unsigned long long)base, gic_input, gic_input + 32);
+    return a6700_i2c_xfer_of(A6700_I2C(dev))->bus;
+}
+
 static void sony_a6700_init(MachineState *machine)
 {
     SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
     MemoryRegion *sysmem = get_system_memory();
     unsigned ncpus = machine->smp.cpus;
+
+    a6700_parallel_time = ms->parallel_time;   /* plan AF: before the vCPUs are created */
     DeviceState *gic;
     SysBusDevice *gicbus;
     A6700CryptWindow *crypt_window = NULL;
@@ -20500,6 +23596,36 @@ static void sony_a6700_init(MachineState *machine)
         /* E6700005: only an explicit xreset-req=on reaches here (a defaulted one was dropped) */
         error_report("xreset-req=on requires gpio-model=on: XRESET_REQ is GPIO P0.9 and is "
                      "only seen by the a6700-gpio write path");
+        exit(1);
+    }
+    if (ms->gpio_absent_fault && !ms->gpio_model) {
+        /* AP-03: only an explicit gpio-absent-fault=on reaches here (a defaulted one was dropped) */
+        error_report("gpio-absent-fault=on requires gpio-model=on: the absent-port refusal lives "
+                     "in the a6700-gpio access path");
+        exit(1);
+    }
+    if (ms->pcie_iatu_unrolled && !ms->pcie_ep) {
+        /* AP-01: only an explicit pcie-iatu-unrolled=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-iatu-unrolled=on requires pcie-ep=on: the unrolled iATU window and the "
+                     "DBI +0x900 read override live in the pcie_i controller the endpoint backs");
+        exit(1);
+    }
+    if (ms->pcie_rc_caps_live && !ms->pcie_ep) {
+        /* AP-07: only an explicit pcie-rc-caps-live=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-rc-caps-live=on requires pcie-ep=on: the cap chain and link words live "
+                     "in the pcie_i DBI the endpoint backs");
+        exit(1);
+    }
+    if (ms->pcie_ep_caps_live && !ms->pcie_ep) {
+        /* AP-08: only an explicit pcie-ep-caps-live=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-ep-caps-live=on requires pcie-ep=on: the endpoint cap chain lives in the "
+                     "config window the endpoint backs");
+        exit(1);
+    }
+    if (ms->pcie_ob_aperture && !(ms->pcie_ep && ms->pcie_iatu_unrolled)) {
+        /* plan I: only an explicit pcie-ob-aperture=on reaches here (a defaulted one was dropped) */
+        error_report("pcie-ob-aperture=on requires pcie-ep=on and pcie-iatu-unrolled=on: the "
+                     "outbound window routes through the unrolled iATU regions the endpoint backs");
         exit(1);
     }
     if (ms->cp_peer_stage && !ms->cp_peer) {
@@ -20841,7 +23967,35 @@ static void sony_a6700_init(MachineState *machine)
 
         gh->gic = ARM_GIC_COMMON(gic);
         vmstate_register(NULL, 0, &vmstate_a6700_gic_handoff, gh);
+        a6700_gic_live_targets = ms->gic_live_targets;
         qemu_add_vm_change_state_handler(a6700_gic_spi_targets, gh);
+    }
+
+    /*
+     * plan L, CPU view (ap-dram-lo-alias, default on). [O] The loader's secondary release waits in
+     * wfe (0xFE0494A0-0xFE049508) and then branches to a 32-bit slot written at 0xFE052BB0, which
+     * holds 0x800B0 (Image text_offset 0x80000 + 0xB0): a DRAM address below 4 GiB, the same
+     * bus address the DMA masters get (a6700.dma-view-lo). [I] The real AP bus decodes that window
+     * for CPU fetches too; [A] not verified on the camera. Only the CPUs link this view: sysmem and
+     * the DMA view keep their decode. The sysmem alias (priority 0) wins wherever sysmem decodes
+     * anything; the DRAM alias (priority -2000) fills only the unassigned addresses below 0xD8000000.
+     */
+    MemoryRegion *cpu_view = sysmem;
+
+    if (ms->ap_dram_lo_alias) {
+        MemoryRegion *cpu = g_new(MemoryRegion, 1);
+        MemoryRegion *cpu_all = g_new(MemoryRegion, 1);
+        MemoryRegion *cpu_dram_lo = g_new(MemoryRegion, 1);
+        uint64_t cpu_lo_size = MIN(memory_region_size(machine->ram), 0xD8000000ULL);
+
+        memory_region_init(cpu, NULL, "a6700.cpu-view", 1ULL << 40);
+        memory_region_init_alias(cpu_all, NULL, "a6700.cpu-view-all", sysmem, 0, 1ULL << 40);
+        memory_region_add_subregion_overlap(cpu, 0, cpu_all, 0);
+        memory_region_init_alias(cpu_dram_lo, NULL, "a6700.dram-lo", machine->ram, 0, cpu_lo_size);
+        memory_region_add_subregion_overlap(cpu, 0, cpu_dram_lo, -2000);
+        cpu_view = cpu;
+        error_printf("a6700-dram-lo: ap-dram-lo-alias: AP cores see DRAM at 0x0..0x%" PRIx64
+                     " (plan L)\n", cpu_lo_size);
     }
 
     for (i = 0; i < ncpus; i++) {
@@ -20850,7 +24004,7 @@ static void sony_a6700_init(MachineState *machine)
         int ppibase = A6700_NUM_SPI + i * GIC_INTERNAL + GIC_NR_SGIS;
 
         object_property_set_int(cpuobj, "mp-affinity", i, &error_abort);
-        object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
+        object_property_set_link(cpuobj, "memory", OBJECT(cpu_view), &error_abort);
         object_property_set_bool(cpuobj, "has_el3", true, &error_abort);
         object_property_set_bool(cpuobj, "has_el2", true, &error_abort);
         object_property_set_int(cpuobj, "cntfrq", 2000000, &error_abort);
@@ -21331,7 +24485,17 @@ static void sony_a6700_init(MachineState *machine)
         exit(1);
     }
     if (ms->pcie_ep) {
-        a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3);
+        /* AP-01 fixup: the file-scope flags the DBI read override and EP-owns match
+         * consult were never assigned from the machine state. */
+        a6700_pcie_iatu_unrolled = ms->pcie_iatu_unrolled;
+        a6700_pcie_rc_caps_live = ms->pcie_rc_caps_live;
+        a6700_pcie_ob_aperture = ms->pcie_ob_aperture;
+        a6700_pcie_mem_link = ms->pcie_mem_link;          /* plan Q.3 */
+        a6700_pcie_mem_cp_map = ms->pcie_mem_cp_map;      /* AA.2 */
+        a6700_pciedma_dw = ms->pciedma_dw;                /* AA.1 */
+        a6700_create_pcie_ep(sysmem, ms->pcie_rtsta_w1c, ms->pcie_link_gen3,
+                             ms->pcie_iatu_unrolled, ms->pcie_ep_caps_live,
+                             ms->pcie_phy_size_256k);
         if (ms->pciedma) {
             A6700Pciedma *dma = a6700_create_pciedma(sysmem, gic,
                                                      machine->ram_size);
@@ -21514,10 +24678,36 @@ static void sony_a6700_init(MachineState *machine)
         }
     }
     a6700_scu_decode = ms->scu_decode;
+    a6700_scu_cmd = ms->scu_cmd;
     a6700_tca_on = ms->tca;
     a6700_xreset_on = ms->xreset_req;
+    a6700_gpio_absent_fault = ms->gpio_absent_fault;
+    a6700_gpio_seed_live = ms->gpio_seed_live;
+    a6700_gpio_rom_reset = ms->gpio_rom_reset && ms->gpio_seed_live;
+    a6700_gpio_rom_boot = ms->ap_rom_boot;
+    a6700_pcie_phy_sram_ready = ms->pcie_phy_sram_ready;
     {
-        A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE, 0x1000, true);
+        /*
+         * AP-02: the live DTB gives the SCU reg 0x2000 (0xF1388000..0xF1389FFF); every
+         * non-zero word sits below +0x1000 and the window above it reads zero on the live
+         * camera, so scu-size-2k=off (0x1000) only moves those zero reads from the SCU
+         * storage to the SoC catch-all log. scu-seed writes the 91 live words (2a) into
+         * the reset state; both are default on with =off controls (section 10). Note for
+         * the ladder: either flip changes the saved a6700-regs blob (size/content), so
+         * rungs pinned on the other side reject (cold runs unaffected).
+         */
+        A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE,
+                                           ms->scu_size_2k ? 0x2000 : 0x1000, true);
+
+        a6700_scu_regs = scu;           /* plan E: PHY +0x200AC bit 2 reads SCU 0x310 */
+        if (ms->scu_seed) {
+            for (size_t i = 0; i < G_N_ELEMENTS(a6700_scu_seed); i++) {
+                scu->r[a6700_scu_seed[i].off >> 2] = a6700_scu_seed[i].val;
+            }
+            error_printf("a6700-scu: scu-seed: %u live words seeded (AP-02, 2026-12-13 "
+                         "snapshot; BOOTMODE left to ap-bootmode)\n",
+                         (unsigned)G_N_ELEMENTS(a6700_scu_seed));
+        }
 
         if (ms->ap_bootmode) {
             /*
@@ -21535,16 +24725,89 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->ap_uart_boot && *ms->ap_uart_boot) {
         a6700_uart_boot_create(ms->ap_uart_boot);   /* E6700010, after the SCU */
     }
+    if (ms->spi0_boundary_apply && (ms->defon2_explicit & A6700_DEFON2_SPI0_BOUNDARY_APPLY) &&
+        !(ms->spi0_link && *ms->spi0_link && ms->tb.quantum_ns)) {
+        error_report("spi0-boundary-apply=on needs spi0-link and timebase-quantum-ns (plan P.1)");
+        exit(1);
+    }
+    if (ms->pcie_prsnt_net && (ms->defon2_explicit & A6700_DEFON2_PCIE_PRSNT_NET) &&
+        !(ms->spi0_link && *ms->spi0_link && ms->spi0_boundary_apply && ms->gpio_model)) {
+        error_report("pcie-prsnt-net=on needs spi0-link, spi0-boundary-apply and gpio-model=on (plan R.1)");
+        exit(1);
+    }
+    if (ms->pcie_mem_link && (ms->defon2_explicit & A6700_DEFON2_PCIE_MEM_LINK) &&
+        !(ms->spi0_link && *ms->spi0_link && ms->spi0_boundary_apply && ms->pcie_ob_aperture)) {
+        error_report("pcie-mem-link=on needs spi0-link, spi0-boundary-apply and pcie-ob-aperture (plan Q.3)");
+        exit(1);
+    }
+    if (ms->pciedma_dw && (ms->defon2_explicit & A6700_DEFON2_PCIEDMA_DW) &&
+        !(ms->pcie_ep && ms->pciedma)) {
+        error_report("pciedma-dw=on needs pcie-ep and pciedma (AA.1)");
+        exit(1);
+    }
+    if (ms->pcie_mem_cp_map && (ms->defon2_explicit & A6700_DEFON2_PCIE_MEM_CP_MAP) &&
+        !ms->pcie_mem_link) {
+        error_report("pcie-mem-cp-map=on needs pcie-mem-link (AA.2)");
+        exit(1);
+    }
+    if (ms->sio_boundary_apply && (ms->defon2_explicit & A6700_DEFON2_SIO_BOUNDARY_APPLY) &&
+        !(a6700_darwin_link && *a6700_darwin_link && ms->tb.quantum_ns)) {
+        error_report("sio-boundary-apply=on needs darwin-link and timebase-quantum-ns (plan U.1)");
+        exit(1);
+    }
+    if (ms->sio_xfer_time && (ms->defon2_explicit & A6700_DEFON2_SIO_XFER_TIME) &&
+        !(a6700_darwin_link && *a6700_darwin_link && ms->sio_boundary_apply)) {
+        error_report("sio-xfer-time=on needs darwin-link and sio-boundary-apply=on (plan Y.1)");
+        exit(1);
+    }
     if (ms->spi0_link && *ms->spi0_link) {
+        a6700_spi0_set_boundary_apply(ms->spi0_boundary_apply);   /* the HELLO version depends on it */
+        a6700_spi0_set_prsnt(ms->pcie_prsnt_net);                 /* plan Q.1 */
+        a6700_spi0_set_mem_link(ms->pcie_mem_link);               /* plan Q.3: HELLO version 3 */
         a6700_create_spi0(ms, gic);
     } else if ((ms->spi0_req && *ms->spi0_req) || (ms->spi0_ack && *ms->spi0_ack)) {
         error_report("spi0-req/spi0-ack need spi0-link");
         exit(1);
     }
     if (a6700_darwin_link && *a6700_darwin_link) {
+        a6700_sio_set_boundary_apply(ms->sio_boundary_apply);   /* plan U.1: HELLO version 3 and the stamped XFER */
+        a6700_sio_set_xfer_time(ms->sio_xfer_time);             /* plan Y.1: T in the stamped XFER, BUSY for T */
+        a6700_sio_set_cut(a6700_sio_cut_stop);                  /* plan U.1.2: the AP's cut of the stop */
         a6700_create_darwin_sio(gic);   /* E6700011 */
+        if (ms->gpio_dev) {             /* XPWR_OFF: the AP's GPIO 18.6 to Darwin P5B (a6700-sio.h) */
+            qdev_connect_gpio_out_named(ms->gpio_dev, "drive", 18 * A6700_GPIO_NPIN + 6,
+                                        qemu_allocate_irq(a6700_sio_poff_line, NULL, 0));
+        }
+    }
+    if (ms->i2c_designware) {   /* AP-09; =off leaves both windows in the a6700-soc catch-all */
+        I2CBus *i2c0 = a6700_create_i2c(gic, 0xF1012000, 216);   /* i2c0, DT SPI 0xd8 -> INTID 248 */
+        a6700_create_i2c(gic, 0xF1013000, 217);   /* i2c1, DT SPI 0xd9 -> INTID 249 */
+        if (ms->ap_ccg_hpi) {       /* plan AE: usb_beets reads DEVICE_MODE from 0x08 on i2c0 */
+            DeviceState *ccg = DEVICE(i2c_slave_create_simple(i2c0, TYPE_A6700_CCG_HPI, 0x08));
+
+            if (ms->gpio_dev) {     /* INT -> P17.15 (INTID 103); P17.13 is the chip's reset input */
+                qdev_connect_gpio_out_named(ccg, "int", 0, qdev_get_gpio_in(ms->gpio_dev, A6700_CCG_INT_LINE));
+                qdev_connect_gpio_out_named(ms->gpio_dev, "out", A6700_CCG_XRES_LINE,
+                                            qdev_get_gpio_in_named(ccg, "xres", 0));
+            } else {
+                error_printf("a6700-ccg-hpi: no gpio-model, INT and reset pins (P17.15, P17.13) not wired; no RESET_COMPLETE event\n");
+            }
+        }
+    }
+    a6700_ddrc_cmd_on = ms->ddrc_cmd;               /* plan R.2 */
+    if (a6700_ddrc_cmd_on) {
+        vmstate_register(NULL, (int)(A6700_DDRC_BASE >> 12), &vmstate_a6700_ddrc_cmd, &a6700_ddrc_cmd_st);
     }
     a6700_create_regs(sysmem, "a6700-ddrc", 0xF105A000, 0x4000, false);
+    /*
+     * DDR-PHY (ddr-phy): the DDRC latches above; [I] the AP seed of 0xF105A2CC is reset 0 (storage
+     * default), since the AP value has (v & 0x3C) == 0 (ap/wake_ddr_findings_head.md section 7.3).
+     */
+    a6700_ddr_latches = ms->ddr_phy;
+    if (ms->ddr_phy) {
+        a6700_ddr_phy_map(false, a6700_ddrc_cmd_on);   /* 0xF105E000..0xF1061FFF, 4 channels; plan R2.2, W.1.3 */
+        a6700_efuse_map(false);       /* 0xF13B8000..0xF13B8013 */
+    }
     {
         A6700Regs *usbphy = a6700_create_regs(sysmem, "a6700-usbphy", 0xF1080000, 0x1000, false);
 
@@ -21652,9 +24915,14 @@ static void sony_a6700_init(MachineState *machine)
     }
 
     for (i = 0; i < A6700_NUM_UARTS; i++) {
+        Chardev *chr = serial_hd(i);
+
+        if (i == 3 && !chr && a6700_bt_hci) {
+            chr = a6700_bt_chardev();
+        }
         pl011_create(A6700_UART0 + i * A6700_UART_STRIDE,
                      qdev_get_gpio_in(gic, A6700_UART_SPI0 + i),
-                     a6700_uart_tap_chardev(&ms->uart_tap, i, serial_hd(i)));
+                     a6700_uart_tap_chardev(&ms->uart_tap, i, chr));
     }
 
     /*
@@ -21666,6 +24934,7 @@ static void sony_a6700_init(MachineState *machine)
     MemoryRegion *dram_lo = g_new(MemoryRegion, 1);
     MemoryRegion *all = g_new(MemoryRegion, 1);
     uint64_t lo_size = MIN(memory_region_size(machine->ram), 0xF0000000ULL);
+    DeviceState *pl330_1;
 
     memory_region_init(dma, NULL, "a6700.dma-view", 1ULL << 40);
     memory_region_init_alias(all, NULL, "a6700.dma-view-all", sysmem, 0, 1ULL << 40);
@@ -21673,8 +24942,13 @@ static void sony_a6700_init(MachineState *machine)
     memory_region_init_alias(dram_lo, NULL, "a6700.dma-view-lo", machine->ram, 0, lo_size);
     memory_region_add_subregion_overlap(dma, 0, dram_lo, 1);
 
-    a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50, ms->pl330_dmaend_flush);
-    a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71, ms->pl330_dmaend_flush);
+    a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50,
+                       ms->pl330_abort_line ? 0x70 : 0x50, ms->pl330_dmaend_flush);
+    pl330_1 = a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71,
+                                 ms->pl330_abort_line ? 0x91 : 0x71, ms->pl330_dmaend_flush);
+    if (a6700_xts_on) {
+        a6700_xts_periph_irq = qdev_get_gpio_in(pl330_1, 0);
+    }
 
     /*
      * ldec (E9421, opt-in, default off): regs 0xF1055000, INTID 224 (GIC input 192), 64 KiB input
@@ -21743,6 +25017,16 @@ static void sony_a6700_init(MachineState *machine)
         if (ms->emmc_boot_op) {
             qdev_prop_set_bit(sd, "a6700-boot-op", true);   /* E6700010, patch_sd_boot_op.py */
         }
+        if (ms->emmc_live_regs) {
+            /* plan D: the live part advertises HS200, so the loader tunes it (CMD21 block, patch_sdhci_tuning.py) */
+            qdev_prop_set_bit(sd, "a6700-tuning-read", true);
+            /*
+             * SDHCI 3.00 Host Control 2 (UHS mode select, Execute Tuning) is writable: the boot loader
+             * writes UHS mode 3 and then Execute Tuning (0x40) before CMD21 [O run p-261214180031].
+             * QEMU keeps Host Control 2 read-only unless the controller declares UHS-I support.
+             */
+            qdev_prop_set_uint8(sd, "uhs", UHS_I);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
         /*
          * Opt-in write-order model: card-bound ADMA descriptors sourced from
@@ -21757,6 +25041,12 @@ static void sony_a6700_init(MachineState *machine)
             sdhci->dma_ready_opaque = crypt_window;
         }
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd), 0, 0xF10D6000, 1);
+        {
+            MemoryRegion *vendor = g_new0(MemoryRegion, 1);
+
+            memory_region_init_io(vendor, NULL, &a6700_emmc_vendor_ops, NULL, "a6700-emmc-vendor-f8", 4);
+            memory_region_add_subregion_overlap(sysmem, 0xF10D60F8, vendor, 2);
+        }
         /* IRQ_EMMC0 = 208 in Sony's irqs.h; global number minus 32 = SPI 176 */
         sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gic, 176));
         bus = qdev_get_child_bus(sd, "sd-bus");
@@ -21794,6 +25084,18 @@ static void sony_a6700_init(MachineState *machine)
                          "user area, EXT_CSD BOOT_SIZE_MULT %u\n", ms->emmc_boot_size,
                          ms->emmc_boot_size / (128 * 1024));
         }
+        if (ms->emmc_rpmb_size) {
+            /* plan C: RPMB after the user area; QEMU answers RPMB with no auth key (see the launcher trace) */
+            qdev_prop_set_uint64(card, "rpmb-partition-size", ms->emmc_rpmb_size);
+            error_printf("a6700-emmc: emmc-rpmb-size=0x%x (plan C): RPMB partition after the user area\n",
+                         ms->emmc_rpmb_size);
+        }
+        if (ms->emmc_live_regs) {
+            qdev_prop_set_bit(card, "a6700-real-geometry", true);
+            error_printf("a6700-emmc: emmc-live-regs=on (plan C): live Samsung KLM4G1FETE CID/CSD/EXT_CSD, "
+                         "user area need not be a power of two; HS200 tuning read (CMD21, plan D, "
+                         "sdhci a6700-tuning-read)\n");
+        }
         qdev_prop_set_drive_err(card, "drive", di ? blk_by_legacy_dinfo(di) : NULL,
                                 &error_fatal);
         qdev_realize_and_unref(card, bus, &error_fatal);
@@ -21822,7 +25124,8 @@ static void sony_a6700_init(MachineState *machine)
     }
     if (ms->sd_slot) {
         /*
-         * E9453 removable SD slot (opt-in).  mmc_drv.ko device 0 (mmca) uses IP 0
+         * E9453 removable SD slot (default on: the controller is part of the machine, the slot
+         * is empty unless a card image is attached).  mmc_drv.ko device 0 (mmca) uses IP 0
          * (mmc_hwconf_get_ipid), the first udif MMC resource; the kernel udif table
          * gives mmc0 = 0xF10D2000 size 0x2000, IRQ 212 (SPI 180) (E9284 2.2) [O table,
          * I order].  Capabilities are an [A] copy of the eMMC controller's.  The card is
@@ -21855,10 +25158,35 @@ static void sony_a6700_init(MachineState *machine)
         qdev_realize_and_unref(card2, qdev_get_child_bus(sd2, "sd-bus"),
                                &error_fatal);
         a6700_sd_detect = ms->sd_card_detect;
+        a6700_sd_bus = SD_BUS(qdev_get_child_bus(sd2, "sd-bus"));
         error_printf("a6700-sd: removable SD slot 0xF10D2000 SPI 180 (E9453), card %s, "
                      "card detect %s\n", di2 ? "present (IF_SD index 1)" : "absent",
-                     a6700_sd_detect ? "asserted (0xF1388F44 bits 24/25 = 0, active low)" :
+                     a6700_sd_detect ? "follows the slot (0xF1388F44 bit 24, active low)" :
                      "SCU RAM value");
+    }
+
+    if (a6700_bcm_wlan) {
+        /*
+         * udif MMC resource 2 = 0xF10D8000, INTID 210 (SPI 178) [O GPL platform.c, live
+         * /proc/interrupts "mmc2"]; the same driver and IP setup as the SD slot [A].
+         */
+        DeviceState *host = qdev_new("generic-sdhci");
+
+        object_property_set_link(OBJECT(host), "dma", OBJECT(dma), &error_fatal);
+        qdev_prop_set_uint8(host, "sd-spec-version", 3);
+        qdev_prop_set_uint64(host, "capareg", 0x156CC8B0);
+        qdev_prop_set_bit(host, "adma64-16byte", true);
+        qdev_prop_set_bit(host, "v4-blkcnt32", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(host), 0, 0xF10D8000, 1);
+        a6700_wlan_host = SYSBUS_SDHCI(host);
+        a6700_wlan_irq_out = qdev_get_gpio_in(gic, 178);
+        sysbus_connect_irq(SYS_BUS_DEVICE(host), 0,
+                           qemu_allocate_irq(a6700_wlan_sdhci_irq, NULL, 0));
+        a6700_wl.irq = a6700_wlan_card_irq;
+        qdev_realize_and_unref(qdev_new(TYPE_A6700_WLAN_SDIO),
+                               qdev_get_child_bus(host, "sd-bus"), &error_fatal);
+        error_printf("a6700-wlan: BCM4339 SDIO card on MMC2 0xF10D8000 SPI 178, no radio\n");
     }
 
     if (ms->ap_rom_boot) {
@@ -21895,9 +25223,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     mc->desc = "Sony ILCE-6700 (CXD90057) first-boot research machine";
     mc->init = sony_a6700_init;
     mc->max_cpus = 4;
-    mc->default_cpus = 1;
+    /* AP-06: the camera has four CPUs (GICD_TYPER 0x0000FC68 CPUNumber 3,
+     * kernel reports 4x Cortex-A35), and the DT describes four; -smp 1 stays
+     * the control for the pre-AP-06 single-CPU default. */
+    mc->default_cpus = 4;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a35");
-    mc->default_ram_size = 512 * MiB;
+    /* AP-10: the live window is 4 GiB (kernel mem=4G, System RAM 0x400000000-0x4FFFFFFFF,
+     * 13 memrsv carve-outs via the kemco cmdline override); -m stays the control. */
+    mc->default_ram_size = 4 * GiB;
     mc->default_ram_id = "a6700.ram";
     mc->no_cdrom = true;
     mc->no_floppy = true;
@@ -22032,6 +25365,39 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[param] DWC3 GHWPARAMS profile with dwc3-gadget=on: "
                                           "'gadget' (default) or 'hypothesis-drd' (labelled "
                                           "a6400 stand-in, not a6700 evidence)");
+    object_class_property_add_bool(oc, "scu-seed",
+                                   sony_a6700_get_scu_seed,
+                                   sony_a6700_set_scu_seed);
+    object_class_property_set_description(oc, "scu-seed",
+                                          "[model] AP-02 seed the 91 non-zero SCU words of the 2026-12-13 "
+                                          "live camera snapshot (EMULATOR_BACKLOG 2a; post-boot values, "
+                                          "BOOTMODE excluded) into the SCU reset state (default: on; "
+                                          "=off restores the all-zero reset words)");
+    object_class_property_add_bool(oc, "scu-cmd",
+                                   sony_a6700_get_scu_cmd,
+                                   sony_a6700_set_scu_cmd);
+    object_class_property_set_description(oc, "scu-cmd",
+                                          "[model] SCU clock change command 0xF1388F40..F63 (upm.ko DFS): +0xF50 "
+                                          "write-1-to-clear status, set by the go write to +0xF58, which also puts "
+                                          "the mode of +0xF5C into the status +0xF60; =off leaves plain words, upm "
+                                          "polls for ever (default: on)");
+    object_class_property_add_bool(oc, "scu-size-2k",
+                                   sony_a6700_get_scu_size_2k,
+                                   sony_a6700_set_scu_size_2k);
+    object_class_property_set_description(oc, "scu-size-2k",
+                                          "[model] AP-02 decode the live DTB SCU window 0xF1388000 + "
+                                          "0x2000 instead of the legacy 0x1000; the words above +0x1000 "
+                                          "read zero on the live camera (default: on; =off restores the "
+                                          "legacy 0x1000 decode)");
+    object_class_property_add_bool(oc, "pcie-phy-size-256k",
+                                   sony_a6700_get_pcie_phy_size_256k,
+                                   sony_a6700_set_pcie_phy_size_256k);
+    object_class_property_set_description(oc, "pcie-phy-size-256k",
+                                          "[model] AP-15 map the pcie_i PHY page at 0xF11E0000 with the "
+                                          "live window size 0x40000 (hwmap_live.md G04) instead of the "
+                                          "legacy 0x4000 page; unknown offsets read zero with the capped "
+                                          "undecoded log and writes are dropped (default: on; =off "
+                                          "restores the legacy 0x4000 page)");
     object_class_property_add_bool(oc, "scu-decode",
                                    sony_a6700_get_scu_decode,
                                    sony_a6700_set_scu_decode);
@@ -22059,6 +25425,193 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "xreset-req is dropped with one line when gpio-model=off, an "
                                           "explicit =on refuses; default: on; =off keeps the "
                                           "guest spinning in wfi)");
+    object_class_property_add_bool(oc, "gpio-absent-fault",
+                                   sony_a6700_get_gpio_absent_fault,
+                                   sony_a6700_set_gpio_absent_fault);
+    object_class_property_set_description(oc, "gpio-absent-fault",
+                                          "[model] AP-03 (2026-12-13 live dumps): the camera has 15 GPIO ports "
+                                          "(0-8, 10-13, 17, 18); accesses to ports 9, 14, 15 and 16 SIGBUS there. "
+                                          "Refusing them turns the guest access into an external abort (needs "
+                                          "gpio-model: a defaulted gpio-absent-fault is dropped with one line "
+                                          "when gpio-model=off, an explicit =on refuses; default: on; =off "
+                                          "restores the old silent latch ports)");
+    object_class_property_add_bool(oc, "gpio-seed-live",
+                                   sony_a6700_get_gpio_seed_live,
+                                   sony_a6700_set_gpio_seed_live);
+    object_class_property_set_description(oc, "gpio-seed-live",
+                                          "[model] AP-13 (2026-12-13 udm_gpio snapshot): seed the 15 live "
+                                          "GPIO ports (0-8, 10-13, 17, 18) DIR/IEN/WDATA/RDATA at reset and "
+                                          "mark the port-17 interrupt SPIs the live ICFGR lists as edge in "
+                                          "the GIC, so the seeded-high lines do not storm (needs gpio-model: "
+                                          "a defaulted gpio-seed-live is dropped with one line when "
+                                          "gpio-model=off, an explicit =on refuses; default: on; =off "
+                                          "restores the all-zero reset latches)");
+    object_class_property_add_bool(oc, "pcie-iatu-unrolled",
+                                   sony_a6700_get_pcie_iatu_unrolled,
+                                   sony_a6700_set_pcie_iatu_unrolled);
+    object_class_property_set_description(oc, "pcie-iatu-unrolled",
+                                          "[model] AP-01 (2026-12-13 live dump): pcie_i DBI +0x900..0xFFF "
+                                          "reads 0xFFFFFFFF (except +0xB40=0x1/+0xB44=0xD2) so the guest "
+                                          "selects unrolled iATU at 0xF7300000 (0x200/slot, OB +0x0, IB "
+                                          "+0x100), preloaded with the 26 live words; EP config matching "
+                                          "follows unrolled slot 1 (needs pcie-ep: a defaulted "
+                                          "pcie-iatu-unrolled is dropped with one line when pcie-ep=off, an "
+                                          "explicit =on refuses; default: on; =off restores the classic "
+                                          "viewport path)");
+    object_class_property_add_bool(oc, "pcie-rc-caps-live",
+                                   sony_a6700_get_pcie_rc_caps_live,
+                                   sony_a6700_set_pcie_rc_caps_live);
+    object_class_property_set_description(oc, "pcie-rc-caps-live",
+                                          "[model] AP-07 (2026-12-13 live DBI dump, appendix 4a): preload "
+                                          "the root-port cap chain as the camera has it - PM 0x40 -> MSI "
+                                          "0x50 -> PCIe 0x70 -> MSI-X 0xB0, extended caps AER/VC/DSN/"
+                                          "SPCIE/L1SS/VSEC, LnkCap 8 GT/s x4, LnkSta x4 2.5 GT/s DLL "
+                                          "active (needs pcie-ep: a defaulted pcie-rc-caps-live is dropped "
+                                          "with one line when pcie-ep=off, an explicit =on refuses; "
+                                          "default: on; =off restores the a7c-derived x1 2.5 GT/s cap "
+                                          "chain)");
+    object_class_property_add_bool(oc, "pcie-ep-caps-live",
+                                   sony_a6700_get_pcie_ep_caps_live,
+                                   sony_a6700_set_pcie_ep_caps_live);
+    object_class_property_set_description(oc, "pcie-ep-caps-live",
+                                          "[model] AP-08 (2026-12-13 live cpcfg.bin dump): the endpoint "
+                                          "cap chain as the camera has it - PM 0x40 -> MSI 0x50 -> PCIe "
+                                          "0x70 -> MSI-X 0xB0 plus the extended AER/VC/DSN/SPCIE/L1SS/"
+                                          "VSEC caps, LnkCap 8 GT/s x4, LnkSta x4 2.5 GT/s, BAR0 64-bit "
+                                          "type with address 0 (needs pcie-ep: a defaulted pcie-ep-caps-"
+                                          "live is dropped with one line when pcie-ep=off, an explicit "
+                                          "=on refuses; default: on; =off restores the pre-AP-08 PCIe "
+                                          "cap at 0x40 with the x1 link)");
+    object_class_property_add_bool(oc, "pcie-phy-sram-ready",
+                                   sony_a6700_get_pcie_phy_sram_ready,
+                                   sony_a6700_set_pcie_phy_sram_ready);
+    object_class_property_set_description(oc, "pcie-phy-sram-ready",
+                                          "[stand-in] plan E (2026-12-14 ROM-boot run p-261214180342): PHY "
+                                          "+0x200AC SRAM init status; bits 0..1 stored, bit 2 read-only "
+                                          "SRAM init done = SCU 0x310 low nibble clear (coupled to SCU "
+                                          "0x310, not gating on today's path; the PHY SRAM copy at "
+                                          "0xF11D8000 stays in the a6700-soc catch-all) (needs pcie-ep: a "
+                                          "defaulted pcie-phy-sram-ready is dropped with one line when "
+                                          "pcie-ep=off; default: on; =off leaves reg 0xAC undecoded, "
+                                          "reads 0)");
+    object_class_property_add_bool(oc, "pcie-ob-aperture",
+                                   sony_a6700_get_pcie_ob_aperture,
+                                   sony_a6700_set_pcie_ob_aperture);
+    object_class_property_set_description(oc, "pcie-ob-aperture",
+                                          "[model] plan I (2026-12-14 loader decode): the outbound CPU "
+                                          "window 0xD8000000..0xDFFFFFFF follows the enabled unrolled "
+                                          "iATU regions (CFG0/CFG1 to 01:00.0, unsupported requests "
+                                          "elsewhere), so the loader's bus scan reads the endpoint at "
+                                          "0xD8000000 (needs pcie-ep and pcie-iatu-unrolled: a defaulted "
+                                          "pcie-ob-aperture is dropped with one line when either is off, "
+                                          "an explicit =on refuses; default: on; =off leaves the window "
+                                          "unmapped, a decode error)");
+    object_class_property_add_bool(oc, "ap-dram-lo-alias",
+                                   sony_a6700_get_ap_dram_lo_alias,
+                                   sony_a6700_set_ap_dram_lo_alias);
+    object_class_property_set_description(oc, "ap-dram-lo-alias",
+                                          "[model] plan L (2026-12-14 loader decode): the AP cores see "
+                                          "DRAM at its 32-bit bus address (PA 0..0xD8000000) as well as "
+                                          "at 0x4_0000_0000, as the DMA masters already do (dma-view-lo); "
+                                          "CPU view only, the other masters keep their decode; default: on; "
+                                          "=off leaves PA 0.. unmapped for the cores");
+    object_class_property_add_bool(oc, "gpio-rom-reset",
+                                   sony_a6700_get_gpio_rom_reset,
+                                   sony_a6700_set_gpio_rom_reset);
+    object_class_property_set_description(oc, "gpio-rom-reset",
+                                          "[model] plan N (ROM-path power-on, UPDATE_MIRA gate): with "
+                                          "ap-rom-boot the AP GPIO block starts DIR/INEN/PORTSEL/WDATA "
+                                          "from its hardware reset, and the seeded pad levels of the "
+                                          "outputs and of P18.8 (CP-push gate) read 0 on both boot paths "
+                                          "(needs gpio-seed-live: a defaulted gpio-rom-reset is dropped "
+                                          "with one line when gpio-seed-live=off; default: on; =off "
+                                          "restores the runtime seed on every path)");
+    object_class_property_add_bool(oc, "spi0-boundary-apply",
+                                   sony_a6700_get_spi0_boundary_apply,
+                                   sony_a6700_set_spi0_boundary_apply);
+    object_class_property_set_description(oc, "spi0-boundary-apply",
+                                          "[model] plan P.1 (paused-time SPI0 link): nothing is sent during "
+                                          "an epoch, frames carry a sender stamp (HELLO version 2) and are "
+                                          "taken by spi0-apply at the boundary; needs spi0-link and "
+                                          "timebase-quantum-ns (a defaulted option is dropped with one line "
+                                          "otherwise); default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "pcie-prsnt-net",
+                                   sony_a6700_get_pcie_prsnt_net,
+                                   sony_a6700_set_pcie_prsnt_net);
+    object_class_property_set_description(oc, "pcie-prsnt-net",
+                                          "[model] plan R.1 (PRSNT net, CP -> AP on the SPI0 link): the CP's "
+                                          "P0.21 net (WDATA when DIR is set, else 0 [A pull-down]) reaches AP "
+                                          "GPIO P17.7 without an inverter (reads 0 until the CP drives it); "
+                                          "needs spi0-link, spi0-boundary-apply and gpio-model=on (a defaulted "
+                                          "option is dropped with one line otherwise); default: on; =off leaves "
+                                          "P17.7 as before");
+    object_class_property_add_bool(oc, "pcie-mem-link",
+                                   sony_a6700_get_pcie_mem_link,
+                                   sony_a6700_set_pcie_mem_link);
+    object_class_property_set_description(oc, "pcie-mem-link",
+                                          "[model] plan Q.3 / AM (the AP-CP PCIe link over the SPI0 link): AP -> CP "
+                                          "memory at bus 0xB_xxxxxxxx reaches CP local xxxxxxxx (posted stores at "
+                                          "the AP stop, loads from the paused CP); CP -> AP posted stores and loads "
+                                          "into AP DRAM (bus 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx, applied at the AP "
+                                          "boundary); the doorbell lines P18.9/P18.8 -> CP INTID 290/289 and "
+                                          "P18.3/P18.2 -> AP P17.4/P17.3 (without cp-link); HELLO version 4; needs "
+                                          "spi0-link, spi0-boundary-apply and pcie-ob-aperture (a defaulted option "
+                                          "is dropped with one line otherwise); default: on; =off: MEM stays an "
+                                          "unsupported request, HELLO version 2");
+    object_class_property_add_bool(oc, "pciedma-dw",
+                                   sony_a6700_get_pciedma_dw,
+                                   sony_a6700_set_pciedma_dw);
+    object_class_property_set_description(oc, "pciedma-dw",
+                                          "[model] AA.1 DesignWare eDMA v0 register model of the AP PCIe DMA "
+                                          "(DMA_CTRL 0x00080008, 8 write and 8 read channels, single-block and "
+                                          "linked-list channels, 250 MB/s completion time [A]); needs pcie-ep "
+                                          "and pciedma (a defaulted option is dropped with one line otherwise); "
+                                          "default: on; =off: the GPL slot commands only");
+    object_class_property_add_bool(oc, "pcie-mem-cp-map",
+                                   sony_a6700_get_pcie_mem_cp_map,
+                                   sony_a6700_set_pcie_mem_cp_map);
+    object_class_property_set_description(oc, "pcie-mem-cp-map",
+                                          "[model] AA.2 (F1) the CP physical map on the MEM route: bus address "
+                                          "0x8_xxxxxxxx (below 2 GiB) and 0xB_xxxxxxxx are CP local xxxxxxxx, and "
+                                          "0x5_xxxxxxxx (below 0x7E000000) is CP 0x80000000 + xxxxxxxx (CPU stores "
+                                          "through the iATU and eDMA data alike); needs pcie-mem-link (a defaulted "
+                                          "option is dropped with one line otherwise); default: on; =off: 0xB_ only");
+    object_class_property_add_bool(oc, "sio-boundary-apply",
+                                   sony_a6700_get_sio_boundary_apply,
+                                   sony_a6700_set_sio_boundary_apply);
+    object_class_property_set_description(oc, "sio-boundary-apply",
+                                          "[model] plan U.1 (paused-time AP SIO link): the START sends a stamped "
+                                          "XFER (HELLO version 2), the epoch stops at the SIO cut (plan U.1.2), "
+                                          "the answer is applied by Darwin at its stamp; needs darwin-link and "
+                                          "timebase-quantum-ns (a defaulted option is dropped with one line "
+                                          "otherwise); default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "sio-xfer-time",
+                                   sony_a6700_get_sio_xfer_time,
+                                   sony_a6700_set_sio_xfer_time);
+    object_class_property_set_description(oc, "sio-xfer-time",
+                                          "[model] plan Y.1 (AP SIO frame time): the START holds BUSY for the frame "
+                                          "time 8 * n * 2 * (div + 1) / 47 MHz (E9865 contract, +0x14 div) and the "
+                                          "stamped XFER carries it, so Darwin applies the frame character by character "
+                                          "(plan Y.2); needs darwin-link and sio-boundary-apply (a defaulted option is "
+                                          "dropped with one line otherwise); default: on; =off: BUSY clears at the START");
+    object_class_property_add_bool(oc, "ddrc-cmd",
+                                   sony_a6700_get_ddrc_cmd,
+                                   sony_a6700_set_ddrc_cmd);
+    object_class_property_set_description(oc, "ddrc-cmd",
+                                          "[model] plan R.2/R2 (command-driven AP DDRC): a WRMODE EXEC completes "
+                                          "after T_MRW = 10 ns of virtual time and then sets INTSTAT bit 26 until "
+                                          "INTACK; LPSTATE reads IDLE 0x40 after START [I]; an ENTER+SREF LPCMD "
+                                          "sets LPSTATE 0x44 [A] and INTSTAT bit 5 until INTACK; other LP commands "
+                                          "are logged once and leave the state; replaces the forced INTSTAT bits "
+                                          "26 and 5; the AP PHY +0x050 SREF-tail clear does not re-run the trigger; "
+                                          "default: on; =off: the forced bits and plain storage as before");
+    object_class_property_add_bool(oc, "spi0-apply",
+                                   sony_a6700_get_spi0_apply,
+                                   sony_a6700_set_spi0_apply);
+    object_class_property_set_description(oc, "spi0-apply",
+                                          "[harness] plan P.1 trigger: write true while PAUSED at a "
+                                          "boundary (QMP qom-set); refused while running; sends the held "
+                                          "SPI0 frames and takes the queued ones; read is always false");
     object_class_property_add_bool(oc, "timer-count-reset",
                                    sony_a6700_get_timer_count_reset,
                                    sony_a6700_set_timer_count_reset);
@@ -22068,6 +25621,53 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "writes 0x11; meaning [I]) (default: on; =off restores the "
                                           "pre-E6700002 log-only +0x4 write when hwtimer-irq=off; no "
                                           "difference with hwtimer-irq=on)");
+    object_class_property_add_bool(oc, "i2c-designware",
+                                   sony_a6700_get_i2c_designware,
+                                   sony_a6700_set_i2c_designware);
+    object_class_property_set_description(oc, "i2c-designware",
+                                          "[model] AP-09 (2026-12-13): two Synopsys DW_apb_i2c "
+                                          "masters at 0xF1012000/0xF1013000 (DT SPI 0xd8/0xd9 -> "
+                                          "INTID 248/249, GIC inputs 216/217); component gate "
+                                          "0xFC=0x44570140; master per the GPL driver (IC_ENABLE "
+                                          "read back, RX FIFO, TX_ABRT with source). =off leaves both "
+                                          "windows in the a6700-soc catch-all.");
+    object_class_property_add_bool(oc, "parallel-time",
+                                   sony_a6700_get_parallel_time,
+                                   sony_a6700_set_parallel_time);
+    object_class_property_set_description(oc, "parallel-time",
+        "[model] plan AF parallel virtual time (patch_rr_parallel_time.py): with the round-robin icount "
+        "each vCPU keeps its own clock inside a round of at most 10 us guest time, so the vCPUs' instructions "
+        "no longer add up to one shared clock (the cores run in parallel on the camera); a halted vCPU woken "
+        "by another runs again from the waker's time. Default on; =off: the upstream shared clock");
+    object_class_property_add_bool(oc, "ap-ccg-hpi",
+                                   sony_a6700_get_ap_ccg_hpi,
+                                   sony_a6700_set_ap_ccg_hpi);
+    object_class_property_set_description(oc, "ap-ccg-hpi",
+                                          "[model] AP-09 plan AE (2026-12-16): Cypress CCG HPI target "
+                                          "at i2c0 0x08 (usb_beets DEVICE_MODE read; DEVICE_MODE 0x01 "
+                                          "[A]); needs i2c-designware. =off leaves 0x08 unpopulated "
+                                          "(NACK).");
+    object_class_property_add_bool(oc, "ddr-phy",
+                                   sony_a6700_get_ddr_phy,
+                                   sony_a6700_set_ddr_phy);
+    object_class_property_set_description(oc, "ddr-phy",
+                                          "[model] DDR controller/PHY contract (2026-12-14, Wake DDR "
+                                          "step 8): DDRC INTSTAT +0x44C latches (bit 4 per channel, "
+                                          "bit 23 of channel 0), DDR PHY 0xF105E000..0xF1061FFF (4 "
+                                          "channels; B+0x400 status driven by B+0x050; readback seeds "
+                                          "from the AP eMMC MIS) and eFuse 0xF13B8000..0xF13B8013 "
+                                          "(read-only). Labels per a6700-ddr.c. =off leaves the PHY and "
+                                          "eFuse in the a6700-soc catch-all and the DDRC without latches "
+                                          "(default: on)");
+    object_class_property_add_bool(oc, "gic-live-targets",
+                                   sony_a6700_get_gic_live_targets,
+                                   sony_a6700_set_gic_live_targets);
+    object_class_property_set_description(oc, "gic-live-targets",
+                                          "[model] AP-05 (2026-12-13 live GICD dump): route the SPIs as "
+                                          "the camera's ITARGETSR does - CPU1 for 34-39/41-57/61-65/67/233, "
+                                          "CPU2 for 183/234, CPU3 for 198/235, CPU0 for the rest; unlisted "
+                                          "SPIs keep the CPU0 handoff default; only visible with -smp > 1 "
+                                          "(default: on; =off restores the blanket CPU0 routing)");
     object_class_property_add_bool(oc, "usbphy-sram-bypass",
                                    sony_a6700_get_usbphy_sram_bypass,
                                    sony_a6700_set_usbphy_sram_bypass);
@@ -22113,6 +25713,19 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0xF1388F10 (read-only under scu-decode); the a6700 strap "
                                           "is [U] (default: 0, the previous reset word; nonzero "
                                           "needs scu-decode=on)");
+    object_class_property_add(oc, "emmc-rpmb-size", "uint32",
+                              sony_a6700_get_emmc_rpmb_size,
+                              sony_a6700_set_emmc_rpmb_size, NULL, NULL);
+    object_class_property_set_description(oc, "emmc-rpmb-size",
+                                          "[param] plan C: eMMC RPMB partition bytes (multiple of 128 KiB) "
+                                          "after the user area (default: 0 = none); RPMB has no key in this "
+                                          "model (an open finding if the guest accesses it)");
+    object_class_property_add_bool(oc, "emmc-live-regs", sony_a6700_get_emmc_live_regs,
+                                   sony_a6700_set_emmc_live_regs);
+    object_class_property_set_description(oc, "emmc-live-regs",
+                                          "[stand-in] plan C: the eMMC reports the live Samsung KLM4G1FETE "
+                                          "CID, CSD and EXT_CSD values of the camera [O] and needs no power-"
+                                          "of-two user area (sd a6700-real-geometry); default off");
     object_class_property_add(oc, "emmc-boot-size", "uint32",
                               sony_a6700_get_emmc_boot_size,
                               sony_a6700_set_emmc_boot_size, NULL, NULL);
@@ -22199,7 +25812,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "completes the pcie-if handshake (P17.4/INTID 92) and "
                                           "answers only the decoded updater request "
                                           "{dst 0x912503D0, len 8, cmd 4} with {4, 0}; any other "
-                                          "request stops without a reply (default: off)");
+                                          "request stops without a reply (default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "crypt-window-wait",
                                    sony_a6700_get_crypt_window_wait,
                                    sony_a6700_set_crypt_window_wait);
@@ -22237,7 +25850,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "Status word (DBI 0x90) PCIe-spec: bit 16 PME Status "
                                           "is write-1-to-clear, bit 17 PME Pending is read-only; "
                                           "no PME is ever latched and no other DBI word changes "
-                                          "(requires pcie-ep=on; default: off)");
+                                          "(requires pcie-ep=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "ap-send-trace",
                                    sony_a6700_get_ap_send_trace,
                                    sony_a6700_set_ap_send_trace);
@@ -22277,13 +25890,13 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "sets the current speed (LNKSTA) to the lower of the "
                                           "LNKCTL2 target and the max, and the bit self-clears; "
                                           "the endpoint reports the same speed (requires "
-                                          "pcie-ep=on; default: off)");
+                                          "pcie-ep=on; default: on (inert without prerequisite))");
     object_class_property_add(oc, "cp-peer-stage", "uint32",
                               sony_a6700_get_cp_peer_stage,
                               sony_a6700_set_cp_peer_stage, NULL, NULL);
     object_class_property_set_description(oc, "cp-peer-stage",
                                           "[param] cp-peer behaviour level 1|2|3 (only with "
-                                          "cp-peer=on; default 2): 1 redirect and absorb, "
+                                          "cp-peer=on; default 3): 1 redirect and absorb, "
                                           "nothing acked; 2 acks allow-listed async upm "
                                           "requests; 3 also the cmd-4 reply (compiled, "
                                           "not exercised)");
@@ -22292,8 +25905,9 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_set_description(oc, "log-level",
                                           "[diagnostic] summary (default): high-frequency -d unimp lines "
                                           "(crypt-emmc, pbl-adc, gpe read/write) are written "
-                                          "for the first 64 per site, later ones counted and "
-                                          "summarised at exit; full: every line, as before");
+                                          "for the first 64 per site, the DMA330 pl330-reg exec "
+                                          "lines for the first 64 per (pc, op), later ones counted "
+                                          "and summarised at exit; full: every line, as before");
     object_class_property_add_str(oc, "cp-link",
                                   sony_a6700_get_cp_link,
                                   sony_a6700_set_cp_link);
@@ -22494,8 +26108,8 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "as a producer into the AP page; every other "
                                           "shape is refused visibly. Blocks snapshots "
                                           "(requires cp-stub=on, pcie-ep=on and "
-                                          "pciedma=on; default: "
-                                          "off)");
+                                          "pciedma=on; default: on (inert without "
+                                          "prerequisite))");
     object_class_property_add_bool(oc, "cp-dmm-reply",
                                    sony_a6700_get_cp_dmm_reply,
                                    sony_a6700_set_cp_dmm_reply);
@@ -22506,7 +26120,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "through the cp-peer producer path; every other "
                                           "0x9061003C request and any 0x92840747 ADF message "
                                           "is a visible tripwire with no ack and no reply "
-                                          "(requires cp-peer=on; stage 3 only; default: off)");
+                                          "(requires cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-opt-reply",
                                    sony_a6700_get_cp_opt_reply,
                                    sony_a6700_set_cp_opt_reply);
@@ -22521,7 +26135,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "send-only is_empty shape is acked, never "
                                           "answered, and every other shape is a visible "
                                           "tripwire with no ack and no reply (requires "
-                                          "cp-peer=on; stage 3 only; default: off)");
+                                          "cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-capid-reply",
                                    sony_a6700_get_cp_capid_reply,
                                    sony_a6700_set_cp_capid_reply);
@@ -22537,7 +26151,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "the request's one-shot 0x8030xxxx dynamic-id "
                                           "mailbox and every other shape is a visible "
                                           "tripwire with no ack and no reply (requires "
-                                          "cp-peer=on; stage 3 only; default: off)");
+                                          "cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-capidtbl-reply",
                                    sony_a6700_get_cp_capidtbl_reply,
                                    sony_a6700_set_cp_capidtbl_reply);
@@ -22555,7 +26169,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "src; every other shape is a visible "
                                           "tripwire with no ack and no reply "
                                           "(requires cp-peer=on and cp-capid-reply=on; "
-                                          "stage 3 only; default: off)");
+                                          "stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-seq-reply",
                                    sony_a6700_get_cp_seq_reply,
                                    sony_a6700_set_cp_seq_reply);
@@ -22569,7 +26183,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "request's src; every other command on these "
                                           "destinations is a visible tripwire with no ack "
                                           "and no reply (requires cp-peer=on; stage 3 "
-                                          "only; default: off)");
+                                          "only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-osd-reply",
                                    sony_a6700_get_cp_osd_reply,
                                    sony_a6700_set_cp_osd_reply);
@@ -22581,7 +26195,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "(src 0x8280074D) is acked only, both bounded "
                                           "at 8; every other shape is a visible tripwire "
                                           "with no ack and no reply (requires "
-                                          "cp-peer=on; stage 3 only; default: off)");
+                                          "cp-peer=on; stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add(oc, "cp-udate", "uint32",
                               sony_a6700_get_cp_udate,
                               sony_a6700_set_cp_udate, NULL, NULL);
@@ -22604,19 +26218,31 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "00} (EnFlag RM2, rm2 port_state 1) to AP qid "
                                           "0x8028017C (requires cp-peer=on; stage 3; "
                                           "default 0 = off)");
+    object_class_property_add_bool(oc, "bcm-wlan", sony_a6700_get_bcm_wlan,
+                                   sony_a6700_set_bcm_wlan);
+    object_class_property_set_description(oc, "bcm-wlan",
+                                          "[model] BCM4339 Wi-Fi as an SDIO card on the MMC2 "
+                                          "host 0xF10D8000, SPI 178; scans find nothing, no "
+                                          "network backend (default on)");
+    object_class_property_add_bool(oc, "bt-hci", sony_a6700_get_bt_hci,
+                                   sony_a6700_set_bt_hci);
+    object_class_property_set_description(oc, "bt-hci",
+                                          "[model] BCM4339 Bluetooth H4 HCI controller on uart3 "
+                                          "(0xF1003000), used when no -serial backs uart3 "
+                                          "(default on)");
     object_class_property_add_bool(oc, "sd-slot", sony_a6700_get_sd_slot,
                                    sony_a6700_set_sd_slot);
     object_class_property_set_description(oc, "sd-slot",
-                                          "[stand-in] E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
-                                          "(udif mmc0), with a QEMU SD card on IF_SD index 1 "
-                                          "when that drive is given (default: off)");
+                                          "[model] E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
+                                          "(udif mmc0); the slot is empty unless a QEMU SD card "
+                                          "drive is given on IF_SD index 1 (default: on)");
     object_class_property_add_bool(oc, "sd-card-detect", sony_a6700_get_sd_card_detect,
                                    sony_a6700_set_sd_card_detect);
     object_class_property_set_description(oc, "sd-card-detect",
-                                          "[stand-in] E9453: report the mmca card as inserted (SCU "
-                                          "0xF1388F44 bit 24 = 0 (active low), write protect "
-                                          "bit 25 = 0) "
-                                          "(requires sd-slot=on; default: off)");
+                                          "[model] E9453: SCU 0xF1388F44 bit 24 follows the slot "
+                                          "(0 = card inserted, active low; 1 = empty), write "
+                                          "protect bit 25 = card read-only "
+                                          "(needs sd-slot=on; default: on)");
     object_class_property_add_bool(oc, "cp-front-key",
                                    sony_a6700_get_cp_front_key,
                                    sony_a6700_set_cp_front_key);
@@ -22649,7 +26275,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply, and with the property off "
                                           "every request keeps today's "
                                           "refusal (requires cp-peer=on; "
-                                          "stage 3 only; default: off)");
+                                          "stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-016a-reply",
                                    sony_a6700_get_cp_adf016a_reply,
                                    sony_a6700_set_cp_adf016a_reply);
@@ -22670,7 +26296,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and every other 0x92840747 shape "
                                           "keeps the existing tripwire "
                                           "(requires cp-peer=on; stage 3 only; "
-                                          "default: off)");
+                                          "default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-async",
                                    sony_a6700_get_cp_adf_async,
                                    sony_a6700_set_cp_adf_async);
@@ -22689,7 +26315,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "at 16 completions and every other "
                                           "0x92840747 shape keeps the existing "
                                           "verdict (requires cp-peer=on; stage "
-                                          "3 only; default: off)");
+                                          "3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-img-set-ack",
                                    sony_a6700_get_cp_img_set_ack,
                                    sony_a6700_set_cp_img_set_ack);
@@ -22708,7 +26334,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and every other 0x90030001 shape is "
                                           "a visible tripwire with no ack "
                                           "(requires cp-peer=on; stage 3 only; "
-                                          "default: off)");
+                                          "default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-img-set-dispres0",
                                    sony_a6700_get_cp_img_set_dispres0,
                                    sony_a6700_set_cp_img_set_dispres0);
@@ -22755,7 +26381,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and every other 0x92840747 shape "
                                           "is a visible tripwire with no ack "
                                           "(requires cp-peer=on; stage 3 only; "
-                                          "default: off)");
+                                          "default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-st5",
                                    sony_a6700_get_cp_adf_st5,
                                    sony_a6700_set_cp_adf_st5);
@@ -22765,7 +26391,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0a 00 01 80 00 00) with the LOW "
                                           "send-ack only; no reply. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-st5-freq10",
                                    sony_a6700_get_cp_adf_st5_freq10,
                                    sony_a6700_set_cp_adf_st5_freq10);
@@ -22787,7 +26413,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "0a 00 01 80 {00,01} 00) with the LOW "
                                           "send-ack only; no reply. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-st7",
                                    sony_a6700_get_cp_adf_st7,
                                    sony_a6700_set_cp_adf_st7);
@@ -22798,7 +26424,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "00, raw[11] 02) with the LOW send-ack "
                                           "and the 12-byte status-0 reply to "
                                           "src. Needs cp-adf-status-reply=on "
-                                          "(stage 3, cp-peer=on; default: off)");
+                                          "(stage 3, cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc909c",
                                    sony_a6700_get_cp_adf_svc909c,
                                    sony_a6700_set_cp_adf_svc909c);
@@ -22810,7 +26436,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply to src: status 0 at +0x08, "
                                           "echo of the flag at +0x0c. Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc909a",
                                    sony_a6700_get_cp_adf_svc909a,
                                    sony_a6700_set_cp_adf_svc909a);
@@ -22822,7 +26448,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply to src: status 0 at +0x08 "
                                           "(mapper B -> 0). Needs "
                                           "cp-adf-status-reply=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc9284",
                                    sony_a6700_get_cp_adf_svc9284,
                                    sony_a6700_set_cp_adf_svc9284);
@@ -22833,7 +26459,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "LOW send-ack and a 12-byte reply to "
                                           "src: status 0 at +0x08 (mapper A "
                                           "-> 0). Needs cp-adf-status-reply=on "
-                                          "(stage 3, cp-peer=on; default: off)");
+                                          "(stage 3, cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-so10",
                                    sony_a6700_get_cp_adf_so10,
                                    sony_a6700_set_cp_adf_so10);
@@ -22882,6 +26508,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "instead of QEMU's stall + LOCKUP fault "
                                           "(dma330.ko over-reads tail bursts; "
                                           "default: on (E9605), =off for a control)");
+    object_class_property_add_bool(oc, "pl330-abort-line",
+                                   sony_a6700_get_pl330_abort_line,
+                                   sony_a6700_set_pl330_abort_line);
+    object_class_property_set_description(oc, "pl330-abort-line",
+                                          "[model] AP-04 (2026-12-13 live GICD): the DMA330 abort lines sit on "
+                                          "dedicated SPI 0x70/0x91 (INTID 144/177, live ISENABLER), separated "
+                                          "from event 0 (default: on; =off restores the old wiring that shared "
+                                          "INTID 112/145 with event 0)");
     object_class_property_add_bool(oc, "cp-seq-probe-zero-sync",
                                    sony_a6700_get_cp_seq_probe_zero_sync,
                                    sony_a6700_set_cp_seq_probe_zero_sync);
@@ -22945,7 +26579,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "and a 12-byte reply to src: body "
                                           "04 20 11 83 0c 00 01 00 00 00 00 00 "
                                           "(E9347; needs cp-adf-status-reply=on, "
-                                          "stage 3; default: off)");
+                                          "stage 3; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-vdf-timecode",
                                    sony_a6700_get_cp_vdf_timecode,
                                    sony_a6700_set_cp_vdf_timecode);
@@ -22957,7 +26591,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply to src: 2001 1205 000c 0001, "
                                           "status 0 (CP VdfSrvcCmdSetTimeCode "
                                           "always replies 0 for this body; needs "
-                                          "cp-peer=on, stage 3; default: off)");
+                                          "cp-peer=on, stage 3; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc9004",
                                    sony_a6700_get_cp_adf_svc9004,
                                    sony_a6700_set_cp_adf_svc9004);
@@ -22970,7 +26604,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "to src: type 1, pid 0x403d, +4 echoes "
                                           "the request value, status +8=0xF000. "
                                           "Needs cp-adf-status-reply=on (stage "
-                                          "3, cp-peer=on; default: off)");
+                                          "3, cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-vdf020b",
                                    sony_a6700_get_cp_adf_vdf020b,
                                    sony_a6700_set_cp_adf_vdf020b);
@@ -22997,7 +26631,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-svc9004=on (which needs "
                                           "cp-adf-status-reply=on; stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img401c",
                                    sony_a6700_get_cp_adf_img401c,
                                    sony_a6700_set_cp_adf_img401c);
@@ -23014,7 +26648,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img404e",
                                    sony_a6700_get_cp_adf_img404e,
                                    sony_a6700_set_cp_adf_img404e);
@@ -23029,7 +26663,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4043",
                                    sony_a6700_get_cp_adf_img4043,
                                    sony_a6700_set_cp_adf_img4043);
@@ -23044,7 +26678,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4070",
                                    sony_a6700_get_cp_adf_img4070,
                                    sony_a6700_set_cp_adf_img4070);
@@ -23060,7 +26694,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4028",
                                    sony_a6700_get_cp_adf_img4028,
                                    sony_a6700_set_cp_adf_img4028);
@@ -23078,7 +26712,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4022",
                                    sony_a6700_get_cp_adf_img4022,
                                    sony_a6700_set_cp_adf_img4022);
@@ -23093,7 +26727,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "NULL reply buffer, so no reply "
                                           "exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4023",
                                    sony_a6700_get_cp_adf_img4023,
                                    sony_a6700_set_cp_adf_img4023);
@@ -23108,7 +26742,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply buffer, so no reply exists "
                                           "or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img4084",
                                    sony_a6700_get_cp_adf_img4084,
                                    sony_a6700_set_cp_adf_img4084);
@@ -23123,7 +26757,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply buffer, so no reply exists "
                                           "or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-svc909a-0127",
                                    sony_a6700_get_cp_adf_svc909a_0127,
                                    sony_a6700_set_cp_adf_svc909a_0127);
@@ -23134,7 +26768,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "2a 80, src 0x81CF dynamic qid), LOW "
                                           "send-ack only, nothing published; "
                                           "needs cp-adf-status-reply=on; "
-                                          "stage 3; default: off)");
+                                          "stage 3; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img40fb",
                                    sony_a6700_get_cp_adf_img40fb,
                                    sony_a6700_set_cp_adf_img40fb);
@@ -23149,7 +26783,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply buffer, so no reply exists "
                                           "or is invented. Needs "
                                           "cp-adf-status-reply=on and "
-                                          "cp-img-set-ack=on; default: off)");
+                                          "cp-img-set-ack=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-adf-img409c",
                                    sony_a6700_get_cp_adf_img409c,
                                    sony_a6700_set_cp_adf_img409c);
@@ -23164,7 +26798,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "reply exists or is invented. Needs "
                                           "cp-adf-status-reply=on and "
                                           "cp-img-set-ack=on (stage 3, "
-                                          "cp-peer=on; default: off)");
+                                          "cp-peer=on; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "cp-dmatx",
                                    sony_a6700_get_cp_dmatx,
                                    sony_a6700_set_cp_dmatx);
@@ -23185,7 +26819,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "refusal with error bit 16+5 and "
                                           "nothing copied (requires "
                                           "cp-icdt-reply=on and cp-peer=on; "
-                                          "stage 3 only; default: off)");
+                                          "stage 3 only; default: on (inert without prerequisite))");
     object_class_property_add_bool(oc, "display-scanout",
                                    sony_a6700_get_display_scanout,
                                    sony_a6700_set_display_scanout);
@@ -23199,7 +26833,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "raw+JSON (E9271, design E9253). Adds "
                                           "no MMIO, IRQ, DMA or guest write; not "
                                           "a panel/scanout model (requires "
-                                          "scanout-dir; default: off)");
+                                          "scanout-dir; default: on (inert without prerequisite))");
     object_class_property_add_str(oc, "scanout-dir",
                                   sony_a6700_get_scanout_dir,
                                   sony_a6700_set_scanout_dir);
