@@ -98,6 +98,7 @@ typedef struct SonyA6700DarwinState {
 #define DW_BAUD_NS      25          /* [A] idle count: 8 baud clocks of (BGR + 1) MFS clocks, 40 MHz = 25 ns */
 #define DW_EXTI_CH      32          /* [W MP §4 p.427] INT00..INT31 */
 #define DW_EXTI_PULSE_PORT 16       /* input word 16: not a GPIO port, the signal of a pad whose pin is unknown */
+static bool dw_int00_level;         /* INT00_2, driven by darwin-shutter */
 
 typedef struct DwCsio {
     uint8_t reg[DW_CSIO_REGS];      /* SMR +0x00, SCR +0x01, ESCR +0x04, SSR +0x05, BGR +0x0C/+0x0D, FCR0 +0x14,
@@ -2892,7 +2893,6 @@ static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
  */
 static void dw_dmac_request(unsigned idreq, bool level);
 static void dw_dmac_service(void);
-static bool dw_int00_level;         /* INT00_2, driven by darwin-shutter */
 static void dw_exti_update(void)
 {
     static const uint8_t lines[] = { 4, 5, 6, 7, 8, 11, 12, 13, 41 };
@@ -3175,8 +3175,42 @@ static void adc_convert_ch(unsigned u, unsigned ch)
     adc_update_irq(u);
 }
 
+/*
+ * A repeating scan whose FIFO is full and has overrun changes nothing until the firmware reads or writes the unit or the
+ * input changes, unless the comparator still has to fire: it then stops its timer (ADSR.SCS stays set) [fast by design].
+ */
+static bool dw_adc_parked[2];
+
+static void adc_unpark(unsigned u)
+{
+    if (dw_adc_parked[u]) {
+        dw_adc_parked[u] = false;
+        timer_mod(dw_adc_timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_ADC_CONV_NS);
+    }
+}
+
+static void dw_adc_set(unsigned u, unsigned ch, int32_t val)
+{
+    dw.adc_val[u][ch] = val;
+    adc_unpark(u);
+}
+
+static bool adc_idle(unsigned u)
+{
+    uint32_t base = 0x27000 + 0x100 * u;
+    uint8_t cmpcr = dw.io[base + 0x24];
+    uint32_t c10 = (st_get(base + 0x26, 2) >> 6) & 0x3FF, v10 = (uint32_t)dw.adc_val[u][cmpcr & 0x1F] >> 2;
+
+    if (!adc_fifo_level(dw.adc_n[u], dw.io[base + 8]) || !(dw.io[base + 9] & 0x20)) {
+        return false;
+    }
+    return !(cmpcr & 0x80) || (dw.io[base + 1] & 0x20) || dw.adc_val[u][cmpcr & 0x1F] < 0 ||
+           !((cmpcr & 0x40) ? v10 >= c10 : v10 < c10);
+}
+
 static void adc_scan_end(unsigned u)
 {
+    dw_adc_parked[u] = false;
     dw.io[0x27000 + 0x100 * u] &= ~0x01;                       /* ADSR.SCS */
     dw_adc_last[u] = -1;
     if (dw_adc_timer[u]) {
@@ -3209,6 +3243,10 @@ static void adc_scan_step(void *opaque)
             adc_scan_end(u);
             return;
         }
+    }
+    if (adc_idle(u)) {
+        dw_adc_parked[u] = true;
+        return;
     }
     timer_mod(dw_adc_timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_ADC_CONV_NS);
 }
@@ -3289,6 +3327,7 @@ static bool adc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
             return false;
         }
         adc_update_irq(u);                                     /* the FIFO level may have dropped */
+        adc_unpark(u);
         return true;
     }
     if (r >= 0x1C && r < 0x20) {
@@ -3317,6 +3356,7 @@ static bool adc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
     if (u > 1 || (r0 < 0x10 && r0 + size > 0x0C) || (r0 < 0x20 && r0 + size > 0x1C)) {
         return false;                                         /* SCFD and PCFD are read only */
     }
+    adc_unpark(u);      /* a parked scan looks again after the write */
     for (unsigned i = 0; i < size; i++) {
         unsigned r = r0 + i;
         uint8_t b = val >> (8 * i), *p = &dw.io[off + i];
@@ -3560,43 +3600,87 @@ static void dw_line_send(unsigned id, bool level)
 }
 
 /*
- * darwin-shutter, the blade sensor (ADC unit 1 ch 8, lit by P53).  [O code] the firmware takes a reading above its
- * threshold for blades closed: at rest it requires one at or below (0x144E2), after the exposure one above (0x2AA8C,
- * else error class 6 code 0x20, which the AP shows as a camera error).
- * [I] The blades close when the exposure ends, the fall of P1A that follows EXP_READY (no software write was found
- * for the second curtain), and leave that position when the drive P66 changes.  [A] the value in the closed position.
+ * darwin-shutter, the curtain and its blade sensor (ADC unit 1 ch 8, lit by P53).  [O code] the release routine
+ * (0x2BF7C) sets P4C and latches the timer 0x40023004 as the reference; the arm (0x2C1A4) then waits for three
+ * positions, with the comparator thresholds >= 509, < 476, >= 509 (10 bit), and state 7 requires a reading > 521
+ * (0x2AA8C, else error class 6 code 0x20, which the AP shows as a camera error); at rest the firmware requires <= 521
+ * (0x144E2).  With MCU revision >= 2 each position is a rising edge of INT00_2 that captures the timer by DMA.
+ * So one release plays one course on both signals: the sensor's value for the comparator path and a pulse on INT00_2
+ * for the capture path.  The drive P66 changing (recharge) returns the sensor to its rest value.
+ * [I] P4C releases the curtain and the pulse follows the sensor's three crossings.  [A] the times and values.
  */
-/* test-block-begin: darwin-blades */
-#define DW_BLADES_CLOSED_ADC    0xC00       /* [A] 12 bits */
-enum { DW_BLADES_EXP_READY, DW_BLADES_P1A_FALL, DW_BLADES_DRIVE, DW_BLADES_RESET };
-typedef struct DwBlades {
-    bool armed, closed;
-} DwBlades;
+/* test-block-begin: darwin-curtain */
+#define DW_CURTAIN_STEP_NS  (500 * 1000LL)  /* [A] a crossing every 1 ms, the pulse lasts 0.5 ms */
+#define DW_CURTAIN_LOW      0x400           /* [A] 12 bits: 10 bit 256 */
+#define DW_CURTAIN_HIGH     0xC00           /* [A] 10 bit 768 */
+#define DW_CURTAIN_STEPS    6
 
-static bool dw_blades_event(DwBlades *b, int ev)
+/* step k (from 0) happens (k + 2) * DW_CURTAIN_STEP_NS after the release: even steps cross, odd steps end the pulse */
+static void dw_curtain_step(unsigned k, int32_t *adc, bool *pulse)
 {
-    switch (ev) {
-    case DW_BLADES_EXP_READY:
-        b->armed = true;
-        break;
-    case DW_BLADES_P1A_FALL:
-        if (b->armed) {
-            b->armed = false;
-            b->closed = true;
-        }
-        break;
-    case DW_BLADES_DRIVE:
-        b->closed = false;
-        break;
-    default:
-        b->armed = b->closed = false;
-    }
-    return b->closed;
+    *adc = (k >> 1) == 1 ? DW_CURTAIN_LOW : DW_CURTAIN_HIGH;
+    *pulse = !(k & 1);
 }
-/* test-block-end: darwin-blades */
-static DwBlades dw_blades;
-static int32_t dw_blades_rest;      /* the sensor's value outside the closed position */
-static void dw_blades_apply(int ev);
+/* test-block-end: darwin-curtain */
+static bool dw_shutter_on = true;   /* darwin-shutter */
+static bool dw_curtain_drive;       /* P4C */
+static unsigned dw_curtain_k;
+static int32_t dw_curtain_rest = -1;    /* the sensor's value before the release; -1: at rest */
+static QEMUTimer *dw_curtain_timer;
+
+static void dw_adc_set(unsigned u, unsigned ch, int32_t val);
+
+static void dw_curtain_fire(void *opaque)
+{
+    int32_t adc;
+    bool pulse;
+
+    dw_curtain_step(dw_curtain_k, &adc, &pulse);
+    if (pulse) {
+        dw_adc_set(1, 8, adc);
+        error_printf("sony-a6700-darwin: curtain position %u, sensor 0x%03x (icount %" PRId64 ")\n",
+                     dw_curtain_k / 2 + 1, adc, dw_icount());
+    }
+    dw_int00_level = pulse;
+    dw_exti_update();
+    if (++dw_curtain_k < DW_CURTAIN_STEPS) {
+        timer_mod(dw_curtain_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_CURTAIN_STEP_NS);
+    }
+}
+
+/* back to the rest position (recharge or reset) */
+static void dw_curtain_open(void)
+{
+    if (dw_curtain_timer) {
+        timer_del(dw_curtain_timer);
+    }
+    dw_int00_level = false;
+    if (dw_curtain_rest >= 0) {
+        dw_adc_set(1, 8, dw_curtain_rest);
+        dw_curtain_rest = -1;
+        error_printf("sony-a6700-darwin: curtain at rest (icount %" PRId64 ")\n", dw_icount());
+    }
+}
+
+/* A write to PFR4, DDR4 or PDOR4: a rising edge of P4C releases the curtain */
+static void dw_curtain_update(void)
+{
+    bool drive = dw_out_level(st_get(0x33010, 4), st_get(0x33210, 4), st_get(0x33410, 4), 12);
+    bool rise = drive && !dw_curtain_drive;
+
+    dw_curtain_drive = drive;
+    if (!dw_shutter_on || !rise) {
+        return;
+    }
+    dw_curtain_open();
+    dw_curtain_rest = dw.adc_val[1][8];
+    dw_curtain_k = 0;
+    if (!dw_curtain_timer) {
+        dw_curtain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_curtain_fire, NULL);
+    }
+    error_printf("sony-a6700-darwin: curtain released, P4C (icount %" PRId64 ")\n", dw_icount());
+    timer_mod(dw_curtain_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * DW_CURTAIN_STEP_NS);
+}
 
 /* Darwin P1A (port 1 pin 10): the exposure hotline, DW_LINE_P1A (a6700-sio.h).  Sent like P09. */
 static bool dw_p1a_now(void)
@@ -3624,9 +3708,6 @@ static void dw_line_update(void)
     }
     if (dw_p1a_now() != dw_p1a_level) {
         dw_p1a_level = !dw_p1a_level;
-        if (!dw_p1a_level) {
-            dw_blades_apply(DW_BLADES_P1A_FALL);
-        }
         if (dw_lk[1].hello_ok) {
             dw_line_send(DW_LINE_P1A, dw_p1a_level);
         }
@@ -3662,27 +3743,8 @@ static void dw_supply_update(void)
  */
 #define DW_SHUTTER_START_NS     (1 * 1000000LL)     /* [A] */
 #define DW_SHUTTER_CHARGE_NS    (100 * 1000000LL)   /* [A] */
-static bool dw_shutter_on = true;
 static bool dw_shutter_drive, dw_shutter_busy;  /* file scope, layout-neutral */
 static QEMUTimer *dw_shutter_timer;
-
-static void dw_blades_apply(int ev)
-{
-    bool was = dw_blades.closed, closed;
-
-    if (!dw_shutter_on) {
-        return;
-    }
-    closed = dw_blades_event(&dw_blades, ev);
-    if (closed == was) {
-        return;
-    }
-    if (closed) {
-        dw_blades_rest = dw.adc_val[1][8];
-    }
-    dw.adc_val[1][8] = closed ? DW_BLADES_CLOSED_ADC : dw_blades_rest;
-    error_printf("sony-a6700-darwin: shutter blades %s (icount %" PRId64 ")\n", closed ? "closed" : "open", dw_icount());
-}
 
 static void dw_shutter_set(bool busy)
 {
@@ -3711,7 +3773,7 @@ static void dw_shutter_update(void)
         return;
     }
     dw_shutter_drive = drive;
-    dw_blades_apply(DW_BLADES_DRIVE);
+    dw_curtain_open();
     error_printf("sony-a6700-darwin: shutter drive P66 %u (icount %" PRId64 ")\n", drive, dw_icount());
     if (!dw_shutter_timer) {
         dw_shutter_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_shutter_fire, NULL);
@@ -3738,7 +3800,8 @@ static void dw_line_reset(void *opaque)
         dw_pin_set(0x6, 0x5, false);    /* P65 rests low */
     }
     dw_shutter_drive = dw_shutter_busy = false;
-    dw_blades_apply(DW_BLADES_RESET);
+    dw_curtain_drive = false;
+    dw_curtain_open();
     dw_ocu =(typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
     if (dw_ocu_timer) {
         timer_del(dw_ocu_timer);
@@ -3800,9 +3863,6 @@ static void dw_cp_line_apply(void *opaque)
     error_printf("sony-a6700-darwin: %s %u (icount %" PRId64 ")\n", dw_cp_lines[i].name, dw_cp_line_level[i],
                  dw_icount());
     dw_pin_set(0x2, dw_cp_lines[i].pin, dw_cp_line_level[i]);
-    if (i == 1 && dw_cp_line_level[i]) {
-        dw_blades_apply(DW_BLADES_EXP_READY);
-    }
     dw_exti_update();
 }
 
@@ -5786,6 +5846,9 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
                         dw_supply_update();     /* PFR6, DDR6 or PDOR6 */
                         dw_shutter_update();
                     }
+                    if (ok && ((o >= 0x10 && o < 0x14) || (o >= 0x210 && o < 0x214) || (o >= 0x410 && o < 0x414))) {
+                        dw_curtain_update();    /* PFR4, DDR4 or PDOR4 */
+                    }
                     if (ok && o + size > 0x61C && o < 0x620) {
                         dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
                     }
@@ -5978,7 +6041,7 @@ static const struct DwBoardAdc {
      * (0x257DC) [O]; what the channel measures is [U]: 0x153F0 averages 8 reads gated by feature 8 and ranks them in 5 bands */
     { 0, 7, 0x85C, "unit 0 ch 7: 10-bit 535, class 0 [O real frame]; quantity [U]" },
     { 0, 6, 0x600, "unit 0 ch 6: 10-bit 384, mean below the alarm ~481 (0x268FE) [A]" },
-    { 1, 8, 0x800, "unit 1 ch 8: 10-bit 512, normal side <= 521 (0x247B6, 0x144E2) [O code, A value]" },
+    { 1, 8, 0x400, "unit 1 ch 8: blade sensor at rest, 10-bit 256, below 476 and <= 521 (darwin-shutter) [O code, A value]" },
     { 1, 5, 0x800, "unit 1 ch 5: 10-bit 512, inert while feature 9 is off [A]" },
 };
 

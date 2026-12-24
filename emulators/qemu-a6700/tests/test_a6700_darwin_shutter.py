@@ -57,20 +57,24 @@ def _block(name: str) -> str:
     return SRC[start:SRC.index(f"/* test-block-end: {name} */")]
 
 
-BLADES = r"""
+CURTAIN = r"""
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
-@BLADES@
+@CURTAIN@
 int main(void)
 {
-    DwBlades b = { 0 };
-    const int ev[] = { DW_BLADES_P1A_FALL, DW_BLADES_EXP_READY, DW_BLADES_DRIVE, DW_BLADES_P1A_FALL,
-                       DW_BLADES_P1A_FALL, DW_BLADES_DRIVE, DW_BLADES_P1A_FALL };
+    for (unsigned k = 0; k < DW_CURTAIN_STEPS; k++) {
+        int32_t adc;
+        bool pulse;
 
-    for (unsigned i = 0; i < sizeof(ev) / sizeof(ev[0]); i++) {
-        printf("%d", dw_blades_event(&b, ev[i]));
+        dw_curtain_step(k, &adc, &pulse);
+        if (pulse) {
+            printf("%d 1\n", adc >> 2);
+        } else {
+            puts("0");
+        }
     }
-    puts("");
     return 0;
 }
 """
@@ -98,9 +102,10 @@ class DarwinShutterPath(unittest.TestCase):
             out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines()
         self.assertEqual(out, ["15 4294967281 4294967296 20", "85c00007 1 40", "1 20", "refused"])
 
-    def test_blades_close_at_the_end_of_an_exposure(self):
-        # closed only by the first P1A fall after EXP_READY, until the drive changes; a later pulse does not close them
-        self.assertEqual(_run(BLADES.replace("@BLADES@", _block("darwin-blades"))), ["0001100"])
+    def test_one_release_passes_the_firmware_thresholds(self):
+        # pulses: up (>= 509), down (< 476), up, the last above 521; the drop steps in between carry no pulse
+        out = _run(CURTAIN.replace("@CURTAIN@", _block("darwin-curtain")))
+        self.assertEqual(out, ["768 1", "0", "256 1", "0", "768 1", "0"])
 
 
 if __name__ == "__main__":
