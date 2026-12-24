@@ -24676,6 +24676,10 @@ static void sony_a6700_init(MachineState *machine)
         a6700_sio_set_xfer_time(ms->sio_xfer_time);             /* plan Y.1: T in the stamped XFER, BUSY for T */
         a6700_sio_set_cut(a6700_sio_cut_stop);                  /* plan U.1.2: the AP's cut of the stop */
         a6700_create_darwin_sio(gic);   /* E6700011 */
+        if (ms->gpio_dev) {             /* XPWR_OFF: the AP's GPIO 18.6 to Darwin P5B (a6700-sio.h) */
+            qdev_connect_gpio_out_named(ms->gpio_dev, "drive", 18 * A6700_GPIO_NPIN + 6,
+                                        qemu_allocate_irq(a6700_sio_poff_line, NULL, 0));
+        }
     }
     if (ms->i2c_designware) {   /* AP-09; =off leaves both windows in the a6700-soc catch-all */
         I2CBus *i2c0 = a6700_create_i2c(gic, 0xF1012000, 216);   /* i2c0, DT SPI 0xd8 -> INTID 248 */

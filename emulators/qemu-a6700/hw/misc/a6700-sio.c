@@ -111,6 +111,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700SioState, A6700_SIO)
  * no property): the snapshot layout is unchanged.
  */
 static uint64_t sio_frames_tx, sio_frames_rx;
+static A6700SioState *sio_ap;           /* the AP's greeted link, for the XPWR_OFF line (file scope, layout-neutral) */
 
 /*
  * plan U.1 (sio-boundary-apply, file scope like the counters, one SIO endpoint per process): the stamped
@@ -485,8 +486,26 @@ static bool sio_hello(A6700SioState *s, int64_t deadline)
         return false;
     }
     s->hello_ok = true;
+    if (!s->cp) {
+        sio_ap = s;
+    }
     error_printf("a6700-sio ch%u: Darwin link open (peer role %u)\n", s->ch, b[1]);
     return true;
+}
+
+void a6700_sio_poff_line(void *opaque, int n, int level)
+{
+    uint8_t b[DW_LINE_LEN] = { DW_LINE_XPWR_OFF, !!level };
+    int64_t stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!sio_bapply || !sio_ap) {
+        return;
+    }
+    stq_le_p(b + 2, stamp);
+    error_printf("a6700-sio ch%u: XPWR_OFF line %d at %" PRId64 " ns\n", sio_ap->ch, !!level, stamp);
+    if (sio_send(sio_ap, DW_LINK_LINE, b, sizeof(b))) {
+        sio_frames_tx++;            /* the lockstep drift guard waits until Darwin has it */
+    }
 }
 
 /* The XFER_RESP of the frame in flight: copies the n bytes into the data window and counts the frame. */

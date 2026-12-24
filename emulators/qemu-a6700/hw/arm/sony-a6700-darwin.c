@@ -3314,6 +3314,29 @@ static void dw_line_reset(void *opaque)
     }
 }
 
+/*
+ * The AP's XPWR_OFF line (AP GPIO 18.6, a6700-sio.h) is the net to P5B [I].  The level takes effect at the AP's stamp in
+ * Darwin's clock, at once when Darwin is already past it; the firmware's own armed falling edge does the rest.
+ */
+static unsigned dw_poff_level = 1;      /* file scope, layout-neutral */
+static QEMUTimer *dw_poff_timer;
+
+static void dw_poff_apply(void *opaque)
+{
+    error_printf("sony-a6700-darwin: P5B (AP XPWR_OFF) %u (icount %" PRId64 ")\n", dw_poff_level, dw_icount());
+    dw_pin_set(0x5, 0xB, dw_poff_level);
+    dw_exti_update();
+}
+
+static void dw_poff_receive(unsigned level, int64_t stamp)
+{
+    dw_poff_level = level;
+    if (!dw_poff_timer) {
+        dw_poff_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_poff_apply, NULL);
+    }
+    timer_mod(dw_poff_timer, stamp + dw_sio_offset);
+}
+
 static char *dw_sio_hex(const uint8_t *b, uint32_t n)
 {
     GString *g = g_string_sized_new(2 * n + 1);
@@ -4903,6 +4926,15 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
         }
         a6700_sio_count_frame(false);
         dw_serve_xfer(ldl_le_p(p), p + 4, len - 4);
+        return;
+    }
+    if (type == DW_LINK_LINE && !who) {
+        if (!l->hello_ok || len != DW_LINE_LEN || p[0] != DW_LINE_XPWR_OFF || p[1] > 1) {
+            dw_refuse("link: LINE from the AP out of protocol (hello %d, length %u)", l->hello_ok, len);
+            return;
+        }
+        a6700_sio_count_frame(false);
+        dw_poff_receive(p[1], (int64_t)ldq_le_p(p + 2));
         return;
     }
     if (type == DW_LINK_ERROR) {
