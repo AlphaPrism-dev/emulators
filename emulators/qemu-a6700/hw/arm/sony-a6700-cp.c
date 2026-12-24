@@ -344,6 +344,8 @@ static const hwaddr cp_f348_window_bases[CP_F348_WINDOW_PAGES] = {
  * parameter/control transfer (+0x218..+0x244, +0x200+0x80i,
  * +0xC00/+0xC10) - those words are programming only and no mover is started
  * in the window. No 0x10000-wide window and no second page.
+ * The ZPD pre-read events of a frame (+0x904 status, +0x908 enable, INTID 0xA2) are part of
+ * cp-camcore-events, see cp_zpd_frame.
  */
 #define CP_ZPD_BASE    0xF5800000ULL
 #define CP_ZPD_PAGE    0x1000
@@ -7996,6 +7998,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
  *       period/128, period/64, period*3/4 and period*3/4 + period/128 after camera V.
  */
 #define CP_CEV_CAMLV_INTID  0x6A
+#define CP_ZPD_INTID        0xA2
 #define CP_CEV_CLV_INTID    0x34
 #define CP_CEV_STAT         0x68
 #define CP_CEV_ENABLE       0x70
@@ -8073,6 +8076,17 @@ typedef struct CpCev {
 } CpCev;
 
 static CpCev *cp_cev;
+typedef struct CpZpdPage {
+    MemoryRegion mr;
+    uint32_t *r;
+    bool ack_write_logged;
+    bool pre_running;       /* a ZPD pre-read job saw its frame start */
+    qemu_irq irq;           /* GIC input INTID 162 - 32 (keep) */
+} CpZpdPage;
+
+static CpZpdPage *cp_zpd;
+
+static void cp_zpd_frame(bool end);
 
 /*
  * The port-group status of the DSTLV0/1 AIC pages (part of cp-camcore-events).  The resize engine that writes the
@@ -8258,6 +8272,7 @@ static void cp_cev_fire(void *opaque)
         for (unsigned n = 0; n < 3; n++) {
             cp_cev_set(cp_cev_regs[n], CP_CEV_STAT, CP_CEV_ENABLE, m->step == 1 ? BIT(26) : BIT(27));
         }
+        cp_zpd_frame(m->step == 2);
         if (m->step == 2) {
             for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
                 cp_cev_port_end(m, i);
@@ -8549,6 +8564,9 @@ static void cp_cev_create(DeviceState *gic)
     m = g_new0(CpCev, 1);
     m->irq_clv = qdev_get_gpio_in(gic, CP_CEV_CLV_INTID - 32);
     m->irq_pig = qdev_get_gpio_in(gic, CP_CEV_CAMLV_INTID - 32);
+    if (cp_zpd) {
+        cp_zpd->irq = qdev_get_gpio_in(gic, CP_ZPD_INTID - 32);
+    }
     for (unsigned n = 0; n < 2; n++) {
         cp_cev_irq_dst[n] = qdev_get_gpio_in(gic, CP_CEV_DST_INTID + 2 * n - 32);
     }
@@ -10371,16 +10389,51 @@ static void cp_alias_regs(MemoryRegion *sysmem, const char *name, hwaddr base,
  * write would be read back and re-dispatched on every poll. A discarded write
  * leaves the storage untouched, so a read-back can never re-arm that ack.
  */
-typedef struct CpZpdPage {
-    MemoryRegion mr;
-    uint32_t *r;
-    bool ack_write_logged;
-} CpZpdPage;
+
+/*
+ * The ZPD pre-read events of one frame, part of cp-camcore-events (the still capture waits for the start:
+ * flag 0x33 bit 0x20000, RawCallbackCamCoreStart_ReadZpdPre).
+ *   [O] ZpdPreInterruption (vtable 0xD34704): subscribe 0x2666A8 writes its bit to +0x904 (clear) and ORs it
+ *       into +0x908 (enable); ISR 0x772690 (interrupt table: INTID 0xA2) reads +0x904 and writes it back.
+ *   [O] the ZPD controller subscribes bit 0 -> 0x262094 (calls the start callback) and bit 4 -> 0x2621B4
+ *       (calls the end callback).  Each job arms write port +0x280 (86 lines of 0x1870 bytes).
+ *   [I] bit 0 = the frame the armed job reads begins, bit 4 = it ended; level = status AND enable.  [A] the
+ *       frame is a sensor frame of cp-camcore-events, start and end at its CLV start and end.  [U] the data
+ *       format: nothing is written and no distance is measured.
+ */
+#define CP_ZPD_STAT         CP_ZPD_ACK_OFF
+#define CP_ZPD_ENABLE       0x908
+#define CP_ZPD_PRE_PORT     0x280
+#define CP_ZPD_PRE_START    BIT(0)
+#define CP_ZPD_PRE_END      BIT(4)
+
+static void cp_zpd_lines(CpZpdPage *s)
+{
+    qemu_set_irq(s->irq, (s->r[CP_ZPD_STAT >> 2] & s->r[CP_ZPD_ENABLE >> 2]) != 0);
+}
+
+static void cp_zpd_frame(bool end)
+{
+    CpZpdPage *s = cp_zpd;
+
+    if (!s || !s->irq) {
+        return;
+    }
+    if (!end && (s->r[CP_ZPD_PRE_PORT >> 2] & 1)) {
+        s->pre_running = true;
+        s->r[CP_ZPD_STAT >> 2] |= CP_ZPD_PRE_START;
+    } else if (end && s->pre_running) {
+        s->pre_running = false;
+        s->r[CP_ZPD_PRE_PORT >> 2] &= ~1u;
+        s->r[CP_ZPD_STAT >> 2] |= CP_ZPD_PRE_END;
+    }
+    cp_zpd_lines(s);
+}
 
 static uint64_t cp_zpd_read(void *opaque, hwaddr off, unsigned size)
 {
     CpZpdPage *s = opaque;
-    uint32_t v = (off & ~3ULL) == CP_ZPD_ACK_OFF ? 0 : s->r[off >> 2];
+    uint32_t v = (off & ~3ULL) == CP_ZPD_ACK_OFF && !s->irq ? 0 : s->r[off >> 2];
 
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
@@ -10391,6 +10444,11 @@ static void cp_zpd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     hwaddr word = off & ~3ULL;
     uint32_t v = (uint32_t)val;
 
+    if (word == CP_ZPD_STAT && s->irq) {
+        s->r[word >> 2] &= ~v;          /* write 1 to clear */
+        cp_zpd_lines(s);
+        return;
+    }
     if (word == CP_ZPD_ACK_OFF) {
         if (!s->ack_write_logged) {
             s->ack_write_logged = true;
@@ -10410,6 +10468,9 @@ static void cp_zpd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         v &= ~1u;                       /* ZpdAif / ZpdPre load request, see cp_cev_load */
     }
     s->r[word >> 2] = v;
+    if (word == CP_ZPD_ENABLE && s->irq) {
+        cp_zpd_lines(s);
+    }
 }
 
 static const MemoryRegionOps cp_zpd_ops = {
@@ -10543,11 +10604,13 @@ static void cp_create_zpd(MemoryRegion *sysmem)
     memory_region_init_io(&s->mr, NULL, &cp_zpd_ops, s, "cp-zpd-window",
                           CP_ZPD_PAGE);
     memory_region_add_subregion_overlap(sysmem, CP_ZPD_BASE, &s->mr, 1);
+    cp_zpd = s;
     {
         A6700SnapBlob *b = a6700_snap_register("cp-zpd", 0, s, sizeof(*s));   /* E9413 */
 
         a6700_snap_keep(b, A6700_SNAP_FIELD(CpZpdPage, mr));
         a6700_snap_keep(b, A6700_SNAP_FIELD(CpZpdPage, r));
+        a6700_snap_keep(b, A6700_SNAP_FIELD(CpZpdPage, irq));
         a6700_snap_buf(b, s->r, CP_ZPD_PAGE);
     }
 }
