@@ -711,7 +711,7 @@ static void sio_busy_fire(void *opaque)
     sio_update_irq(s);
 }
 
-/* plan AR: a resume with a frame in flight: the CP sees whether its stop was made; the AP asks for its cut again */
+/* plan AR: a resume with a frame in flight: the CP sees whether its stop was made */
 static void sio_vm_change(void *opaque, bool running, RunState state)
 {
     A6700SioState *s = opaque;
@@ -720,15 +720,11 @@ static void sio_vm_change(void *opaque, bool running, RunState state)
         sio_pull(s);            /* plan AV: the lines Darwin sent while the CP was paused, applied at this boundary */
         sio_line_apply(s);
     }
-    if (running && s->inflight && sio_cut_fn) {
-        if (!s->cp) {
-            sio_cut_fn(s->cp_end);
-        } else if (!sio_cp_stopped) {
-            int64_t at = sio_cp_resume(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), s->cp_end);
+    if (running && s->inflight && sio_cut_fn && !sio_cp_stopped) {
+        int64_t at = sio_cp_resume(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), s->cp_end);
 
-            if (at) {
-                timer_mod(s->busy_timer, at);
-            }
+        if (at) {
+            timer_mod(s->busy_timer, at);
         }
     }
 }

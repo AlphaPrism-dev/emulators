@@ -3653,8 +3653,11 @@ static void dw_line_reset(void *opaque)
 {
     dw_supply_on = dw_supply_cut = false;
     dw_poff_level = 1;
+    if (dw_shutter_busy) {
+        dw_pin_set(0x6, 0x5, false);    /* P65 rests low */
+    }
     dw_shutter_drive = dw_shutter_busy = false;
-    dw_ocu = (typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
+    dw_ocu =(typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
     if (dw_ocu_timer) {
         timer_del(dw_ocu_timer);
     }
@@ -6644,7 +6647,7 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "first (MFS5 RX/TX ISR pair); default: on, =off: QEMU's lowest number first");
     object_class_property_add_bool(oc, "darwin-ocu", dw_get_ocu, dw_set_ocu);
     object_class_property_set_description(oc, "darwin-ocu",
-                                          "[model] 32-bit free-run timer and output compare at 0x40023000, NVIC 32 "
+                                          "[model] 32-bit free-run timer and output compare at 0x40023000, NVIC 32/33 "
                                           "(exposure and mechanism times) (default: on, =off: stored registers)");
     object_class_property_add_bool(oc, "darwin-shutter", dw_get_shutter, dw_set_shutter);
     object_class_property_set_description(oc, "darwin-shutter",
