@@ -8510,6 +8510,10 @@ static void cp_rc_run(void *opaque)
         return;                     /* the read port is not started yet; its GO schedules the job again */
     } else if ((rd[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC || (wr[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC) {
         why = "port format is not decoded";
+    } else if ((rd[0] | wr[0]) & 0x18) {
+        error_printf("a6700-cp-rc: reverse resize: read +0x00 %x addr %08x gap %d, write +0x00 %x addr %08x "
+                     "gap %d\n", rd[0], rd[8], (int)rd[10], wr[0], wr[8], (int)wr[10]);
+        why = "reverse direction is not decoded";
     } else {
         why = cp_rc_resize(rd, wr, sc);
     }
@@ -8559,6 +8563,24 @@ static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
     }
     cp_rc_irq_update(n);
     return true;
+}
+
+/*
+ * [I] Port +0x1C bits 19:18 of an engine's ports select the start-address mask from the driver table 0x50AA00
+ * {7, 1, 15, 0} (0x50A9D8, checked at 0xB453C8).  The display resizes of playback start the write port at the
+ * last two-byte pixel of the buffer (address 6 mod 8), so the ports report code 1: two-byte alignment.
+ */
+static uint32_t cp_rc_read(const CpRegs *r, hwaddr word, uint32_t v)
+{
+    hwaddr abs = r->base + word, page = abs & ~(hwaddr)0xFFF;
+    uint32_t off = abs & 0xFFF;
+
+    for (unsigned n = 0; cp_cev && n < ARRAY_SIZE(cp_rc_page); n++) {
+        if (cp_rc_page[n] == page && (off == CP_RC_R_PORT + 0x1C || off == CP_RC_W_PORT + 0x1C)) {
+            return 1u << 18;
+        }
+    }
+    return v;
 }
 
 /* Called before the generic store: write-1-to-clear status words and the enables.  True if handled. */
@@ -9038,6 +9060,7 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
     v = cp_slvsec_read(s, off & ~3ULL, v);          /* cp-slvsec: no-op unless on */
     v = cp_p2s_read(s, off & ~3ULL, v);             /* cp-imager-p2s: no-op unless on */
+    v = cp_rc_read(s, off & ~3ULL, v);              /* cp-camcore-events: resize port alignment code */
     if (cp_ddrc_cmd && s->base == A6700_DDRC_BASE) {
         v = a6700_ddrc_cmd_read(&cp_ddrc_cmd_st, s->r, off & ~3ULL, v);   /* plan W.1 */
     }
