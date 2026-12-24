@@ -106,7 +106,9 @@ static int lens_item(uint8_t id, const uint8_t *tx, uint8_t *out)
 {
     switch (id) {
     case 0x01: {                /* capability bitmap: bit id-1 */
-        static const uint8_t ids[] = { 1, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x16 };
+        /* 0x0D and 0x10 are needed: the CP waits for their replies in start-up (sub-states
+         * 0x19, 0x1A) but sends them only to a lens that declares them. */
+        static const uint8_t ids[] = { 1, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0D, 0x10, 0x16 };
         unsigned i;
 
         memset(out, 0, 32);
@@ -136,6 +138,10 @@ static int lens_item(uint8_t id, const uint8_t *tx, uint8_t *out)
     case 0x0B:
         memset(out, 0, 2);
         return 2;
+    case 0x0D:                  /* baud selection, echoed [A] */
+        out[0] = tx[0];
+        return 1;
+    case 0x10:                  /* bit 0 = keep waiting (0xA7A162): ready at once */
     case 0x16:
         out[0] = 0;
         return 1;
@@ -155,6 +161,8 @@ static int lens_tx_item_len(uint8_t id)
     case 0x09: return 5;
     case 0x0A: return 17;
     case 0x0B: return 3;
+    case 0x0D: return 2;
+    case 0x10: return 2;
     case 0x16: return 2;
     default:   return 0;
     }
