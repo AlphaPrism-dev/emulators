@@ -5720,7 +5720,9 @@ static bool cp_is_scu_pll(hwaddr abs)
  *    16-byte SET/CLR rule mis-aliases. +0xF48 is a write-1-to-clear status
  *    [A]: after the write of 0x101 it reads 0, the "go" write (+0xF50 bit 0)
  *    completes at once and sets bit 0 (bit 8 stays clear), which is the exit
- *    value (v & 0x101) == 1 of the poll at 0xBEF680. Other words are plain.
+ *    value (v & 0x101) == 1 of the poll at 0xBEF680. The go also puts the mode
+ *    of +0xF54 into the status +0xF58 [I] (0xBEF694 reads it). Other words are
+ *    plain.
  *  cp-adc-irq: ADC0/1 (0xF1040000/0xF1041000, INTID 452/453; halfword regs):
  *    +0x04 bit 0 = start, [A] completes at once: it self-clears and sets the
  *    status bit 0 of +0x0C (read-only); +0x0C bit 4 (write 1) clears the
