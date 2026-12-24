@@ -8225,6 +8225,86 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
     timer_mod(m->timer, cp_cev_time(m, 0));
 }
 
+/*
+ * The resize / copy / fill engines ("rc"), part of cp-camcore-events: today the fill job only (rcct_Fill 0x534E00,
+ * the playback screen's black frame), which the SDF still-decode module waits for.
+ *   [O] one 0x1000 page per engine holds status (+0x000, four bits per port, write 1 to clear), enable (+0x008),
+ *       the read port (+0x200) and the write port (+0x280) (channel table 0x10E391C, same port layout as DSTLV).
+ *   [O] a fill programs only the write port: the generic AIC geometry words, the fill word +0x0C (0xB44680) and
+ *       +0x00 bit 5, then GO (+0x00 bit 0).  The job-end routine 0xB89146 reads the write port's status nibble.
+ *   [I] engine order = INTID order 0x38 / 0x3A / 0x3C / 0x3E (handlers 0x52E2D0..0x52E4C8, one per object), level =
+ *       status AND enable.  [A] the fill ends at the GO.  Any other job keeps GO, logged once.
+ */
+#define CP_RC_INTID     0x38
+#define CP_RC_R_PORT    0x200
+#define CP_RC_W_PORT    0x280
+#define CP_RC_FILL      0x20
+
+static const hwaddr cp_rc_page[] = { 0xF4021000ULL, 0xF4041000ULL, 0xF4061000ULL, 0xF4071000ULL };
+static qemu_irq cp_rc_irq[ARRAY_SIZE(cp_rc_page)];  /* file scope: the snapshot blob layout stays */
+static uint32_t cp_rc_fills;
+static bool cp_rc_refused;
+
+static const char *cp_rc_fill(const uint32_t *regs)
+{
+    g_autofree uint8_t *buf = NULL;
+    const char *why;
+    CpAicPort p;
+
+    cp_aic_port_get(regs, &p);
+    why = cp_aic_check(&p);
+    if (why) {
+        return why;
+    }
+    if (p.lb & 3) {
+        return "fill line is not a whole number of fill words";
+    }
+    buf = g_malloc((size_t)p.lb * p.lines);
+    for (size_t i = 0; i < (size_t)p.lb * p.lines; i += 4) {
+        stl_le_p(buf + i, regs[0x0C / 4]);
+    }
+    why = cp_aic_plane_rw(&p, buf, true);
+    if (!why && !cp_rc_fills++) {
+        error_printf("a6700-cp-rc: first fill: space %u address 0x%08x, %u bytes x %u lines, word 0x%08x\n",
+                     (p.hi >> 8) & 3, p.lo, p.lb, p.lines, regs[0x0C / 4]);
+    }
+    return why;
+}
+
+static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
+{
+    hwaddr abs = r->base + word, page = abs & ~(hwaddr)0xFFF;
+    uint32_t off = abs & 0xFFF, *regs;
+    unsigned n = 0;
+
+    while (n < ARRAY_SIZE(cp_rc_page) && cp_rc_page[n] != page) {
+        n++;
+    }
+    if (n == ARRAY_SIZE(cp_rc_page) || (off != 0 && off != 8 && off != CP_RC_W_PORT)) {
+        return false;
+    }
+    regs = &r->r[(page - r->base) >> 2];
+    if (off == 0) {
+        regs[0] &= ~v;
+    } else {
+        r->r[word >> 2] = v;
+    }
+    if (off == CP_RC_W_PORT && (v & 1)) {
+        const char *why = !(v & CP_RC_FILL) || (regs[CP_RC_R_PORT >> 2] & 1) ?
+                          "only the fill job is modelled" : cp_rc_fill(&regs[CP_RC_W_PORT >> 2]);
+
+        if (!why) {
+            r->r[word >> 2] = v & ~1u;
+            regs[0] |= 1u << 4;             /* the write port's nibble */
+        } else if (!cp_rc_refused) {
+            cp_rc_refused = true;
+            error_printf("a6700-cp-rc: port 0x%" HWADDR_PRIx " keeps GO (0x%08x): %s\n", abs, v, why);
+        }
+    }
+    qemu_set_irq(cp_rc_irq[n], (regs[0] & regs[8 / 4]) != 0);
+    return true;
+}
+
 /* Called before the generic store: write-1-to-clear status words and the enables.  True if handled. */
 static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
 {
@@ -8233,6 +8313,9 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
 
     if (!cp_cev) {
         return false;
+    }
+    if (cp_rc_write(r, word, v)) {
+        return true;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_load); i++) {
         if (abs == cp_cev_load[i]) {
@@ -8296,6 +8379,9 @@ static void cp_cev_create(DeviceState *gic)
     m->irq_pig = qdev_get_gpio_in(gic, CP_CEV_CAMLV_INTID - 32);
     for (unsigned n = 0; n < 2; n++) {
         cp_cev_irq_dst[n] = qdev_get_gpio_in(gic, CP_CEV_DST_INTID + 2 * n - 32);
+    }
+    for (unsigned n = 0; n < ARRAY_SIZE(cp_rc_irq); n++) {
+        cp_rc_irq[n] = qdev_get_gpio_in(gic, CP_RC_INTID + 2 * n - 32);
     }
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_cev_fire, m);
     b = a6700_snap_register("cp-camcore-events", 0, m, sizeof(*m));
