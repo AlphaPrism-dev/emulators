@@ -1260,6 +1260,10 @@
     "group": "param",
     "type": "str"
    },
+   "darwin-shutter": {
+    "group": "model",
+    "type": "bool"
+   },
    "nvic-level-yield": {
     "group": "model",
     "type": "bool"

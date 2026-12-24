@@ -512,16 +512,17 @@ void a6700_sio_poff_line(void *opaque, int n, int level)
     }
 }
 
-void a6700_sio_cap_req_line(void *opaque, int n, int level)
+void a6700_sio_cp_line(void *opaque, int n, int level)
 {
-    uint8_t b[DW_LINE_LEN] = { DW_LINE_CAP_REQ, !!level };
+    uint8_t b[DW_LINE_LEN] = { n, !!level };
     int64_t stamp = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     if (!sio_bapply || !sio_cp) {
         return;
     }
     stq_le_p(b + 2, stamp);
-    error_printf("a6700-sio ch%u: CAP_REQ line %d at %" PRId64 " ns\n", sio_cp->ch, !!level, stamp);
+    error_printf("a6700-sio ch%u: %s line %d at %" PRId64 " ns\n", sio_cp->ch,
+                 n == DW_LINE_CAP_REQ ? "CAP_REQ" : "EXP_READY", !!level, stamp);
     if (sio_send(sio_cp, DW_LINK_LINE, b, sizeof(b))) {
         sio_frames_tx++;            /* the lockstep drift guard waits until Darwin has it */
     }

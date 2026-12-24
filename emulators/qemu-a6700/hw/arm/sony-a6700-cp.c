@@ -14401,7 +14401,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_link_line_irq = qdev_get_gpio_in(gpio, 17 * 32 + 16);
         cp_link_p24_irq = qdev_get_gpio_in(gpio, 5 * 32 + 5);
         qdev_connect_gpio_out_named(gpio, "out", 11 * 32 + 26,
-                                    qemu_allocate_irq(a6700_sio_cap_req_line, NULL, 0));
+                                    qemu_allocate_irq(a6700_sio_cp_line, NULL, DW_LINE_CAP_REQ));
+        qdev_connect_gpio_out_named(gpio, "out", 11 * 32 + 25,
+                                    qemu_allocate_irq(a6700_sio_cp_line, NULL, DW_LINE_EXP_READY));
         a6700_sio_set_line_sink(cp_link_line);
     }
     if (s->spi0_slave) {

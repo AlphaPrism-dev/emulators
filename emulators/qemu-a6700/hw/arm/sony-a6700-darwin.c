@@ -3373,6 +3373,42 @@ static void dw_supply_update(void)
     }
 }
 
+/*
+ * darwin-shutter [I wiring, A times], default on: the shutter unit behind P66 (drive output) and P65 (position contact).
+ * The capture lists set P66 high and then wait for P65 high (states 0x17, 0x18), and set P66 low with a time stamp
+ * before they wait for P65 low (states 0x0F, 0x20; 0x1D2B2, 0x1D298) [O code]. So the contact follows the drive: high
+ * when the unit is cocked, low when the release has run. That these two pins are one mechanism is [I]; the two times
+ * are [A]. An undriven P66 leaves the contact open.
+ */
+#define DW_SHUTTER_COCK_NS      (100 * 1000000LL)   /* [A] charge */
+#define DW_SHUTTER_RELEASE_NS   (5 * 1000000LL)     /* [A] curtain travel */
+static bool dw_shutter_on = true;
+static bool dw_shutter_drive;           /* file scope, layout-neutral */
+static QEMUTimer *dw_shutter_timer;
+
+static void dw_shutter_fire(void *opaque)
+{
+    dw_pin_set(0x6, 0x5, dw_shutter_drive);
+    error_printf("sony-a6700-darwin: shutter contact P65 %u (icount %" PRId64 ")\n", dw_shutter_drive, dw_icount());
+    dw_exti_update();
+}
+
+static void dw_shutter_update(void)
+{
+    bool drive = dw_out_level(st_get(0x33018, 4), st_get(0x33218, 4), st_get(0x33418, 4), 6);
+
+    if (!dw_shutter_on || drive == dw_shutter_drive) {
+        return;
+    }
+    dw_shutter_drive = drive;
+    error_printf("sony-a6700-darwin: shutter drive P66 %u (icount %" PRId64 ")\n", drive, dw_icount());
+    if (!dw_shutter_timer) {
+        dw_shutter_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_shutter_fire, NULL);
+    }
+    timer_mod(dw_shutter_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (drive ? DW_SHUTTER_COCK_NS : DW_SHUTTER_RELEASE_NS));
+}
+
 /* The AP's XPWR_OFF level and its pending edge (below). */
 static unsigned dw_poff_level = 1;      /* file scope, layout-neutral */
 static QEMUTimer *dw_poff_timer;
@@ -3381,6 +3417,10 @@ static void dw_line_reset(void *opaque)
 {
     dw_supply_on = dw_supply_cut = false;
     dw_poff_level = 1;
+    dw_shutter_drive = false;
+    if (dw_shutter_timer) {
+        timer_del(dw_shutter_timer);
+    }
     if (dw_poff_timer) {
         timer_del(dw_poff_timer);
     }
@@ -3412,24 +3452,39 @@ static void dw_poff_receive(unsigned level, int64_t stamp)
     timer_mod(dw_poff_timer, stamp + dw_sio_offset);
 }
 
-/* The CP's CAP_REQ (CP GPIO 11.26) is the net to P29 [I] (a6700-sio.h); INT05 is the firmware's own H-level event. */
-static unsigned dw_capreq_level;
-static QEMUTimer *dw_capreq_timer;
+/*
+ * The CP's two hotline levels of the capture (a6700-sio.h): CAP_REQ (CP GPIO 11.26) is the net to P29 [I] (INT05 is the
+ * firmware's own H-level event), EXP_READY (CP GPIO 11.25) the net to P28 [I].
+ */
+static const struct {
+    uint8_t id, pin;
+    const char *name;
+} dw_cp_lines[] = {
+    { DW_LINE_CAP_REQ, 0x9, "P29 (CP CAP_REQ)" },
+    { DW_LINE_EXP_READY, 0x8, "P28 (CP EXP_READY)" },
+};
+static unsigned dw_cp_line_level[ARRAY_SIZE(dw_cp_lines)];
+static QEMUTimer *dw_cp_line_timer[ARRAY_SIZE(dw_cp_lines)];
 
-static void dw_capreq_apply(void *opaque)
+static void dw_cp_line_apply(void *opaque)
 {
-    error_printf("sony-a6700-darwin: P29 (CP CAP_REQ) %u (icount %" PRId64 ")\n", dw_capreq_level, dw_icount());
-    dw_pin_set(0x2, 0x9, dw_capreq_level);
+    unsigned i = (uintptr_t)opaque;
+
+    error_printf("sony-a6700-darwin: %s %u (icount %" PRId64 ")\n", dw_cp_lines[i].name, dw_cp_line_level[i],
+                 dw_icount());
+    dw_pin_set(0x2, dw_cp_lines[i].pin, dw_cp_line_level[i]);
     dw_exti_update();
 }
 
-static void dw_capreq_receive(unsigned level, int64_t stamp)
+static void dw_cp_line_receive(unsigned id, unsigned level, int64_t stamp)
 {
-    dw_capreq_level = level;
-    if (!dw_capreq_timer) {
-        dw_capreq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_capreq_apply, NULL);
+    unsigned i = id == DW_LINE_CAP_REQ ? 0 : 1;
+
+    dw_cp_line_level[i] = level;
+    if (!dw_cp_line_timer[i]) {
+        dw_cp_line_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_cp_line_apply, (void *)(uintptr_t)i);
     }
-    timer_mod(dw_capreq_timer, stamp + dw_sio_offset);
+    timer_mod(dw_cp_line_timer[i], stamp + dw_sio_offset);
 }
 
 static char *dw_sio_hex(const uint8_t *b, uint32_t n)
@@ -5042,13 +5097,13 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
         return;
     }
     if (type == DW_LINK_LINE) {
-        if (!l->hello_ok || len != DW_LINE_LEN || p[0] != DW_LINE_CAP_REQ || p[1] > 1) {
+        if (!l->hello_ok || len != DW_LINE_LEN || (p[0] != DW_LINE_CAP_REQ && p[0] != DW_LINE_EXP_READY) || p[1] > 1) {
             dw_refuse("link: LINE from the CP out of protocol (hello %d, length %u)", l->hello_ok, len);
             return;
         }
         a6700_sio_count_frame(false);
         a6700_sio_count_frame(true);    /* as above */
-        dw_capreq_receive(p[1], (int64_t)ldq_le_p(p + 2));
+        dw_cp_line_receive(p[0], p[1], (int64_t)ldq_le_p(p + 2));
         return;
     }
     if (type == DW_LINK_ERROR) {
@@ -5378,6 +5433,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
                     }
                     if (ok && ((o >= 0x18 && o < 0x1C) || (o >= 0x218 && o < 0x21C) || (o >= 0x418 && o < 0x41C))) {
                         dw_supply_update();     /* PFR6, DDR6 or PDOR6 */
+                        dw_shutter_update();
                     }
                     if (ok && o + size > 0x61C && o < 0x620) {
                         dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
@@ -6157,6 +6213,16 @@ static void dw_set_nvic_level_yield(Object *obj, bool value, Error **errp)
     dw_nvic_level_yield = value;
 }
 
+static bool dw_get_shutter(Object *obj, Error **errp)
+{
+    return dw_shutter_on;
+}
+
+static void dw_set_shutter(Object *obj, bool value, Error **errp)
+{
+    dw_shutter_on = value;
+}
+
 static bool dw_get_batsim(Object *obj, Error **errp)
 {
     return dw_batsim_on;
@@ -6321,6 +6387,11 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[model] patch 0025: an NVIC level IRQ that returns with its line still high "
                                           "is pending again but an already pending exception of the same priority runs "
                                           "first (MFS5 RX/TX ISR pair); default: on, =off: QEMU's lowest number first");
+    object_class_property_add_bool(oc, "darwin-shutter", dw_get_shutter, dw_set_shutter);
+    object_class_property_set_description(oc, "darwin-shutter",
+                                          "[model] shutter unit behind P66 (drive) and P65 (position contact): the contact "
+                                          "follows the drive after the unit's charge or release time [I wiring, A "
+                                          "times] (default: on, =off: P65 stays low)");
     object_class_property_add_bool(oc, "darwin-battery-sim", dw_get_batsim, dw_set_batsim);
     object_class_property_set_description(oc, "darwin-battery-sim",
                                           "[stand-in] simulated power pack without authentication support, not an "

@@ -31,7 +31,8 @@
                                      Darwin P09 -> CP port 0x11 pin 0x10), stamp = CP guest ns; the level after the HELLO.
                                      AP -> Darwin, id 2 = XPWR_OFF (AP GPIO 18.6 -> Darwin P5B), stamp = AP guest ns.
                                      The capture handshake: id 3 = Darwin P24 -> CP port 5 pin 5 (stamp as id 1), CP ->
-                                     Darwin id 4 = CAP_REQ (CP port 0xB pin 0x1A -> Darwin P29), stamp = CP guest ns */
+                                     Darwin id 4 = CAP_REQ (CP port 0xB pin 0x1A -> Darwin P29), id 5 = EXP_READY (CP port 0xB pin 0x19 ->
+                                     Darwin P28), stamp = CP guest ns */
 #define DW_LINK_ERROR      0x7F   /* text; the receiver applies no further frame */
 #define DW_LINK_MAX_DATA   256
 #define DW_LINK_STAMP      12     /* stamped XFER: u64 stamp and u32 T, after the seq */
@@ -41,13 +42,17 @@
 #define DW_LINE_XPWR_OFF   2
 #define DW_LINE_P24        3
 #define DW_LINE_CAP_REQ    4
+#define DW_LINE_EXP_READY  5
 /*
  * The CP's capture request, a qemu_irq handler on the CP's GPIO 11.26 drive level.  The CP firmware raises the pin for
  * CaifCom CAP_REQ (Backup 0x00F90455/56, 0x72E9B4) [O] and Darwin takes a capture event on a high level of P29 (INT05,
  * armed H level, 0xA5B8) and then drives P24, which the CP reads on 5.5 to stay in that mode (0x731D12, 0x730F22) [O
  * code]; both wires are [I].
+ * CaifCom EXP_READY drives CP GPIO 11.25 (pin pair at 0x16EF87C, real RAM) [O]; Darwin's capture list waits for P28 high
+ * in state 0x0D (0x1D6FA) [O]; that the two are one net is [I].
+ * n is the line id (DW_LINE_CAP_REQ or DW_LINE_EXP_READY).
  */
-void a6700_sio_cap_req_line(void *opaque, int n, int level);
+void a6700_sio_cp_line(void *opaque, int n, int level);
 /*
  * The AP's power-off line, a qemu_irq handler on the AP's GPIO 18.6 drive level.  The kernel's command line names the pin
  * (pm.poff=18,6) and its suspend finisher ends by clearing it (mach-cxd900xx pm_core.c, sleep.S dd_off) [O]; the wire to
