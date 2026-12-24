@@ -106,6 +106,22 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     case 0x16:
         out[0] = 0;
         return 1;
+    /*
+     * [O] reply item lengths from the CP's table (0x11D4E0E, third column, with the id byte).
+     * The focus commands are only acknowledged [A]: nothing moves and the reported position stays.
+     */
+    case 0x1C:
+    case 0x1D:
+    case 0x1E:
+    case 0x1F:
+        out[0] = 0;
+        return 1;
+    case 0x3C:
+        memset(out, 0, 3);
+        return 3;
+    case 0x2E:                  /* aperture, answered with the current code [A] */
+        lens_put16(out, p->av);
+        return 2;
     case 0x2F: {                /* aperture command [I]: the code to go to, no reply */
         uint16_t av = tx[0] | tx[1] << 8;
 
@@ -114,7 +130,7 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         }
         return -1;
     }
-    default:                    /* focus commands and 0x2E: taken, nothing moves */
+    default:
         return -1;
     }
 }
@@ -221,7 +237,7 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
         }
         i += tl;
     }
-    if ((f[3] & 7) == 1 && p->mask_valid && !used) {
+    if ((f[3] & 7) == 1 && p->mask_valid && used <= 64) {
         items[used++] = 0x05;
         used += lens_blocks(p, 0, len5, sizeof(len5), items + used);
         items[used++] = 0x06;
