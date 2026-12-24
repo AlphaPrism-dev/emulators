@@ -101,7 +101,13 @@ SRC="$BR/src/q11.1.4-work"
 ARCH="$BR/src/q11.1.4-$C12.archives"
 rm -rf "$SRC" "$ARCH"; mkdir -p "$SRC" "$ARCH/rev" "$ARCH/head"
 # Keep the tree under its commit name (plugin headers, build.json src_tree); called on every exit path below.
-keep_tree() { rm -rf "$FINAL_SRC"; mv "$SRC" "$FINAL_SRC"; }
+# Only the 15 newest trees stay (1.2 GB each; the binaries in bins/ all stay).
+keep_tree() {
+  rm -rf "$FINAL_SRC"; mv "$SRC" "$FINAL_SRC"; touch "$FINAL_SRC"
+  (cd "$BR/src" && ls -dt q11.1.4-????????????/ | tail -n +16 | while read -r t; do
+    rm -rf "./${t%/}" "./${t%/}.archives"
+  done)
+}
 
 # Compiler cache (default on; A6700_CCACHE=0 turns it off): wrappers in front of PATH, the cache inside the
 # build root (A6700_CCACHE_DIR overrides), never the home directory. A hit needs the same preprocessed source,
