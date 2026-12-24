@@ -713,6 +713,26 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
  */
 static bool cp_hdmitx = true;
 /*
+ * cp-cec (file-scope, default on; =off gives the plain storage page of cp-reg-store back): the HDMI CEC
+ * controller 0xF4810000, size 0x190 (window record of the CEC driver init 0xBE3FDC, a 32-bit register per
+ * word, byte accesses at 0xBEF612/0xBEF618) [O].  The driver has no interrupt: it polls every 20 ms.
+ *   +0x000..+0x03C transmit bytes, +0x040 [4:0] number of bytes, +0x044 bit 0 starts the transmission [O]
+ *   +0x094 [4:0] length of the received message, +0x098 bit 0 receiver on, +0x0A0 [3:0] logical address [O]
+ *   +0x180 status, write 1 to clear [I: the driver writes 0xF before each start and 1 before it waits]:
+ *          bit 0 message received (0xBE4229 then reads +0x094 and reports -EINVAL for length 0),
+ *          bit 1 not acknowledged, bit 2 line error (sent again), bit 3 acknowledged (0xBE4414, 0xBE4639) [O]
+ *   +0x184 mask of the same bits, 0x048/0x04C/0x09C/0x0A4/0x0AC/0x0B0 set-up words: storage [U]
+ * [A] nothing is connected to the CEC line: no message arrives, and a transmission is over at once and not
+ * acknowledged (the driver looks 20 ms later; a one-byte frame takes 28.5 ms on the line).
+ * With plain storage the driver read back its own "clear" of bit 0 as a message of length 0 and the CEC stack
+ * ran its error path without a pause, which kept all four CP cores about half busy.
+ */
+#define CP_CEC_BASE         0xF4810000ULL
+#define CP_CEC_TX_START     0x044
+#define CP_CEC_STATUS       0x180
+#define CP_CEC_ST_NACK      0x02
+static bool cp_cec = true;
+/*
  * [O] The AIC port page family of the TDL groups, in the measured first-touch
  * order of E9265 cp-run-212 (E9268 §2-§3 and §6, E9266 for the first page):
  *
@@ -9036,6 +9056,15 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (cp_scu_straps && s->setclr && s->base + word == 0xF1388F10) {
         return;                                 /* E6700002: BOOTMODE strap is read-only */
     }
+    if (cp_cec && s->base == CP_CEC_BASE) {
+        if (word == CP_CEC_STATUS) {
+            s->r[word >> 2] &= ~((uint32_t)val << ((off & 3) * 8));
+            return;
+        }
+        if (word == CP_CEC_TX_START && (v & ~s->r[word >> 2] & 1)) {
+            s->r[CP_CEC_STATUS >> 2] |= CP_CEC_ST_NACK;
+        }
+    }
     if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the one port handshake */
         if (word == CP_ISP_PORT_STATUS) {
             s->r[word >> 2] &= ~v;
@@ -14024,7 +14053,6 @@ static void sony_a6700_cp_init_body(MachineState *machine)
          * Semantics are [U]; a register that the firmware POLLS on such a page needs a real model.
          */
         static const struct { hwaddr base; const char *name; } pages[] = {
-            { 0xF4810000, "cp-store-f481" },    /* +0x180 R9160 via byte copy helpers 0xBEF612/618 */
             { 0xF48A0000, "cp-store-f48a0" },   /* F48A block, contracts/f48a-block.md */
             { 0xF48A1000, "cp-store-f48a1" },
             { 0xF48A2000, "cp-store-f48a2" },
@@ -14069,19 +14097,27 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_create_regs(sysmem, "cp-store-f3590", CP_SA_BASE, 0x1000, false);
             cp_create_regs(sysmem, "cp-store-f3591", CP_SA_BASE + 0x1000, 0x1000, false);
         }
+        if (!cp_cec) {
+            cp_create_regs(sysmem, "cp-store-f481", CP_CEC_BASE, 0x1000, false);
+        }
         if (!cp_hdmitx) {
             /* plan AL: 0xF128C000 is inside the cp-hdmitx window 0xF1280000..0xF129FFFF when cp-hdmitx=on */
             cp_create_regs(sysmem, "cp-store-f128c", 0xF128C000, 0x1000, false);
         }
         error_printf("sony-a6700-cp: cp-reg-store=on (E9870, plan AH): %zu pages as plain storage "
-                     "(0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
+                     "(0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
                      "0xF3000000/1000/2000, 0xF3003000, 0xF3010000, 0xF3015000, 0xF500E000, "
-                     "0xF138E000, 0xF1393000, 0xF1394000%s%s%s); "
+                     "0xF138E000, 0xF1393000, 0xF1394000%s%s%s%s); "
                      "semantics [U], no status/interrupt\n",
-                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1) + (s->cp_idt_sa ? 0 : 2) + (cp_hdmitx ? 0 : 1),
+                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1) + (s->cp_idt_sa ? 0 : 2) + (cp_hdmitx ? 0 : 1) +
+                     (cp_cec ? 0 : 1),
                      cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)",
                      s->cp_idt_sa ? "" : ", 0xF3590000/0xF3591000 (cp-idt-sa=off)",
-                     cp_hdmitx ? "" : ", 0xF128C000 (cp-hdmitx=off)");
+                     cp_hdmitx ? "" : ", 0xF128C000 (cp-hdmitx=off)",
+                     cp_cec ? "" : ", 0xF4810000 (cp-cec=off)");
+    }
+    if (cp_cec) {
+        cp_create_regs(sysmem, "cp-cec", CP_CEC_BASE, 0x1000, false);
     }
     if (s->cp_idt_sa) {
         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
@@ -15937,6 +15973,17 @@ static void cp_set_cp_hdmitx(Object *obj, bool value, Error **errp)
     cp_hdmitx = value;
 }
 
+/* cp-cec (default on; file-scope cp_cec) */
+static bool cp_get_cp_cec(Object *obj, Error **errp)
+{
+    return cp_cec;
+}
+
+static void cp_set_cp_cec(Object *obj, bool value, Error **errp)
+{
+    cp_cec = value;
+}
+
 /* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
 static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
 {
@@ -17119,8 +17166,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 22 pages (23 with cp-hdmitx=off) the firmware touches with no model and no sibling "
-        "contract: 0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
+        "interrupt or side effect) for 21 pages the firmware touches with no model and no sibling "
+        "contract: (0xF4810000 only when cp-cec=off), 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
         "(0xF128C000 only when cp-hdmitx=off), 0xF3000000/1000/2000 (PBL arbiter, plan AH), 0xF3003000, "
         "0xF3010000, 0xF3015000, 0xF500E000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; "
         "0xF1001000 only with cp-uart=off, it is a PL011 otherwise; 0xF3590000/0xF3591000 with cp-idt-sa=off); "
@@ -17136,6 +17183,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "pages with owner [U] (mapped by the hdmitx probe 0xBEC7A0..0xBEC7C6, possibly shared). No "
         "interrupt, +0x420 completion status or PHY I2C engine is modelled (default: on, =off leaves "
         "these windows unmapped, fail-closed)");
+    object_class_property_add_bool(oc, "cp-cec", cp_get_cp_cec, cp_set_cp_cec);
+    object_class_property_set_description(oc, "cp-cec",
+        "[model] HDMI CEC controller 0xF4810000: storage registers, status +0x180 write 1 to clear, a "
+        "transmission (+0x044 bit 0) ends not acknowledged [A: nothing on the CEC line], no message is "
+        "received (default: on, =off keeps the plain storage page of cp-reg-store)");
     object_class_property_add_bool(oc, "cp-gpioint", cp_get_cp_gpioint, cp_set_cp_gpioint);
     object_class_property_set_description(oc, "cp-gpioint",
         "[model] FUSB GPIO-interrupt block 0xF1030000 (GPL udif_usb_otg_gpioint.c:27-50): INV +0x00, "

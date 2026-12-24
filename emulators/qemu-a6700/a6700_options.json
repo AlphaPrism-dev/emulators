@@ -734,6 +734,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-cec": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-cores": {
     "group": "param",
     "type": "uint32"
