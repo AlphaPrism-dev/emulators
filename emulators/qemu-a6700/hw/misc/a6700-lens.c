@@ -101,6 +101,14 @@ static void lens_receive(const uint8_t *f, unsigned n)
 
         if (at < fl - 3 && f[at] && f[at] != 0x0A && f[at] != 0x0B && f[at] != 0x07 &&
             f[at] != 0x08 && f[at] != 0x09 && f[at] != 0x0D && f[at] != 0x10 && count < 200) {
+            static uint8_t last[256][16];
+            uint8_t k[16] = { 0 };
+
+            memcpy(k, f + at, MIN(16u, fl - 3 - at));
+            if (!memcmp(last[f[at]], k, 16)) {
+                goto seen_cmd;
+            }
+            memcpy(last[f[at]], k, 16);
             count++;
             error_printf("LDBG t=%" PRId64 " cmd ", lens_now());
             for (i = at; i < fl - 3; i++) {
@@ -108,6 +116,7 @@ static void lens_receive(const uint8_t *f, unsigned n)
             }
             error_printf(" av=%04x\n", lens.proto.av);
         }
+seen_cmd:;
     }
     if (len < 0) {
         lens_warn("bad frame from the CP (%u bytes)\n", n);
