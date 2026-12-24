@@ -60,6 +60,10 @@
     "group": "harness",
     "type": "str"
    },
+   "apsabin": {
+    "group": "model",
+    "type": "bool"
+   },
    "bcm-wlan": {
     "group": "model",
     "type": "bool"
@@ -1228,6 +1232,10 @@
     "group": "harness",
     "type": "str"
    },
+   "darwin-mcu-rev": {
+    "group": "model",
+    "type": "bool"
+   },
    "darwin-mfs-fm3": {
     "group": "model",
     "type": "bool"
@@ -1269,10 +1277,6 @@
     "type": "bool"
    },
    "darwin-pmic": {
-    "group": "model",
-    "type": "bool"
-   },
-   "darwin-mcu-rev": {
     "group": "model",
     "type": "bool"
    },

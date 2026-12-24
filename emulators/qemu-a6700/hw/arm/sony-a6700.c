@@ -4092,6 +4092,155 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
 }
 
 /*
+ * AP SABIN vector units (0xF3070000, 0xF3080000, 0xF3170000, 0xF3180000), the engines the
+ * av-cam core runs microcode on (images "sa_sabin_*", header magic 0x91130AAA).  [O] av-cam
+ * driver: program address +0x30/+0x60, parameter block addresses (word addresses) +0x110..,
+ * +0x00 bit0 interrupt enable, +0x04 bit0 run, interrupts INTID 0x57..0x5A.
+ * The program is recognised by its image name and done at high level; so far only
+ * SA_FILL_0x01 (the VGA picture's black fill in front of a playback resize).  An unknown
+ * program stays running: the firmware's watchdog reports it.  Its parameter block [I]:
+ * +0 destination, +4 pitch and +0x10/+0x14 width/height in 16-bit pixels, +0x1C the
+ * pattern of a pixel pair.
+ */
+#define A6700_APSABIN_SIZE      0x1000
+#define A6700_APSABIN_DRAM      0x400000000ULL    /* 32-bit bus addresses of AP DRAM */
+#define A6700_APSABIN_MAX_DIM   8192
+#define A6700_APSABIN_BYTES_PER_US 1000           /* [A] the time a job takes */
+
+typedef struct A6700ApSabin {
+    MemoryRegion mr;
+    qemu_irq irq;
+    QEMUTimer *timer;
+    uint32_t r[A6700_APSABIN_SIZE / 4];
+    bool done;
+    bool level;
+    unsigned refused;
+} A6700ApSabin;
+
+static void a6700_apsabin_update(A6700ApSabin *s)
+{
+    bool level = s->done && (s->r[0] & 1) && (s->r[1] & 1);
+
+    if (level != s->level) {
+        s->level = level;
+        qemu_set_irq(s->irq, level);
+    }
+}
+
+static void a6700_apsabin_done(void *opaque)
+{
+    A6700ApSabin *s = opaque;
+
+    s->done = true;
+    a6700_apsabin_update(s);
+}
+
+/* Runs the job; returns the number of bytes written, or 0 for a job this model does not know. */
+static uint64_t a6700_apsabin_run(A6700ApSabin *s)
+{
+    uint64_t prog = ((uint64_t)s->r[0x60 / 4] << 32 | s->r[0x30 / 4]);
+    uint64_t par = (uint64_t)s->r[0x110 / 4] << 2;
+    uint8_t hdr[0x20], p[0x20], line[A6700_APSABIN_MAX_DIM * 2];
+    uint32_t dst, pitch, width, height;
+
+    if (prog < 0x100 || prog > UINT32_MAX || par > UINT32_MAX ||
+        address_space_read(&address_space_memory, A6700_APSABIN_DRAM + prog - 0x100,
+                           MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) != MEMTX_OK ||
+        ldl_le_p(hdr) != 0x91130AAA || memcmp(hdr + 0x14, "SA_FILL_0x01", 12) != 0 ||
+        address_space_read(&address_space_memory, A6700_APSABIN_DRAM + par,
+                           MEMTXATTRS_UNSPECIFIED, p, sizeof(p)) != MEMTX_OK) {
+        return 0;
+    }
+    dst = ldl_le_p(p);
+    pitch = ldl_le_p(p + 4);
+    width = ldl_le_p(p + 0x10);
+    height = ldl_le_p(p + 0x14);
+    if (!width || width > pitch || pitch > A6700_APSABIN_MAX_DIM ||
+        !height || height > A6700_APSABIN_MAX_DIM || (width & 1)) {
+        return 0;
+    }
+    for (uint32_t x = 0; x < width * 2; x += 4) {
+        memcpy(line + x, p + 0x1C, 4);
+    }
+    for (uint32_t y = 0; y < height; y++) {
+        if (address_space_write(&address_space_memory,
+                                A6700_APSABIN_DRAM + dst + (uint64_t)y * pitch * 2,
+                                MEMTXATTRS_UNSPECIFIED, line, width * 2) != MEMTX_OK) {
+            return 0;
+        }
+    }
+    return (uint64_t)width * 2 * height;
+}
+
+static uint64_t a6700_apsabin_read(void *opaque, hwaddr offset, unsigned size)
+{
+    A6700ApSabin *s = opaque;
+
+    return s->r[offset / 4];
+}
+
+static void a6700_apsabin_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    A6700ApSabin *s = opaque;
+    uint32_t old = s->r[offset / 4];
+
+    s->r[offset / 4] = value;
+    if (offset == 4) {
+        if ((value & 1) && !(old & 1)) {
+            uint64_t bytes = a6700_apsabin_run(s);
+
+            if (bytes) {
+                timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                          bytes * 1000 / A6700_APSABIN_BYTES_PER_US);
+            } else if (s->refused++ < 8) {
+                error_report("a6700-apsabin: unknown job (program 0x%08x, parameters 0x%08x): "
+                             "not completed", s->r[0x30 / 4], s->r[0x110 / 4]);
+            }
+        } else if (!(value & 1)) {
+            timer_del(s->timer);
+            s->done = false;
+        }
+    }
+    a6700_apsabin_update(s);
+}
+
+static const MemoryRegionOps a6700_apsabin_ops = {
+    .read = a6700_apsabin_read,
+    .write = a6700_apsabin_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static const VMStateDescription vmstate_a6700_apsabin = {
+    .name = "a6700-apsabin",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r, A6700ApSabin, A6700_APSABIN_SIZE / 4),
+        VMSTATE_BOOL(done, A6700ApSabin),
+        VMSTATE_BOOL(level, A6700ApSabin),
+        VMSTATE_TIMER_PTR(timer, A6700ApSabin),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
+{
+    static const hwaddr base[] = { 0xF3070000, 0xF3080000, 0xF3170000, 0xF3180000 };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(base); i++) {
+        A6700ApSabin *s = g_new0(A6700ApSabin, 1);
+
+        s->irq = qdev_get_gpio_in(gic, 0x57 - 32 + i);
+        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_apsabin_done, s);
+        memory_region_init_io(&s->mr, NULL, &a6700_apsabin_ops, s, "a6700-apsabin",
+                              A6700_APSABIN_SIZE);
+        memory_region_add_subregion_overlap(sysmem, base[i], &s->mr, 1);
+        vmstate_register(NULL, (int)(base[i] >> 12), &vmstate_a6700_apsabin, s);
+    }
+}
+
+/*
  * display-scanout=on: the stage-1 diagnostic tap (see the block comment above the
  * A6700Scanout type). Everything below only reads guest DRAM and writes host files
  * under scanout-dir; it never touches guest-visible state, and a NULL tap is the
@@ -6596,6 +6745,7 @@ typedef struct A6700LinkChardev A6700LinkChardev;
 typedef struct SonyA6700MachineState {
     MachineState parent_obj;
     bool gpe_execute;
+    bool apsabin;
     bool sfifo_complete;
     bool gpe_draw;
     bool gpe_draw_spc;          /* E9444 opt-in: SPC sprites + CME PE[0xB00] start */
@@ -19767,6 +19917,16 @@ static void sony_a6700_set_gpe_execute(Object *obj, bool value, Error **errp)
     s->gpe_execute = value;
 }
 
+static bool sony_a6700_get_apsabin(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->apsabin;
+}
+
+static void sony_a6700_set_apsabin(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->apsabin = value;
+}
+
 static bool sony_a6700_get_sfifo_complete(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -22109,6 +22269,7 @@ static void sony_a6700_instance_init(Object *obj)
      * gpe-draw still refuses.
      */
     s->gpe_execute = true;
+    s->apsabin = true;
     s->sfifo_complete = true;
     s->gpe_draw = true;
     s->gpe_draw_spc = true;    /* E9846; =off control, drops when gpe-draw=off */
@@ -24532,6 +24693,9 @@ static void sony_a6700_init(MachineState *machine)
                      ms->sfifo_complete, ms->gpe_draw, ms->gpe_draw_spc,
                      machine->ram_size,
                      ms->display_scanout ? &ms->scanout : NULL);
+    if (ms->apsabin) {
+        a6700_create_apsabin(sysmem, gic);
+    }
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
@@ -25345,6 +25509,12 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_set_description(oc, "gpe-execute",
                                           "[model] Execute GPE C-FIFO register packets and complete the "
                                           "PE-unit sync (default: on (E9605), =off for a control)");
+    object_class_property_add_bool(oc, "apsabin",
+                                   sony_a6700_get_apsabin,
+                                   sony_a6700_set_apsabin);
+    object_class_property_set_description(oc, "apsabin",
+                                          "[model] The AP SABIN vector units at 0xF3070000.. "
+                                          "(default: on, =off for a control)");
     object_class_property_add_bool(oc, "sfifo-complete",
                                    sony_a6700_get_sfifo_complete,
                                    sony_a6700_set_sfifo_complete);
