@@ -149,11 +149,19 @@ static bool csio_tdre(const DwCsio *c) { return c->tx_n == 0; }
 static bool csio_tbi(const DwCsio *c) { return c->tx_n == 0 && !c->shifting; }
 
 /* UPCL [W CM p.113]: the CSIO state is initialised, all interrupt factors (ORE) cleared; the FIFO contents are kept
- * [A: the CM does not say they are cleared]. */
+ * [A: the CM does not say they are cleared].  With a FIFO disabled, its one held byte is the TDR or RDR, which the
+ * initial state leaves empty (TDRE = 1, RDRF = 0) [I]: the capture event path resets an armed DMA transfer (TDR loaded)
+ * and arms an 8-byte header, which must start with its own first byte. */
 static void csio_upcl(DwCsio *c)
 {
     c->reg[0x05] &= ~0x08;
     c->idle = false;
+    if (!csio_fe1(c)) {
+        c->tx_n = 0;
+    }
+    if (!csio_fe2(c)) {
+        c->rx_n = 0;
+    }
 }
 
 /* One received character [W CM Fig 2-2 p.81, Fig 2-4 p.83, p.119 ORE]. FIFO2 on: a character that arrives with the
