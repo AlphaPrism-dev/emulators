@@ -15836,6 +15836,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         if (s->cp_gpioint && s->dma330) {
             a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32));
             a6700_timer_oneshot_stop = true;
+            /*
+             * With a lens mounted the CP's Camera::ZPD sequencer (phase-detect AF) strobes
+             * 0xF13B1F00 (0xB41132).  [U] unit: plain storage, so its completion poll (0xB40E3C,
+             * 1000 reads) gives up as it logs, without an assert.  No AF result is produced.
+             */
+            cp_create_regs(sysmem, "cp-lens-zpd-strobe", 0xF13B1000, 0x1000, false);
         } else {
             error_printf("sony-a6700-cp: cp-lens inert: needs cp-gpioint and cp-dma330\n");
         }
