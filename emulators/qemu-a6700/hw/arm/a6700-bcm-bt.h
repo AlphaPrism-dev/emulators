@@ -11,8 +11,7 @@
  * standard commands plus the Broadcom firmware-download vendor commands. No radio and no peers.
  * The UART index is inferred from the a6400 (/dev/ttyBT = uart3) and the script's ttyAMA3.
  *
- * Opt-in (bt-hci=on): the same chip's Wi-Fi half (SDIO) is not modelled. With Bluetooth answering,
- * a camera whose stored settings have a network function on loads the WLAN driver and asserts.
+ * The same chip's Wi-Fi half is a6700-bcm-wlan.h (bcm-wlan).
  */
 #ifndef A6700_BCM_BT_H
 #define A6700_BCM_BT_H

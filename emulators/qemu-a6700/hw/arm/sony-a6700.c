@@ -61,6 +61,7 @@
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
 #include "a6700-bcm-bt.h"
+#include "a6700-bcm-wlan.h"
 #include "a6700-logrl.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
@@ -21058,10 +21059,8 @@ static void sony_a6700_set_cp_udate(Object *obj, Visitor *v, const char *name,
 
 /*
  * bt-hci: BCM4339 Bluetooth on uart3 (a6700-bcm-bt.h); file scope keeps the rung layout.
- * Off until the Wi-Fi half exists: with it on and stored network settings on, the camera goes on to
- * load the WLAN driver, which asserts without an SDIO chip and reboots (run po-4).
  */
-static bool a6700_bt_hci;
+static bool a6700_bt_hci = true;
 
 static bool sony_a6700_get_bt_hci(Object *obj, Error **errp)
 {
@@ -21071,6 +21070,53 @@ static bool sony_a6700_get_bt_hci(Object *obj, Error **errp)
 static void sony_a6700_set_bt_hci(Object *obj, bool value, Error **errp)
 {
     a6700_bt_hci = value;
+}
+
+/*
+ * bcm-wlan: the chip's Wi-Fi half as an SDIO card on the MMC2 host (a6700-bcm-wlan.h).  The host is
+ * QEMU's SDHCI, which has no card interrupt: its output passes a6700_wlan_sdhci_irq, which keeps
+ * NORINTSTS.CARD_INT at the card's level and raises SPI 178 for it (every SDHCI status or enable
+ * write ends in that call).
+ */
+static bool a6700_bcm_wlan = true;
+static SDHCIState *a6700_wlan_host;
+static qemu_irq a6700_wlan_irq_out;
+static bool a6700_wlan_card_int, a6700_wlan_host_int;
+
+static void a6700_wlan_irq_update(void)
+{
+    SDHCIState *h = a6700_wlan_host;
+    const uint16_t card = 0x0100;           /* NORINTSTS CARD_INT */
+
+    if (a6700_wlan_card_int && (h->norintstsen & card)) {
+        h->norintsts |= card;
+    } else {
+        h->norintsts &= ~card;
+    }
+    qemu_set_irq(a6700_wlan_irq_out,
+                 a6700_wlan_host_int || (h->norintsts & h->norintsigen & card));
+}
+
+static void a6700_wlan_sdhci_irq(void *opaque, int n, int level)
+{
+    a6700_wlan_host_int = level;
+    a6700_wlan_irq_update();
+}
+
+static void a6700_wlan_card_irq(bool level)
+{
+    a6700_wlan_card_int = level;
+    a6700_wlan_irq_update();
+}
+
+static bool sony_a6700_get_bcm_wlan(Object *obj, Error **errp)
+{
+    return a6700_bcm_wlan;
+}
+
+static void sony_a6700_set_bcm_wlan(Object *obj, bool value, Error **errp)
+{
+    a6700_bcm_wlan = value;
 }
 
 static bool sony_a6700_get_sd_slot(Object *obj, Error **errp)
@@ -25119,6 +25165,30 @@ static void sony_a6700_init(MachineState *machine)
                      "SCU RAM value");
     }
 
+    if (a6700_bcm_wlan) {
+        /*
+         * udif MMC resource 2 = 0xF10D8000, INTID 210 (SPI 178) [O GPL platform.c, live
+         * /proc/interrupts "mmc2"]; the same driver and IP setup as the SD slot [A].
+         */
+        DeviceState *host = qdev_new("generic-sdhci");
+
+        object_property_set_link(OBJECT(host), "dma", OBJECT(dma), &error_fatal);
+        qdev_prop_set_uint8(host, "sd-spec-version", 3);
+        qdev_prop_set_uint64(host, "capareg", 0x156CC8B0);
+        qdev_prop_set_bit(host, "adma64-16byte", true);
+        qdev_prop_set_bit(host, "v4-blkcnt32", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(host), 0, 0xF10D8000, 1);
+        a6700_wlan_host = SYSBUS_SDHCI(host);
+        a6700_wlan_irq_out = qdev_get_gpio_in(gic, 178);
+        sysbus_connect_irq(SYS_BUS_DEVICE(host), 0,
+                           qemu_allocate_irq(a6700_wlan_sdhci_irq, NULL, 0));
+        a6700_wl.irq = a6700_wlan_card_irq;
+        qdev_realize_and_unref(qdev_new(TYPE_A6700_WLAN_SDIO),
+                               qdev_get_child_bus(host, "sd-bus"), &error_fatal);
+        error_printf("a6700-wlan: BCM4339 SDIO card on MMC2 0xF10D8000 SPI 178, no radio\n");
+    }
+
     if (ms->ap_rom_boot) {
         /*
          * E6700004 ap-rom-boot: no reset trampoline at 0 and nothing preloaded. Every core
@@ -26148,13 +26218,18 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "00} (EnFlag RM2, rm2 port_state 1) to AP qid "
                                           "0x8028017C (requires cp-peer=on; stage 3; "
                                           "default 0 = off)");
+    object_class_property_add_bool(oc, "bcm-wlan", sony_a6700_get_bcm_wlan,
+                                   sony_a6700_set_bcm_wlan);
+    object_class_property_set_description(oc, "bcm-wlan",
+                                          "[model] BCM4339 Wi-Fi as an SDIO card on the MMC2 "
+                                          "host 0xF10D8000, SPI 178; scans find nothing, no "
+                                          "network backend (default on)");
     object_class_property_add_bool(oc, "bt-hci", sony_a6700_get_bt_hci,
                                    sony_a6700_set_bt_hci);
     object_class_property_set_description(oc, "bt-hci",
                                           "[model] BCM4339 Bluetooth H4 HCI controller on uart3 "
                                           "(0xF1003000), used when no -serial backs uart3 "
-                                          "(default: off, needs airplane mode in the "
-                                          "stored settings: no Wi-Fi model)");
+                                          "(default on)");
     object_class_property_add_bool(oc, "sd-slot", sony_a6700_get_sd_slot,
                                    sony_a6700_set_sd_slot);
     object_class_property_set_description(oc, "sd-slot",
