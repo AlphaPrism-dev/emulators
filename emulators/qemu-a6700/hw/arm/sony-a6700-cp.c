@@ -8302,9 +8302,11 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
  *   [O] a resize programs both ports and the scaler (0xB89F2C..): +0x00 bit 0 on, +0x18 / +0x1C horizontal and
  *       vertical source step in 1/4096 pixel, +0x28 / +0x2C source and destination width << 16 | height.
  *   [I] pixels are two bytes, C then Y, C = Cb on even and Cr on odd pixels (the black fill word is 0x00800080).
- *   [O] unit table 0xE77EDC: the engines at 0xF4040000 / 0xF4060000 / 0xF4070000 (channels 0x62/63, 64/65, 66/67)
- *       carry 0x27 / 0x29 / 0x2A; [I] their job-end INTIDs are 0x4C / 0x4E / 0x4F (handlers 0x52E6C0.., which call
- *       0xB89146, needing the status nibble of every port of the job), level = status AND enable.
+ *   [O] unit table 0xE77EDC: twelve engines, at 0xF4040000 / 0xF4060000 / 0xF4070000 and the same three
+ *       offsets in the next three 1 MiB steps (channels 0x62.., 0x76.., 0x8A.., 0x9E..).
+ *   [O] handler table 0xE8BEF0 (INTID, handler) and each handler's engine object (0x52E6C0.., which call
+ *       0xB89146, needing the status nibble of every port of the job): the job-end INTIDs below;
+ *       [I] level = status AND enable.
  *   [A] bilinear with the first sample on the first source pixel; the phase and filter words (+0x0C, +0x10, +0x20,
  *       +0x24) are [U] and unused.  [A] the job runs CP_RC_NS after the GO.  Any other job keeps GO, logged once.
  *       A job in flight is not part of a snapshot [A].
@@ -8317,8 +8319,16 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
 #define CP_RC_FORMAT_YC 0x2
 #define CP_RC_MAX       0x2000          /* [A] bound on line bytes and lines before anything is allocated */
 
-static const hwaddr cp_rc_page[] = { 0xF4041000ULL, 0xF4061000ULL, 0xF4071000ULL };
-static const uint8_t cp_rc_intid[] = { 0x4C, 0x4E, 0x4F };
+static const hwaddr cp_rc_page[] = {
+    0xF4041000ULL, 0xF4141000ULL, 0xF4241000ULL, 0xF4341000ULL,
+    0xF4061000ULL, 0xF4161000ULL, 0xF4261000ULL, 0xF4361000ULL,
+    0xF4071000ULL, 0xF4171000ULL, 0xF4271000ULL, 0xF4371000ULL,
+};
+static const uint8_t cp_rc_intid[] = {
+    0x4C, 0x54, 0x5C, 0x64,
+    0x4E, 0x56, 0x5E, 0x66,
+    0x4F, 0x57, 0x5F, 0x67,
+};
 static qemu_irq cp_rc_irq[ARRAY_SIZE(cp_rc_page)];  /* file scope: the snapshot blob layout stays */
 static uint32_t cp_rc_jobs;
 static bool cp_rc_refused;
