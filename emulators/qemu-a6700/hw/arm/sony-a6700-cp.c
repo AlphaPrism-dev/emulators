@@ -3899,8 +3899,8 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
  *   [A] GO latches the port registers (the buffer the CP selected); a GO write with bit 0 clear stops the
  *       reader and the panel shows nothing.
  *   [O] the firmware sends GO once and then rewrites the port registers from its frame apply.
- *   [I] the frame sync is the MTG VPH_PNL tick (cp-vph-sync); at each tick the running reader takes its
- *       registers and the buffer is scanned out.
+ *   [I] the frame sync is the MTG VPH_PNL tick (cp-vph-sync); at each tick the running reader takes its line
+ *       gap and reverse bit and the latched buffer is scanned out.
  *   [O] 0xF42AE208 bit 0 (0xB9C0E2) is set together with R5 line gap = 2 * line bytes, and only when the
  *       firmware's SetPanelReverse asks for a reversed OSD (the selfie position).
  *   [I] the reader then reads each line from its end: the OSD picture is mirrored left to right, and the
@@ -4277,11 +4277,9 @@ static void cp_panel_frame(int64_t now)
         return;
     }
     if (cp_pnl.latched) {
-        cp_panel_port_get(&cp_pnl.ext->r[CP_PNL_R5_WORD], &cp_pnl.latch);
+        /* the line gap is rewritten per frame without GO; the reverse reader's gap skips two lines */
         osd_rev = cp_pnl.ext->r[CP_PNL_OSDREV_WORD] & 1;
-        if (osd_rev) {
-            cp_pnl.latch.gap -= 2 * cp_pnl.latch.lb;
-        }
+        cp_pnl.latch.gap = (int32_t)cp_pnl.ext->r[CP_PNL_R5_WORD + 10] - (osd_rev ? 2 * (int)cp_pnl.latch.lb : 0);
         if (cp_pnl.latch.lb & 1) {
             cp_panel_black("R5 line size is not a whole number of 16-bit pixels", now);
             return;
