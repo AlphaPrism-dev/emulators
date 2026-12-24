@@ -95,6 +95,20 @@ static void lens_receive(const uint8_t *f, unsigned n)
         return;
     }
     len = a6700_lens_reply(&lens.proto, f, n, lens.q[slot], &unknown);
+    if (n >= 9 && (f[3] & 7) != 0 && f[5] != 1) {
+        unsigned fl = MIN(n, f[1] | f[2] << 8), i, at = f[5] == 3 ? 26 : f[5] == 4 ? 19 : 5;
+        static unsigned count;
+
+        if (at < fl - 3 && f[at] && f[at] != 0x0A && f[at] != 0x0B && f[at] != 0x07 &&
+            f[at] != 0x08 && f[at] != 0x09 && f[at] != 0x0D && f[at] != 0x10 && count < 200) {
+            count++;
+            error_printf("LDBG t=%" PRId64 " cmd ", lens_now());
+            for (i = at; i < fl - 3; i++) {
+                error_printf("%02x", f[i]);
+            }
+            error_printf(" av=%04x\n", lens.proto.av);
+        }
+    }
     if (len < 0) {
         lens_warn("bad frame from the CP (%u bytes)\n", n);
         return;

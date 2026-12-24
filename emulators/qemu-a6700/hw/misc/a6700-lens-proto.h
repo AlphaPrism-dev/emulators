@@ -55,7 +55,13 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     case 0x01: {                /* capability bitmap: bit id-1 */
         /* 0x0D and 0x10 are needed: the CP waits for their replies in start-up (sub-states
          * 0x19, 0x1A) but sends them only to a lens that declares them. */
-        static const uint8_t ids[] = { 1, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0D, 0x10, 0x16 };
+        /*
+         * The CP also stops ("SendingLensNonCommand ID[%d]", 0x3FA950) when one of its modules
+         * wants to send a command the lens has not declared: aperture (0x2E, 0x2F) and focus
+         * (0x1C..0x1F, 0x3C) are commands of every E-mount lens with these functions.
+         */
+        static const uint8_t ids[] = { 1, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0D, 0x10, 0x16,
+                                       0x1C, 0x1D, 0x1E, 0x1F, 0x2E, 0x2F, 0x3C };
         unsigned i;
 
         memset(out, 0, 32);
@@ -69,8 +75,16 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         out[0] = 1;
         out[9] = 1;
         return 34;
-    case 0x08:                  /* lens data: shortest and longest focal length, BCD mm */
+    case 0x08:                  /* lens data: aperture range, shortest and longest focal length */
         memset(out, 0, 201);
+        /*
+         * [O] the CP's exposure side reads the range from its copy of this item (0x1A639EC: id,
+         * then payload): 0x3EC218 the widest code at +1, 0x3EC3CC the other end at +3.  With
+         * zeros the panel shows F1.0 and the dial leaves the range.
+         */
+        lens_put16(out + 0, AV_F2_8);
+        lens_put16(out + 2, AV_F22);
+        /* BCD mm */
         out[0x11] = 0x35;
         out[0x13] = 0x35;
         return 201;
@@ -92,7 +106,15 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     case 0x16:
         out[0] = 0;
         return 1;
-    default:
+    case 0x2F: {                /* aperture command [I]: the code to go to, no reply */
+        uint16_t av = tx[0] | tx[1] << 8;
+
+        if (av >= AV_F2_8 && av <= AV_F22) {
+            p->av = av;
+        }
+        return -1;
+    }
+    default:                    /* focus commands and 0x2E: taken, nothing moves */
         return -1;
     }
 }
@@ -111,6 +133,13 @@ static int lens_tx_item_len(uint8_t id)
     case 0x0D: return 2;
     case 0x10: return 2;
     case 0x16: return 2;
+    case 0x1C: return 1;
+    case 0x1D: return 5;
+    case 0x1E: return 5;
+    case 0x1F: return 14;
+    case 0x2E: return 3;
+    case 0x2F: return 3;
+    case 0x3C: return 8;
     default:   return 0;
     }
 }
