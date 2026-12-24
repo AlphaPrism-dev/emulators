@@ -220,7 +220,7 @@ AP (`sony-a6700`):
 CP (`sony-a6700-cp`):
 
 - Timebase: CNTPCT runs at 2 MHz, matching `cntfrq = 2000000` [O]. Frame counters run at 59.94 Hz
-  from 54 MHz, and the camV cadence at 29.97 Hz from 27 MHz [O].
+  from 54 MHz, and camera V also counts 54 MHz (59.94 Hz, one live view picture per two V) [I].
 - DRAM: at least 1 GiB observed live [O]; 2 GiB is inferred [I]. The default CP DRAM is 256 MiB.
 - Live MMU windows [O]: `0x10000000..0x1B7FFFFF` Normal WB (not mapped by default);
   `0x40000000..0x7FFFFFFF` Normal WB; `0xC0000000..0xC7FFFFFF` Normal WB; `0xC8000000..0xCFFFFFFF`
