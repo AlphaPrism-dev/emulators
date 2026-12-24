@@ -7843,9 +7843,9 @@ static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
  * [O] AIF167, AIF168 and AIF170 (FOPD unit, started by 0x262740 through 0xB45370; channel table 0x10E391C entries
  * 0xF3580380, 0xF3582200, 0xF3582300) refuse the next start while GO is still set.  [I] They end with the frame like
  * the others while the unit runs (+0x400 bit 0).  [I] The table's second word marks the direction (top byte 0xFF:
- * write port, 0: read port), as for the ports of known direction.  [U] the content of a focus detection frame:
- * nothing is detected; an on-chip destination gets no data, a DRAM one the scene luminance like every write port [A].
- * [U] a completion interrupt: none is raised.
+ * write port, 0: read port), as for the ports of known direction.  [U] what a focus detection frame holds: no data is
+ * written and nothing is detected, so the firmware cannot read picture bytes as detection statistics.  [U] a
+ * completion interrupt: none is raised.
  */
 static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C11400ULL, true },  { 0xF3C11480ULL, true },  { 0xF3C22200ULL, false }, { 0xF3C22400ULL, true },
@@ -7912,12 +7912,17 @@ static bool cp_cev_streaming(void)
            (cp_cev_regs[CEV_LINK]->r[0x6D0 >> 2] & 1) && cp_cev_regs[CEV_LINK]->r[CP_CEV_LANE_SET >> 2];
 }
 
-/* Is the CLV stage of this port page started (see [I] above)? */
-static bool cp_cev_stage_started(hwaddr port)
+static bool cp_cev_is_fopd(hwaddr port)
 {
     hwaddr page = port & ~(hwaddr)0xFFF;
 
-    if (page == cp_cev_page[CEV_PIG] || page == CP_CEV_FOPD2) {     /* FOPD: its own GO block */
+    return page == cp_cev_page[CEV_PIG] || page == CP_CEV_FOPD2;
+}
+
+/* Is the CLV stage of this port page started (see [I] above)? */
+static bool cp_cev_stage_started(hwaddr port)
+{
+    if (cp_cev_is_fopd(port)) {                                     /* FOPD: its own GO block */
         return cp_cev_regs[CEV_PIG]->r[CP_CEV_FOPD_GO >> 2] & 1;
     }
     /* F3C1 / F3C2 / F3C3 -> CLV L0..L2; the TDLLV and DSTLV ports follow L2 */
@@ -8007,8 +8012,8 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     if (!w || !(*w & 1) || !cp_cev_stage_started(addr)) {
         return;
     }
-    if (*w & CP_CEV_PORT_LINK) {
-        *w &= ~1u;
+    if (*w & CP_CEV_PORT_LINK || cp_cev_is_fopd(addr)) {
+        *w &= ~1u;                  /* no data: an on-chip link, or a focus detection frame of unknown content */
         m->go_cleared++;
         cp_cev_dst_end(addr);
         return;
@@ -16671,7 +16676,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "per pixel, any other port as luminance [A]; then GO is cleared; a DSTLV R0/W0 port end sets "
         "its status bit in the port group page 0xF3C91000/0xF3D91000 (W1C, enable +8) and raises INTID 0x42/0x44 "
         "[I/A], so the resize engine ends its job and starts the next; the focus detection ports AIF167/168/170 end with the "
-        "frame too (no detection result [U]); frame timing [A]. =off "
+        "frame too (GO cleared, no data written: the frame content is [U]); frame timing [A]. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
