@@ -10648,6 +10648,9 @@ static int64_t cp_still_start(void)
         }
     }
     cp_cev_lines(cp_cev);
+    if (armed & 1) {
+        cp_zpd_frame(false);            /* the ZPD pre-read of CamCore0's frame */
+    }
     vtotal = address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED, NULL) & 0x3FFF;
     error_printf("a6700-cp-still: frame start, CamCore mask %u, %u lines of V total %u\n", armed, lines, vtotal);
     return vtotal > lines ? CP_SGC_PERIOD_NS * lines / vtotal : CP_SGC_PERIOD_NS * 3 / 4;
@@ -10655,6 +10658,9 @@ static int64_t cp_still_start(void)
 
 static void cp_still_end(void)
 {
+    if (cp_still_busy & 1) {
+        cp_zpd_frame(true);
+    }
     for (unsigned n = 0; n < 2; n++) {
         uint32_t *w = cp_still_port(cp_still_w0[n]), *w1 = cp_still_port(cp_still_w1[n]);
         const char *why;
