@@ -80,6 +80,26 @@ int main(void)
 """
 
 
+CAM = r"""
+#include <stdint.h>
+#include <stdio.h>
+@CAM@
+int main(void)
+{
+    int64_t pos = 0, next;
+    unsigned lv = dw_cam_levels(0, &next);
+
+    for (unsigned i = 0; i < 7; i++) {
+        printf("%u ", lv);
+        pos += next;
+        lv = dw_cam_levels(pos, &next);
+    }
+    puts("");
+    return 0;
+}
+"""
+
+
 def _run(src: str) -> list:
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "h.c").write_text(src, encoding="utf-8")
@@ -106,6 +126,10 @@ class DarwinShutterPath(unittest.TestCase):
         # pulses: up (>= 509), down (< 476), up, the last above 521; the drop steps in between carry no pulse
         out = _run(CURTAIN.replace("@CURTAIN@", _block("darwin-curtain")))
         self.assertEqual(out, ["768 1", "0", "256 1", "0", "768 1", "0"])
+
+    def test_cam_turn_gives_the_switch_order_the_sequencer_waits_for(self):
+        # bits P25, P26, P60: P25 rises, then P26 low and high, then P60 low and high, then P25 low again
+        self.assertEqual(_run(CAM.replace("@CAM@", _block("darwin-cam"))), ["6 7 5 7 3 7 6 "])
 
 
 if __name__ == "__main__":

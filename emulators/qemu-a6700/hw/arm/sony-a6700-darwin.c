@@ -3683,6 +3683,76 @@ static void dw_curtain_update(void)
     timer_mod(dw_curtain_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * DW_CURTAIN_STEP_NS);
 }
 
+/*
+ * darwin-shutter, the cam motor of the shutter unit [I]: P40 (with P41 low) drives it and three switches report its
+ * position: P25 (INT01), P26 (INT02) and P60 (INT16).  [O code] the sequencer (object 0x3ADEC, started after an
+ * exposure's curtain travel) waits for P25 high, then P26 low and high, then P60 low, each with a debounce of 500 us,
+ * stops the motor and reports error 6/0x14 when a switch does not change within its time (about 400 ms).  [A] one
+ * turn of 60 ms: P25 low in 55..5, P26 low in 15..25, P60 low in 35..45; it starts at 0 and does not coast.
+ */
+/* test-block-begin: darwin-cam */
+#define DW_CAM_TURN_NS  (60 * 1000000LL)    /* [A] */
+
+/* the switch levels (bit 0 P25, 1 P26, 2 P60) at a position, and the time to the next change */
+static unsigned dw_cam_levels(int64_t pos, int64_t *next)
+{
+    static const int ms[] = { 5, 15, 25, 35, 45, 55, 65 };
+    static const uint8_t lv[] = { 6, 7, 5, 7, 3, 7, 6 };    /* the levels before each edge */
+    int64_t t = pos % DW_CAM_TURN_NS;
+    unsigned i = 0;
+
+    while (t >= ms[i] * 1000000LL) {
+        i++;
+    }
+    *next = ms[i] * 1000000LL - t;
+    return lv[i];
+}
+/* test-block-end: darwin-cam */
+static int64_t dw_cam_pos, dw_cam_since = -1;   /* position when stopped; start of the running motor, -1: stopped */
+static QEMUTimer *dw_cam_timer;
+
+static void dw_cam_apply(void *opaque)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next;
+    unsigned lv = dw_cam_levels(dw_cam_pos + (dw_cam_since < 0 ? 0 : now - dw_cam_since), &next);
+
+    if (!dw_shutter_on) {
+        return;
+    }
+    dw_pin_set(0x2, 0x5, lv & 1);
+    dw_pin_set(0x2, 0x6, (lv >> 1) & 1);
+    dw_pin_set(0x6, 0x0, (lv >> 2) & 1);
+    dw_exti_update();
+    if (dw_cam_since >= 0) {
+        timer_mod(dw_cam_timer, now + next);
+    }
+}
+
+/* A write to PFR4, DDR4 or PDOR4: the motor drive */
+static void dw_cam_update(void)
+{
+    uint32_t pfr = st_get(0x33010, 4), ddr = st_get(0x33210, 4), pdor = st_get(0x33410, 4);
+    bool on = dw_out_level(pfr, ddr, pdor, 0) && !dw_out_level(pfr, ddr, pdor, 1);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!dw_shutter_on || on == (dw_cam_since >= 0)) {
+        return;
+    }
+    if (!dw_cam_timer) {
+        dw_cam_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_cam_apply, NULL);
+    }
+    if (on) {
+        dw_cam_since = now;
+    } else {
+        dw_cam_pos = (dw_cam_pos + now - dw_cam_since) % DW_CAM_TURN_NS;
+        dw_cam_since = -1;
+        timer_del(dw_cam_timer);
+    }
+    error_printf("sony-a6700-darwin: shutter cam motor %u, position %" PRId64 " us (icount %" PRId64 ")\n", on,
+                 dw_cam_pos / 1000, dw_icount());
+    dw_cam_apply(NULL);
+}
+
 /* Darwin P1A (port 1 pin 10): the exposure hotline, DW_LINE_P1A (a6700-sio.h).  Sent like P09. */
 static bool dw_p1a_now(void)
 {
@@ -3804,6 +3874,12 @@ static void dw_line_reset(void *opaque)
     dw_shutter_drive = dw_shutter_busy = false;
     dw_curtain_drive = false;
     dw_curtain_open();
+    if (dw_cam_timer) {
+        timer_del(dw_cam_timer);
+    }
+    dw_cam_pos = 0;
+    dw_cam_since = -1;
+    dw_cam_apply(NULL);
     dw_ocu =(typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
     if (dw_ocu_timer) {
         timer_del(dw_ocu_timer);
@@ -5850,6 +5926,7 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
                     }
                     if (ok && ((o >= 0x10 && o < 0x14) || (o >= 0x210 && o < 0x214) || (o >= 0x410 && o < 0x414))) {
                         dw_curtain_update();    /* PFR4, DDR4 or PDOR4 */
+                        dw_cam_update();
                     }
                     if (ok && o + size > 0x61C && o < 0x620) {
                         dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
