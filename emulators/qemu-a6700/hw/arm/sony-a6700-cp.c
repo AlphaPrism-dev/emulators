@@ -8241,8 +8241,10 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
  *       carry 0x27 / 0x29 / 0x2A; [I] their job-end INTIDs are 0x4C / 0x4E / 0x4F (handlers 0x52E6C0.., which call
  *       0xB89146, needing the status nibble of every port of the job), level = status AND enable.
  *   [A] bilinear with the first sample on the first source pixel; the phase and filter words (+0x0C, +0x10, +0x20,
- *       +0x24) are [U] and unused.  [A] the job ends at the GO.  Any other job keeps GO, logged once.
+ *       +0x24) are [U] and unused.  [A] the job runs CP_RC_NS after the GO.  Any other job keeps GO, logged once.
+ *       A job in flight is not part of a snapshot [A].
  */
+#define CP_RC_NS        1000000         /* [A] duration of a job; the driver waits for the interrupt */
 #define CP_RC_R_PORT    0x200
 #define CP_RC_W_PORT    0x280
 #define CP_RC_FILL      0x20
@@ -8322,12 +8324,62 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     return cp_aic_lines_rw(&out, dst, true);
 }
 
+static uint32_t *cp_rc_regs[ARRAY_SIZE(cp_rc_page)];  /* an engine's page, followed by its scaler page */
+static QEMUTimer *cp_rc_timer[ARRAY_SIZE(cp_rc_page)];
+
+static void cp_rc_irq_update(unsigned n)
+{
+    qemu_set_irq(cp_rc_irq[n], (cp_rc_regs[n][0] & cp_rc_regs[n][8 / 4]) != 0);
+}
+
+/* The job of one engine, from its registers as they stand CP_RC_NS after the GO. */
+static void cp_rc_run(void *opaque)
+{
+    unsigned n = (uintptr_t)opaque;
+    uint32_t *regs = cp_rc_regs[n], *rd = &regs[CP_RC_R_PORT >> 2], *wr = &regs[CP_RC_W_PORT >> 2];
+    const uint32_t *sc = &regs[0x1000 >> 2];
+    const char *why;
+    bool fill;
+
+    if (!(wr[0] & 1)) {
+        return;                     /* stopped before it ran */
+    }
+    fill = wr[0] & CP_RC_FILL;
+    if (fill) {
+        why = cp_rc_fill(wr);
+    } else if (!(rd[0] & 1)) {
+        return;                     /* the read port is not started yet; its GO schedules the job again */
+    } else if ((rd[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC || (wr[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC) {
+        why = "port format is not decoded";
+    } else {
+        why = cp_rc_resize(rd, wr, sc);
+    }
+    if (why) {
+        if (!cp_rc_refused) {
+            cp_rc_refused = true;
+            error_printf("a6700-cp-rc: engine %u keeps GO: %s (read +0x00 %x %u x %u, write +0x00 %x %u x %u, "
+                         "scaler %x %08x %08x %x %x)\n", n, why, rd[0], rd[9], rd[11] + 1, wr[0], wr[9], wr[11] + 1,
+                         sc[0], sc[0x28 / 4], sc[0x2C / 4], sc[0x18 / 4], sc[0x1C / 4]);
+        }
+        return;
+    }
+    wr[0] &= ~1u;
+    regs[0] |= 1u << 4;             /* the write port's nibble */
+    if (!fill) {
+        rd[0] &= ~1u;
+        regs[0] |= 1u;
+    }
+    if (cp_rc_jobs++ < 16) {
+        error_printf("a6700-cp-rc: %s done: space %u address 0x%08x, %u bytes x %u lines\n",
+                     fill ? "fill" : "resize", (wr[6] >> 8) & 3, wr[8], wr[9], (wr[11] & 0xFFFF) + 1);
+    }
+    cp_rc_irq_update(n);
+}
+
 static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
 {
     hwaddr abs = r->base + word, page = abs & ~(hwaddr)0xFFF;
-    uint32_t off = abs & 0xFFF, *regs, *rd, *wr;
-    const char *why = NULL;
-    bool fill, resize;
+    uint32_t off = abs & 0xFFF, *regs;
     unsigned n = 0;
 
     while (n < ARRAY_SIZE(cp_rc_page) && cp_rc_page[n] != page) {
@@ -8337,40 +8389,16 @@ static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
         return false;
     }
     regs = &r->r[(page - r->base) >> 2];
-    rd = &regs[CP_RC_R_PORT >> 2];
-    wr = &regs[CP_RC_W_PORT >> 2];
+    cp_rc_regs[n] = regs;
     if (off == 0) {
         regs[0] &= ~v;
     } else {
         r->r[word >> 2] = v;
     }
-    fill = off == CP_RC_W_PORT && (v & 1) && (v & CP_RC_FILL);
-    /* a resize starts when both ports have GO */
-    resize = (off == CP_RC_R_PORT || off == CP_RC_W_PORT) && (rd[0] & wr[0] & 1) && !(wr[0] & CP_RC_FILL);
-    if (fill) {
-        why = cp_rc_fill(wr);
-    } else if (resize) {
-        why = (rd[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC || (wr[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC ?
-              "port format is not decoded" : cp_rc_resize(rd, wr, &regs[0x1000 >> 2]);
+    if ((off == CP_RC_R_PORT || off == CP_RC_W_PORT) && (v & 1)) {
+        timer_mod(cp_rc_timer[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_RC_NS);
     }
-    if (fill || resize) {
-        if (!why) {
-            wr[0] &= ~1u;
-            regs[0] |= 1u << 4;             /* the write port's nibble */
-            if (resize) {
-                rd[0] &= ~1u;
-                regs[0] |= 1u;
-            }
-            if (cp_rc_jobs++ < 16) {
-                error_printf("a6700-cp-rc: %s done: space %u address 0x%08x, %u bytes x %u lines\n",
-                             fill ? "fill" : "resize", (wr[6] >> 8) & 3, wr[8], wr[9], (wr[11] & 0xFFFF) + 1);
-            }
-        } else if (!cp_rc_refused) {
-            cp_rc_refused = true;
-            error_printf("a6700-cp-rc: port 0x%" HWADDR_PRIx " keeps GO (0x%08x): %s\n", abs, v, why);
-        }
-    }
-    qemu_set_irq(cp_rc_irq[n], (regs[0] & regs[8 / 4]) != 0);
+    cp_rc_irq_update(n);
     return true;
 }
 
@@ -8451,6 +8479,7 @@ static void cp_cev_create(DeviceState *gic)
     }
     for (unsigned n = 0; n < ARRAY_SIZE(cp_rc_irq); n++) {
         cp_rc_irq[n] = qdev_get_gpio_in(gic, cp_rc_intid[n] - 32);
+        cp_rc_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_rc_run, (void *)(uintptr_t)n);
     }
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_cev_fire, m);
     b = a6700_snap_register("cp-camcore-events", 0, m, sizeof(*m));
