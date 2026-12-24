@@ -138,7 +138,9 @@
  */
 #define CP_TIMER_INTID0 413
 #define CP_TIMER_SPI0   (CP_TIMER_INTID0 - 32)   /* GIC input line, INTID 413 */
-#define CP_TIMER_NIRQ   4
+/* [O] one INTID per channel (413 + n): the OSAL timer service also uses channel 0xB with 424 (0x9708B2), the one
+ * that ends the SLVS-EC training wait. */
+#define CP_TIMER_NIRQ   16
 /*
  * [O] PL330/DMA330 pair at 0xF1056000 (controller 0) and 0xF1057000
  * (controller 1), 4 KiB each: the image's DMA initialiser `0x00BD9C38` (called
@@ -17406,7 +17408,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                    cp_set_timer_irq);
     object_class_property_set_description(oc, "cp-timer-irq",
                                           "[model] Raise the PBL timer compare-match IRQ: the "
-                                          "a6700-timer compare event on GIC INTIDs 413..416 "
+                                          "a6700-timer compare event on GIC INTIDs 413..428 "
                                           "(channels 0..3, the image's static INTNO table at "
                                           "0x00E8CB04) instead of plain storage with no "
                                           "compare event (default: on (E9605), =off for a control)");
