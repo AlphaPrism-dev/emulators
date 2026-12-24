@@ -16372,11 +16372,11 @@ static void cp_set_cp_adc(Object *obj, bool value, Error **errp)
  * cp-adc-port=<unit>.<port>=<value>   10-bit code, read by the next scan of that unit (0.11=0x200)
  * cp-gpio-pin=<port>.<pin>=<0|1>      pad level; goes through the a6700-gpio input line, so cp-gpioint sees the edge
  */
-static char *cp_ctl_last[2];
+static char cp_ctl_last[2][256];     /* no heap pointer: the boot checkpoint refuses one */
 
 static char *cp_get_ctl(Object *obj, int i)
 {
-    return g_strdup(cp_ctl_last[i] ? cp_ctl_last[i] : "");
+    return g_strdup(cp_ctl_last[i]);
 }
 
 static void cp_set_ctl(const char *value, int i, Error **errp)
@@ -16412,8 +16412,7 @@ static void cp_set_ctl(const char *value, int i, Error **errp)
             cp_adc_level[a][b] = v;
         }
     }
-    g_free(cp_ctl_last[i]);
-    cp_ctl_last[i] = g_strdup(value);
+    g_strlcpy(cp_ctl_last[i], value ? value : "", sizeof(cp_ctl_last[i]));
 }
 
 static char *cp_get_adc_port(Object *obj, Error **errp)
