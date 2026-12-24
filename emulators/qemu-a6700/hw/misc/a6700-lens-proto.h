@@ -79,9 +79,11 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         memset(out, 0, 201);
         /*
          * [O] the CP's exposure side reads the aperture range from its copy of this item
-         * (0x1A639EC: id, then payload; 0x3EC218 at +1, 0x3EC3CC at +3).  It stays zero for
-         * now (panel F1.0): with 0x1300 / 0x1900 there the simulator stalls at guest 2.4 s.
+         * (0x1A639EC: id, then payload): 0x3EC218 the widest code at +1, 0x3EC3CC the other end
+         * at +3.  With zeros the panel shows F1.0 and the dial leaves the range.
          */
+        lens_put16(out + 0, AV_F2_8);
+        lens_put16(out + 2, AV_F22);
         /* BCD mm */
         out[0x11] = 0x35;
         out[0x13] = 0x35;
