@@ -4224,7 +4224,11 @@ static void batsim_request(DwBatSim *s)
     s->next_len = 0;
     if (b0 == 0x30) {
         n = 1;
-    } else if (b0 == 0x50 || b0 == 0xC0 || b0 == 0xC1) {
+    } else if (b0 == 0x50 || b0 == 0x5C || b0 == 0xC0 || b0 == 0xC1) {
+        /*
+         * 0x5C carries the seed of the optional payload scrambling. A real pack answers it in kind and scrambles from
+         * then on; this stand-in answers it with an empty data message, so the link stays plain [A].
+         */
         n = 0;
     } else if (!b0 && !b1 && !b2) {
         n = 0;                                          /* the idle message of a link start */
