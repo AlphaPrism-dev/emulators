@@ -10754,8 +10754,11 @@ static const MemoryRegionOps cp_zpd_ops = {
 #define CP_SGC_RUN        0xF348100CULL
 /*
  * [O] +0x1010 bit 0 is set before the run write +0x100C; a start with +0x100C bit 0 clear first requires it to read 0
- * ("SGC1 start failed" else, 0x266CE0), and the stop loops on it (0x2669AC). [I] the hardware clears it when it takes
- * the start: at once without +0x100C bit 0, else at the next frame start.
+ * ("SGC1 start failed" else, 0x266CE0).  [I] the hardware clears it when it takes the start: at once without
+ * +0x100C bit 0, else at the next frame start.
+ * [O] The stop (0x2668D0) writes 0x10000 to +0x100C (run bit still set, no external V), then latches the line
+ * (+0x1014); with no line running (0x3FFF) it waits for +0x1010 bit 0 to read 0.  It then clears +0x1000 and polls
+ * +0x1010 bit 16 (0x266A34).  It does not clear the +0x100C run bit.
  */
 #define CP_SGC_START      0xF3481010ULL
 #define CP_SGC_VTOTAL     0xF3481020ULL
@@ -11037,6 +11040,11 @@ static void cp_sgc_run_write(void *opaque, hwaddr off, uint64_t v, unsigned size
     m->run = v;
     if (!(v & CP_SGC_RUN_BIT)) {
         timer_del(m->timer);
+        for (unsigned n = 0; n < 2; n++) {
+            if (cp_sgc_blank_timer[n]) {
+                timer_del(cp_sgc_blank_timer[n]);
+            }
+        }
         cp_still_busy = 0;
         return;
     }
