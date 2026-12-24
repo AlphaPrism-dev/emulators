@@ -37,7 +37,9 @@
  *   +0x1200 + s*0x80  AIF slot control (bit 13 started by 0x00B59B10/0x00B595EC)
  *   +0x1218 + s*0x80  AIF address bits 39:32 << 8 (slot 0 stream, slot 1 output) [O 0x00B598A6,
  *                     0x00528624 conversion table 0x00CD07E0]
- *   +0x1280 slot 1 control, start sets bits 1:0 = 3 [O 0x00B59B10]
+ *   +0x1280 slot 1 control, start sets bits 1:0 = 3 [O 0x00B59B10]; bit 0 reads busy: dgi_jpeg_close
+ *           (0x00525420 -> 0x00B5B718) fails with JPEG_BUSY while it is set, so the finished transfer
+ *           clears it [I]
  *   +0x12A0..+0x12C4  output address generator [O 0x00B5923A <- 0x005286D4]:
  *           +0x12A0 output AIF low 32, +0x12A4 unit bytes, +0x12A8 line step, +0x12AC lines - 1,
  *           +0x12B0 block step, +0x12B4 blocks - 1, +0x12B8 row step, +0x12BC rows - 1,
@@ -494,6 +496,7 @@ static void cpj_run(void *opaque)
     cpjpeg_free(&img);
     cpj_w32(s, n, R_STATUS, cpj_r32(s, n, R_STATUS) | ST_DEC_DONE);
     s->regs[n][R_AIF_ST] |= AIF_OUT_DONE;
+    s->regs[n][0x1280] &= ~1;           /* the output slot is idle again */
     cpj_update_irq(s, n);
 }
 
