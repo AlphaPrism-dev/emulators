@@ -2552,6 +2552,8 @@ static bool dw_bt_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
     return r == BT_OK;
 }
 
+static void dw_adc_trig_arm(unsigned u);
+
 static bool dw_bt_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 {
     static bool ext_logged;
@@ -2587,6 +2589,10 @@ static bool dw_bt_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
     }
     dw_bt_arm(ch);
     dw_bt_lines();
+    if (ch == 9) {                                  /* the ADC's timer trigger follows ch.9 */
+        dw_adc_trig_arm(0);
+        dw_adc_trig_arm(1);
+    }
     return true;
 }
 
@@ -2816,8 +2822,11 @@ static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * The scan interrupt is SCIF && SCIE to the NVIC; with DRQSEL bit 5 + unit it goes to the DMAC as IDREQ[5 + unit] instead
  * [W MP p.283, p.309 "ADCINT bit is 0"]: the request is the FIFO level (count >= stage count) and drops when the FIFO is read
  * below it; it does not need SCIE [A, the firmware never sets SCIE on the unit 1 DMA scan, 0x616E/0x15ADA].  OVRIE && SOVR
- * is the overrun interrupt.  Timer start (SHEN) and the priority conversion interrupt (PCIE) are not used by the firmware
- * [O 0x5D4E, 0x616E] and stay a REFUSE.
+ * is the overrun interrupt.  The priority conversion interrupt (PCIE) is not used by the firmware [O 0x5D4E, 0x616E] and
+ * stays a REFUSE.
+ * Timer start: SCCR.SHEN starts one scan round per trigger of the source SCTSL (+0x39) selects.  The only source the
+ * firmware selects is 0xB (0x60BC in the capture event path, 0x134A8, with Base Timer ch.9 set up next to it) [O]; 0xB = Base
+ * Timer ch.9 and the trigger on its underflow are [I]; any other value is a REFUSE.
  * [A] A conversion takes 2 us of guest time (the data sheet's 2.0 us at AVCC >= 2.7 V, sampling + 14 compare clocks); the
  * firmware's ADST/ADCT writes (0x5D2C, 0x5D48, 0x5DAC) are not converted, the manual formula is not in the extracts.  A
  * non-repeat single-channel scan keeps the old path and completes at once.
@@ -3023,6 +3032,36 @@ static void adc_convert(unsigned u)
     timer_mod(dw_adc_timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_ADC_CONV_NS);
 }
 
+#define DW_ADC_SCTSL_BT9    0x0B    /* [I] SCTSL: Base Timer ch.9 */
+
+static QEMUTimer *dw_adc_trig_timer[2];
+
+/* arms the unit's next timer trigger: the next underflow of Base Timer ch.9 while SHEN is set */
+static void dw_adc_trig_arm(unsigned u)
+{
+    const DwBt *t = &dw_bt[9];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t p = (int64_t)bt_period(t) * t->tick_ns, k;
+
+    if (!dw_adc_trig_timer[u]) {
+        return;
+    }
+    k = !t->run || !p || now < t->t0 ? 1 : (now - t->t0) / p + 1;
+    if (!(dw.io[0x27000 + 0x100 * u + 9] & 0x02) || !t->run || !p || (t->oneshot && k > 1)) {
+        timer_del(dw_adc_trig_timer[u]);
+        return;
+    }
+    timer_mod(dw_adc_trig_timer[u], t->t0 + k * p);
+}
+
+static void dw_adc_trig_fire(void *opaque)
+{
+    unsigned u = (uintptr_t)opaque;
+
+    adc_convert(u);
+    dw_adc_trig_arm(u);
+}
+
 static bool adc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
 {
     unsigned u = o >> 8, r = o & 0xFF;
@@ -3084,14 +3123,18 @@ static bool adc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
                 dw.adc_n[u] = 0;
                 *p &= ~0x20;
             }
-            if (b & 0x02) {
-                dw_refuse("adc unit %u: SCCR 0x%02x starts the scan by the timer (SHEN, not used by the firmware)",
-                          u, b);
+            if ((b & 0x02) && dw.io[off - r + 0x39] != DW_ADC_SCTSL_BT9) {
+                dw_refuse("adc unit %u: timer start with SCTSL 0x%02x (only Base Timer ch.9 is modelled)",
+                          u, dw.io[off - r + 0x39]);
                 return true;
             }
             if (b & 1) {
                 adc_convert(u);
             }
+            if ((b & 0x02) && !dw_adc_trig_timer[u]) {
+                dw_adc_trig_timer[u] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_adc_trig_fire, (void *)(uintptr_t)u);
+            }
+            dw_adc_trig_arm(u);
         } else {
             *p = b;
         }
