@@ -7770,6 +7770,25 @@ typedef struct CpCev {
 
 static CpCev *cp_cev;
 
+/*
+ * The port-group status of the DSTLV0/1 AIC pages (part of cp-camcore-events).  The resize engine that writes the
+ * live view picture (rcct distortion correction, one job per frame: TDLLV source -> DSTLV R0 -> W0 -> frame
+ * buffer) starts the next queued job only after its job-end handler saw both ports done.
+ *   [O] page 0xF3C91000 / 0xF3D91000: +0x00 four status bits per port, write 1 to clear (0xB448AC reads, 0xB448D4
+ *       clears), +0x08 the enable of the same bits (0xB4486E writes 0xF00F). Port ch73/77 (R0) has nibble 0,
+ *       ch76/80 (W0) nibble 3 (channel table 0x10E391C).
+ *   [O] handlers 0x52E570 (INTID 0x42/0x43) and 0x52E618 (0x44/0x45) call the job-end routine 0xB89146, which
+ *       needs a non-zero nibble of both ports; the real CP RAM keeps status 1 for both.
+ *   [I] bit 0 of a nibble is set when the port's transfer ends; [A] the unit raises the first INTID of its pair
+ *       (0x42, 0x44), level = status AND enable.
+ */
+#define CP_CEV_DST_STAT     0x1000          /* offsets in the DSTLV window */
+#define CP_CEV_DST_ENABLE   0x1008
+#define CP_CEV_DST_INTID    0x42            /* DSTLV0; DSTLV1 is +2 */
+#define CP_CEV_DST_PAGE     9               /* cp_cev_page index of the DSTLV0 window */
+static qemu_irq cp_cev_irq_dst[2];          /* file scope: the snapshot blob layout stays */
+static uint32_t cp_cev_dst_ends;
+
 static CpRegs *cp_cev_at(hwaddr abs)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_page); i++) {
@@ -7816,6 +7835,38 @@ static void cp_cev_lines(CpCev *m)
     }
     qemu_set_irq(m->irq_clv, clv != 0);
     qemu_set_irq(m->irq_pig, pig != 0);
+    for (unsigned n = 0; n < 2; n++) {
+        CpRegs *d = cp_cev_regs[CP_CEV_DST_PAGE + n];
+
+        if (d) {
+            qemu_set_irq(cp_cev_irq_dst[n], (d->r[CP_CEV_DST_STAT >> 2] & d->r[CP_CEV_DST_ENABLE >> 2]) != 0);
+        }
+    }
+}
+
+/* A DSTLV R0 or W0 port ended its transfer: set bit 0 of its status nibble. */
+static void cp_cev_dst_end(hwaddr port)
+{
+    hwaddr page = port & ~(hwaddr)0xFFF;
+    CpRegs *d;
+    unsigned shift;
+
+    if (page != 0xF3C91000ULL && page != 0xF3D91000ULL) {
+        return;
+    }
+    if (port - page == 0x200) {
+        shift = 0;
+    } else if (port - page == 0x380) {
+        shift = 12;
+    } else {
+        return;
+    }
+    d = cp_cev_regs[CP_CEV_DST_PAGE + (page == 0xF3D91000ULL)];
+    d->r[CP_CEV_DST_STAT >> 2] |= 1u << shift;
+    if (!cp_cev_dst_ends++) {
+        error_printf("a6700-cp-camcore-events: first DSTLV port end, status page 0x%" HWADDR_PRIx
+                     " = 0x%08x, enable 0x%08x\n", page, d->r[CP_CEV_DST_STAT >> 2], d->r[CP_CEV_DST_ENABLE >> 2]);
+    }
 }
 
 static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
@@ -7848,6 +7899,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     if (*w & CP_CEV_PORT_LINK) {
         *w &= ~1u;
         m->go_cleared++;
+        cp_cev_dst_end(addr);
         return;
     }
     why = cp_cev_dma(w, cp_cev_port[i].write);
@@ -7859,6 +7911,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
         return;
     }
     *w &= ~1u;
+    cp_cev_dst_end(addr);
     if (!cp_cev_port[i].write) {
         return;
     }
@@ -7951,6 +8004,9 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
     } else if (r == cp_cev_regs[CEV_PIG]) {
         w1c = word == CP_CEV_PIG_STAT;
         enable = word == CP_CEV_PIG_ENABLE;
+    } else if (r == cp_cev_regs[CP_CEV_DST_PAGE] || r == cp_cev_regs[CP_CEV_DST_PAGE + 1]) {
+        w1c = word == CP_CEV_DST_STAT;
+        enable = word == CP_CEV_DST_ENABLE;
     }
     if (!w1c && !enable) {
         return false;
@@ -7969,7 +8025,8 @@ static void cp_cev_exit(Notifier *n, void *data)
     CpCev *m = cp_cev;
 
     error_printf("a6700-cp-camcore-events: exit: frames %u, status bits set %u, link port GO cleared %u, "
-                 "DRAM port frames written %u\n", m->frames, m->raised, m->go_cleared, cp_cev_dma_frames);
+                 "DRAM port frames written %u, DSTLV port ends %u\n", m->frames, m->raised, m->go_cleared,
+                 cp_cev_dma_frames, cp_cev_dst_ends);
 }
 
 static void cp_cev_create(DeviceState *gic)
@@ -7985,6 +8042,9 @@ static void cp_cev_create(DeviceState *gic)
     m = g_new0(CpCev, 1);
     m->irq_clv = qdev_get_gpio_in(gic, CP_CEV_CLV_INTID - 32);
     m->irq_pig = qdev_get_gpio_in(gic, CP_CEV_CAMLV_INTID - 32);
+    for (unsigned n = 0; n < 2; n++) {
+        cp_cev_irq_dst[n] = qdev_get_gpio_in(gic, CP_CEV_DST_INTID + 2 * n - 32);
+    }
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_cev_fire, m);
     b = a6700_snap_register("cp-camcore-events", 0, m, sizeof(*m));
     a6700_snap_keep(b, A6700_SNAP_FIELD(CpCev, irq_clv));
@@ -16037,7 +16097,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports, the capture units' load "
         "request words read 0 (taken at once); at the frame end a DRAM write port of a started stage gets the "
         "scene of the simulated sensor, a static test pattern (colour bars, grey ramp, frame, corner mark) [A], "
-        "as reduced luminance in the geometry of its registers [A], then GO is cleared; frame timing [A]. =off "
+        "as reduced luminance in the geometry of its registers [A], then GO is cleared; a DSTLV R0/W0 port end sets "
+        "its status bit in the port group page 0xF3C91000/0xF3D91000 (W1C, enable +8) and raises INTID 0x42/0x44 "
+        "[I/A], so the resize engine ends its job and starts the next; frame timing [A]. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
