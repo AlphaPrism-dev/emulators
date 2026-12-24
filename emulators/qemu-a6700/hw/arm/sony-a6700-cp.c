@@ -3898,7 +3898,13 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
  * slot 2, EVF slot 4; E9481 section 3) through the generic AIC port driver [O] and starts it with GO.
  *   [A] GO latches the port registers (the buffer the CP selected); a GO write with bit 0 clear stops the
  *       reader and the panel shows nothing.
- *   [I] the frame sync is the MTG VPH_PNL tick (cp-vph-sync); at each tick the latched buffer is scanned out.
+ *   [O] the firmware sends GO once and then rewrites the port registers from its frame apply.
+ *   [I] the frame sync is the MTG VPH_PNL tick (cp-vph-sync); at each tick the running reader takes its
+ *       registers and the buffer is scanned out.
+ *   [O] 0xF42AE208 bit 0 (0xB9C0E2) is set together with R5 line gap = 2 * line bytes, and only when the
+ *       firmware's SetPanelReverse asks for a reversed OSD (the selfie position).
+ *   [I] the reader then reads each line from its end: the OSD picture is mirrored left to right, and the
+ *       gap leads from the start of one line to the end of the next, so lines stay gap - line bytes apart.
  *   [A] the OSD plane is 16 bpp, 4-bit R/G/B/A (R in bits 15:12, A in bits 3:0; the layout of the GPE draws and
  *       of the mixer output).
  *
@@ -3922,6 +3928,7 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
 #define CP_PNL_R4_WORD      ((0xF42A1400ULL - CP_PNL_EXT_BASE) >> 2)
 #define CP_PNL_R5_WORD      ((0xF42A1480ULL - CP_PNL_EXT_BASE) >> 2)
 #define CP_PNL_WIN_WORD     ((0xF42AE230ULL - CP_PNL_EXT_BASE) >> 2)
+#define CP_PNL_OSDREV_WORD  ((0xF42AE208ULL - CP_PNL_EXT_BASE) >> 2)
 #define CP_PNL_WIN_MAX      2048        /* [A] bound on the window words before anything is allocated */
 #define CP_PNL_KEEP         512         /* newest frames kept in scanout-dir */
 #define CP_PNL_DEFAULT_W    640
@@ -4253,7 +4260,7 @@ static void cp_panel_frame(int64_t now)
     const char *why;
     uint32_t w, h, osd_w = 0, osd_h = 0;
     size_t bytes, osd_bytes = 0;
-    bool video;
+    bool video, osd_rev = false;
 
     if (!cp_pnl.on || !cp_scanout_dir) {
         return;
@@ -4270,6 +4277,11 @@ static void cp_panel_frame(int64_t now)
         return;
     }
     if (cp_pnl.latched) {
+        cp_panel_port_get(&cp_pnl.ext->r[CP_PNL_R5_WORD], &cp_pnl.latch);
+        osd_rev = cp_pnl.ext->r[CP_PNL_OSDREV_WORD] & 1;
+        if (osd_rev) {
+            cp_pnl.latch.gap -= 2 * cp_pnl.latch.lb;
+        }
         if (cp_pnl.latch.lb & 1) {
             cp_panel_black("R5 line size is not a whole number of 16-bit pixels", now);
             return;
@@ -4306,8 +4318,9 @@ static void cp_panel_frame(int64_t now)
                 uint8_t v8[3] = { 0, 0, 0 };
 
                 if (osd_bytes) {
-                    uint16_t v = lduw_le_p(cp_pnl.raw +
-                                           2 * ((size_t)(y * osd_h / h) * osd_w + x * osd_w / w));
+                    unsigned ox = x * osd_w / w;
+                    uint16_t v = lduw_le_p(cp_pnl.raw + 2 * ((size_t)(y * osd_h / h) * osd_w +
+                                                             (osd_rev ? osd_w - 1 - ox : ox)));
 
                     a = v & 15;
                     c[0] = (v >> 12) & 15;
