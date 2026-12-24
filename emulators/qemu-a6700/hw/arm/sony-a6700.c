@@ -5868,14 +5868,6 @@ static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
     if (p == A6700_CPOFF_PIN / A6700_GPIO_NPIN) {
         uint32_t off = ((s->out[p] & s->dir[p]) >> (A6700_CPOFF_PIN % A6700_GPIO_NPIN)) & 1;
 
-        static uint32_t latch_dir;
-        uint32_t ld = ((s->out[p] >> (A6700_CPOFF_PIN % A6700_GPIO_NPIN)) & 1) |
-                      (((s->dir[p] >> (A6700_CPOFF_PIN % A6700_GPIO_NPIN)) & 1) << 1);
-
-        if (ld != latch_dir) {
-            latch_dir = ld;
-            error_printf("a6700-gpio1: P1.3 latch %u dir %u\n", ld & 1, ld >> 1);
-        }
         if (off != a6700_gpio_cpoff_last) {
             a6700_gpio_cpoff_last = off;
             qemu_set_irq(a6700_gpio_cpoff_line, off);
