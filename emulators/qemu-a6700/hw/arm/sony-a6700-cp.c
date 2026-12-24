@@ -8712,7 +8712,7 @@ static uint32_t cp_rc_read(const CpRegs *r, hwaddr word, uint32_t v)
 
     for (unsigned n = 0; cp_cev && n < ARRAY_SIZE(cp_rc_page); n++) {
         if (cp_rc_page[n] == page && (off == CP_RC_R_PORT + 0x1C || off == CP_RC_W_PORT + 0x1C)) {
-            return 1u << 18;
+            return (v & ~(3u << 18)) | (1u << 18);
         }
     }
     return v;
