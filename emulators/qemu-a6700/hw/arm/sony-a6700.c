@@ -23297,7 +23297,11 @@ static const MemoryRegionOps a6700_emmc_vendor_ops = {
  * [U] the same chip as Darwin's CCG, or a second one. This is a separate instance: the AP runs in its own QEMU
  * process, so the two register files cannot be shared without a new link.
  * [A] reset: DEVICE_MODE (0x0000) = 0x01, FW1 (the driver accepts 0..2; FW1 vs FW2 [U]); everything else 0.
- * No partner attached [A]: the only event is RESET_COMPLETE.
+ * No partner attached [A]: the events are RESET_COMPLETE and the responses to the driver's commands.
+ * Commands [O usb_beets.ko: the command table's writes, each waits for its response]: a write to a device command
+ * register (0x002C, 0x0030) answers SUCCESS (0x02) in RESPONSE (0x7E) with INTR bit 0; a write to a port command
+ * register (0x1006, 0x1024, 0x1043, 0x1044, 0x104A) answers SUCCESS in the port response (0x1400) with INTR bit 1,
+ * at the end of the transfer. The driver blocks without the response (the power-off's UsbBusPower::Finalize).
  * Pins [O Backup map A, cp_volume lookup; usb_beets.ko 0x96dc..0x9744, 0x9b20..0x9b94]: 0xF908AD/AE = 0x11/0x0D
  * = P17.13 (the driver writes 0 in suspend and 1 in resume, then calls request_threaded_irq, rising edge) and
  * 0xF908AF/B0 = 0x11/0x0F = P17.15 (INT; INTID 88 + 15 = 103, the "Beets" line of the real /proc/interrupts [O]).
@@ -23312,6 +23316,8 @@ static const MemoryRegionOps a6700_emmc_vendor_ops = {
 #define A6700_CCG_HPI_INTR     0x06     /* [O] CY_HPI_DEV_REG_INTR_ADDR: write-1-to-clear */
 #define A6700_CCG_HPI_RESP     0x7E     /* [O] CY_HPI_DEV_REG_RESPONSE */
 #define A6700_CCG_HPI_RESET_COMPLETE 0x80   /* [O] response code, as DW_CCG_RESET in the Darwin model */
+#define A6700_CCG_HPI_SUCCESS  0x02     /* [O] the response code the driver's command handlers accept */
+#define A6700_CCG_HPI_PORT_RESP 0x1400  /* [O] the port response (4 bytes: code, -, length) */
 #define A6700_CCG_HPI_BOOT_NS  20000000LL   /* [A] time from the reset release to RESET_COMPLETE */
 #define A6700_CCG_XRES_LINE    (17 * 32 + 13)   /* [O] Backup 0xF908AD/AE: port 17, bit 13 */
 #define A6700_CCG_INT_LINE     (17 * 32 + 15)   /* [O] Backup 0xF908AF/B0: port 17, bit 15 */
@@ -23322,6 +23328,8 @@ typedef struct A6700CcgHpiState {
     uint8_t mem[A6700_CCG_HPI_SECTIONS][16][256];
     uint16_t addr;
     unsigned an;                       /* address bytes received in this transfer */
+    unsigned wn;                       /* data bytes written in this transfer */
+    uint16_t wreg;                     /* the register the written data started at */
 } A6700CcgHpiState;
 
 /* the registers the master cannot change: the same set as dw_ccg_ro in sony-a6700-darwin.c */
@@ -23360,6 +23368,8 @@ static void a6700_ccg_hpi_reset_regs(A6700CcgHpiState *s)
     memset(s->mem, 0, sizeof(s->mem));
     s->addr = 0;
     s->an = 0;
+    s->wn = 0;
+    s->wreg = 0;
     s->mem[0][0][0x00] = 0x01;         /* DEVICE_MODE: FW1 [A] */
 }
 
@@ -23374,6 +23384,29 @@ static void a6700_ccg_hpi_reset_complete(A6700CcgHpiState *s)
 {
     s->mem[0][0][A6700_CCG_HPI_RESP] = A6700_CCG_HPI_RESET_COMPLETE;
     s->mem[0][0][A6700_CCG_HPI_INTR] |= 0x01;
+}
+
+/* the transfer ended: a write to a command register gets its response */
+static void a6700_ccg_hpi_command_done(A6700CcgHpiState *s)
+{
+    if (s->wn) {
+        switch (s->wreg) {
+        case 0x002C:
+        case 0x0030:
+            s->mem[0][0][A6700_CCG_HPI_RESP] = A6700_CCG_HPI_SUCCESS;
+            s->mem[0][0][A6700_CCG_HPI_INTR] |= 0x01;
+            break;
+        case 0x1006:
+        case 0x1024:
+        case 0x1043:
+        case 0x1044:
+        case 0x104A:
+            s->mem[1][4][A6700_CCG_HPI_PORT_RESP & 0xFF] = A6700_CCG_HPI_SUCCESS;
+            s->mem[0][0][A6700_CCG_HPI_INTR] |= 0x02;
+            break;
+        }
+    }
+    s->wn = 0;
 }
 /* test-block-end: ap-ccg-hpi */
 
@@ -23441,8 +23474,13 @@ static int a6700_ccg_hpi_event(I2CSlave *i2c, enum i2c_event event)
 {
     A6700CcgHpiState *s = A6700_CCG_HPI(i2c);
 
+    if (event == I2C_FINISH) {
+        a6700_ccg_hpi_command_done(s);
+        a6700_ccg_hpi_int_update(s);
+    }
     if (event == I2C_START_SEND || event == I2C_FINISH) {
         s->an = 0;
+        s->wn = 0;
     }
     return 0;
 }
@@ -23458,6 +23496,9 @@ static int a6700_ccg_hpi_send(I2CSlave *i2c, uint8_t data)
         s->addr |= (uint16_t)(data << 8);
         s->an = 2;
     } else {
+        if (!s->wn++) {
+            s->wreg = s->addr;
+        }
         a6700_ccg_hpi_put(s, s->addr++, data);
         a6700_ccg_hpi_int_update(s);
     }

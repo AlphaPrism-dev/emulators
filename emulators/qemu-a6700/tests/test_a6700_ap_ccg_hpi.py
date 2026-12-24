@@ -42,6 +42,18 @@ int main(void)
            a6700_ccg_hpi_get(&s, 0x0006), a6700_ccg_hpi_get(&s, 0x007E));
     a6700_ccg_hpi_put(&s, 0x1024, 0x5A);    /* EVENT_MASK is stored */
     printf("mask %02x\n", a6700_ccg_hpi_get(&s, 0x1024));
+    s.wreg = 0x1800; s.wn = 8;              /* write data memory: no command, no response */
+    a6700_ccg_hpi_command_done(&s);
+    printf("data int=%d intr=%02x\n", a6700_ccg_hpi_int_level(&s), a6700_ccg_hpi_get(&s, 0x0006));
+    s.wreg = 0x1006; s.wn = 1;              /* port command: SUCCESS in the port response */
+    a6700_ccg_hpi_command_done(&s);
+    printf("port int=%d intr=%02x resp=%02x\n", a6700_ccg_hpi_int_level(&s),
+           a6700_ccg_hpi_get(&s, 0x0006), a6700_ccg_hpi_get(&s, 0x1400));
+    a6700_ccg_hpi_put(&s, 0x0006, 0x02);
+    s.wreg = 0x002C; s.wn = 1;              /* device command: SUCCESS in RESPONSE */
+    a6700_ccg_hpi_command_done(&s);
+    printf("device int=%d intr=%02x resp=%02x\n", a6700_ccg_hpi_int_level(&s),
+           a6700_ccg_hpi_get(&s, 0x0006), a6700_ccg_hpi_get(&s, 0x007E));
     a6700_ccg_hpi_reset_complete(&s);
     a6700_ccg_hpi_reset_regs(&s);
     printf("rereset int=%d intr=%02x resp=%02x mask=%02x\n", a6700_ccg_hpi_int_level(&s),
@@ -79,6 +91,9 @@ class ApCcgHpiTest(unittest.TestCase):
             "w1c-other int=1 intr=01 resp=80",
             "w1c int=0 intr=00 resp=80",
             "mask 5a",
+            "data int=0 intr=00",
+            "port int=1 intr=02 resp=02",
+            "device int=1 intr=01 resp=02",
             "rereset int=0 intr=00 resp=00 mask=00",
         ])
 
