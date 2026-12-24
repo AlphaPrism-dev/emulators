@@ -3374,23 +3374,36 @@ static void dw_supply_update(void)
 }
 
 /*
- * darwin-shutter [I wiring, A times], default on: the shutter unit behind P66 (drive output) and P65 (position contact).
- * The capture lists set P66 high and then wait for P65 high (states 0x17, 0x18), and set P66 low with a time stamp
- * before they wait for P65 low (states 0x0F, 0x20; 0x1D2B2, 0x1D298) [O code]. So the contact follows the drive: high
- * when the unit is cocked, low when the release has run. That these two pins are one mechanism is [I]; the two times
- * are [A]. An undriven P66 leaves the contact open.
+ * darwin-shutter [I wiring, A times], default on: the shutter unit's charge drive P66 and its busy signal P65.
+ * P65 is low at rest: the capture list waits for it low before an exposure with P66 high since start-up (state 0x20,
+ * co-sim: a P65 that stays high there blocks the capture) [O code]. After setting P66 high the firmware waits for
+ * P65 high (states 0x17, 0x18) [O code]; it sets P66 low with a time stamp before an exposure (state 0x0F, 0x1D298).
+ * So: a rising edge of P66 starts a charge during which P65 reads high; P66 low ends it. That the two pins are one
+ * mechanism is [I]; the start delay and the charge time are [A].
  */
-#define DW_SHUTTER_COCK_NS      (100 * 1000000LL)   /* [A] charge */
-#define DW_SHUTTER_RELEASE_NS   (5 * 1000000LL)     /* [A] curtain travel */
+#define DW_SHUTTER_START_NS     (1 * 1000000LL)     /* [A] */
+#define DW_SHUTTER_CHARGE_NS    (100 * 1000000LL)   /* [A] */
 static bool dw_shutter_on = true;
-static bool dw_shutter_drive;           /* file scope, layout-neutral */
+static bool dw_shutter_drive, dw_shutter_busy;  /* file scope, layout-neutral */
 static QEMUTimer *dw_shutter_timer;
 
+static void dw_shutter_set(bool busy)
+{
+    dw_shutter_busy = busy;
+    dw_pin_set(0x6, 0x5, busy);
+    error_printf("sony-a6700-darwin: shutter busy P65 %u (icount %" PRId64 ")\n", busy, dw_icount());
+    dw_exti_update();
+}
+
+/* first expiry: the charge begins; second: it is complete */
 static void dw_shutter_fire(void *opaque)
 {
-    dw_pin_set(0x6, 0x5, dw_shutter_drive);
-    error_printf("sony-a6700-darwin: shutter contact P65 %u (icount %" PRId64 ")\n", dw_shutter_drive, dw_icount());
-    dw_exti_update();
+    bool busy = !dw_shutter_busy;
+
+    dw_shutter_set(busy);
+    if (busy) {
+        timer_mod(dw_shutter_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_SHUTTER_CHARGE_NS);
+    }
 }
 
 static void dw_shutter_update(void)
@@ -3405,8 +3418,14 @@ static void dw_shutter_update(void)
     if (!dw_shutter_timer) {
         dw_shutter_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_shutter_fire, NULL);
     }
-    timer_mod(dw_shutter_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              (drive ? DW_SHUTTER_COCK_NS : DW_SHUTTER_RELEASE_NS));
+    if (drive) {
+        timer_mod(dw_shutter_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_SHUTTER_START_NS);
+    } else {
+        timer_del(dw_shutter_timer);
+        if (dw_shutter_busy) {
+            dw_shutter_set(false);
+        }
+    }
 }
 
 /* The AP's XPWR_OFF level and its pending edge (below). */
@@ -3417,7 +3436,7 @@ static void dw_line_reset(void *opaque)
 {
     dw_supply_on = dw_supply_cut = false;
     dw_poff_level = 1;
-    dw_shutter_drive = false;
+    dw_shutter_drive = dw_shutter_busy = false;
     if (dw_shutter_timer) {
         timer_del(dw_shutter_timer);
     }
@@ -6389,9 +6408,9 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "first (MFS5 RX/TX ISR pair); default: on, =off: QEMU's lowest number first");
     object_class_property_add_bool(oc, "darwin-shutter", dw_get_shutter, dw_set_shutter);
     object_class_property_set_description(oc, "darwin-shutter",
-                                          "[model] shutter unit behind P66 (drive) and P65 (position contact): the contact "
-                                          "follows the drive after the unit's charge or release time [I wiring, A "
-                                          "times] (default: on, =off: P65 stays low)");
+                                          "[model] shutter unit: a rising edge of the drive P66 starts a charge during "
+                                          "which the busy signal P65 reads high [I wiring, A times] (default: on, "
+                                          "=off: P65 stays low)");
     object_class_property_add_bool(oc, "darwin-battery-sim", dw_get_batsim, dw_set_batsim);
     object_class_property_set_description(oc, "darwin-battery-sim",
                                           "[stand-in] simulated power pack without authentication support, not an "
