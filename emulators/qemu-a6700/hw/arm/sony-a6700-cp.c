@@ -8064,7 +8064,8 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
     if (((p.hi >> 8) & 3) == 2) {
         return "AIC address space 2 is not modelled";
     }
-    if (!p.lo || !p.lb || p.lb > 0x4000 || p.lines > 0x4000) {
+    /* lo 0 is a real address in space 1 (the left strip of a two-CamCore picture) */
+    if ((!p.lo && !((p.hi >> 8) & 3)) || !p.lb || p.lb > 0x4000 || p.lines > 0x4000) {
         return "address, line size or line count not decodable";
     }
     for (uint32_t i = 0; i < p.lines; i++) {
