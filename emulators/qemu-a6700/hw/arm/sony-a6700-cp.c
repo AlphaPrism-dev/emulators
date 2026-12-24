@@ -8373,7 +8373,8 @@ static void cp_touch_lines(void)
 /*
  * The driver pulses P11.13 high for 350 ms (Backup 0x00F90A2F/30 = port 11 pin 13; 0x6ACD12, 0x6ACD9E), keeps a
  * "waiting" flag 0x16E7580 and takes the next INT as "controller ready" without reading a frame (0x1E9BDE);
- * until then a touch is consumed [O].  So the controller pulses INT once after the release [I]; 100 ms [A].
+ * until then a touch is consumed [O].  So the controller pulses INT once after the release [I]; after 5 ms [A],
+ * ahead of a suspend queued behind the enable, which holds the reset again (seen with 100 ms: no second pulse).
  * A pulse still due is not saved (input state).
  */
 static QEMUTimer *cp_touch_boot_timer;
@@ -8394,7 +8395,7 @@ static void cp_touch_reset_line(void *opaque, int n, int level)
     if (level) {
         timer_del(cp_touch_boot_timer);
     } else if (cp_touch_reset_pin) {
-        timer_mod(cp_touch_boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
+        timer_mod(cp_touch_boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
     }
     cp_touch_reset_pin = level;
 }
