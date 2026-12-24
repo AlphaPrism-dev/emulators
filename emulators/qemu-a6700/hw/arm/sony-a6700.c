@@ -2330,8 +2330,9 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         /*
          * scu-cmd: the AP's clock change command [O upm.ko 0xB018, k_upm_mp_dfs_driver_set_mode]: 0x101 to +0xF50,
          * +0xF60 bit 8 (busy) clear, the mode to +0xF5C, 1 to +0xF58, then poll until +0xF50 reads 1 in bits 0 and 8.
-         * +0xF50 is write-1-to-clear and the go sets bit 0 at once [A: no duration]; the other words are storage.
-         * Same block as the CP's cp-scu-cmd (there status +0xF48, go +0xF50).
+         * +0xF50 is write-1-to-clear and the go sets bit 0 at once [A: no duration]; the other words of
+         * +0xF40..+0xF5F are storage. +0xF60 is the current mode (status; 0 = full speed, also the reset value
+         * and the live snapshot's). Same block as the CP's cp-scu-cmd (there status +0xF48, go +0xF50).
          */
         if (word == 0xF50) {
             s->r[word >> 2] &= ~v;
@@ -25283,9 +25284,10 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_scu_cmd,
                                    sony_a6700_set_scu_cmd);
     object_class_property_set_description(oc, "scu-cmd",
-                                          "[model] SCU clock change command 0xF1388F40..F5F (upm.ko DFS): +0xF50 "
-                                          "write-1-to-clear status, set by the go write to +0xF58; =off leaves "
-                                          "plain words, upm polls for ever (default: on)");
+                                          "[model] SCU clock change command 0xF1388F40..F63 (upm.ko DFS): +0xF50 "
+                                          "write-1-to-clear status, set by the go write to +0xF58, which also puts "
+                                          "the mode of +0xF5C into the status +0xF60; =off leaves plain words, upm "
+                                          "polls for ever (default: on)");
     object_class_property_add_bool(oc, "scu-size-2k",
                                    sony_a6700_get_scu_size_2k,
                                    sony_a6700_set_scu_size_2k);

@@ -144,7 +144,7 @@ has an `=off` control that restores the pre-E6700002 behaviour:
 | Option | Machine | What it does | Backing |
 |---|---|---|---|
 | `scu-decode` | AP | SET/CLR alias only for CLKEN/CLKSEL/RESET banks and `0x400..0x7FF`, PLL words plain; BOOTMODE `+0xF10` write-ignored, `+0xF1C/+0xF20` plain latches (wired to nothing unless the opt-in `spi0-link`, E6700003, forwards them to the CP) | bank layout [O] GPL `regs-scu.h`/`platform.h`; `+0xF10/+0xF1C/+0xF20` [W] upstream `scu.h` only |
-| `scu-cmd` | AP | Clock change command `+0xF40..+0xF5F`: `+0xF50` write-1-to-clear status, set by the go write to `+0xF58`; without it `upm.ko` polls for ever and the CP never gets "fixed DFS mode" | [O] `upm.ko` `0xB018`; [A] completes at once |
+| `scu-cmd` | AP | Clock change command `+0xF40..+0xF63`: `+0xF50` write-1-to-clear status, set by the go write to `+0xF58`, which also puts the mode written to `+0xF5C` into the status `+0xF60` [I]; without it `upm.ko` polls for ever and the CP never gets "fixed DFS mode" | [O] `upm.ko` `0xB018`; [A] completes at once |
 | `tca` | AP | Type-C block `0xF10D0000`, ACK latch | [O] GPL `cxd-phy.c`; reached only with `dwc3-gadget=on` (the GPL probe checks GSNPSID first) |
 | `xreset-req` | AP | GPIO P0.9 XRESET_REQ requests a guest reset | [O] GPL `pm_core.c`; needs `gpio-model` (see above) |
 | `timer-count-reset` | AP | PBL timer `+0x4` bit 4 resets the counter also with `hwtimer-irq=off` | [W] upstream; [O] the kernel writes `0x11`, meaning [I] |

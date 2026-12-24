@@ -99,8 +99,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700SioState, A6700_SIO)
 #define SIO_CFG_IE      BIT(24)
 #define SIO_DATA        0x100
 #define SIO_LOG_MAX     32
-/* J.2 [A]: host wall budget for the peer's answers to one START (HELLO, then XFER), a safety stop. */
-#define SIO_WAIT_US     (10 * G_USEC_PER_SEC)
+/*
+ * J.2 [A]: host wall budget for the peer's answers to one START (HELLO, then XFER). A pure hang guard: a dead
+ * peer closes the socket (SIO-PEER-CLOSED), and a healthy peer on a busy host can take more than 10 s.
+ */
+#define SIO_WAIT_US     (120 * G_USEC_PER_SEC)
 /* plan Y.1 [I]: the CP's SIO clock (E9865 CP_SIO_CLK_HZ) and fallback (B+0x14 = 0); the AP loader writes +0x14 = 0x03000000 */
 #define SIO_CLK_HZ      47000000ULL
 #define SIO_FALLBACK_NS 100000

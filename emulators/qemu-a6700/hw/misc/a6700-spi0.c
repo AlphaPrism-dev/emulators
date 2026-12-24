@@ -185,7 +185,7 @@ static bool spi0_cut_stop;      /* plan U.1: the current stop is an SIO cut (a67
  */
 #define SPI0_MEM_MAX         A6700_SPI0_MEM_REC_BYTES /* data bytes per record */
 #define SPI0_MEM_QUEUE_MAX   65536                  /* records per queue (plan Q.3 bound) */
-#define SPI0_MEM_WAIT_US     (10 * G_USEC_PER_SEC)  /* host budget of one load answer [A] */
+#define SPI0_MEM_WAIT_US     (120 * G_USEC_PER_SEC) /* hang guard of one load answer [A]; not a busy-host limit */
 #define SPI0_MEM_HDR         12                     /* plan AM: MEM_WR/MEM_RD body {u64 addr, u32 n} */
 #define SPI0_MEM_RD_MAX      A6700_SPI0_MEM_RD_MAX  /* load size per frame, both directions (plan AO: forward DMA reads too) */
 
@@ -1731,9 +1731,10 @@ static bool spi0_rd_request(A6700Spi0State *s, uint64_t addr, uint32_t n, const 
     rc = spi0_mem_wait(s, deadline);
     spi0_rd_waiting = false;
     if (rc == SPI0_RX_TIMEOUT) {
-        char what[64];
+        char what[80];
 
-        g_snprintf(what, sizeof(what), "the %s did not answer a load within 10 s (host safety)", peer);
+        g_snprintf(what, sizeof(what), "the %s did not answer a load within %u s (host safety)", peer,
+                   (unsigned)(SPI0_MEM_WAIT_US / G_USEC_PER_SEC));
         spi0_mem_stop(s, "pcie-mem-timeout", what);
         return false;
     }
