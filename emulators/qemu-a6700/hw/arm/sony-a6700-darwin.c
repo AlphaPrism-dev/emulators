@@ -3287,6 +3287,25 @@ static void dw_line_update(void)
     }
 }
 
+/*
+ * The supply cut.  The firmware switches the camera's rails with a row of output pins; P68 is the last of the row to go
+ * high and the first to go low in the on/off sequences (0x1BC14 / 0x1BD16), and the off state clears it with P5C
+ * (0xA74A, the fast off 0x7AB2) [O].  That P68 feeds the AP and CP supply is [I].  Nothing in the model changes; the
+ * boundary sample reports the falling edge so that the launcher ends the run there.
+ */
+static bool dw_supply_on, dw_supply_cut;    /* file scope, layout-neutral */
+
+static void dw_supply_update(void)
+{
+    bool now = !(st_get(0x33018, 4) & BIT(8)) && (st_get(0x33218, 4) & BIT(8)) && (st_get(0x33418, 4) & BIT(8));
+
+    if (now != dw_supply_on) {
+        dw_supply_on = now;
+        dw_supply_cut = !now;
+        error_printf("sony-a6700-darwin: supply P68 %s (icount %" PRId64 ")\n", now ? "on" : "off", dw_icount());
+    }
+}
+
 static void dw_line_reset(void *opaque)
 {
     dw_line_level = dw_p09_level(st_get(0x33000, 4), st_get(0x33200, 4), st_get(0x33400, 4));
@@ -5211,6 +5230,9 @@ static void dw_io_write(void *opaque, hwaddr addr, uint64_t val64, unsigned size
                     if (ok && ((o < 4) || (o >= 0x200 && o < 0x204) || (o >= 0x400 && o < 0x404))) {
                         dw_line_update();       /* plan AV: PFR0, DDR0 or PDOR0 */
                     }
+                    if (ok && ((o >= 0x18 && o < 0x1C) || (o >= 0x218 && o < 0x21C) || (o >= 0x418 && o < 0x41C))) {
+                        dw_supply_update();     /* PFR6, DDR6 or PDOR6 */
+                    }
                     if (ok && o + size > 0x61C && o < 0x620) {
                         dw_epfr07_check();      /* plan Z.3: EPFR07 bit 30 is stored and logged once [U] */
                     }
@@ -6091,8 +6113,8 @@ static char *dw_get_timebase_boundary(Object *obj, Error **errp)
     char *out;
 
     base[strlen(base) - 1] = '\0';          /* drop the closing brace of the shared object */
-    out = g_strdup_printf("%s,\"power_gate\":{\"state\":%u,\"seton\":%s}}", base, st,
-                          st >= 1 ? "true" : "false");
+    out = g_strdup_printf("%s,\"power_gate\":{\"state\":%u,\"seton\":%s,\"supply_cut\":%s}}", base, st,
+                          st >= 1 ? "true" : "false", dw_supply_cut ? "true" : "false");
     g_free(base);
     return out;
 }
