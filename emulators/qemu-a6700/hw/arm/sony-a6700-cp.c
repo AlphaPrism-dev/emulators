@@ -16634,7 +16634,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports, the capture units' load "
         "request words read 0 (taken at once); at the frame end a DRAM write port of a started stage gets the "
         "scene of the simulated sensor, a static test pattern (colour bars, grey ramp, frame, corner mark) [A], "
-        "as reduced luminance in the geometry of its registers [A], then GO is cleared; a DSTLV R0/W0 port end sets "
+        "reduced to the geometry of its registers: DSTLV W0 (the live view frame) in colour as YC 4:2:2 at one byte "
+        "per pixel, any other port as luminance [A]; then GO is cleared; a DSTLV R0/W0 port end sets "
         "its status bit in the port group page 0xF3C91000/0xF3D91000 (W1C, enable +8) and raises INTID 0x42/0x44 "
         "[I/A], so the resize engine ends its job and starts the next; frame timing [A]. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
