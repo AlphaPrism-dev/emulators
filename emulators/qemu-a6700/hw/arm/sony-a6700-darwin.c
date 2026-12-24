@@ -4160,21 +4160,30 @@ static void mfs5_idle_arm(void)
 
 /* test-block-begin: darwin-batsim */
 /*
- * [stand-in] A simulated power pack without authentication support, NOT an NP-FZ100. It answers the ordinary requests of
- * the Darwin pack link: register reads (0x30, 0x3C) and the camera's commands. It truthfully reports that it does not
- * support authentication (the register reads 0) and leaves the decision to the firmware. It answers no authentication
- * message and never sends 0xCC.
+ * [stand-in] A simulated power pack without authentication support, NOT an NP-FZ100. It reports that it does not
+ * support authentication (that register reads 0) and leaves the decision to the firmware. It answers no authentication
+ * message.
  *
- * Link layer, decoded from the Darwin frame builder 0x10830 and parser 0x10DB0 [O]: each message byte travels as the pair
- * (0x80, byte), TDR carries the inverse of it, a message is b0, b1, b2 (low nibble: payload count), payload, check.
- * A reply carries its own b0 and b1, so it goes out in the window of the next request [I]; the pack drives SIN with its
- * own line (two data wires) [A].
+ * Link layer, decoded from the Darwin frame builder 0x10830, the transfer 0x1B660/0x1B63A and the parser 0x10DB0: each
+ * message byte travels as the pair (0x80, byte), TDR carries the inverse of it, a message is b0, b1, b2 (low nibble:
+ * payload count), payload, check [O]. The camera reads the reply from the characters clocked in the same window, parsed
+ * from its start [O], so the pack answers inside the camera's own message on one data wire [I]: the wire echoes the
+ * camera's bytes, the pack turns b0 into the reply type (0x30, 0x50, 0xC0 to 0x3C, 0x5C, 0xCC), fills the bytes a read
+ * leaves empty and fills the check slot.
+ *
+ * After the 0x5C exchange the messages are scrambled with a table of the Darwin image, which the model reads from guest
+ * memory; the seed 0x5C carries selects the start and the step [O].
  */
+#define BATSIM_SCRAMBLE_AT  0x388F0
+#define BATSIM_SCRAMBLE_LEN 13
+
 typedef struct {
-    uint8_t msg[12];             /* the request being received */
-    uint8_t next[12], next_len;  /* the reply for the next window */
-    uint8_t out[12], out_len;    /* the reply of this window */
+    uint8_t msg[12];             /* the request of this window, in plain */
+    uint8_t reply[12];           /* the message the camera reads from it, in plain */
+    uint8_t line0;               /* b0 as it comes on the wire */
     unsigned at;                 /* character index in this window */
+    unsigned idx, step;          /* position in the scrambling table */
+    bool scrambled;
     bool in, done;               /* in a window; the request is complete */
 } DwBatSim;
 
@@ -4216,7 +4225,6 @@ static uint8_t batsim_check(const uint8_t *m, unsigned n)
     return 0x80 | (exp & 0x7F);
 }
 
-/* a complete request: build the reply for the next window */
 /* the 0xCC messages with which the firmware's start-up list tells the pack about the camera (table 0x38900) [O] */
 static bool batsim_camera_write(uint8_t b1, uint8_t b2)
 {
@@ -4232,79 +4240,88 @@ static bool batsim_camera_write(uint8_t b1, uint8_t b2)
     return false;
 }
 
-static void batsim_request(DwBatSim *s)
+/* whether the pack puts a check byte on this request; without one the camera reads no reply */
+static bool batsim_answers(uint8_t b0, uint8_t b1, uint8_t b2)
 {
-    uint8_t b0 = s->msg[0], b1 = s->msg[1], b2 = s->msg[2];
-    unsigned n;
-
-    s->next_len = 0;
-    if (b0 == 0x30 || b0 == 0x3C) {                     /* read of one register or of a block */
-        n = b2 & 0x0F;
-        if (n > 8) {
-            return;
-        }
-    } else if (b0 == 0x50 || b0 == 0xC0 || b0 == 0xC1 || b0 == 0x5C ||
-               (b0 == 0xCC && batsim_camera_write(b1, b2))) {
-        /*
-         * Acknowledged with an empty data message. 0x5C carries the seed of the optional payload scrambling: a real
-         * pack answers it in kind and scrambles from then on; this one does not, so the link stays plain [A].
-         */
-        n = 0;
-    } else if (!b0 && !b1 && !b2) {
-        n = 0;                                          /* the idle message of a link start */
-    } else {
-        return;                                         /* unknown, any other 0xCC included: no reply */
+    switch (b0) {
+    case 0x00:
+        return !b1 && !b2;                              /* the idle message of a link start */
+    case 0x30: case 0x3C: case 0x50: case 0x5C: case 0xC0: case 0xC1:
+        return true;
+    case 0xCC:
+        return batsim_camera_write(b1, b2);
+    default:
+        return false;
     }
-    /* the idle message is answered in kind: the firmware then sends its first request [I, the answer is A] */
-    s->next[0] = b0 ? 0x3C : 0;
-    s->next[1] = b1;
-    s->next[2] = (b2 & 0xF0) | n;
-    for (unsigned i = 0; i < n; i++) {
-        s->next[3 + i] = batsim_reg(b2 >> 4, (uint8_t)(b1 + i));
-    }
-    s->next[3 + n] = batsim_check(s->next, n);
-    s->next_len = 4 + n;
 }
 
-/* one character of the link: tdr is the byte Darwin sends, the result is the byte on SIN */
-static uint8_t batsim_char(DwBatSim *s, uint8_t tdr)
+/*
+ * One character of the link: tdr is the byte Darwin sends, tab the scrambling table, the result is the byte on SIN.
+ * The wire shows the camera's byte wherever the pack does not drive it.
+ */
+static uint8_t batsim_char(DwBatSim *s, uint8_t tdr, const uint8_t *tab)
 {
-    uint8_t x = ~tdr, sin;
-    unsigned at;
+    uint8_t x = ~tdr, k, plain, out;
+    unsigned at, i, n;
 
     if (!s->in || (s->done && x == 0x80)) {             /* a new window begins with its first marker */
         if (x != 0x80) {
-            return 0xFF;
+            return x;
         }
-        memcpy(s->out, s->next, sizeof(s->out));
-        s->out_len = s->next_len;
-        s->next_len = 0;
         s->at = 0;
         s->in = true;
         s->done = false;
     }
     at = s->at++;
-    sin = at / 2 < s->out_len ? (at & 1 ? s->out[at / 2] : 0x80) : 0xFF;
     if (s->done) {
-        return sin;                                     /* the padding after the request */
+        return x;                                       /* the padding after the message */
     }
     if (!(at & 1)) {
-        if (x != 0x80) {
-            s->in = false;                              /* not a request: wait for the next marker */
-        }
-    } else {
-        unsigned i = at / 2, n;
-
-        s->msg[i] = x;
-        n = i >= 2 ? s->msg[2] & 0x0F : 0;
-        if (n > 8) {
-            s->in = false;
-        } else if (i >= 2 && i == n + 3) {              /* the check slot ends the request */
-            s->done = true;
-            batsim_request(s);
+        s->in = x == 0x80;                              /* else: not a message, wait for the next marker */
+        return x;
+    }
+    i = at / 2;
+    if (!i) {
+        s->line0 = x;
+        if (!x) {
+            s->scrambled = false;                       /* the idle message is sent in plain */
         }
     }
-    return sin;
+    k = s->scrambled ? tab[(s->idx + i * s->step) % BATSIM_SCRAMBLE_LEN] : 0;
+    n = i > 2 ? s->msg[2] & 0x0F : 0;
+    plain = x ^ k;
+    out = x;
+    if (!i) {
+        s->msg[0] = plain;
+        s->reply[0] = plain ? plain | 0x0C : 0;         /* the reply type */
+        out = s->reply[0] ^ k;
+    } else if (i < 3) {
+        s->msg[i] = s->reply[i] = plain;                /* b1 and b2: the echo */
+        if (i == 2 && (plain & 0x0F) > 8) {
+            s->in = false;
+        }
+    } else if (i < n + 3) {
+        s->msg[i] = s->reply[i] = plain;
+        if (s->msg[0] == 0x30 || s->msg[0] == 0x3C) {   /* a read: the camera leaves the bytes to the pack */
+            s->reply[i] = batsim_reg(s->msg[2] >> 4, (uint8_t)(s->msg[1] + i - 3));
+            out = s->reply[i] ^ k;
+        }
+    } else {                                            /* the check slot ends the message */
+        s->done = true;
+        if (batsim_answers(s->msg[0], s->msg[1], s->msg[2])) {
+            s->reply[i] = batsim_check(s->reply, n);
+            out = s->reply[i] ^ k;
+        }
+        if (s->scrambled) {                             /* the camera's parser used n + 4 table entries */
+            s->idx = (s->idx + (n + 4) * s->step) % BATSIM_SCRAMBLE_LEN;
+        }
+        if (s->msg[0] == 0x5C) {
+            s->scrambled = true;
+            s->idx = s->msg[1] >> 4;
+            s->step = (s->msg[1] & 0x0F) % BATSIM_SCRAMBLE_LEN;
+        }
+    }
+    return out;
 }
 /* test-block-end: darwin-batsim */
 
@@ -4340,7 +4357,10 @@ static uint8_t dw_mfs2_sin(void)
      */
     if (dw_batsim_on && (st_get(0x3361C, 4) & (1u << 31))) {
         bool was = dw_batsim.done;
-        uint8_t sin = batsim_char(&dw_batsim, dw_mfs[2].x.sh);
+        uint8_t tab[BATSIM_SCRAMBLE_LEN], sin;
+
+        address_space_read(&address_space_memory, BATSIM_SCRAMBLE_AT, MEMTXATTRS_UNSPECIFIED, tab, sizeof(tab));
+        sin = batsim_char(&dw_batsim, dw_mfs[2].x.sh, tab);
 
         if (dw_batsim.done && !was) {
             dw_batsim_log(dw_batsim.msg);
