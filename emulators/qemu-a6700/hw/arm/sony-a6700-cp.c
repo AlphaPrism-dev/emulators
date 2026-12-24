@@ -10731,6 +10731,12 @@ static const MemoryRegionOps cp_zpd_ops = {
 #define CP_SGC_INTID      48
 #define CP_SGC_STATUS     0xF3480048ULL      /* +0x48 A, +0x4C B, +0x50 enable A, +0x54 enable B */
 #define CP_SGC_RUN        0xF348100CULL
+/*
+ * [O] +0x1010 bit 0 is set before the run write +0x100C; a start with +0x100C bit 0 clear first requires it to read 0
+ * ("SGC1 start failed" else, 0x266CE0), and the stop loops on it (0x2669AC). [I] the hardware clears it when it takes
+ * the start: at once without +0x100C bit 0, else at the next frame start.
+ */
+#define CP_SGC_START      0xF3481010ULL
 #define CP_SGC_VTOTAL     0xF3481020ULL
 /*
  * [O] the exposure request programs up to two general interrupts of SGC1 at a line of the frame (+0x1054 / +0x1050,
@@ -10918,10 +10924,21 @@ static void cp_sgc_update(CpSgc *m)
 }
 
 /* Group A at a frame start; the timer then ends the readout (group B). */
+/* The generator took the start request. */
+static void cp_sgc_started(void)
+{
+    uint32_t v = address_space_ldl_le(&address_space_memory, CP_SGC_START, MEMTXATTRS_UNSPECIFIED, NULL);
+
+    if (v & 1) {
+        address_space_stl_le(&address_space_memory, CP_SGC_START, v & ~1u, MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+}
+
 static void cp_sgc_frame_start(CpSgc *m, int64_t now)
 {
     int64_t still;
 
+    cp_sgc_started();
     m->status[0] |= 1;
     cp_sgc_update(m);
     for (unsigned n = 0; n < 2; n++) {
@@ -11000,7 +11017,12 @@ static void cp_sgc_run_write(void *opaque, hwaddr off, uint64_t v, unsigned size
     if (!(v & CP_SGC_RUN_BIT)) {
         timer_del(m->timer);
         cp_still_busy = 0;
-    } else if (!timer_pending(m->timer)) {
+        return;
+    }
+    if (!(v & 1)) {
+        cp_sgc_started();       /* no external V to wait for */
+    }
+    if (!timer_pending(m->timer)) {
         m->phase = 0;
         timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
     }
