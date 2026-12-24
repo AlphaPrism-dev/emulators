@@ -7840,9 +7840,10 @@ static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
  * [O] the live view capture ports (channel table 0x10E391C): CLV ch41..50, TDLLV ch81..83 and DSTLV0/1 ch73..80.
  * [I] TDLLV and DSTLV take their input from CLV L2 (ch49 -> IIB4 -> ch81), so their frame ends with the L2 frame.
  * write: a W port (+0x280 / +0x380 of the DSTLV groups), else a read port.
- * [O] AIF167 and AIF168 (FOPD unit, started by 0x262740 through 0xB45370; channel table entries 0xF3580380 and
- * 0xF3582200) refuse the next start while GO is still set.  [I] They end with the frame like the others while the unit
- * runs (+0x400 bit 0); AIF168 is a read port by its offset.  [U] the content of a focus detection frame:
+ * [O] AIF167, AIF168 and AIF170 (FOPD unit, started by 0x262740 through 0xB45370; channel table 0x10E391C entries
+ * 0xF3580380, 0xF3582200, 0xF3582300) refuse the next start while GO is still set.  [I] They end with the frame like
+ * the others while the unit runs (+0x400 bit 0).  [I] The table's second word marks the direction (top byte 0xFF:
+ * write port, 0: read port), as for the ports of known direction.  [U] the content of a focus detection frame:
  * nothing is detected; an on-chip destination gets no data, a DRAM one the scene luminance like every write port [A].
  * [U] a completion interrupt: none is raised.
  */
@@ -7852,8 +7853,9 @@ static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C80200ULL, false }, { 0xF3C80300ULL, true },  { 0xF3C80380ULL, true },
     { 0xF3C91200ULL, false }, { 0xF3C91280ULL, true },  { 0xF3C91300ULL, false }, { 0xF3C91380ULL, true },
     { 0xF3D91200ULL, false }, { 0xF3D91280ULL, true },  { 0xF3D91300ULL, false }, { 0xF3D91380ULL, true },
-    { 0xF3580380ULL, true },        /* AIF167, FOPD focus detection output */
-    { 0xF3582200ULL, false },       /* AIF168, FOPD source */
+    { 0xF3580380ULL, false },       /* AIF167, FOPD source */
+    { 0xF3582200ULL, true },        /* AIF168, FOPD focus detection output */
+    { 0xF3582300ULL, true },        /* AIF170, FOPD focus detection output */
 };
 /* file scope, not CpCev: the snapshot blob layout stays (section 10) */
 static uint32_t cp_cev_dma_frames;
@@ -16668,7 +16670,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "reduced to the geometry of its registers: DSTLV W0 (the live view frame) in colour as YC 4:2:2 at one byte "
         "per pixel, any other port as luminance [A]; then GO is cleared; a DSTLV R0/W0 port end sets "
         "its status bit in the port group page 0xF3C91000/0xF3D91000 (W1C, enable +8) and raises INTID 0x42/0x44 "
-        "[I/A], so the resize engine ends its job and starts the next; the focus detection ports AIF167/168 end with the "
+        "[I/A], so the resize engine ends its job and starts the next; the focus detection ports AIF167/168/170 end with the "
         "frame too (no detection result [U]); frame timing [A]. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
