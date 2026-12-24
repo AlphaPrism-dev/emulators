@@ -4018,10 +4018,17 @@ static struct {
  *   [A] the panel shows pictures until a display-off or sleep-in command arrives.
  * The picture is the one on the glass in its own frame (the physical turn of the screen is not
  * applied); touch positions stay in that frame.
- * Long packets, other commands, the transfer status and read-back are not modelled.
+ * The port's command interface (0x724DFA, the only code that writes it) [O]: a long packet's
+ *   payload goes to +0x070 (32-bit words), +0x034 selects the speed mode, then each header goes
+ *   to +0x06C (DT | VC << 6 | byte1 << 8 | byte2 << 16; long packets carry the word count).  It
+ *   then polls +0x074: bit 0 = done, bit 2 = error, and reads the sticky error bits 10:8 of
+ *   +0x0C0 (they read 0 here).  No code reads a reply from the panel and no interrupt is used.
+ *   [A] a transfer is done at once: +0x074 bit 0 reads 1 after a header write.
+ * Payloads and other commands (gamma, power, brightness tables) have no effect here.
  */
 #define CP_PNL_DSI_BASE     0xF1250000ULL
 #define CP_PNL_DSI_HDR      0x6C
+#define CP_PNL_DSI_STATUS   0x74
 static bool cp_panel_dcs = true;
 static struct {
     uint8_t address_mode;
@@ -4343,7 +4350,8 @@ static void cp_panel_frame(int64_t now)
 /* After the store of a VPH extension-window word: GO of port R5 latches the registers, a clear stops it. */
 static void cp_panel_written(CpRegs *r, hwaddr word)
 {
-    if (cp_pnl.on && cp_panel_dcs && r->base == CP_PNL_DSI_BASE && word == CP_PNL_DSI_HDR) {
+    if (cp_panel_dcs && r->base == CP_PNL_DSI_BASE && word == CP_PNL_DSI_HDR) {
+        r->r[CP_PNL_DSI_STATUS >> 2] |= 1;
         cp_panel_dcs_header(r->r[CP_PNL_DSI_HDR >> 2]);
         return;
     }
