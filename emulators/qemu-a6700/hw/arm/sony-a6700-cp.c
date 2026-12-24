@@ -4955,9 +4955,9 @@ static uint32_t cp_siop_status_frames;
 
 /*
  * cp-camera-posture (part of cp-sio-peer-bonobo): the two acceleration sensors behind the MCU.  [O] In real CP
- * RAM both reply kinds carry, at bytes 10..15 and 16..21, two three-axis s16 vectors, (-8100, -100, -200) and
- * (8200, -300, -400): about one g of 8192 on the first axis, opposite signs.  [I] That axis is the camera's
- * vertical.  [A] The model is the camera level and at rest: exactly one g on it, nothing on the other two.
+ * RAM both reply kinds carry, at bytes 10..15 and 16..21, two three-axis s16 vectors: about one g (8192) on the
+ * first axis with opposite signs, small values on the other two.  [I] That axis is the camera's vertical.
+ * [A] The model is the camera level and at rest: exactly one g on it, nothing on the other two.
  * "inverted" turns both signs, "off" sends zero vectors (no gravity: a camera in free fall).  [U] Which of the
  * other axes is the lens axis, so no portrait posture is offered.
  */
