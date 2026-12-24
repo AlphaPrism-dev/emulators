@@ -27,4 +27,5 @@
 0027-a6700-patch-jit_protect.patch
 0028-a6700-patch-rr_stop_park.patch
 0029-a6700-patch-ckpt_hooks.patch
-0030-a6700-build-integration.patch
+0030-a6700-patch-host_speed.patch
+0031-a6700-build-integration.patch

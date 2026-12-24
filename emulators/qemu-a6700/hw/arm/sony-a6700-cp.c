@@ -66,6 +66,7 @@
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
 #include "a6700-logrl.h"
+#include "a6700-sha.h"
 #include "a6700-snap.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
@@ -1542,7 +1543,7 @@ static void cp_adam_log_regions(const char *when)
             p = cp_adam_fe + (base - CP_ADAM_FE_BASE);
         }
         /* hash from the region base to the highest written byte */
-        sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, p, cp_adam.region_hi[r] - base);
+        sha = a6700_sha256_hex(p, cp_adam.region_hi[r] - base);
         fprintf(stderr, "adam-stub: region %s adam=0x%08x len=0x%x written=[0x%08x,0x%08x) "
                 "sha256=%s (%s)\n", cp_adam_regions[r].name, base,
                 cp_adam.region_hi[r] - base, cp_adam.region_lo[r], cp_adam.region_hi[r],
@@ -3031,7 +3032,7 @@ static void cp_bootrom_map(SonyA6700CpState *s, MemoryRegion *sysmem)
                      CP_BOOTROM_SIZE);
         exit(1);
     }
-    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)data, len);
+    sum = a6700_sha256_hex((const guchar *)data, len);
     memory_region_init_rom(rom, NULL, "cp.bootrom", CP_BOOTROM_SIZE, &error_fatal);
     memcpy(memory_region_get_ram_ptr(rom), data, len);
     memory_region_add_subregion(sysmem, CP_BOOTROM_BASE, rom);
@@ -4105,7 +4106,7 @@ static void cp_panel_forget_old(void)
 static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
 {
     size_t bytes = (size_t)w * h * 2;
-    g_autofree gchar *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, cp_pnl.img, bytes);
+    g_autofree gchar *sha = a6700_sha256_hex(cp_pnl.img, bytes);
     g_autofree gchar *stem = g_strdup_printf("surf0-c%04" PRIu64 "-draw%016" PRIu64 "-%ux%u-rgba4444",
                                              cp_pnl.emitted, cp_pnl.emitted + 1, w, h);
     g_autofree gchar *raw_path = g_strdup_printf("%s/%s.raw", cp_scanout_dir, stem);
@@ -4335,16 +4336,33 @@ static void cp_panel_frame(int64_t now)
         /* OSD over the video (or black): c' = (c * a + v * (15 - a)) / 15 (rounded), opaque */
         bool same = !cp_pnl.black && cp_pnl.w == w && cp_pnl.h == h;
         g_autofree uint8_t *out = g_malloc(bytes);
+        const uint8_t *osd = NULL, *osd_was = NULL, *vid = NULL, *vid_was = NULL;
 
         for (uint32_t y = 0; y < h; y++) {
+            uint32_t gy = cp_dcs.address_mode & 0x40 ? h - 1 - y : y;
+            uint8_t *row = out + 2 * (size_t)gy * w;
+
+            if (osd_bytes) {
+                osd = cp_pnl.raw + 2 * (size_t)(y * osd_h / h) * osd_w;
+            }
+            if (video) {
+                vid = cp_pnl.vid + (size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w;
+            }
+            /* the same source bytes as one row before give the same row (host time only) */
+            if (y && (!osd || osd == osd_was || !memcmp(osd, osd_was, 2 * osd_w)) &&
+                (!vid || vid == vid_was || !memcmp(vid, vid_was, cp_pnl.vid_w))) {
+                memcpy(row, cp_dcs.address_mode & 0x40 ? row + 2 * w : row - 2 * w, 2 * w);
+                continue;
+            }
+            osd_was = osd;
+            vid_was = vid;
             for (uint32_t x = 0; x < w; x++) {
                 unsigned a = 0, c[3] = { 0, 0, 0 };
                 uint8_t v8[3] = { 0, 0, 0 };
 
                 if (osd_bytes) {
                     unsigned ox = x * osd_w / w;
-                    uint16_t v = lduw_le_p(cp_pnl.raw + 2 * ((size_t)(y * osd_h / h) * osd_w +
-                                                             (osd_rev ? osd_w - 1 - ox : ox)));
+                    uint16_t v = lduw_le_p(osd + 2 * (osd_rev ? osd_w - 1 - ox : ox));
 
                     a = v & 15;
                     c[0] = (v >> 12) & 15;
@@ -4353,23 +4371,19 @@ static void cp_panel_frame(int64_t now)
                 }
                 if (video && cp_pnl_vid_plain) {
                     unsigned px = x * (cp_pnl.vid_w / 2) / w;
-                    const uint8_t *line = cp_pnl.vid + (size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w;
 
-                    cp_yc_rgb(line[2 * px + 1], line[2 * (px & ~1u)] - 128, line[2 * (px | 1u)] - 128, v8);
+                    cp_yc_rgb(vid[2 * px + 1], vid[2 * (px & ~1u)] - 128, vid[2 * (px | 1u)] - 128, v8);
                 } else if (video) {
                     unsigned px = x * cp_pnl.vid_w / w;     /* one buffer byte per pixel, in pairs */
 
-                    cp_yc4_rgb(cp_pnl.vid + (size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w + (px & ~1u),
-                               px & 1, v8);
+                    cp_yc4_rgb(vid + (px & ~1u), px & 1, v8);
                 }
                 for (int i = 0; i < 3; i++) {
                     c[i] = (c[i] * a + (v8[i] * 15 + 127) / 255 * (15 - a) + 7) / 15;
                 }
                 uint32_t gx = cp_dcs.address_mode & 0x80 ? w - 1 - x : x;
-                uint32_t gy = cp_dcs.address_mode & 0x40 ? h - 1 - y : y;
 
-                stw_le_p(out + 2 * ((size_t)gy * w + gx),
-                         (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
+                stw_le_p(row + 2 * (size_t)gx, (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
             }
         }
         if (same && !memcmp(out, cp_pnl.img, bytes)) {
@@ -7860,6 +7874,16 @@ static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
     }
 }
 
+/* Everything cp_scene_rgb() takes from y: rows with the same value are the same picture row. */
+static unsigned cp_scene_row(unsigned y)
+{
+    unsigned by = y - (CP_SCENE_H - CP_SCENE_BOX) / 2;
+
+    return (y < CP_SCENE_FRAME || y >= CP_SCENE_H - CP_SCENE_FRAME) | (y >= 32 && y < 224) << 1 |
+           (y >= 192 && y < 224) << 2 | (by < CP_SCENE_BOX) << 3 |
+           (by - CP_SCENE_BOX / 4 < CP_SCENE_BOX / 2) << 4 | (y < CP_SCENE_H * 2 / 3) << 5;
+}
+
 /* The RAW sample the sensor delivers at (x, y). */
 static unsigned cp_scene_raw(unsigned x, unsigned y)
 {
@@ -7886,10 +7910,15 @@ static unsigned cp_scene_still_raw(unsigned x, unsigned y, unsigned w, unsigned 
  * stand-in for the image pipe [A], not Sony's processing: demosaic by quad (the two greens averaged), black level
  * subtracted, white balance gains 1, and a linear tone curve (the scene's values are already display values).
  */
+static unsigned cp_scene_isp_y(unsigned py, unsigned h)
+{
+    return (unsigned)((uint64_t)(2 * py + 1) * CP_SCENE_H / (2 * h)) & ~1u;
+}
+
 static void cp_scene_isp(unsigned px, unsigned py, unsigned w, unsigned h, uint8_t rgb[3])
 {
     unsigned x = (unsigned)((uint64_t)(2 * px + 1) * CP_SCENE_W / (2 * w)) & ~1u;
-    unsigned y = (unsigned)((uint64_t)(2 * py + 1) * CP_SCENE_H / (2 * h)) & ~1u;
+    unsigned y = cp_scene_isp_y(py, h);
     unsigned v[3] = {
         cp_scene_raw(x, y), (cp_scene_raw(x + 1, y) + cp_scene_raw(x, y + 1)) / 2, cp_scene_raw(x + 1, y + 1)
     };
@@ -7922,6 +7951,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
 {
     g_autofree uint8_t *buf = NULL;
     uint32_t width, x0 = 0;
+    unsigned was = 0;
     CpAicPort p;
 
     cp_aic_port_get(regs, &p);
@@ -7959,7 +7989,11 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
     }
     buf = g_malloc(p.lb);
     for (uint32_t y = 0; y < p.lines; y++) {
-        for (uint32_t x = 0; x < p.lb; x += yc ? 2 : 1) {
+        unsigned sy = cp_scene_isp_y(y, p.lines);
+        unsigned kind = cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
+
+        /* buf still holds the row before; one of the same kind is equal (host time only) */
+        for (uint32_t x = y && kind == was ? p.lb : 0; x < p.lb; x += yc ? 2 : 1) {
             if (yc) {
                 uint8_t rgb[2][3];
 
@@ -7970,6 +8004,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
                 buf[x] = cp_scene_luma(x0 + x, y, width, p.lines);
             }
         }
+        was = kind;
         if (address_space_write(&address_space_memory, (hwaddr)cp_aic_line_pa(&p, y), MEMTXATTRS_UNSPECIFIED,
                                 buf, p.lb) != MEMTX_OK) {
             return "memory write failed";
@@ -12592,7 +12627,7 @@ static void cp_peer_pull_resp(CpLinkChardev *l, const uint8_t *p,
     }
     q = cp_peer_pull.q;
     cp_peer_pull.busy = false;
-    sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, p + 8, len);
+    sha = a6700_sha256_hex(p + 8, len);
     /* E9465 split: each chunk must carry exactly the requested sub-range */
     if (status != 0 ||
         len != MIN(cp_peer_pull.len - cp_peer_pull_split.off,
@@ -12657,7 +12692,7 @@ static void cp_peer_pull_resp(CpLinkChardev *l, const uint8_t *p,
             address_space_rw(&address_space_memory, cp_peer_pull.dst,
                              MEMTXATTRS_UNSPECIFIED, all, cp_peer_pull.len,
                              false);
-            sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, all,
+            sha = a6700_sha256_hex(all,
                                               cp_peer_pull.len);
         }
         len = cp_peer_pull.len;

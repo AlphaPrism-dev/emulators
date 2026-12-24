@@ -8,6 +8,7 @@ hw/arm/a6700-uart-tap.h hw/arm/a6700-uart-tap.h
 hw/arm/a6700-bcm-bt.h hw/arm/a6700-bcm-bt.h
 hw/arm/a6700-bcm-wlan.h hw/arm/a6700-bcm-wlan.h
 hw/arm/a6700-logrl.h hw/arm/a6700-logrl.h
+hw/arm/a6700-sha.h hw/arm/a6700-sha.h
 hw/arm/a6700-snap.h hw/arm/a6700-snap.h
 hw/arm/a6700-layout.h hw/arm/a6700-layout.h
 hw/arm/a6700-qemu-compat.h hw/arm/a6700-qemu-compat.h

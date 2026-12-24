@@ -64,6 +64,7 @@
 #include "a6700-bcm-bt.h"
 #include "a6700-bcm-wlan.h"
 #include "a6700-logrl.h"
+#include "a6700-sha.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-sio.h"
@@ -4305,7 +4306,7 @@ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
         tap->io_failed = true;
         return;
     }
-    sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, buf, surf->bytes);
+    sha = a6700_sha256_hex(buf, surf->bytes);
     a6700_scanout_analyse(surf, buf, &all_zero, &uniform, &first, &nonzero);
     /*
      * Declared content rule (E9253 section 5 A3): a non-empty picture needs more
@@ -4462,7 +4463,7 @@ static void a6700_scanout_record(A6700Scanout *tap, int idx, unsigned gpe,
         tap->draw_log_failed = true;
         return;
     }
-    sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, buf, surf->bytes);
+    sha = a6700_sha256_hex(buf, surf->bytes);
     a6700_scanout_analyse(surf, buf, &all_zero, &uniform, &first, &nonzero);
     clear = g_str_has_prefix(kind, "fill") && dst == surf->base &&
             w == surf->width && h == surf->height;
@@ -17296,7 +17297,7 @@ static void a6700_serve_pull_read(A6700LinkChardev *l, const uint8_t *p)
                      body + 8, len, false);
     stw_le_p(body + 4, 0);
     stw_le_p(body + 6, len);
-    sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, body + 8, len);
+    sha = a6700_sha256_hex(body + 8, len);
     if (!a6700_link_send(l, A6700_LINK_F_READ_RESP, body, 8 + len)) {
         error_printf("a6700-serve-pull: READ_RESP id %u could not be sent; "
                      "the CP pull is unanswered\n", id);
@@ -18638,7 +18639,7 @@ static void a6700_pciedma_link_read_resp(A6700Pciedma *s, uint32_t id,
                      MEMTXATTRS_UNSPECIFIED, (void *)data, len, true);
     s->link_pull.used = false;
     if (s->pull_valid) {
-        char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, len);
+        char *sha = a6700_sha256_hex(data, len);
 
         s->pull_valid = false;
         s->pull_done++;
