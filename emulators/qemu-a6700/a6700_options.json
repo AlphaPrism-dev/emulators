@@ -990,6 +990,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-sgc-irq": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-sio-idle": {
     "group": "param",
     "type": "uint32"

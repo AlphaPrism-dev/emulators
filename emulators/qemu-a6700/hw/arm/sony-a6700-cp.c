@@ -879,6 +879,7 @@ typedef struct SonyA6700CpState {
     bool vph_window;
     uint32_t aif_family;
     bool f348_window;
+    bool sgc_irq;
     bool zpd_window;
     bool camtdl_window;
     uint32_t tdlaif_ports;
@@ -10408,6 +10409,114 @@ static const MemoryRegionOps cp_zpd_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+/*
+ * cp-sgc-irq: the SGC frame interrupt of the CamCore group (still capture waits for it).
+ *
+ * [O] Driver: subscribe (0x266262..) clears its bits in status +0x48 (group A) / +0x4C (group B) and
+ * ORs them into enable +0x50 / +0x54; the handler 0x7726A4 reads each status word and writes it back.
+ * [O] Real CP RAM: handler 0x7726A5 sits in the interrupt table with INTID 48 [I: table layout]; the
+ * SGC1 sequencer 0x7745D6 subscribes group A bit 0. 0x266AC4 starts SGC1 by writing +0x100C = 0x1000x.
+ * [I] Group A bit 0 is the SGC1 period pulse while +0x100C bit 16 is set. [A] The period is one
+ * 59.94 Hz frame, not derived from the programmed counts. Group B has no modelled source.
+ */
+#define CP_SGC_INTID      48
+#define CP_SGC_STATUS     0xF3480048ULL      /* +0x48 A, +0x4C B, +0x50 enable A, +0x54 enable B */
+#define CP_SGC_RUN        0xF348100CULL
+#define CP_SGC_RUN_BIT    BIT(16)
+#define CP_SGC_PERIOD_NS  (1001 * NANOSECONDS_PER_SECOND / 60000)
+
+typedef struct CpSgc {
+    MemoryRegion status_mr, run_mr;
+    QEMUTimer *timer;
+    qemu_irq irq;
+    uint32_t status[2], enable[2], run;
+} CpSgc;
+
+static void cp_sgc_update(CpSgc *m)
+{
+    qemu_set_irq(m->irq, ((m->status[0] & m->enable[0]) | (m->status[1] & m->enable[1])) != 0);
+}
+
+static void cp_sgc_tick(void *opaque)
+{
+    CpSgc *m = opaque;
+
+    m->status[0] |= 1;
+    cp_sgc_update(m);
+    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
+}
+
+static uint64_t cp_sgc_status_read(void *opaque, hwaddr off, unsigned size)
+{
+    CpSgc *m = opaque;
+
+    return off < 8 ? m->status[off / 4] : m->enable[off / 4 - 2];
+}
+
+static void cp_sgc_status_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    CpSgc *m = opaque;
+
+    if (off < 8) {
+        m->status[off / 4] &= ~(uint32_t)v;          /* write one to clear */
+    } else {
+        m->enable[off / 4 - 2] = v;
+    }
+    cp_sgc_update(m);
+}
+
+static uint64_t cp_sgc_run_read(void *opaque, hwaddr off, unsigned size)
+{
+    return ((CpSgc *)opaque)->run;
+}
+
+static void cp_sgc_run_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    CpSgc *m = opaque;
+
+    m->run = v;
+    if (!(v & CP_SGC_RUN_BIT)) {
+        timer_del(m->timer);
+    } else if (!timer_pending(m->timer)) {
+        timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
+    }
+}
+
+static const MemoryRegionOps cp_sgc_status_ops = {
+    .read = cp_sgc_status_read,
+    .write = cp_sgc_status_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static const MemoryRegionOps cp_sgc_run_ops = {
+    .read = cp_sgc_run_read,
+    .write = cp_sgc_run_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/* Over the plain cp-f348-window pages. */
+static void cp_create_sgc(MemoryRegion *sysmem, DeviceState *gic)
+{
+    CpSgc *m = g_new0(CpSgc, 1);
+    A6700SnapBlob *b;
+
+    m->irq = qdev_get_gpio_in(gic, CP_SGC_INTID - 32);
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sgc_tick, m);
+    memory_region_init_io(&m->status_mr, NULL, &cp_sgc_status_ops, m, "cp-sgc-status", 16);
+    memory_region_add_subregion_overlap(sysmem, CP_SGC_STATUS, &m->status_mr, 1);
+    memory_region_init_io(&m->run_mr, NULL, &cp_sgc_run_ops, m, "cp-sgc-run", 4);
+    memory_region_add_subregion_overlap(sysmem, CP_SGC_RUN, &m->run_mr, 1);
+
+    b = a6700_snap_register("cp-sgc", 0, m, sizeof(*m));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSgc, status_mr));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSgc, run_mr));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSgc, timer));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSgc, irq));
+    a6700_snap_timer(b, m->timer);
+}
+
 static void cp_create_zpd(MemoryRegion *sysmem)
 {
     CpZpdPage *s = g_new0(CpZpdPage, 1);
@@ -14423,6 +14532,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             cp_create_regs(sysmem, name, cp_f348_window_bases[i], CP_F348_PAGE,
                            false);
         }
+        if (s->sgc_irq) {
+            cp_create_sgc(sysmem, gic);
+        }
     }
     if (s->zpd_window) {
         /*
@@ -15108,6 +15220,16 @@ static bool cp_get_f348_window(Object *obj, Error **errp)
 static void cp_set_f348_window(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->f348_window = value;
+}
+
+static bool cp_get_sgc_irq(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->sgc_irq;
+}
+
+static void cp_set_sgc_irq(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->sgc_irq = value;
 }
 
 static bool cp_get_zpd_window(Object *obj, Error **errp)
@@ -16584,6 +16706,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_sio_idle = 0x00;         /* E9865 [A] */
     SONY_A6700_CP_MACHINE(obj)->aif_family = 9;
     SONY_A6700_CP_MACHINE(obj)->f348_window = true;
+    SONY_A6700_CP_MACHINE(obj)->sgc_irq = true;
     SONY_A6700_CP_MACHINE(obj)->zpd_window = true;
     SONY_A6700_CP_MACHINE(obj)->camtdl_window = true;
     SONY_A6700_CP_MACHINE(obj)->tdlaif_ports = 3;
@@ -16777,6 +16900,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "transfer); only the pages up to N exist, no "
                                           "wide window, page N+1 stays fail-closed "
                                           "(E9237 §8.2, E9245; default: 9 (E9605), 0 for a control)");
+    object_class_property_add_bool(oc, "cp-sgc-irq", cp_get_sgc_irq, cp_set_sgc_irq);
+    object_class_property_set_description(oc, "cp-sgc-irq",
+                                          "[model] SGC1 frame interrupt (INTID 48 [I], period 59.94 Hz [A]) "
+                                          "and its status/enable words over cp-f348-window (default: on)");
     object_class_property_add_bool(oc, "cp-f348-window", cp_get_f348_window,
                                    cp_set_f348_window);
     object_class_property_set_description(oc, "cp-f348-window",
