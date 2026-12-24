@@ -246,7 +246,8 @@ class DarwinMfsChannels(unittest.TestCase):
                                                        "reg 3 19 02", "rmw 3 14 ff 03", "tdr 3 a1", "tdr 3 ff",
                                                        "tdr 3 ff", "rmw 3 01 ff c4", ("pump 3", "sent_rd"),
                                                        ("rd 3 19", "rx_count"), ("rd 3 04", "ibsr_rd"),
-                                                       ("rdr 3", "rx0"), ("rdr 3", "rx1"),
+                                                       ("rdr 3", "rx0"), ("rd 3 05", "rdrf_mid"),
+                                                       ("rdr 3", "rx1"), ("rd 3 05", "rdrf_end"),
                                                        "rmw 3 14 fc 00", "rmw 3 01 5f 08",
                                                        ("rd 3 04", "spc"), ("tdump", "dump")]
         tags, _ = self.run_events(ev)
@@ -259,6 +260,8 @@ class DarwinMfsChannels(unittest.TestCase):
         self.assertEqual(int(tags["ibsr_rd"], 16) & 0x40, 0x40)          # the last dummy byte: NACK (TX FIFO empty)
         self.assertEqual(tags["rx0"], "11 0")                            # the device's read bytes
         self.assertEqual(tags["rx1"], "22 0")
+        self.assertEqual(int(tags["rdrf_mid"], 16) & 0x04, 0x04)         # RDRF stays while the FIFO is drained
+        self.assertEqual(int(tags["rdrf_end"], 16) & 0x04, 0)            # read empty: clear
         self.assertEqual(int(tags["spc"], 16) & 0x02, 0x02)              # STOP
         self.assertEqual(tags["dump"], "1 1 10")                         # the device stored the register byte; one STOP
 

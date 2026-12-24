@@ -105,6 +105,7 @@ typedef struct DwCsio {
     unsigned tx_n, rx_n;
     bool fm3;                       /* darwin-mfs-fm3: the CM rules below; =off: the pre-X.1 model */
     bool idle;                      /* idle detection fired [W CM p.120] */
+    bool draining;                  /* the threshold was reached and FIFO2 is being read: RDRF stays until empty */
     bool shifting;                  /* plan Y.2: a character is between its start (TDR pop) and its end (RX push) */
     bool escr_logged, fsetld_logged;
 } DwCsio;
@@ -126,10 +127,11 @@ static unsigned csio_trigger(const DwCsio *c)
     return (csio_fe2(c) && c->reg[0x19]) ? c->reg[0x19] : 1;
 }
 
-/* RDRF [W CM p.120]: the threshold is reached, or idle detection fired with characters held */
+/* RDRF [W CM p.120]: the threshold is reached, or idle detection fired with characters held. A threshold-set RDRF
+ * stays until FIFO2 is read empty [A]: the I2C ISR 0xBF32 reads RDR while RDRF is set and expects FBYTE2 bytes [O] */
 static bool csio_rdrf(const DwCsio *c)
 {
-    return c->rx_n >= csio_trigger(c) || (c->fm3 && c->idle && c->rx_n);
+    return c->rx_n >= csio_trigger(c) || (c->fm3 && (c->idle || c->draining) && c->rx_n);
 }
 
 /* idle detection counts [W CM p.120, p.127]: FRIIE, FIFO2 on, characters held but fewer than the threshold */
@@ -293,9 +295,12 @@ static uint8_t csio_rdr_read(DwCsio *c, bool *empty)
 
     *empty = c->rx_n == 0;
     if (c->rx_n) {
+        bool held = c->draining || c->rx_n >= csio_trigger(c);
+
         v = c->rxf[0];
         c->rx_n--;
         memmove(c->rxf, c->rxf + 1, c->rx_n);
+        c->draining = held && c->rx_n;
     }
     c->idle = false;
     return v;
@@ -363,6 +368,7 @@ static bool csio_write_byte(DwCsio *c, unsigned r, uint8_t b)
         if (b & 0x08) {
             c->rx_n = 0;
             c->idle = false;
+            c->draining = false;
         }
         c->reg[0x14] = b & 0x33;
         if ((b & 0x04) && c->fm3 && csio_fe1(c)) {
