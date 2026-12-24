@@ -8145,7 +8145,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
  *       stop path 0x96FFA0 writes the same bits to +0x674 (and +0x67C).  [I] +0x670 / +0x674 are the set and
  *       clear words of one lane enable mask; the set bits are kept in the +0x670 storage word.
  *   [I] GO is cleared only when the CLV stage of the port is started: its +0x70 enable has a PIG bit and, for
- *       L0 / L2, the head run word +0x400 bit 0 is set (0x76CA98 / 0x76CC26).  No run word of L1 is decoded.
+ *       L0 / L2, the head run word +0x400 bit 0 is set (0x76CA98 / 0x76CC26).  The L1 start words +0x410 / +0x510 are load requests.
  *   The still raw frame (CamCore0/1 L0, ports ch30/ch31) is delivered by cp-sgc-irq, see there.
  *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s), 0xF34906D0 bit 0 is set and
  *       the lane enable mask is not empty; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
@@ -8176,6 +8176,9 @@ static const hwaddr cp_cev_load[] = {   /* load request words of the capture uni
     0xF3830410ULL, 0xF3930410ULL, 0xF3C30410ULL,                        /* CamNrs */
     0xF3830B10ULL, 0xF3930B10ULL, 0xF3C30B10ULL,                        /* CamSig */
     0xF3410410ULL, 0xF3510410ULL, 0xF3C10410ULL,                        /* CamHead */
+    0xF3820410ULL, 0xF3820510ULL, 0xF3920410ULL, 0xF3920510ULL,         /* L1 of CamCore0/1: StartL1 0x76C13A
+                                                                           * writes both, the next start fails
+                                                                           * while bit 0 is still set (0x76C14C) */
     0xF3481C10ULL, 0xF3481D10ULL, 0xF3481E10ULL, 0xF3481F10ULL,         /* IIF units 0..3 */
     0xF3580410ULL,                                                      /* FopdAf */
     0xF358051CULL, 0xF358055CULL, 0xF358059CULL, 0xF35805DCULL,         /* FopdTrig */
