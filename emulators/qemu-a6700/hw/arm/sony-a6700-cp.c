@@ -729,6 +729,9 @@ static bool cp_hdmitx = true;
  *   +0x184 mask of the same bits, 0x048/0x04C/0x09C/0x0A4/0x0AC/0x0B0 set-up words: storage [U]
  * [A] nothing is connected to the CEC line: no message arrives, and a transmission is over at once and not
  * acknowledged (the driver looks 20 ms later; a one-byte frame takes 28.5 ms on the line).
+ * Every write of 1 to +0x044 is a transmission: the two transmit step lists (0x11A88B0 poll, 0x11A8950 message)
+ * write 1 and nothing writes 0 between two of them; 0 comes only from the open and close lists [O]. So the bit
+ * clears itself [I]; the driver never reads it.
  * With plain storage the driver read back its own "clear" of bit 0 as a message of length 0 and the CEC stack
  * ran its error path without a pause, which kept all four CP cores about half busy.
  */
@@ -9207,8 +9210,9 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             s->r[word >> 2] &= ~((uint32_t)val << ((off & 3) * 8));
             return;
         }
-        if (word == CP_CEC_TX_START && (v & ~s->r[word >> 2] & 1)) {
+        if (word == CP_CEC_TX_START && (v & 1)) {
             s->r[CP_CEC_STATUS >> 2] |= CP_CEC_ST_NACK;
+            v &= ~1u;
         }
     }
     if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the one port handshake */
