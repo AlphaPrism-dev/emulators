@@ -5761,6 +5761,8 @@ static bool cp_gap_write(CpRegs *s, hwaddr word, uint32_t v)
             s->r[word >> 2] = v;
             if (abs == 0xF1388F50 && (v & 1)) {
                 s->r[(0xF48) >> 2] |= 1;
+                /* [I] +0xF58 then reports the new mode of +0xF54: the CP polls it (0xBEF694) until it matches. */
+                s->r[0xF58 >> 2] = s->r[0xF54 >> 2] & 0xFF;
             }
         }
         return true;
