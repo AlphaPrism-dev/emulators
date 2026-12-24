@@ -5542,6 +5542,14 @@ typedef struct CpCamV {
 } CpCamV;
 
 static CpCamV *cp_camv;
+/*
+ * cp-lens: the lens V.  [O] with a lens interface (0x4AB5D2) "Liro Start" registers the LensV
+ * handler 0x4D07E8 with 0x795736(slot 0x10, event 0x53) at 0x4AB5F4: unit 2, channel 0, input 19.
+ * The handler paces the per-V lens frames; without it the CP sends none.  [A] one pulse per
+ * camera V, at the same instant.
+ */
+static bool cp_lens_v;
+#define CP_LENS_V_INPUT         19          /* unit 2 */
 static CpRegs *cp_camv_pending_pipe;
 /* Field of the last camera V (MTG status bit 14).  Not in the snapshot: the firmware re-aligns to either phase. */
 static bool cp_camv_field;
@@ -5656,6 +5664,9 @@ static void cp_camv_tick(void *opaque)
     cp_camv_dmy_arm(m, now);
     cp_camv_field = !cp_camv_field;         /* before the event handlers run */
     cp_camv_update_lines(m);
+    if (cp_lens_v && cp_vphs) {
+        cp_vphs_set_status(cp_vphs, CP_LENS_V_INPUT, now);
+    }
     cp_cev_vsync(now, m->last_period_ns);   /* cp-camcore-events: no-op unless on and the sensor streams */
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
         error_printf("a6700-cp-camv-sync: camera V %u at %" PRId64 " ns, period %u ns (MTG CAM0_1 "
@@ -15844,6 +15855,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (cp_lens) {
         if (s->cp_gpioint && s->dma330) {
+            cp_lens_v = true;
+            cp_lens_v = true;
             a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32));
             /*
              * With a lens mounted the CP's Camera::ZPD sequencer (phase-detect AF) strobes
