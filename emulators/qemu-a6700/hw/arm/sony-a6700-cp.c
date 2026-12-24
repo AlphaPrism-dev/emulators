@@ -7628,12 +7628,14 @@ static void cp_camcore_written(CpRegs *r, hwaddr word)
  *       0x38F230: all four groups, 100 reads).  [A] the commands (internal calibration steps) complete at once:
  *       +0xD0 reads 0.
  *   [O] startLane (16) polls lane word +0x08 (= unit + 0x48 + 0x20 * (L & 3)) bit 0 up to 0xC351 reads
- *       ("rx%dvalid timeout", non-fatal).  [I] this is the lane receiver locking to the sensor transmitter, so it
- *       needs a sensor stream: it stays plain storage (reads 0) and the timeout stays visible.
+ *       ("rx%dvalid timeout", non-fatal).  [I] this is the lane receiver locking to the sensor transmitter.  [A] the
+ *       sensor of cp-imager-p2s sends on all lanes once the firmware has programmed it, with no lock time: bit 0
+ *       reads 1 then.
  * Link controller 0xF3490000: plain storage; start (0x38E174) writes +0x6D0/+0x6D4 = 1 and waits (200 reads) for
  * +0x6F0 (+0x6F8) bit 0 and then +0x6F4 (+0x6FC) bit 0; stop (0x38E208) waits for +0x6E0 bit 8 (bit 10) to
- * clear.  [I] the +0x6F0.. words report a locked link and need the sensor stream: they stay 0 and the start
- * timeout stays visible.  Reads of the named status words are logged once by name.
+ * clear.  [I] the +0x6F0.. words report a locked link: [A] bit 0 reads 1 under the same condition as RX_VALID.
+ * Without it every link start times out, the frame after a restart is missed ("Lost CamCoreL0") and the sensor
+ * recovery "S-Ele Refresh" repeats; it asserts after 11 tries.  Reads of the named status words are logged once.
  * Real camera RAM 20261213 [O]: Mphy object at 0x17FB28C: mode 0, lane map 07 06 05 04 00 01 02 03, mInitializedLane
  * 0xFF, mStartedLane 0xFF (initialize and startLane ran with all eight lanes).
  */
@@ -7650,9 +7652,9 @@ enum {
 static const char *const cp_slvsec_name[CPS_NAMES] = {
     "MPHY unit +0x008 bit 25 PLL_READY (derived from bit 23) [A]",
     "MPHY unit +0xD0 CMD_BUSY (commands complete at once, reads 0) [A]",
-    "MPHY lane +0x08 bit 0 RX_VALID (plain storage, needs a sensor stream) [I]",
+    "MPHY lane +0x08 bit 0 RX_VALID (set once the sensor is programmed) [A]",
     "LINK +0x6E0 STOP_BUSY bits 8/10 (plain storage, reads 0) [I]",
-    "LINK +0x6F0..0x6FC LOCK status (plain storage, needs a sensor stream) [I]",
+    "LINK +0x6F0..0x6FC bit 0 LOCK status (set once the sensor is programmed) [A]",
 };
 static uint64_t cp_slvsec_hits[CPS_NAMES];
 
@@ -7662,6 +7664,8 @@ static void cp_slvsec_note(unsigned n, hwaddr abs, uint32_t v)
         error_printf("a6700-cp-slvsec: first read of %s: 0x%" HWADDR_PRIx " -> 0x%x\n", cp_slvsec_name[n], abs, v);
     }
 }
+
+static bool cp_p2s_sensor_programmed(void);
 
 static uint32_t cp_slvsec_read(CpRegs *r, hwaddr word, uint32_t v)
 {
@@ -7678,12 +7682,14 @@ static uint32_t cp_slvsec_read(CpRegs *r, hwaddr word, uint32_t v)
             v = 0;
             cp_slvsec_note(CPS_PHY_CMD, r->base + word, v);
         } else if (off >= 0x48 && off < 0xC0 && ((off - 0x48) & 0x1F) == 0) {
+            v |= cp_p2s_sensor_programmed();
             cp_slvsec_note(CPS_LANE_RX, r->base + word, v);
         }
     } else if (r->base == CP_SLVLINK_BASE) {
         if (word == 0x6E0) {
             cp_slvsec_note(CPS_LINK_BUSY, r->base + word, v);
         } else if (word >= 0x6F0 && word <= 0x6FC) {
+            v |= cp_p2s_sensor_programmed();
             cp_slvsec_note(CPS_LINK_STAT, r->base + word, v);
         }
     }
@@ -7759,6 +7765,11 @@ typedef struct CpP2s {
 } CpP2s;
 
 static CpP2s *cp_p2s;
+
+static bool cp_p2s_sensor_programmed(void)
+{
+    return cp_p2s && cp_p2s->writes;
+}
 
 static void cp_p2s_line(CpP2s *m)
 {
