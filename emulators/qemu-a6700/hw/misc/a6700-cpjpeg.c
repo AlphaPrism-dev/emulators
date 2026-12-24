@@ -21,10 +21,13 @@
  *   +0x014  the ISR writes the status it read here [O 0x00B58DA2]: write-1-to-clear [I]
  *   +0x018  0x011FF000, written verbatim [O 0x00B5BA5E]; meaning [U], other values refused
  *   +0x07C/+0x0B0/+0x0A0 bit 0, +0x0A4 low half: 0 in the decode path [O]; others refused
- *   +0x080/+0x084  MCU-aligned height/width of the stream [O 0x00B58E24 <- 0x00526098]
+ *   +0x080/+0x084  MCU-aligned height/width of the stream (not divided by the rate)
+ *           [O 0x00B58E24 <- 0x00526098]
  *   +0x090  stream size + 0x22 [O 0x00B59D2A]; meaning [U], logged only
  *   +0x400  low half: byte offset of the stream in its 16-byte aligned window [O 0x00B59006]
- *   +0x490  bit 0 = trim enable [O 0x00B59010]; trim semantics [U]: refused when set
+ *   +0x490  bit 0 = trim enable; +0x494 = x/16 | y/MCUh << 16, +0x498 = width/16 |
+ *           height/MCUh << 16, in stream pixels [O 0x00B59010 <- 0x00526360].  The output is the window,
+ *           placed at the generator's origin [I: the driver sizes the generator from the window]
  *   +0x800  stream AIF address low 32 bits; +0x804 window length in bytes (16-aligned);
  *           +0x808..+0x824 written 0 in decode [O 0x00B5916E]; non-zero refused
  *   +0x870  bit 0 set in decode [O 0x00B59362]; meaning [U], 0 refused
@@ -34,27 +37,32 @@
  *   +0x1200 + s*0x80  AIF slot control (bit 13 started by 0x00B59B10/0x00B595EC)
  *   +0x1218 + s*0x80  AIF address bits 39:32 << 8 (slot 0 stream, slot 1 output) [O 0x00B598A6,
  *                     0x00528624 conversion table 0x00CD07E0]
- *   +0x1280 slot 1 control, start sets bits 1:0 = 3 [O 0x00B59B10]
+ *   +0x1280 slot 1 control, start sets bits 1:0 = 3 [O 0x00B59B10]; bit 0 reads busy: dgi_jpeg_close
+ *           (0x00525420 -> 0x00B5B718) fails with JPEG_BUSY while it is set, so the finished transfer
+ *           clears it [I]
  *   +0x12A0..+0x12C4  output address generator [O 0x00B5923A <- 0x005286D4]:
  *           +0x12A0 output AIF low 32, +0x12A4 unit bytes, +0x12A8 line step, +0x12AC lines - 1,
  *           +0x12B0 block step, +0x12B4 blocks - 1, +0x12B8 row step, +0x12BC rows - 1,
  *           +0x12C0/+0x12C4 0 in decode (non-zero refused)
  *   +0x2400 3x3 YC matrix (row stride 0x10, 10-bit signed, 256 = 1.0) [O 0x00B593C8, table
  *           0x00CADFC0]; +0x2430/+0x2440 pre/post offsets [O]; arithmetic [A] (see cpj_matrix)
- *   +0x2450 rate (1, 2, 4, 8) [O 0x00B59428]; only 1 is modelled, others refused (scaling [U])
+ *   +0x2450 rate (1, 2, 4, 8) [O 0x00B59428]: the picture comes out at 1/rate in both directions and
+ *           the generator's block is 256/rate bytes by MCUh/rate lines [O 0x005286D4].  The filter is
+ *           the reduced-size inverse DCT [A]
  *
  * Completion [O 0x0052747C dispatch on table 0x00E71544]: decode is done when the ISR has seen
  * status bit 0x10000 (code 2) and AIF bit 4; status bit 0x1 (code 1) is an error for decode.
- * The model raises both in one interrupt after a fixed virtual delay [A].
+ * The model raises both in one interrupt after a fixed virtual delay [A].  A stream the decoder cannot
+ * decode raises status bit 0x1 [I].
  *
  * Output format [I]: 2 bytes per pixel (dgi_jpeg_common_make_rsl_image 0x00526098 scales the
- * stride by 2), written through the address generator; byte order per pixel {Y, C} with C = Cb on
- * even and Cr on odd pixels [A]; 4:2:0 chroma is repeated on both lines of a pair [A].  Pixels of
+ * stride by 2), written through the address generator; byte order per pixel {C, Y} with C = Cb on
+ * even and Cr on odd pixels [I: the playback screen's black fill word 0x00800080]; 4:2:0 chroma is repeated on both lines of a pair [A].  Pixels of
  * the generator outside the decoded (MCU-padded) picture are not written [U what the codec does].
  *
- * Address space [I, conversion table 0x00CD07E0 + window table 0x00CD0960]: AIF hi 0 = CP PA
- * (segment 0x8_xxxxxxxx), hi 3 = the 0xFE000000/0xFE800000 windows (identity).  hi 1 (segment
- * 0x5_xxxxxxxx) has no CP model mapping [U] and is refused.
+ * Address space [O, conversion table 0x00CD07E0 + window table 0x00CD0960]: AIF hi 0 = CP PA
+ * (segment 0x8_xxxxxxxx), hi 1 = segment 0x5_xxxxxxxx = CP PA 0x80000000 + lo (below 0x7E000000),
+ * hi 3 = the 0xFE000000/0xFE800000 windows (identity).
  *
  * Fail-closed: an access outside the decoded register windows, a write to the status, or a start
  * with an unmodelled configuration logs a REFUSED line with the guest PC and produces no status
@@ -76,6 +84,7 @@
 #include "qom/object.h"
 #include "exec/memory.h"
 #include "target/arm/cpu.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-cpjpeg-dec.h"
 
 #define TYPE_A6700_CPJPEG "a6700-cpjpeg"
@@ -100,6 +109,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700CpJpegState, A6700_CPJPEG)
 #define R_AIF_EN  0x1008
 
 #define ST_DEC_DONE   0x10000u              /* code 2 in table 0x00E71544 [O], decode done [I] */
+#define ST_DEC_ERR    0x1u                  /* code 1, an error for decode [O 0x0052747C] */
 #define AIF_OUT_DONE  0x10u                 /* bit 4 tested at 0x005274F0 [O] */
 #define CFG_DECODE    0x011FF000u           /* the only value written by 0x00B5BA44 [O] */
 
@@ -208,8 +218,8 @@ static void cpj_update_irq(A6700CpJpegState *s, unsigned n)
 }
 
 /*
- * AIF address -> CP physical address [I]: hi 0 = CP PA, hi 3 = the identity windows at
- * 0xFE000000 / 0xFE800000 (0x500000 each).  Everything else, or a range that leaves its window,
+ * AIF address -> CP physical address: hi 0 = CP PA, hi 1 = 0x80000000 + lo, hi 3 = the identity
+ * windows at 0xFE000000 / 0xFE800000 (0x500000 each).  Everything else, or a range that leaves its window,
  * is refused.
  */
 static bool cpj_aif_to_pa(uint32_t slot, uint32_t lo, uint64_t len, hwaddr *pa)
@@ -223,6 +233,12 @@ static bool cpj_aif_to_pa(uint32_t slot, uint32_t lo, uint64_t len, hwaddr *pa)
         if ((uint64_t)lo + len > 0x80000000ULL) {
             return false;
         }
+    } else if (hi == 1) {
+        if ((uint64_t)lo + len > 0x7E000000ULL) {
+            return false;
+        }
+        *pa = 0x80000000u + lo;
+        return true;
     } else if (hi == 3) {
         bool in0 = lo >= 0xFE000000u && (uint64_t)lo + len <= 0xFE500000ULL;
         bool in1 = lo >= 0xFE800000u && (uint64_t)lo + len <= 0xFED00000ULL;
@@ -252,9 +268,6 @@ static const char *cpj_check_start(A6700CpJpegState *s, unsigned n)
         (cpj_r32(s, n, 0xA4) & 0xFFFF)) {
         return "+0x7C/+0xA0/+0xA4/+0xB0 not the decode values (0)";
     }
-    if (cpj_r32(s, n, 0x490) & 1) {
-        return "trim (+0x490 bit 0) is not modelled";
-    }
     if (!(cpj_r32(s, n, 0x870) & 1)) {
         return "+0x870 bit 0 clear (decode sets it)";
     }
@@ -266,8 +279,10 @@ static const char *cpj_check_start(A6700CpJpegState *s, unsigned n)
     if (cpj_r32(s, n, 0x12C0) || (cpj_r32(s, n, 0x12C4) & 0xFFFF)) {
         return "output generator +0x12C0/+0x12C4 not zero";
     }
-    if (cpj_r32(s, n, 0x2450) != 1) {
-        return "rate (+0x2450) is not 1; scaled decode is not modelled";
+    uint32_t rate = cpj_r32(s, n, 0x2450);
+
+    if (rate != 1 && rate != 2 && rate != 4 && rate != 8) {
+        return "rate (+0x2450) is not 1, 2, 4 or 8";
     }
     if (!(cpj_r32(s, n, 0x1200) & 0x2000) || (cpj_r32(s, n, 0x1280) & 3) != 3 ||
         !(s->regs[n][R_AIF_EN] & AIF_OUT_DONE)) {
@@ -341,7 +356,8 @@ static void cpj_run(void *opaque)
     uint32_t nblk = (cpj_r32(s, n, 0x12B4) & 0xFFFF) + 1;
     int32_t step_row = (int32_t)cpj_r32(s, n, 0x12B8);
     uint32_t nrow = (cpj_r32(s, n, 0x12BC) & 0xFFFF) + 1;
-    uint32_t mcu_h = mode == 3 ? 16 : 8;
+    uint32_t mcu_h = mode == 3 ? 16 : 8, rate = cpj_r32(s, n, 0x2450);
+    uint32_t tx = 0, ty = 0, tw, th;
     hwaddr spa, opa;
     uint8_t *stream = NULL, *chunk = NULL;
     CpJpegImage img;
@@ -361,10 +377,12 @@ static void cpj_run(void *opaque)
         g_free(stream);
         return;
     }
-    if (cpjpeg_decode(stream + skip, len - skip, &img, err, sizeof(err))) {
-        cpj_log("REFUSED unit %u job %u: stream at PA 0x%" HWADDR_PRIx "+%u len %u: %s\n",
+    if (cpjpeg_decode(stream + skip, len - skip, rate, &img, err, sizeof(err))) {
+        cpj_log("unit %u job %u decode error: stream at PA 0x%" HWADDR_PRIx "+%u len %u: %s\n",
                 n, s->jobs[n], spa, skip, len, err);
         g_free(stream);
+        cpj_w32(s, n, R_STATUS, cpj_r32(s, n, R_STATUS) | ST_DEC_ERR);
+        cpj_update_irq(s, n);
         return;
     }
     g_free(stream);
@@ -377,7 +395,22 @@ static void cpj_run(void *opaque)
         cpjpeg_free(&img);
         return;
     }
-    if (!unit || (unit & 1) || unit > 0x1000 || nlines != mcu_h) {
+    tw = (img.w + 15) & ~15;
+    th = (img.h + mcu_h - 1) / mcu_h * mcu_h;
+    if (cpj_r32(s, n, 0x490) & 1) {
+        uint32_t org = cpj_r32(s, n, 0x494), ext = cpj_r32(s, n, 0x498);
+
+        tx = (org & 0xFFFF) * 16;
+        ty = (org >> 16) * mcu_h;
+        if (tx + (ext & 0xFFFF) * 16 > tw || ty + (ext >> 16) * mcu_h > th) {
+            cpj_refuse(s, n, "trim window outside the picture", 0x494, ((uint64_t)ext << 32) | org);
+            cpjpeg_free(&img);
+            return;
+        }
+        tw = (ext & 0xFFFF) * 16;
+        th = (ext >> 16) * mcu_h;
+    }
+    if (!unit || (unit & 1) || unit > 0x1000 || nlines != mcu_h / rate) {
         cpj_log("REFUSED unit %u job %u: output unit %u bytes, %u lines (MCU height %u)\n",
                 n, s->jobs[n], unit, nlines, mcu_h);
         cpjpeg_free(&img);
@@ -420,18 +453,18 @@ static void cpj_run(void *opaque)
             for (uint32_t l = 0; l < nlines; l++) {
                 uint32_t y = r * nlines + l, x0 = b * (unit / 2), npx = 0;
 
-                if (y < (uint32_t)img.ph) {
-                    for (uint32_t i = 0; i < unit / 2 && x0 + i < (uint32_t)img.pw; i++) {
-                        uint32_t x = x0 + i;
-                        uint8_t yv = img.y[(size_t)y * img.pw + x];
-                        size_t ci = (size_t)(y / img.v) * img.cw + x / 2;
+                if (y < th / rate) {
+                    for (uint32_t i = 0; i < unit / 2 && x0 + i < tw / rate; i++) {
+                        uint32_t x = tx / rate + x0 + i, sy = ty / rate + y;
+                        uint8_t yv = img.y[(size_t)sy * img.pw + x];
+                        size_t ci = (size_t)(sy / img.v) * img.cw + x / 2;
                         uint8_t px[3] = { yv, img.cb[ci], img.cr[ci] };
 
                         if (!ident) {
                             cpj_matrix(s, n, yv, img.cb[ci], img.cr[ci], px);
                         }
-                        chunk[2 * i] = px[0];
-                        chunk[2 * i + 1] = (x & 1) ? px[2] : px[1];
+                        chunk[2 * i] = (x & 1) ? px[2] : px[1];
+                        chunk[2 * i + 1] = px[0];
                         npx++;
                     }
                 }
@@ -454,15 +487,16 @@ static void cpj_run(void *opaque)
         }
     }
     g_free(chunk);
-    cpj_log("unit %u job %u done: %dx%d (%s, MCU-padded %dx%d, DRI %d) stream PA 0x%" HWADDR_PRIx
+    cpj_log("unit %u job %u done: %dx%d (%s, DRI %d, rate %u, window %u,%u %ux%u) stream PA 0x%" HWADDR_PRIx
             "+%u len %u -> PA 0x%" HWADDR_PRIx " %ux%u blocks of %u B x %u lines, %" PRIu64
             " px written, %" PRIu64 " px outside the picture not written, matrix %s\n",
-            n, s->jobs[n], img.w, img.h, img.v == 2 ? "4:2:0" : "4:2:2", img.pw, img.ph,
-            img.restart, spa, skip, len, opa, nblk, nrow, unit, nlines, written, skipped,
+            n, s->jobs[n], img.w, img.h, img.v == 2 ? "4:2:0" : "4:2:2",
+            img.restart, rate, tx, ty, tw, th, spa, skip, len, opa, nblk, nrow, unit, nlines, written, skipped,
             ident ? "identity" : "programmed [A arithmetic]");
     cpjpeg_free(&img);
     cpj_w32(s, n, R_STATUS, cpj_r32(s, n, R_STATUS) | ST_DEC_DONE);
     s->regs[n][R_AIF_ST] |= AIF_OUT_DONE;
+    s->regs[n][0x1280] &= ~1;           /* the output slot is idle again */
     cpj_update_irq(s, n);
 }
 

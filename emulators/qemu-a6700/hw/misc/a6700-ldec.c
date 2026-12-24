@@ -50,6 +50,7 @@
 #include "qom/object.h"
 #include "exec/memory.h"
 #include "target/arm/cpu.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-ldec-lz77.h"
 
 #define TYPE_A6700_LDEC "a6700-ldec"

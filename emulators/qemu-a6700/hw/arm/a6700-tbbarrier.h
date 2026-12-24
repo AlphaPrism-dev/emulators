@@ -255,6 +255,7 @@ static void a6700_bar_read(void *opaque)
 }
 
 static uint64_t a6700_bar_epoch(void);
+static bool a6700_tbctl_armed(void);   /* a6700-tbctl.h: the boundary control channel refuses the barrier */
 
 /*
  * Every run-state change.  Our own quiesce/resume: a resume starts the next epoch's frame count.
@@ -341,6 +342,10 @@ static bool a6700_bar_open(const char *spec, Error **errp)
     }
     if (a6700_bar.spec) {
         error_setg(errp, "timebase-barrier is already set (%s)", a6700_bar.spec);
+        return false;
+    }
+    if (a6700_tbctl_armed()) {
+        error_setg(errp, "timebase-barrier: refused with timebase-ctl set (the channel needs a STOP per stop)");
         return false;
     }
     if (runstate_is_running()) {

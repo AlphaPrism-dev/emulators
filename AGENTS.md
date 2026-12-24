@@ -8,7 +8,7 @@ QEMU machine models, overlays, patches, and emulator tooling for Sony BIONZ X / 
 ## Hard Rules
 - English-only repository content.
 - Never commit proprietary Sony firmware images, NAND dumps, or decompiled output.
-- Preserve hardware fidelity invariants: no silent zero/success fakes without explicit opt-in policies.
+- Preserve hardware fidelity invariants: no silent zero/success fakes. A stand-in or fake needs an explicit, labelled option policy (default off, except ILCE-6700: default-on with an `=off` control, owner decision; see `emulators/qemu-a6700/AGENTS.md` section 10).
 
 ## Nested Instruction Files
 Each adds to this file for its subtree; this file wins on conflict.
