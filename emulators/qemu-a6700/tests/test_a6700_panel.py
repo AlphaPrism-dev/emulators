@@ -72,6 +72,21 @@ class Rgba4444Tests(unittest.TestCase):
         self.assertEqual(bytes(rows[1][0:4]), bytes([0x11, 0x22, 0x33, 0x44]))
         self.assertEqual(bytes(rows[1][4:8]), bytes([0, 0, 0, 0]))
 
+    def test_turned_screen_rotates_picture_and_touch_back(self):
+        raw = struct.pack("<4H", 0x100F, 0x200F, 0x300F, 0x400F)
+        rows = _read_png(panel.rgba4444_to_png(raw, 2, 2, 2, half_turn=True))[3]
+        flat = bytes().join(bytes(r) for r in rows)
+        self.assertEqual(list(flat[0::4]), [0x44, 0x33, 0x22, 0x11])
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "keys.live.jsonl"
+            self.assertFalse(panel.screen_half_turned(log))
+            for key, turned in (("hinge-out", False), ("hinge-selfie", True), ("enter", True),
+                                ("hinge-turned", True), ("hinge-stowed", False)):
+                with log.open("a") as f:
+                    f.write(json.dumps({"key": key}) + "\n")
+                self.assertEqual(panel.screen_half_turned(log), turned, key)
+        self.assertEqual(panel.half_turn_touch("touch tap 0 10 100"), "touch tap 639 469 100")
+
     def test_short_raw_is_refused(self):
         with self.assertRaises(ValueError):
             panel.rgba4444_to_png(b"\0" * 4, 2, 2, 2)

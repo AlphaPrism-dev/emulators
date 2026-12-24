@@ -133,16 +133,20 @@ def default_pair_root():
 
 # --- screen -------------------------------------------------------------------------------
 
-def rgba4444_to_png(raw, width, height, stride_px):
+def rgba4444_to_png(raw, width, height, stride_px, half_turn=False):
     """Tap raw (RGBA4444, little-endian 16-bit, nibble x 0x11 per channel) -> RGBA PNG bytes.
 
     Same nibble rule as tools/research/a6700_fbdump.convert_to_rgba: R bits 12..15, G 8..11,
-    B 4..7, A 0..3.  Alpha is kept, so a transparent window stays transparent in the browser."""
+    B 4..7, A 0..3.  Alpha is kept, so a transparent window stays transparent in the browser.
+    half_turn: rotate the picture by 180 degrees (screen_half_turned())."""
     if stride_px < width or len(raw) < stride_px * 2 * height:
         raise ValueError("raw too short for the declared geometry")
     rows = []
     for y in range(height):
-        row = raw[y * stride_px * 2: y * stride_px * 2 + width * 2]
+        sy = height - 1 - y if half_turn else y
+        row = raw[sy * stride_px * 2: sy * stride_px * 2 + width * 2]
+        if half_turn:
+            row = b"".join(row[i:i + 2] for i in range(width * 2 - 2, -1, -2))
         out = bytearray(width * 4 + 1)                  # filter byte 0 first
         o = 1
         for i in range(0, width * 2, 2):
@@ -161,6 +165,29 @@ def rgba4444_to_png(raw, width, height, stride_px):
             chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
             chunk(b"IDAT", zlib.compress(b"".join(rows), 1)) +
             chunk(b"IEND", b""))
+
+
+#: Hinge positions in which the side-hinged screen itself is physically turned upside down as seen by
+#: its viewer [I] (derived from the hinge geometry; the firmware's panel address mode matches it).
+HALF_TURN_HINGES = ("hinge-selfie", "hinge-turned")
+
+
+def screen_half_turned(keys_log):
+    """True when the last hinge position applied in this run's keys.live.jsonl is a turned one: the
+    scanout picture is the glass in its own frame, the viewer sees it rotated by 180 degrees."""
+    turned = False
+    try:
+        lines = Path(keys_log).read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            key = json.loads(line).get("key")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(key, str) and key.startswith("hinge-"):
+            turned = key in HALF_TURN_HINGES
+    return turned
 
 
 def newest_frame(scan_dir):
@@ -582,6 +609,13 @@ def camera_controls(catalogue=None):
     return [{"name": name, "label": label, "kind": kind, "modelled": name in inputs,
              "input": inputs.get(name), "reason": None if name in inputs else NO_MODEL_REASON}
             for name, label, kind in CAMERA_CONTROLS]
+
+
+def half_turn_touch(text):
+    """A touch request line with its position rotated by 180 degrees on the 640x480 surface."""
+    tok = text.split()
+    tok[2], tok[3] = str(TOUCH_W - 1 - int(tok[2])), str(TOUCH_H - 1 - int(tok[3]))
+    return " ".join(tok)
 
 
 def touch_request(action, x, y, hold_ms=None):
@@ -1182,9 +1216,17 @@ class RunPanel:
         if self.keys is None:
             raise PermissionError(CONTROL_OFF)
         text = touch_request(action, body.get("x"), body.get("y"), body.get("hold_ms"))
+        if self.half_turned():          # the click is on the turned picture: back to glass coordinates
+            text = half_turn_touch(text)
         if "touch" not in self.modelled_names():
             raise PermissionError(TOUCH_NO_MODEL)
         return self._request(text)
+
+    def half_turned(self):
+        """The viewer's picture of the rear screen is rotated (power-on runs: the AP side is the panel)."""
+        if self.watcher.layout["mode"] != "power-on":
+            return False
+        return screen_half_turned(self.watcher.layout["sides"]["ap"] / KEYS_LIVE)
 
     # observer
     def observer_allowed(self):
@@ -1222,14 +1264,15 @@ class RunPanel:
             return None, None
         meta, raw = found
         key = (side, int(surface))
+        turn = side == "ap" and self.half_turned()
         cached = self.frames.get(key)
-        if cached and cached[0] == (str(raw), meta["draw_count"]):
+        if cached and cached[0] == (str(raw), meta["draw_count"], turn):
             return cached[1], meta
         if meta["format"] != "rgba4444":
             raise ValueError(f"tap format {meta['format']} is not shown (rgba4444 only)")
         png = rgba4444_to_png(raw.read_bytes(), int(meta["width"]), int(meta["height"]),
-                              int(meta["stride_px"]))
-        self.frames[key] = ((str(raw), meta["draw_count"]), png)
+                              int(meta["stride_px"]), half_turn=turn)
+        self.frames[key] = ((str(raw), meta["draw_count"], turn), png)
         return png, meta
 
     def status(self):
