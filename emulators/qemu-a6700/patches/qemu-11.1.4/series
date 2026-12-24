@@ -23,4 +23,6 @@
 0023-a6700-patch-sp804_timer_irq.patch
 0024-a6700-patch-gic_eoir_idle.patch
 0025-a6700-patch-nvic_level_yield.patch
-0026-a6700-build-integration.patch
+0026-a6700-patch-gic_scan.patch
+0027-a6700-patch-jit_protect.patch
+0028-a6700-build-integration.patch
