@@ -2339,6 +2339,8 @@ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned si
             s->r[word >> 2] = v;
             if (word == 0xF58 && (v & 1)) {
                 s->r[0xF50 >> 2] |= 1;
+                /* [I] +0xF60 then reports the new mode: upm.ko compares the whole word with the mode it asked for. */
+                s->r[0xF60 >> 2] = s->r[0xF5C >> 2] & 0xFF;
             }
         }
         return;
