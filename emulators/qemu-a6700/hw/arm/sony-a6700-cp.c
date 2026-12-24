@@ -5040,10 +5040,13 @@ static void cp_siop_create(void)
  *       the SyncTask timing record (pointer at 0x16A3CF4, rung e9590) holds +0x2C = 33366,
  *       +0x30 = 8341, +0x34 = 4170, CamV 0x4CAB38 expects the int_HS count 7 at each event
  *       ("FW: HS jump" otherwise) and int_HS 0x4D0458 re-arms itself at +0x34 = 4170 counts.
- *   [U] with the FRC at 2 MHz (cp-frc-2mhz) 33,366 counts would be 16,683 us = 900,900 clocks of
- *       54 MHz, the MTG clock that VPH_PNL (same 900,900) reads as 59.94 Hz.  The model keeps the
- *       camera V therefore counts 54 MHz [I]: real CP RAM's live view history steps 33.37 ms and two sequence
- *       counts per picture, so V is 59.94 Hz.  The sensor's frame rate is not decoded.
+ *   [I] camera V therefore counts 54 MHz (V = 59.94 Hz), the MTG clock that VPH_PNL (same 900,900)
+ *       reads as 59.94 Hz: with the FRC at 2 MHz (cp-frc-2mhz) 33,366 counts are 16,683 us =
+ *       900,900 clocks of 54 MHz, and real CP RAM's live view history steps 33.37 ms at two sequence
+ *       counts per picture.  27 MHz was kept for a while because 54 MHz ended in a camera error
+ *       without live view (run dc-12); the cause was the launcher, whose epochs of up to 20 ms
+ *       delivered Darwin's P09 line late.  With epochs of at most 0.5 ms while the CP link is live,
+ *       54 MHz reaches colour live view (run dc-17).  The sensor's frame rate is not decoded.
  *   [A] input 22 of unit 0 is the V sync of the CAM0_1 generator.  The firmware does not name the
  *       wiring between the MTG outputs and the unit inputs; every camera generator carries the
  *       same period here, so the choice sets the phase only.

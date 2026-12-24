@@ -8,14 +8,34 @@ dropped the BQL before it parked. The main thread ran vm_stop(), and sometimes t
 next cont, before or after that point as the host scheduled it, so the vCPU cursor
 (the core rotation), the parallel-time round and queued CPU work after the resume
 depended on host timing: same binary, different guest interleaving under load.
-The thread now parks inside rr_wait_io_event() holding the BQL from the stop
-request until the resume.
+A stop of all vCPUs now parks inside rr_wait_io_event() holding the BQL until the
+resume. A single stopped vCPU (cpu_stop_current()) is handled as before.
 ---
 diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
-index af3296b..51c042c 100644
+index af3296b..b998fc4 100644
 --- a/accel/tcg/tcg-accel-ops-rr.c
 +++ b/accel/tcg/tcg-accel-ops-rr.c
-@@ -363,29 +363,46 @@ static void rr_stop_kick_timer(void)
+@@ -133,6 +133,19 @@ static bool rr_any_vcpu_stopped(void)
+     return false;
+ }
+ 
++/* the whole machine is stopping (time base, pause_all_vcpus()), not one vCPU (cpu_stop_current()) */
++static bool rr_all_vcpus_stopped(void)
++{
++    CPUState *cpu;
++
++    CPU_FOREACH(cpu) {
++        if (!cpu->stop && !cpu->stopped) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ /* A slice ended (rr thread, after tcg_cpu_exec, before icount_process_data). */
+ static void rr_resume_note_exit(CPUState *cpu, int64_t round)
+ {
+@@ -363,29 +376,48 @@ static void rr_stop_kick_timer(void)
      }
  }
  
@@ -63,12 +83,14 @@ index af3296b..51c042c 100644
 +        }
 +
 +        /*
-+         * a6700: a stop is parked here, until the resume, without giving up the BQL in between.
-+         * Returning to the caller would let it drop the BQL while the vm_stop() or even the next
-+         * cont raced it: the vCPU cursor, the parallel-time round and the timers it then ran
-+         * depended on which thread the host let in first.
++         * a6700: a stop of all vCPUs is parked here, until the resume, without giving up the BQL in
++         * between. Returning to the caller would let it drop the BQL while the vm_stop() or even the
++         * next cont raced it: the vCPU cursor, the parallel-time round and the timers it then ran
++         * depended on which thread the host let in first. A single stopped vCPU (guest reset or
++         * suspend request, breakpoint) returns: the others run on, and the main thread must get
++         * the BQL to act on the request.
 +         */
-+        if (!icount_enabled() || !rr_any_vcpu_stopped()) {
++        if (!icount_enabled() || !rr_all_vcpus_stopped()) {
 +            return;
 +        }
 +        if (tcg_rr_pt_open() && !rr_resume.valid) {
