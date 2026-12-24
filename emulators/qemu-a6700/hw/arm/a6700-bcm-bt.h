@@ -25,7 +25,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700BtChardev, CHARDEV_A6700_BT)
 
 struct A6700BtChardev {
     Chardev parent;
-    uint8_t cmd_buf[516];
+    uint8_t cmd_buf[5 + 1021];     /* H4 + ACL header + the advertised ACL length */
     unsigned cmd_pos;
     unsigned cmd_need;
     Fifo8 rx_fifo;
