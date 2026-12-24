@@ -8623,6 +8623,31 @@ static void cp_port_capture(CpRegs *s, hwaddr word, uint32_t v)
     }
 }
 
+/*
+ * cp-f348-window: the line latch of CamCore SGC1 ch0 (Camera::CamCore::Sgc1, vtable 0xD349A4). Its stop (0x2668D0)
+ * sets +0x1014 bit 0 and polls until the hardware clears it, then reads the current V line from +0x1018[13:0] and
+ * stops only for 5 <= line < total - 2, or on 0x3FFF [O]. total is +0x1020[13:0] (the V length the driver wrote).
+ * [I] the latch completes at once; 0x3FFF when +0x1000 bit 0 (run, 0x77474E) is clear.
+ * [A] one SGC1 frame is one camera V of 900900 clocks of 54 MHz, phase from virtual time 0.
+ * [U] +0x1018[29:16], which the firmware only stores, reads 0.
+ */
+static void cp_sgc1_written(CpRegs *s, hwaddr word)
+{
+    uint32_t total, line = 0x3FFF;
+
+    if (s->base != 0xF3481000 || word != 0x14 || !(s->r[0x14 >> 2] & 1)) {
+        return;
+    }
+    total = s->r[0x20 >> 2] & 0x3FFF;
+    if ((s->r[0] & 1) && total) {
+        uint64_t clocks = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 54000000, NANOSECONDS_PER_SECOND);
+
+        line = muldiv64(clocks % 900900, total, 900900);
+    }
+    s->r[0x18 >> 2] = line;
+    s->r[0x14 >> 2] &= ~1U;
+}
+
 static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     CpRegs *s = opaque;
@@ -8692,6 +8717,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
         cp_camcore_written(s, word);    /* plan AG: no-op unless cp-camcore=on (+0x810 bits 0/16) */
         cp_p2s_written(s, word);        /* cp-imager-p2s: no-op unless on */
+        cp_sgc1_written(s, word);       /* cp-f348-window: SGC1 ch0 line latch */
         return;
     }
     switch (word & 0xC) {
