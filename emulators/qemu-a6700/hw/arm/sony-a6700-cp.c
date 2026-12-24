@@ -5869,7 +5869,6 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic, bool dmy)
 static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
 static bool cp_lens;          /* cp-lens: a generic lens on the mount (hw/misc/a6700-lens.c) */
-extern bool a6700_timer_oneshot_stop;   /* sony-a6700.c, a6700-timer */
 
 /*
  * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
@@ -15832,10 +15831,20 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (s->cp_gpioint) {
         cp_create_gpioint(sysmem, gpio, gic);
     }
+    {
+        /*
+         * [O] the CP LIF driver keeps its DMA buffers at 0xF6000000: transmit at +0 and three
+         * receive buffers of 0x240 from +0x440 (pointers at 0x1939B4C / 0x1939C40); [I] on-chip
+         * RAM, the size is [U] (one page covers the driver).
+         */
+        MemoryRegion *sram = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(sram, NULL, "a6700-cp.sram-f6", 0x1000, &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, 0xF6000000, sram, 1);
+    }
     if (cp_lens) {
         if (s->cp_gpioint && s->dma330) {
             a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32));
-            a6700_timer_oneshot_stop = true;
             /*
              * With a lens mounted the CP's Camera::ZPD sequencer (phase-detect AF) strobes
              * 0xF13B1F00 (0xB41132).  [U] unit: plain storage, so its completion poll (0xB40E3C,

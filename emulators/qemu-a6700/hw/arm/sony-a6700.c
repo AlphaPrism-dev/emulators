@@ -5111,8 +5111,14 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
 #define A6700_TIMER_CTRL_START   (1u << 12)
 #define A6700_TIMER_CTRL_COMPARE (1u << 8)
 #define A6700_TIMER_CTRL_IRQ     (1u << 1)
-#define A6700_TIMER_CTRL_MODE    (3u << 4)
-#define A6700_TIMER_CTRL_ONESHOT (1u << 4)
+/*
+ * Bit 8 with bit 4 and without bit 5 is a one-shot: the match ends the run and clears START, as on
+ * the CXD4115 family (qemu-a6400 cxd4115_timer.c).  [O] the CP driver refuses to set up a channel
+ * whose START reads 1 (0xBDE7AE) and its ISR (0x5F29E0) does not clear it, so without this a
+ * channel such as 10 (ctrl 0x1112) can be used once.  The kernel's hwtimers run with bit 5.
+ */
+#define A6700_TIMER_CTRL_MODE    (A6700_TIMER_CTRL_COMPARE | (3u << 4))
+#define A6700_TIMER_CTRL_ONESHOT (A6700_TIMER_CTRL_COMPARE | (1u << 4))
 #define A6700_TIMER_CLR_PENDING  (1u << 0)
 #define A6700_TIMER_CLR_COUNT    (1u << 4)
 #define A6700_TIMER_NCH_IRQ      4
@@ -5120,14 +5126,6 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
 
 #define TYPE_A6700_TIMER "a6700-timer"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700TimerState, A6700_TIMER)
-
-/*
- * A one-shot match (ctrl bits 5:4 = 01) ends the run and clears START: the CP driver refuses to
- * set up a channel whose START reads 1 (0xBDE7AE), and nothing in its ISR clears it, so the lens
- * handshake's second poll on channel 10 is never armed otherwise.  Set by the CP machine with
- * cp-lens (the a6400 timer model has the same rule); file-scope, layout-neutral.
- */
-bool a6700_timer_oneshot_stop;
 
 typedef struct A6700TimerChan {
     struct A6700TimerState *s;
@@ -5184,7 +5182,7 @@ static void a6700_timer_match(void *opaque)
 
     ch->pending = true;
     ch->armed = false;
-    if (a6700_timer_oneshot_stop && (ch->ctrl & A6700_TIMER_CTRL_MODE) == A6700_TIMER_CTRL_ONESHOT) {
+    if ((ch->ctrl & A6700_TIMER_CTRL_MODE) == A6700_TIMER_CTRL_ONESHOT) {
         ch->base_count = a6700_timer_counter(ch);
         ch->running = false;
         ch->ctrl &= ~A6700_TIMER_CTRL_START;

@@ -13,35 +13,26 @@
  *   - UART PL011 0xF1001000 moved by the DMAC at 0xF1058000 (PL080 register layout): channel 0
  *     receives (source request 9), channel 1 transmits (destination request 8, words), TC
  *     interrupt INTID 0x17B.  The UART itself stays QEMU's pl011 (its FIFOs stay empty).
- *   - The driver's DMA buffers are in on-chip memory at 0xF6000000 (transmit at +0, three
- *     receive buffers of 0x240 from +0x440, pointers at 0x1939B4C / 0x1939C40); one page of
- *     RAM [I size].
- * Frame (parser 0x3F9700): F0, length u16, type (1 = per V, 2 = sync, 3 = async), sequence,
- * items [id][payload of a length fixed per id and direction, table at 0x11D4E0E], 16-bit byte
- * sum over bytes 1..length-4, 55.
- * Per-V data: the CP sends a 16-byte request mask (item 0x0A, echoed); items 0x05 (mask bits
- * 0..63) and 0x06 (bits 64..127) are the requested blocks in bit order, lengths from the CP
- * tables at [0x10D69A0] and [0x10D69A4] (parsers 0xA7678E, 0xA76810).
- * [A] reply times, edge delays, all optical values and every field sent as zero.
+ * Frames and replies: a6700-lens-proto.h.
+ * [A] reply times and edge delays.
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "qemu/error-report.h"
-#include "qapi/error.h"
 #include "qemu/timer.h"
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
 #include "system/reset.h"
 #include "a6700-lens.h"
+#include "a6700-lens-proto.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "../arm/a6700-snap.h"
 
 #define LENS_BYTE_NS      13334     /* 10 bit times at 750 kbaud */
 #define LENS_EDGE_NS      100000    /* [A] handshake line response */
 #define LENS_REPLY_NS     200000    /* [A] from the end of the CP's frame to the lens's CS */
-#define LENS_FRAME_MAX    0x220     /* the CP's own limit */
 #define LENS_QUEUE        4
 
 #define DMAC_CH(ch, r)    ((0x100 + (ch) * 0x20 + (r)) / 4)
@@ -52,20 +43,12 @@
 #define CH_RX             0
 #define CH_TX             1
 
-/* Optics [A].  Aperture code = 0x1000 + 512 * log2(F-number) (256 per EV). */
-#define AV_F2_8           0x1300
-#define AV_F22            0x1900
-#define FOCAL_01MM        350
-#define FOCUS_MID         0x2000
-
 typedef struct A6700Lens {
     uint32_t regs[A6700_LENS_DMAC_SIZE / 4];
     /* pins as the CP drives them */
     bool p5_7, p3_3, p11_22;
     bool comm;                  /* handshake done: P17.22 frames lens transmissions */
-    uint8_t mask[16];           /* per-V request (item 0x0A) */
-    bool mask_valid;
-    uint16_t av, focus;
+    A6700LensProto proto;
     /* replies waiting for the wire */
     uint8_t q[LENS_QUEUE][LENS_FRAME_MAX];
     uint16_t qlen[LENS_QUEUE];
@@ -82,7 +65,6 @@ typedef struct A6700Lens {
 } A6700Lens;
 
 static A6700Lens lens;
-static MemoryRegion lens_sram;
 
 #define lens_warn(...) do {                                   \
         if (lens.nwarn < 8) {                                 \
@@ -101,196 +83,37 @@ static void lens_dmac_irq_update(void)
     qemu_set_irq(lens.dmac_irq, lens.regs[0] != 0);
 }
 
-/* Payload of one reply item (without the id); returns its length, -1 for an id the lens has not. */
-static int lens_item(uint8_t id, const uint8_t *tx, uint8_t *out)
+/* A complete frame from the CP: queue the lens's answer for the wire. */
+static void lens_receive(const uint8_t *f, unsigned n)
 {
-    switch (id) {
-    case 0x01: {                /* capability bitmap: bit id-1 */
-        /* 0x0D and 0x10 are needed: the CP waits for their replies in start-up (sub-states
-         * 0x19, 0x1A) but sends them only to a lens that declares them. */
-        static const uint8_t ids[] = { 1, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0D, 0x10, 0x16 };
-        unsigned i;
+    unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
+    uint8_t unknown;
+    int len;
 
-        memset(out, 0, 32);
-        for (i = 0; i < ARRAY_SIZE(ids); i++) {
-            out[(ids[i] - 1) / 8] |= 1 << ((ids[i] - 1) % 8);
-        }
-        return 32;
-    }
-    case 0x07:                  /* lens record: type 1, neutral model id */
-        memset(out, 0, 34);
-        out[0] = 1;
-        out[9] = 1;
-        return 34;
-    case 0x08:                  /* lens data: shortest and longest focal length, BCD mm */
-        memset(out, 0, 201);
-        out[0x11] = 0x35;
-        out[0x13] = 0x35;
-        return 201;
-    case 0x09:
-        memset(out, 0, 11);
-        return 11;
-    case 0x0A:                  /* per-V request mask, echoed */
-        memcpy(lens.mask, tx, 16);
-        lens.mask_valid = true;
-        memcpy(out, tx, 16);
-        return 16;
-    case 0x0B:
-        memset(out, 0, 2);
-        return 2;
-    case 0x0D:                  /* baud selection, echoed [A] */
-        out[0] = tx[0];
-        return 1;
-    case 0x10:                  /* bit 0 = keep waiting (0xA7A162): ready at once */
-    case 0x16:
-        out[0] = 0;
-        return 1;
-    default:
-        return -1;
-    }
-}
-
-static int lens_tx_item_len(uint8_t id)
-{
-    switch (id) {
-    case 0x01: return 33;
-    case 0x03: return 21;
-    case 0x04: return 14;
-    case 0x07: return 2;
-    case 0x08: return 9;
-    case 0x09: return 5;
-    case 0x0A: return 17;
-    case 0x0B: return 3;
-    case 0x0D: return 2;
-    case 0x10: return 2;
-    case 0x16: return 2;
-    default:   return 0;
-    }
-}
-
-/* One block of the per-V items (bit = mask bit number); zero except the decoded optical fields. */
-static void lens_block(unsigned bit, uint8_t *p)
-{
-    switch (bit) {
-    case 0x04:                  /* focus position, focal lengths (0.1 mm), focus limit */
-        stw_le_p(p + 0, lens.focus);
-        stw_le_p(p + 4, FOCAL_01MM);
-        stw_le_p(p + 6, FOCAL_01MM);
-        stw_le_p(p + 8, 0x3C00);
-        break;
-    case 0x41:                  /* aperture: now, now, wide open, closed; focus distance */
-        stw_le_p(p + 0, lens.av);
-        stw_le_p(p + 2, lens.av);
-        stw_le_p(p + 5, AV_F2_8);
-        stw_le_p(p + 7, AV_F22);
-        stw_le_p(p + 9, lens.focus);
-        break;
-    case 0x47:                  /* aperture limits */
-        stw_le_p(p + 0, AV_F2_8);
-        stw_le_p(p + 2, AV_F22);
-        break;
-    }
-}
-
-static unsigned lens_blocks(unsigned first, const uint8_t *lens_of, unsigned n, uint8_t *out)
-{
-    unsigned i, used = 0;
-
-    for (i = 0; i < n; i++) {
-        unsigned bit = first + i;
-
-        if (lens.mask[bit / 8] & (1 << (bit % 8))) {
-            memset(out + used, 0, lens_of[i]);
-            lens_block(bit, out + used);
-            used += lens_of[i];
-        }
-    }
-    return used;
-}
-
-/* Lay a frame around `items` bytes at f + 5 and queue it. */
-static void lens_queue(uint8_t type, uint8_t seq, const uint8_t *items, unsigned n)
-{
-    unsigned slot, i, len = n + 8;
-    uint16_t sum = 0;
-    uint8_t *f;
-
-    if (lens.qcount == LENS_QUEUE || len > LENS_FRAME_MAX) {
-        lens_warn("reply of %u bytes dropped (queue %u)\n", len, lens.qcount);
+    if (lens.qcount == LENS_QUEUE) {
+        lens_warn("reply queue full, frame from the CP dropped\n");
         return;
     }
-    slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
-    f = lens.q[slot];
-    f[0] = 0xF0;
-    stw_le_p(f + 1, len);
-    f[3] = type;
-    f[4] = seq;
-    memcpy(f + 5, items, n);
-    for (i = 1; i < len - 3; i++) {
-        sum += f[i];
+    len = a6700_lens_reply(&lens.proto, f, n, lens.q[slot], &unknown);
+    if (len < 0) {
+        lens_warn("bad frame from the CP (%u bytes)\n", n);
+        return;
     }
-    stw_le_p(f + len - 3, sum);
-    f[len - 1] = 0x55;
+    if (unknown) {
+        lens_warn("item 0x%02x from the CP is not modelled\n", unknown);
+    }
+    if (lens.nframes < 12) {
+        lens.nframes++;
+        error_printf("a6700-lens: CP frame type %u first item 0x%02x; reply of %d bytes\n",
+                     f[3] & 7, f[5], len);
+    }
+    if (!len) {
+        return;
+    }
     lens.qlen[slot] = len;
     lens.qcount++;
     if (!lens.sending && !timer_pending(lens.t_rx)) {
         timer_mod(lens.t_rx, lens_now() + LENS_REPLY_NS);
-    }
-}
-
-/* A complete frame from the CP. */
-static void lens_receive(const uint8_t *f, unsigned n)
-{
-    static const uint8_t len5[] = {
-        8, 1, 8, 3, 10, 28, 2, 6, 1, 2, 8, 6, 6, 6, 1, 6, 3, 3, 4, 4, 4, 8, 36, 40, 8, 4, 6, 3,
-    };
-    static const uint8_t len6[] = { 2, 11, 9, 4, 6, 7, 45, 4, 8, 8, 24 };
-    uint8_t items[LENS_FRAME_MAX];
-    unsigned len, i, used = 0;
-    uint16_t sum = 0;
-    uint8_t type;
-
-    len = n >= 3 ? lduw_le_p(f + 1) : 0;
-    if (len < 9 || len > n || f[0] != 0xF0 || f[len - 1] != 0x55) {
-        lens_warn("bad frame from the CP (%u bytes, length %u)\n", n, len);
-        return;
-    }
-    for (i = 1; i < len - 3; i++) {
-        sum += f[i];
-    }
-    if (sum != lduw_le_p(f + len - 3)) {
-        lens_warn("checksum error from the CP\n");
-        return;
-    }
-    type = f[3] & 7;
-    for (i = 5; i < len - 3 && f[i]; ) {
-        uint8_t id = f[i];
-        int tl = lens_tx_item_len(id), rl;
-
-        if (!tl || i + tl > len - 3) {
-            lens_warn("item 0x%02x from the CP is not modelled (type %u)\n", id, type);
-            break;
-        }
-        rl = used + 1 + 201 <= sizeof(items) - 8 ? lens_item(id, f + i + 1, items + used + 1) : -1;
-        if (rl >= 0) {
-            items[used] = id;
-            used += 1 + rl;
-        }
-        i += tl;
-    }
-    if (type == 1 && lens.mask_valid && !used) {
-        items[used++] = 0x05;
-        used += lens_blocks(0, len5, ARRAY_SIZE(len5), items + used);
-        items[used++] = 0x06;
-        used += lens_blocks(64, len6, ARRAY_SIZE(len6), items + used);
-    }
-    if (used) {
-        lens_queue(f[3], f[4], items, used);
-    }
-    if (lens.nframes < 12) {
-        lens.nframes++;
-        error_printf("a6700-lens: CP frame type %u first item 0x%02x, %u bytes; reply %u item bytes\n",
-                     type, f[5], len, used);
     }
 }
 
@@ -364,7 +187,7 @@ static void lens_data_edge(void *opaque)
 
 static void lens_power_off(void)
 {
-    lens.comm = lens.sending = lens.mask_valid = false;
+    lens.comm = lens.sending = lens.proto.mask_valid = false;
     lens.qcount = 0;
     timer_del(lens.t_rx);
     timer_del(lens.t_cs);
@@ -437,8 +260,8 @@ static void lens_reset(void *opaque)
 {
     memset(lens.regs, 0, sizeof(lens.regs));
     lens.p5_7 = lens.p3_3 = lens.p11_22 = false;
-    lens.av = AV_F2_8;
-    lens.focus = FOCUS_MID;
+    lens.proto.av = AV_F2_8;
+    lens.proto.focus = FOCUS_MID;
     lens.qhead = 0;
     timer_del(lens.t_tx);
     lens_power_off();
@@ -464,9 +287,6 @@ void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_ir
     memory_region_init_io(&lens.mr, NULL, &lens_dmac_ops, NULL, "a6700-lens.dmac",
                           A6700_LENS_DMAC_SIZE);
     memory_region_add_subregion_overlap(sysmem, A6700_LENS_DMAC_BASE, &lens.mr, 2);
-    memory_region_init_ram(&lens_sram, NULL, "a6700-lens.sram", A6700_LENS_SRAM_SIZE,
-                           &error_fatal);
-    memory_region_add_subregion_overlap(sysmem, A6700_LENS_SRAM_BASE, &lens_sram, 2);
     b = a6700_snap_register("cp-lens", 0, &lens, sizeof(lens));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, mr));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, cs_body));

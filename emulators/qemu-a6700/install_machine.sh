@@ -65,6 +65,7 @@ cp "$HERE/hw/misc/a6700-cpgpe.c" "$SRC/hw/misc/a6700-cpgpe.c"
 # Generic CP lens (cp-lens on sony-a6700-cp, default on).
 cp "$HERE/hw/misc/a6700-lens.c" "$SRC/hw/misc/a6700-lens.c"
 cp "$HERE/hw/misc/a6700-lens.h" "$SRC/hw/misc/a6700-lens.h"
+cp "$HERE/hw/misc/a6700-lens-proto.h" "$SRC/hw/misc/a6700-lens-proto.h"
 # SPI0 PL022 with master and slave mode + the AP<->CP SPI0 link (E6700003); created only with
 # spi0-link on sony-a6700 or cp-spi0-slave on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-spi0.c" "$SRC/hw/misc/a6700-spi0.c"
