@@ -3901,10 +3901,10 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
  * the video window is the word 0xF42AE230 (height << 16 | width; observed 720 x 480).
  *   [I] GO is cleared once the plane was consumed at a VPH_PNL tick (the firmware refuses a new start while it is
  *       set, 0xB44AAA); no port interrupt is enabled.  R10 (second strip) is not modelled and never seen armed.
- *   [A] the plane is one 8-bit luminance per pixel (the layout the DSTLV write ports of this model use); where the
- *       chroma of the real buffer lies is not decoded [U], so the video is shown grey, full range.  The plane is
- *       sampled nearest into the window, window at the top left corner; the OSD (R5) is scaled over the window
- *       and blended straight-alpha on top [A].  The last consumed frame stays until the next one [A].
+ *   [A] the plane is read in the layout the DSTLV write ports of this model use (cp_yc4_pack: one byte per pixel,
+ *       standing for the camera's compressed YC) and converted to RGB.  The plane is sampled nearest into the
+ *       window, window at the top left corner; the OSD (R5) is scaled over the window and blended straight-alpha on
+ *       top [A].  The last consumed frame stays until the next one [A].
  * The picture is whatever the latched buffers hold in guest memory: no host drawing, no test pattern, no other
  * buffer when the ports are not armed (the panel is black and says so).  It is written, only when it changed,
  * to <scanout-dir>/surf0-cNNNN-drawNNNN-WxH-rgba4444.{raw,json} and draws.jsonl, the files the launcher and
@@ -3922,6 +3922,46 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
 
 static char *cp_scanout_dir;
 static bool cp_panel_video = true;
+
+/*
+ * The live view frame buffer, 8 bits per pixel on average.  [O] The display message asks for compressed YC, rate
+ * index 0 (format record 0xFBAC5A entry 3: 32 pixels in 4 x 64-bit words; YC_COMP_4BIT): the DSTLV write side
+ * compresses, a DCD unit in front of VPH R4 (PBL_DCD_IP_VPH_R4) decompresses.  The codec is not decoded [U], so the
+ * bytes in RAM differ from the camera's; address, size, pitch and geometry are the firmware's.  [A] Our layout, two
+ * bytes per pixel pair, 4:2:2 with 4 bits per component: (Y0 << 4 | Cb), (Y1 << 4 | Cr).  Full-range BT.709 [A];
+ * chroma codes 1..15 with 8 = neutral, so greys stay grey.
+ */
+static unsigned cp_yc4_clip(int v, int max)
+{
+    return v < 0 ? 0 : v > max ? max : v;
+}
+
+static void cp_yc4_pack(const uint8_t rgb[2][3], uint8_t out[2])
+{
+    int cb = 0, cr = 0;
+
+    for (unsigned i = 0; i < 2; i++) {
+        int r = rgb[i][0], g = rgb[i][1], b = rgb[i][2];
+        unsigned y = (54 * r + 183 * g + 19 * b + 128) / 256;
+
+        out[i] = ((y * 15 + 127) / 255) << 4;
+        cb += -29 * r - 99 * g + 128 * b;       /* 256 * (Cb - 128) */
+        cr += 128 * r - 116 * g - 12 * b;
+    }
+    out[0] |= cp_yc4_clip(8 + (cb * 7 + (cb < 0 ? -32768 : 32768)) / 65536, 15);
+    out[1] |= cp_yc4_clip(8 + (cr * 7 + (cr < 0 ? -32768 : 32768)) / 65536, 15);
+}
+
+static void cp_yc4_rgb(const uint8_t pair[2], unsigned i, uint8_t rgb[3])
+{
+    int y = (pair[i] >> 4) * 17;
+    int cb = ((pair[0] & 15) - 8) * 128 / 7;
+    int cr = ((pair[1] & 15) - 8) * 128 / 7;
+
+    rgb[0] = cp_yc4_clip(y + 403 * cr / 256, 255);
+    rgb[1] = cp_yc4_clip(y - (48 * cb + 120 * cr) / 256, 255);
+    rgb[2] = cp_yc4_clip(y + 475 * cb / 256, 255);
+}
 
 static struct {
     bool on;
@@ -3996,7 +4036,7 @@ static void cp_panel_emit(uint32_t w, uint32_t h, const char *why, int64_t now)
         "{\n"
         "  \"tool\": \"a6700 cp-panel (VPH OSD port R5 and video port R4 scanout)\",\n"
         "  \"labels\": [\"the panel picture: the buffers the CP armed in VPH ports R5 (OSD) and R4 (video), read from guest memory at the frame sync\", "
-        "\"video plane: 8-bit luminance shown grey, chroma not decoded [A]\", \"wall_ns is host time since start, not deterministic\"],\n"
+        "\"video plane: stand-in 8 bpp YC 4:2:2 layout for the camera's compressed YC, BT.709 [A]\",\"wall_ns is host time since start, not deterministic\"],\n"
         "  \"machine\": \"sony-a6700-cp\",\n"
         "  \"geometry_source\": \"VPH port registers; window word 0xF42AE230\",\n"
         "  \"video_pa\": \"0x%08x\", \"video_width\": %u, \"video_height\": %u, \"video_frames\": %" PRIu64 ",\n"
@@ -4100,6 +4140,9 @@ static void cp_panel_video_frame(void)
     ww = win & 0xFFFF;
     wh = win >> 16;
     why = cp_aic_check(&p);
+    if (!why && (p.lb & 1)) {
+        why = "line size is not a whole number of pixel pairs";
+    }
     if (!why && (!ww || !wh || ww > CP_PNL_WIN_MAX || wh > CP_PNL_WIN_MAX)) {
         why = "video window word 0xF42AE230 is not programmed or out of bounds";
     }
@@ -4184,7 +4227,8 @@ static void cp_panel_frame(int64_t now)
 
         for (uint32_t y = 0; y < h; y++) {
             for (uint32_t x = 0; x < w; x++) {
-                unsigned a = 0, c[3] = { 0, 0, 0 }, grey = 0;
+                unsigned a = 0, c[3] = { 0, 0, 0 };
+                uint8_t v8[3] = { 0, 0, 0 };
 
                 if (osd_bytes) {
                     uint16_t v = lduw_le_p(cp_pnl.raw +
@@ -4196,13 +4240,13 @@ static void cp_panel_frame(int64_t now)
                     c[2] = (v >> 4) & 15;
                 }
                 if (video) {
-                    unsigned luma = cp_pnl.vid[(size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w +
-                                               x * cp_pnl.vid_w / w];
+                    unsigned px = x * cp_pnl.vid_w / w;     /* one buffer byte per pixel, in pairs */
 
-                    grey = (luma * 15 + 127) / 255;
+                    cp_yc4_rgb(cp_pnl.vid + (size_t)(y * cp_pnl.vid_h / h) * cp_pnl.vid_w + (px & ~1u),
+                               px & 1, v8);
                 }
                 for (int i = 0; i < 3; i++) {
-                    c[i] = (c[i] * a + grey * (15 - a) + 7) / 15;
+                    c[i] = (c[i] * a + (v8[i] * 15 + 127) / 255 * (15 - a) + 7) / 15;
                 }
                 stw_le_p(out + 2 * ((size_t)y * w + x), (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
             }
@@ -4252,8 +4296,8 @@ static void cp_panel_create(void)
     cp_pnl.on = true;
     cp_pnl.t0_wall_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     error_printf("sony-a6700-cp: cp-panel=on: VPH OSD port R5 0xF42A1480 latched at GO, scanned out at the "
-                 "VPH_PNL tick as rgba4444 into %s; cp-panel-video=%s (R4 0xF42A1400 luminance shown grey under "
-                 "the OSD, chroma not decoded [A])\n", cp_scanout_dir, cp_panel_video ? "on" : "off");
+                 "VPH_PNL tick as rgba4444 into %s; cp-panel-video=%s (R4 0xF42A1400 in colour under the OSD, "
+                 "stand-in layout for the compressed YC [A])\n", cp_scanout_dir, cp_panel_video ? "on" : "off");
 }
 
 static void cp_vphs_tick(void *opaque)
@@ -7606,28 +7650,44 @@ static unsigned cp_scene_raw(unsigned x, unsigned y)
     return CP_SCENE_BLACK + c[(y & 1) + (x & 1)] * (CP_SCENE_WHITE - CP_SCENE_BLACK) / 255;
 }
 
-/* Reduced 8-bit luminance (BT.709 weights [A]) of a w x h picture of the scene, from the RGGB quad at each point. */
-static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
+/*
+ * The processed picture at one point of a w x h reduction of the scene: 8-bit R, G, B from the RGGB quad there.  A
+ * stand-in for the image pipe [A], not Sony's processing: demosaic by quad (the two greens averaged), black level
+ * subtracted, white balance gains 1, and a linear tone curve (the scene's values are already display values).
+ */
+static void cp_scene_isp(unsigned px, unsigned py, unsigned w, unsigned h, uint8_t rgb[3])
 {
     unsigned x = (unsigned)((uint64_t)(2 * px + 1) * CP_SCENE_W / (2 * w)) & ~1u;
     unsigned y = (unsigned)((uint64_t)(2 * py + 1) * CP_SCENE_H / (2 * h)) & ~1u;
-    unsigned r = cp_scene_raw(x, y) - CP_SCENE_BLACK;
-    unsigned g = (cp_scene_raw(x + 1, y) + cp_scene_raw(x, y + 1)) / 2 - CP_SCENE_BLACK;
-    unsigned b = cp_scene_raw(x + 1, y + 1) - CP_SCENE_BLACK;
-    unsigned l = (54 * r + 183 * g + 19 * b + 128) / 256;
+    unsigned v[3] = {
+        cp_scene_raw(x, y), (cp_scene_raw(x + 1, y) + cp_scene_raw(x, y + 1)) / 2, cp_scene_raw(x + 1, y + 1)
+    };
 
-    return (l * 255 + (CP_SCENE_WHITE - CP_SCENE_BLACK) / 2) / (CP_SCENE_WHITE - CP_SCENE_BLACK);
+    for (unsigned i = 0; i < 3; i++) {
+        rgb[i] = ((v[i] - CP_SCENE_BLACK) * 255 + (CP_SCENE_WHITE - CP_SCENE_BLACK) / 2) /
+                 (CP_SCENE_WHITE - CP_SCENE_BLACK);
+    }
+}
+
+/* 8-bit luminance (BT.709 weights [A]) of that point. */
+static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
+{
+    uint8_t c[3];
+
+    cp_scene_isp(px, py, w, h, c);
+    return (54 * c[0] + 183 * c[1] + 19 * c[2] + 128) / 256;
 }
 
 /*
  * A DRAM port at the end of a frame.  A write port gets the picture its registers describe: [I] geometry from the AIC
  * port words (cp_aic_port_get); [I] when the line pitch (line bytes + gap) is wider than a line, the port writes one
  * vertical strip of a picture that is one pitch wide, starting at its address modulo the pitch (ch76 and ch80, 512
- * bytes each at pitch 1024); [A] the content is the 8-bit reduced luminance of the scene, one byte per pixel (the
- * real formats of ch50 and ch76/80 are [U]).  A read port only consumes its source.  NULL when done, else why
- * nothing was done.  Every line is checked to be RAM before the first access.
+ * bytes each at pitch 1024).  One byte per pixel.  yc (ch76/80, the live view frame): the colour picture in the
+ * layout of cp_yc4_pack [A].  Else (ch50): its reduced 8-bit luminance [A], the real format is [U].  A read port
+ * only consumes its source.  NULL when done, else why nothing was done.  Every line is checked to be RAM before the
+ * first access.
  */
-static const char *cp_cev_dma(const uint32_t *regs, bool write)
+static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
 {
     g_autofree uint8_t *buf = NULL;
     uint32_t width, x0 = 0;
@@ -7663,10 +7723,21 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write)
             return "strip does not fit its line pitch";
         }
     }
+    if (yc && ((x0 | p.lb) & 1)) {
+        return "strip is not a whole number of pixel pairs";
+    }
     buf = g_malloc(p.lb);
     for (uint32_t y = 0; y < p.lines; y++) {
-        for (uint32_t x = 0; x < p.lb; x++) {
-            buf[x] = cp_scene_luma(x0 + x, y, width, p.lines);
+        for (uint32_t x = 0; x < p.lb; x += yc ? 2 : 1) {
+            if (yc) {
+                uint8_t rgb[2][3];
+
+                cp_scene_isp(x0 + x, y, width, p.lines, rgb[0]);
+                cp_scene_isp(x0 + x + 1, y, width, p.lines, rgb[1]);
+                cp_yc4_pack(rgb, buf + x);
+            } else {
+                buf[x] = cp_scene_luma(x0 + x, y, width, p.lines);
+            }
         }
         if (address_space_write(&address_space_memory, (hwaddr)cp_aic_line_pa(&p, y), MEMTXATTRS_UNSPECIFIED,
                                 buf, p.lb) != MEMTX_OK) {
@@ -7900,6 +7971,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     CpRegs *p = cp_cev_at(addr);
     uint32_t *w = p ? &p->r[(addr - p->base) >> 2] : NULL;
     const char *why;
+    bool yc;
 
     if (!w || !(*w & 1) || !cp_cev_stage_started(addr)) {
         return;
@@ -7910,7 +7982,9 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
         cp_cev_dst_end(addr);
         return;
     }
-    why = cp_cev_dma(w, cp_cev_port[i].write);
+    /* the W0 ports of DSTLV0/1 (ch76, ch80) write the live view frame */
+    yc = addr == 0xF3C91380ULL || addr == 0xF3D91380ULL;
+    why = cp_cev_dma(w, cp_cev_port[i].write, yc);
     if (why) {
         if (!(cp_cev_dma_refused & (1u << i))) {
             cp_cev_dma_refused |= 1u << i;
@@ -7926,8 +8000,9 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     cp_cev_dma_frames++;
     if (!(cp_cev_dma_logged & (1u << i))) {
         cp_cev_dma_logged |= 1u << i;
-        error_printf("a6700-cp-camcore-events: port 0x%" HWADDR_PRIx " wrote scene luminance, space %u address "
-                     "0x%08x, %u bytes x %u lines [A]\n", addr, (w[6] >> 8) & 3, w[8], w[9], (w[11] & 0xFFFF) + 1);
+        error_printf("a6700-cp-camcore-events: port 0x%" HWADDR_PRIx " wrote scene %s, space %u address "
+                     "0x%08x, %u bytes x %u lines [A]\n", addr, yc ? "colour (YC 4:2:2)" : "luminance",
+                     (w[6] >> 8) & 3, w[8], w[9], (w[11] & 0xFFFF) + 1);
     }
 }
 
@@ -16312,8 +16387,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-panel-video",
         "[model] video plane of cp-panel: VPH port R4 (0xF42A1400) with GO set is read at the VPH_PNL tick (address "
         "+0x18 bits 9:0 = bits 33:24, +0x20 = bits 23:0; line bytes +0x24, lines +0x2C), GO cleared, the plane "
-        "scaled nearest into the window word 0xF42AE230 and the OSD blended over it. Declared layout [A]: one 8-bit "
-        "luminance per pixel, shown grey (chroma not decoded), last frame held; R10 not modelled. =off leaves R4 "
+        "scaled nearest into the window word 0xF42AE230 and the OSD blended over it. The camera's buffer is compressed "
+        "YC (codec not decoded); declared stand-in layout [A]: one byte per pixel, 4:2:2 with 4 bits per component, "
+        "BT.709 full range; last frame held; R10 not modelled. =off leaves R4 "
         "plain storage (GO stays set). Default on");
     object_class_property_add_str(oc, "scanout-dir", cp_get_scanout_dir, cp_set_scanout_dir);
     object_class_property_set_description(oc, "scanout-dir",
