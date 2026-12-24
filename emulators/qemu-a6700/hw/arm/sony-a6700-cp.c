@@ -3543,8 +3543,13 @@ static void cp_vphs_note_gic(CpVphSync *m, const char *why, int64_t now)
  * The shared unit-2 status path of an event input @in (E9598; also used by the E9634 diagnostic
  * pulse): set the status bit of every enabled channel that selects @in, then refresh the level
  * lines.  Returns the channel mask that was set.
+ *
+ * E9866: a set channel also latches the unit counter (+0x20+4k), whichever input raised it.
+ *   [O] VDF_SysEventNotifyIsr 0x1E396C reads that capture register (GetCaptureCounterValue
+ *       0x271338) as the display V's time stamp, for VPH_PNL input 15 too; real CP RAM holds it,
+ *       and with 0 the live view target V runs away (two counts per displayed frame).
  */
-static uint32_t cp_vphs_set_status(CpVphSync *m, uint32_t in)
+static uint32_t cp_vphs_set_status(CpVphSync *m, uint32_t in, int64_t now)
 {
     uint32_t hit = 0;
     int ch;
@@ -3556,18 +3561,8 @@ static uint32_t cp_vphs_set_status(CpVphSync *m, uint32_t in)
         }
     }
     m->u2[0x04 >> 2] |= hit;
-    cp_vphs_update_lines(m);
-    return hit;
-}
-
-/* One sync pulse on event input @in of unit 2. */
-static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
-{
-    uint32_t hit = cp_vphs_set_status(m, in);
-
-    if (cp_vphu2) {             /* E9866: the event latches the 1 us counter in each channel set */
+    if (cp_vphu2) {
         uint32_t cnt = cp_vphu2_counter(now);
-        int ch;
 
         for (ch = 0; ch < 8; ch++) {
             if (hit & BIT(ch)) {
@@ -3576,6 +3571,15 @@ static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
         }
         cp_vphu2->latched++;
     }
+    cp_vphs_update_lines(m);
+    return hit;
+}
+
+/* One sync pulse on event input @in of unit 2. */
+static void cp_vphs_event(CpVphSync *m, uint32_t in, int64_t now)
+{
+    uint32_t hit = cp_vphs_set_status(m, in, now);
+
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
         char gv[160];
 
@@ -3633,7 +3637,7 @@ static void cp_vpf_frame(CpVphPnlFrame *f, int64_t now)
         *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
         f->counted++;
     }
-    hit = cp_vphs_set_status(f->vph, CP_VPF_INPUT);
+    hit = cp_vphs_set_status(f->vph, CP_VPF_INPUT, now);
     if (f->frames <= 8 || f->frames % 100 == 0) {
         error_printf("a6700-cp-vph-pnl-frame: frame %u at %" PRId64 " ns: VFC_EN 0x%03x, "
                      "VFC2 MAIN_L 0x%08x%s -> unit 2 input %u: channels 0x%x set, status 0x%x\n",
@@ -3726,7 +3730,7 @@ static void cp_vlf_frame(CpVphLineFrame *f, int64_t now)
         *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
         f->counted++;
     }
-    hit = cp_vphs_set_status(f->vph, CP_VLF_INPUT);
+    hit = cp_vphs_set_status(f->vph, CP_VLF_INPUT, now);
     if (f->frames <= 8 || f->frames % 100 == 0) {
         error_printf("a6700-cp-vph-line-frame: frame %u at %" PRId64 " ns: VFC_EN 0x%03x, "
                      "VFC3 MAIN_L 0x%08x%s -> unit 2 input %u: channels 0x%x set, status 0x%x\n",
@@ -5585,7 +5589,7 @@ static void cp_evr_diag_tick(void *opaque)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t hit;
 
-    hit = cp_vphs_set_status(d->vph, d->input);
+    hit = cp_vphs_set_status(d->vph, d->input, now);
     d->pulses++;
     if (d->pulses <= 3 || d->pulses % 1000 == 0) {
         char gv[160];
