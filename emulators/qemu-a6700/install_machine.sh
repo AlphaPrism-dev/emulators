@@ -1,4 +1,5 @@
 #!/bin/sh
+# Preferred: a6700-build (single build); this script stays for older rungs until step 7.
 # Copy the sony-a6700 machine into a QEMU source tree and register it (idempotent).
 # Supported trees (by their VERSION file): 10.0.0 (current build) and 11.1.x (port, E9430).
 # usage: install_machine.sh /path/to/qemu-<version>
@@ -38,6 +39,7 @@ cp "$HERE/hw/arm/sony-a6700.c" "$SRC/hw/arm/sony-a6700.c"
 cp "$HERE/hw/arm/sony-a6700-cp.c" "$SRC/hw/arm/sony-a6700-cp.c"
 cp "$HERE/hw/arm/a6700-timebase.h" "$SRC/hw/arm/a6700-timebase.h"
 cp "$HERE/hw/arm/a6700-tbbarrier.h" "$SRC/hw/arm/a6700-tbbarrier.h"
+cp "$HERE/hw/arm/a6700-tbctl.h" "$SRC/hw/arm/a6700-tbctl.h"
 cp "$HERE/hw/arm/a6700-runctl.h" "$SRC/hw/arm/a6700-runctl.h"
 cp "$HERE/hw/arm/a6700-uart-tap.h" "$SRC/hw/arm/a6700-uart-tap.h"
 cp "$HERE/hw/arm/a6700-logrl.h" "$SRC/hw/arm/a6700-logrl.h"
@@ -60,10 +62,16 @@ cp "$HERE/hw/misc/a6700-cpgpe.c" "$SRC/hw/misc/a6700-cpgpe.c"
 # spi0-link on sony-a6700 or cp-spi0-slave on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-spi0.c" "$SRC/hw/misc/a6700-spi0.c"
 cp "$HERE/hw/misc/a6700-spi0.h" "$SRC/hw/misc/a6700-spi0.h"
+# AP <-> CP PCIe bus address forms (plan AO): pure header, also compiled by tests/test_a6700_busform.py.
+cp "$HERE/hw/misc/a6700-busform.h" "$SRC/hw/misc/a6700-busform.h"
 # AP SIO channel 0 + the AP<->Darwin link (a6700-sio) and the Darwin sub-MCU machine (E6700011); the
 # device exists only with darwin-link on sony-a6700, the machine only with -M sony-a6700-darwin.
 cp "$HERE/hw/misc/a6700-sio.c" "$SRC/hw/misc/a6700-sio.c"
 cp "$HERE/hw/misc/a6700-sio.h" "$SRC/hw/misc/a6700-sio.h"
+# DDR controller latches, DDR PHY (4 channels) and eFuse (ddr-phy on sony-a6700, cp-ddr-phy on
+# sony-a6700-cp; default on, =off restores the catch-all).
+cp "$HERE/hw/misc/a6700-ddr.c" "$SRC/hw/misc/a6700-ddr.c"
+cp "$HERE/hw/misc/a6700-ddr.h" "$SRC/hw/misc/a6700-ddr.h"
 cp "$HERE/hw/arm/sony-a6700-darwin.c" "$SRC/hw/arm/sony-a6700-darwin.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys
@@ -78,6 +86,7 @@ config SONY_A6700
     depends on TCG && AARCH64
     select ARM_GIC
     select PL011
+    select PL022
     select PL330
     select SDHCI
     select SD
@@ -102,6 +111,7 @@ new = [ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files(
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-spi0.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))"]
 for line in new:
   if line not in text:
@@ -153,7 +163,12 @@ if [ "$QVER" != "10.0" ]; then
   # Read-only AArch32 register view (r0..r15, aa32_cpsr) for AArch64-capable CPUs in AArch32 state
   # (the CP): plugins and gdb read live r-registers instead of stale xregs (see patch_gdb_aa32_view.py, E9517).
   python3 "$HERE/patch_gdb_aa32_view.py" "$SRC"
+  # CP cores keep their stage-1 translations until a TLBI covers them (plan V, see patch_cp_tlb_retention.py).
+  python3 "$HERE/patch_cp_tlb_retention.py" "$SRC"
 fi
 # GIC debug stderr prints opt-in via A6700_GICDBG=1, default off (see patch_gic_dbg.py, E9427).
 python3 "$HERE/patch_gic_dbg.py" "$SRC"
+# Opt-in eMMC HS200 tuning read (CMD21 block through the SDHCI model), property a6700-tuning-read set by
+# the machine with emmc-live-regs (see patch_sdhci_tuning.py, plan D).
+python3 "$HERE/patch_sdhci_tuning.py" "$SRC"
 echo installed

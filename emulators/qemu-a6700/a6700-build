@@ -1,0 +1,244 @@
+#!/bin/sh
+# a6700-build: the single QEMU 11.1.4 build of the ILCE-6700 machine (plan A.2). Replaces the
+# build_qemu.sh + install_machine.sh chain for new builds; those stay for older rungs until step 7.
+#
+# Inputs: the QEMU tarball in the build root (sha256 checked; gpg when gpg and the release key exist);
+# the patch series (patches/qemu-11.1.4/series, the patch files) and sources.txt of the committed
+# emulators HEAD (git archive HEAD); the machine sources listed in sources.txt from REV (git archive REV).
+# A dirty emulators/qemu-a6700 refuses the build: the series is read from git objects, so a dirty
+# working tree would not be what HEAD says.
+#
+# usage: a6700-build [--commit REV]     (REV default HEAD; the series always comes from HEAD)
+# Output: <build root>/bins/<C12>-<sha8>/ with qemu-system-aarch64, build.json, machine-identity.json
+# (layout record, macOS/research checkout only) and plugins/; the plugins are also copied to
+# <prism-research>/artifacts/a6700-boot/plugins/<BUILD_ID>/. The source tree is kept in
+# <build root>/src/q11.1.4-<C12>/ (built at <build root>/src/q11.1.4-work and renamed; one build at a time).
+#
+# Environment: PRISM_RESEARCH_ROOT, A6700_QEMU_BUILD (build root; see build_qemu.sh), A6700_CCACHE=0 (no
+# compiler cache), A6700_CCACHE_DIR (cache directory; default <build root>/ccache).
+set -e
+
+REV=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --commit)
+      [ $# -ge 2 ] || { echo "a6700-build: --commit needs a REV" >&2; exit 2; }
+      REV="$2"; shift 2 ;;
+    *) echo "usage: a6700-build [--commit REV]" >&2; exit 2 ;;
+  esac
+done
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# Research checkout and build root: the same lookup as build_qemu.sh (lines 39-54).
+RESEARCH=""
+for cand in "$PRISM_RESEARCH_ROOT" "$HERE/../.." "$HERE/../../../prism-research" "$HERE/../../../bionz-x-research"; do
+  [ -n "$cand" ] && [ -f "$cand/tools/research/a6700_run.py" ] && { RESEARCH="$(cd "$cand" && pwd)"; break; }
+  [ -n "$PRISM_RESEARCH_ROOT" ] && break
+done
+if [ -z "$A6700_QEMU_BUILD" ]; then
+  if [ "$(uname -s)" = Darwin ]; then
+    [ -n "$RESEARCH" ] && A6700_QEMU_BUILD="$RESEARCH/artifacts/toolchains/qemu-a6700-build"
+  else
+    A6700_QEMU_BUILD="$HOME/qemu-a6700-build"
+  fi
+fi
+[ -n "$A6700_QEMU_BUILD" ] || { echo "a6700-build: no prism-research checkout found and A6700_QEMU_BUILD is unset; set PRISM_RESEARCH_ROOT or A6700_QEMU_BUILD" >&2; exit 2; }
+[ -n "$RESEARCH" ] || { echo "a6700-build: no prism-research checkout found; set PRISM_RESEARCH_ROOT (plugins and layout records go there)" >&2; exit 2; }
+BR="$A6700_QEMU_BUILD"
+PY="$RESEARCH/venv/bin/python"; [ -x "$PY" ] || PY=python3
+
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+# Repository state: the emulators checkout that holds this script.
+REPO="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)" || { echo "a6700-build: $HERE is not in a git checkout" >&2; exit 2; }
+EPATH="$(git -C "$HERE" rev-parse --show-prefix)"; EPATH="${EPATH%/}"
+if [ -n "$(git -C "$REPO" status --porcelain -- "$EPATH")" ]; then
+  echo "a6700-build: $EPATH has uncommitted or untracked changes; commit them first (exit 2)" >&2
+  git -C "$REPO" status --porcelain -- "$EPATH" | head -20 >&2
+  exit 2
+fi
+HEAD_SHA="$(git -C "$REPO" rev-parse --verify "HEAD^{commit}")"
+[ -n "$REV" ] || REV=HEAD
+REV_SHA="$(git -C "$REPO" rev-parse --verify "$REV^{commit}" 2>/dev/null)" || { echo "a6700-build: unknown commit $REV" >&2; exit 2; }
+C12="$(printf %s "$REV_SHA" | cut -c1-12)"
+echo "a6700-build: machine sources from $REV_SHA, series from HEAD $HEAD_SHA"
+
+# Tarball: sha256 always; gpg when available.
+TAR="$BR/qemu-11.1.4.tar.xz"
+TARSHA="2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458"
+if [ ! -f "$TAR" ]; then
+  echo "a6700-build: downloading $TAR" >&2
+  curl -fsSL -o "$TAR.part" "https://download.qemu.org/qemu-11.1.4.tar.xz" && mv "$TAR.part" "$TAR" \
+    || { echo "a6700-build: download failed: https://download.qemu.org/qemu-11.1.4.tar.xz" >&2; exit 2; }
+fi
+[ "$(sha256_of "$TAR")" = "$TARSHA" ] || { echo "a6700-build: tarball sha256 mismatch: $TAR (exit 2)" >&2; exit 2; }
+if ! command -v gpg >/dev/null 2>&1; then
+  echo "gpg absent: sha256 only"
+elif [ -f "$TAR.sig" ] && [ -f "$BR/qemu-release-key.asc" ]; then
+  GNUPGHOME="$(mktemp -d)"; export GNUPGHOME
+  chmod 700 "$GNUPGHOME"
+  if gpg --batch --quiet --import "$BR/qemu-release-key.asc" && gpg --batch --verify "$TAR.sig" "$TAR" 2>/dev/null; then
+    echo "gpg: signature of $TAR verified"
+  else
+    rm -rf "$GNUPGHOME"; echo "a6700-build: gpg signature check failed: $TAR (exit 2)" >&2; exit 2
+  fi
+  rm -rf "$GNUPGHOME"
+else
+  echo "gpg present but signature or release key missing: sha256 only"
+fi
+
+# Fresh source tree from the tarball, and the git archives of REV and HEAD (the emulators tree only).
+# The tree is built at one fixed path (q11.1.4-work) so the compile commands, and with them the ccache keys and
+# the paths inside the binary, are the same for every commit; it is renamed to q11.1.4-<C12> at the end.
+# One build at a time: the fixed path is shared.
+mkdir -p "$BR/src"
+LOCK="$BR/src/.a6700-build.lock"
+mkdir "$LOCK" 2>/dev/null || { echo "a6700-build: another build holds $LOCK (remove it if no build runs; exit 2)" >&2; exit 2; }
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM
+FINAL_SRC="$BR/src/q11.1.4-$C12"
+SRC="$BR/src/q11.1.4-work"
+ARCH="$BR/src/q11.1.4-$C12.archives"
+rm -rf "$SRC" "$ARCH"; mkdir -p "$SRC" "$ARCH/rev" "$ARCH/head"
+# Keep the tree under its commit name (plugin headers, build.json src_tree); called on every exit path below.
+keep_tree() { rm -rf "$FINAL_SRC"; mv "$SRC" "$FINAL_SRC"; }
+
+# Compiler cache (default on; A6700_CCACHE=0 turns it off): wrappers in front of PATH, the cache inside the
+# build root (A6700_CCACHE_DIR overrides), never the home directory. A hit needs the same preprocessed source,
+# flags and compiler binary, so the output is the same as without the cache.
+if [ "${A6700_CCACHE:-1}" != 0 ] && command -v ccache >/dev/null 2>&1; then
+  CCW="$BR/ccache-bin"; mkdir -p "$CCW"
+  for c in cc clang c++ clang++; do
+    real="$(command -v "$c" 2>/dev/null)" || continue
+    case "$real" in "$CCW"/*) continue ;; esac
+    printf '#!/bin/sh\nexec ccache %s "$@"\n' "$real" > "$CCW/$c"; chmod +x "$CCW/$c"
+  done
+  PATH="$CCW:$PATH"; export PATH
+  CCACHE_DIR="${A6700_CCACHE_DIR:-$BR/ccache}"; CCACHE_COMPILERCHECK=content; export CCACHE_DIR CCACHE_COMPILERCHECK
+  ccache -z >/dev/null 2>&1 || true
+  echo "a6700-build: ccache on ($CCACHE_DIR)"
+else
+  echo "a6700-build: ccache off"
+fi
+tar -xJf "$TAR" -C "$SRC" --strip-components=1
+git -C "$REPO" archive -o "$ARCH/rev.tar" "$REV_SHA" "$EPATH"
+tar -xf "$ARCH/rev.tar" -C "$ARCH/rev"
+git -C "$REPO" archive -o "$ARCH/head.tar" "$HEAD_SHA" "$EPATH"
+tar -xf "$ARCH/head.tar" -C "$ARCH/head"
+ER="$ARCH/rev/$EPATH"; EH="$ARCH/head/$EPATH"
+PDIR="$EH/patches/qemu-11.1.4"
+[ -f "$PDIR/series" ] || { echo "a6700-build: no series at HEAD ($EPATH/patches/qemu-11.1.4/series)" >&2; exit 2; }
+[ -f "$EH/sources.txt" ] || { echo "a6700-build: no sources.txt at HEAD ($EPATH/sources.txt)" >&2; exit 2; }
+echo "a6700-build: extracted $TAR -> $SRC"
+
+# Patch series from HEAD, in order (git apply; a failure is exit 3). BR usually lies inside the research
+# checkout: the ceiling stops git from taking that checkout as the repository of SRC (its apply then
+# skips the patched paths silently).
+while read -r name; do
+  [ -n "$name" ] || continue
+  (cd "$SRC" && GIT_CEILING_DIRECTORIES="$BR" git apply "$PDIR/$name") \
+    || { echo "a6700-build: git apply failed: $name (exit 3)" >&2; exit 3; }
+done < "$PDIR/series"
+echo "a6700-build: applied $(grep -c . "$PDIR/series") patches"
+
+# Machine sources: the paths sources.txt names, from REV.
+while read -r src dst; do
+  [ -n "$src" ] || continue
+  [ -f "$ER/$src" ] || { echo "a6700-build: $src is not in $REV_SHA (listed in $EPATH/sources.txt at HEAD; exit 3)" >&2; exit 3; }
+  cp "$ER/$src" "$SRC/$dst"
+done < "$EH/sources.txt"
+
+# Build identity (struct hashes, core tree hash) of the tree, as build_qemu.sh does.
+python3 "$HERE/build_info.py" gen "$SRC"
+
+# Configure and build with build_qemu.sh's arguments.
+mkdir -p "$SRC/build"; cd "$SRC/build"
+../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent \
+  --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg \
+  > "$ARCH/configure.log" 2>&1 || { tail -20 "$ARCH/configure.log" >&2; echo "a6700-build: configure failed (exit 2)" >&2; exit 2; }
+if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=$(sysctl -n hw.ncpu); fi
+ninja -j"$JOBS" qemu-system-aarch64
+if [ -n "$CCACHE_DIR" ]; then ccache -s 2>/dev/null | grep -E "^ *(Hits|Misses):" | head -2 | sed 's/^ */a6700-build: ccache /' || true; fi
+QOUT="$SRC/build/qemu-system-aarch64"
+SHA="$(sha256_of "$QOUT")"; SHA8="$(printf %s "$SHA" | cut -c1-8)"
+BUILD_ID="$C12-$SHA8"
+DEST="$BR/bins/$BUILD_ID"
+
+# Same binary already frozen: nothing to do. A different binary under the same id is a conflict.
+if [ -e "$DEST" ]; then
+  if [ -f "$DEST/qemu-system-aarch64" ] && [ "$(sha256_of "$DEST/qemu-system-aarch64")" = "$SHA" ]; then
+    echo "a6700-build: $DEST already holds this binary (sha256 $SHA)"
+    keep_tree
+    echo "BUILD_ID=$BUILD_ID"
+    echo "QBIN=$DEST/qemu-system-aarch64"
+    exit 0
+  fi
+  echo "a6700-build: $DEST exists with a different binary (exit 2)" >&2
+  keep_tree
+  exit 2
+fi
+mkdir -p "$DEST/plugins"
+cp "$QOUT" "$DEST/qemu-system-aarch64"
+echo "a6700-build: binary $DEST/qemu-system-aarch64 sha256 $SHA"
+
+# Plugins: every tools/*.c, built against this tree (build_plugin.sh, as build_qemu.sh).
+for csrc in "$HERE"/tools/*.c; do
+  [ -f "$csrc" ] || continue
+  pname="$(basename "$csrc" .c)"
+  if bash "$HERE/build_plugin.sh" "$SRC" "$pname" "$DEST/plugins" >/dev/null; then
+    echo "a6700-build: plugin lib$pname built"
+  else
+    echo "WARNING: plugin build failed: $csrc" >&2
+  fi
+done
+PLUG_DST="$RESEARCH/artifacts/a6700-boot/plugins/$BUILD_ID"
+mkdir -p "$PLUG_DST"
+for p in "$DEST"/plugins/lib*; do
+  [ -f "$p" ] && cp "$p" "$PLUG_DST/"
+done
+echo "a6700-build: plugins -> $PLUG_DST"
+
+# Layout check (warning only) and machine identity of the frozen binary (build_qemu.sh, record-bin).
+(cd "$RESEARCH" && "$PY" -m tools.research.a6700_layout check-build "$DEST/qemu-system-aarch64") \
+  || echo "WARNING: snapshot layout check did not pass (see above)" >&2
+(cd "$RESEARCH" && "$PY" -m tools.research.a6700_layout record-bin "$DEST/qemu-system-aarch64") \
+  || echo "WARNING: machine identity of $BUILD_ID not recorded" >&2
+
+keep_tree; SRC="$FINAL_SRC"
+
+# Build record (a6700-build/1).
+python3 - "$DEST" "$BUILD_ID" "$REV_SHA" "$HEAD_SHA" "$EPATH" "$TARSHA" "$PDIR" "$SRC" "$SHA" \
+  "$(cat "$SRC/VERSION")" "$(uname -srm)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SRC/build" <<'PY'
+import hashlib, json, os, sys
+(dest, build_id, rev, head, epath, tarsha, pdir, src, sha, version, host, created, bdir) = sys.argv[1:14]
+
+def sha_file(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+names = [line.strip() for line in open(os.path.join(pdir, "series")) if line.strip()]
+patches = [{"name": n, "sha256": sha_file(os.path.join(pdir, n))} for n in names]
+plugins = []
+for f in sorted(os.listdir(os.path.join(dest, "plugins"))):
+    if f.startswith("lib"):
+        plugins.append({"file": f, "sha256": sha_file(os.path.join(dest, "plugins", f))})
+ident_path = os.path.join(dest, "machine-identity.json")
+ident = json.load(open(ident_path)) if os.path.isfile(ident_path) else None
+binary = os.path.join(dest, "qemu-system-aarch64")
+doc = {"schema": "a6700-build/1", "build_id": build_id,
+       "emulators_commit": rev, "series_commit": head, "emulators_path": epath,
+       "qemu": {"version": version, "tarball": "qemu-11.1.4.tar.xz", "tarball_sha256": tarsha},
+       "patches": patches, "series_sha256": sha_file(os.path.join(pdir, "series")),
+       "configure": ["--target-list=aarch64-softmmu", "--disable-docs", "--disable-user", "--disable-tools",
+                     "--disable-guest-agent", "--disable-gtk", "--disable-sdl", "--disable-vnc",
+                     "--disable-opengl", "--disable-curses", "--disable-werror", "--disable-pvg"],
+       "host": host,
+       "binary": {"file": "qemu-system-aarch64", "sha256": sha, "bytes": os.path.getsize(binary)},
+       "machine_identity": ident, "plugins": plugins, "src_tree": src, "created_utc": created}
+with open(os.path.join(dest, "build.json"), "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+print("a6700-build: wrote " + os.path.join(dest, "build.json"))
+PY
+
+echo "BUILD_ID=$BUILD_ID"
+echo "QBIN=$DEST/qemu-system-aarch64"

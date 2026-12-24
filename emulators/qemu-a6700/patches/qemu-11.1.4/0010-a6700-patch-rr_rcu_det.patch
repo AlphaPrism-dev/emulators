@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 10/19] a6700 patch rr_rcu_det
+
+---
+ accel/tcg/tcg-accel-ops-rr.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index d8d4131..4c83283 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -291,8 +291,28 @@ static void rr_deal_with_unplugged_cpus(void)
+     }
+ }
+ 
++/*
++ * a6700 (patch_rr_rcu_det.py, E9498): in a deterministic -icount sleep=off run the RCU thread
++ * does not kick the running vCPU; its grace period ends at the end of the current slice.  The
++ * kick would cut the slice at a host-timed instruction count.  A6700_RR_RCU_KICK=1 restores it.
++ */
++static bool rr_rcu_kick_upstream(void)
++{
++    static int upstream = -1;
++
++    if (upstream < 0) {
++        const char *env = getenv("A6700_RR_RCU_KICK");
++
++        upstream = env && !strcmp(env, "1");
++    }
++    return upstream;
++}
++
+ static void rr_force_rcu(Notifier *notify, void *data)
+ {
++    if (icount_det_active() && !rr_rcu_kick_upstream()) {
++        return;   /* a6700: no host-timed slice cut (patch_rr_rcu_det.py) */
++    }
+     rr_kick_next_cpu();
+ }
+ 

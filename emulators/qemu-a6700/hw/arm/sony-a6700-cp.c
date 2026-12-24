@@ -34,6 +34,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
+#include "qemu/rr-resume.h"
 #include "hw/boards.h"
 #include "hw/irq.h"
 #include "hw/loader.h"
@@ -48,10 +49,16 @@
 #include "qemu/rcu.h"
 #include "hw/char/pl011.h"
 #include "hw/intc/arm_gic.h"
+#include "hw/cpu/cluster.h"
+#include "exec/icount.h"
 #include "hw/sysbus.h"
+#include "hw/misc/unimp.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpregs.h"
+#include "target/arm/internals.h"
+#include "target/arm/arm-powerctl.h"
+#include "target/arm/multiprocessing.h"
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
@@ -59,6 +66,8 @@
 #include "a6700-logrl.h"
 #include "a6700-snap.h"
 #include "../misc/a6700-spi0.h"
+#include "../misc/a6700-busform.h"
+#include "../misc/a6700-ddr.h"
 
 #define CP_ENTRY        0x00108000ULL
 /*
@@ -468,6 +477,8 @@ static const hwaddr cp_tdlaif_ports_bases[CP_TDLAIF_PORTS_PAGES] = {
  * no exception word, no status, no clock, no interrupt, no transfer
  * (E9291 §6). The kick word B+0x2004 and the RMW reads of B+0xA0/B+0xAC are
  * stored as the guest wrote them; their hardware meaning is [U].
+ * With cp-camcore=on (plan AG, default) this family is ignored: its pages are
+ * part of the cp-camcore family below.
  */
 #define CP_RDCL0_GROUPS 2
 #define CP_RDCL0_PAGE   0x1000
@@ -476,6 +487,153 @@ static const hwaddr cp_rdcl0_group_bases[CP_RDCL0_GROUPS] = {
     0xF3410000ULL,
     0xF3510000ULL,
 };
+/*
+ * [O] cp-camcore (plan AG; file-scope cp_camcore, default on; =off leaves all 64 pages
+ * unmapped, the fail-closed state of the stop below). The CamCore register space that the
+ * construction chain FUN_0077311A (from FUN_00760B70 <- Liro_Start 0x4AAF3C) touches before the
+ * CP app's first front-media notify. Census cp-camcore-census.md §2.1-2.4 (the 39 pages unmapped
+ * by default) and §4 (the B+0x3000 and B+0x5000 pages of the three L0 groups, plan AG item 1).
+ * Per row: [O] measured (cp-run-251 first-touch prefix, E9281 §12) or a source line; [I] by the
+ * constant-propagation walker (census §0). Units: L0 = CamHead, CTRL-L0 and 3x RdcL0 (B..B+0x6FFF
+ * without B+0x1000); L1 = CamArc, CamCas, CamCtrl and RdcL1 (F382x/F392x); L2 = CamNrs, CamSig,
+ * CamLrc, CamDev, CamCtrl and RdcL2 (F383x/F393x); the 0x773BD0 sub-blocks (FUN_002634A4,
+ * FUN_00263654, FUN_00263600, FUN_00263140); CLV aux F3C00000 (FUN_0076DE6E); FOPD F3581000
+ * (FUN_0076E540, the F3580000 object's +0x1400 register, E9280 W25).
+ *
+ * Stop (af-det3 and af-det4, build bd27eb5): `UNMAPPED write addr=0xf3410158 val=0x1 pc=0x0076ca86`,
+ * the last store of the CamHead constructor FUN_0076CA60 (`str.w r5,[r4,#0x158]`). E9291 §4.5
+ * attributed +0x158 to RdcL0; it belongs to CamHead (cp-rdcl0-contract §0, census §0).
+ *
+ * Pinned word [I] (census §3.1): the L2 +0x810 word of F3830000, F3930000, F3A30000 and F3C30000
+ * (plan AJ adds F3A30000, parity with the others). FUN_00262E34
+ * (0x262E9E..0x262EB2) sets bit 0, spins while bit 0 is set, then spins while bit 16 is set. Plain
+ * storage would keep bit 0 set and the CAM_INIT thread would wedge at 0x262EA8 with no UNMAPPED line.
+ * cp_camcore_written stores the write with bits 0 and 16 cleared, so both read 0; the operation
+ * completes at once [A: no timing known].
+ *
+ * plan AJ (E6700045): the CAM2 channel (L0 F3610000 slot, L1 F3A20000, L2 F3A30000 groups, parity
+ * with CAM1) and the +0x7000 LUT page of all four L0 units (F3417000, F3517000, F3617000, F3C17000;
+ * the boot copy at 0xAB4A16 writes ch2 and ch3 [O]). Labels per entry below.
+ *
+ * Everything else is plain storage. CamHead +0x410 stays plain: the stop loop at 0x76CACA..0x76CAD4
+ * exits on reset 0 and bit 0 is not self-cleared (slot 5 reads it as state). B+0x1000 of the L0
+ * groups is never created here (AIF port page of cp-aif-window / cp-aif-window2).
+ *
+ * NOT modelled: interrupt sources (INTIDs 0x30..0x34, 0xBC and 0x68..0x6B are enabled without a
+ * source; no boot-path wait on them is known [I], whether the first front notify needs one is [U]);
+ * the hardware meaning of any word; no DMA, transfer, clock or status bit; F3C24000 (census §4,
+ * probably literal-pool constants [U]); and F3000000, F3010000, F341A000 (census §6, low confidence,
+ * not CamCore).
+ */
+#define CP_CAMCORE_PAGES 64
+#define CP_CAMCORE_PAGE  0x1000
+static bool cp_camcore = true;
+static const hwaddr cp_camcore_pages[CP_CAMCORE_PAGES] = {
+    0xF3410000ULL,  /* CAM0 L0 CamHead/CTRL-L0/RdcL0 [O] */
+    0xF3412000ULL,  /* CAM0 L0 sub page [O] */
+    0xF3413000ULL,  /* CAM0 L0 +0x3000, RdcL0 slot 8 [I] */
+    0xF3414000ULL,  /* CAM0 L0 sub-block [I] */
+    0xF3415000ULL,  /* CAM0 L0 +0x5000, CUC/VATR reads [I] */
+    0xF3416000ULL,  /* CAM0 L0 sub-block [I] */
+    0xF3417000ULL,  /* CAM0 L0 +0x7000, LUT page (512 words) [I] */
+    0xF3820000ULL,  /* CAM0 L1 CamArc/CamCas/CamCtrl/RdcL1 [O] */
+    0xF3823000ULL,  /* CAM0 L1 sub page [O] */
+    0xF382C000ULL,  /* CAM0 L1 [O] */
+    0xF3830000ULL,  /* CAM0 L2 CamNrs/CamSig/CamLrc/CamDev/RdcL2, +0x810 pinned [O] */
+    0xF3833000ULL,  /* CAM0 L2 sub page [O] */
+    0xF3837000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF3839000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF383A000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF383B000ULL,  /* CAM0 L2 sub-block [I] */
+    0xF3510000ULL,  /* CAM1 L0 CamHead/CTRL-L0/RdcL0 [O] */
+    0xF3512000ULL,  /* CAM1 L0 sub page [O] */
+    0xF3513000ULL,  /* CAM1 L0 +0x3000, RdcL0 slot 8 [I] */
+    0xF3514000ULL,  /* CAM1 L0 sub-block [I] */
+    0xF3515000ULL,  /* CAM1 L0 +0x5000, CUC/VATR reads [I] */
+    0xF3516000ULL,  /* CAM1 L0 sub-block [I] */
+    0xF3517000ULL,  /* CAM1 L0 +0x7000, LUT page (512 words) [I] */
+    0xF3920000ULL,  /* CAM1 L1 [I] */
+    0xF3923000ULL,  /* CAM1 L1 sub page [I] */
+    0xF392C000ULL,  /* CAM1 L1 [I] */
+    0xF3930000ULL,  /* CAM1 L2, +0x810 pinned [I] */
+    0xF3933000ULL,  /* CAM1 L2 sub page [I] */
+    0xF3937000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF3939000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF393A000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF393B000ULL,  /* CAM1 L2 sub-block [I] */
+    0xF3610000ULL,  /* CAM2 L0 CamHead/CTRL-L0/RdcL0, +0x108 at boot [O base, I naming] */
+    0xF3612000ULL,  /* CAM2 L0 sub page [I] */
+    0xF3613000ULL,  /* CAM2 L0 +0x3000, RdcL0 slot 8 [I] */
+    0xF3614000ULL,  /* CAM2 L0 sub-block [I] */
+    0xF3615000ULL,  /* CAM2 L0 +0x5000, +0x5C04/+0x5CA8 at boot (Init_PQD) [O] */
+    0xF3616000ULL,  /* CAM2 L0 sub-block [I] */
+    0xF3617000ULL,  /* CAM2 L0 +0x7000, LUT page, boot copy 0xAB4A16 [O] */
+    0xF3A20000ULL,  /* CAM2 L1 [I] */
+    0xF3A23000ULL,  /* CAM2 L1 sub page [I] */
+    0xF3A2C000ULL,  /* CAM2 L1 [I] */
+    0xF3A30000ULL,  /* CAM2 L2, +0x810 pinned [I] */
+    0xF3A33000ULL,  /* CAM2 L2 sub page [I] */
+    0xF3A37000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3A39000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3A3A000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3A3B000ULL,  /* CAM2 L2 sub-block [I] */
+    0xF3C00000ULL,  /* CLV aux, FUN_0076DE6E [I] */
+    0xF3C10000ULL,  /* CLV L0 CamHead/CTRL-L0/RdcClvL0 [I] */
+    0xF3C12000ULL,  /* CLV L0 sub page [I] */
+    0xF3C13000ULL,  /* CLV L0 +0x3000 [I] */
+    0xF3C14000ULL,  /* CLV L0 sub-block [I] */
+    0xF3C15000ULL,  /* CLV L0 +0x5000 [I] */
+    0xF3C16000ULL,  /* CLV L0 sub-block [I] */
+    0xF3C17000ULL,  /* CLV L0 +0x7000, LUT page, boot copy 0xAB4A16 [O] */
+    0xF3C20000ULL,  /* CLV L1 [I] */
+    0xF3C30000ULL,  /* CLV L2, +0x810 pinned [I] */
+    0xF3C33000ULL,  /* CLV L2 sub page [I] */
+    0xF3C37000ULL,  /* CLV L2 sub-block [I] */
+    0xF3C39000ULL,  /* CLV L2 sub-block [I] */
+    0xF3C3A000ULL,  /* CLV L2 sub-block [I] */
+    0xF3C3B000ULL,  /* CLV L2 sub-block [I] */
+    0xF3581000ULL,  /* FOPD (F3580000 object +0x1400) [I] */
+};
+/*
+ * [O/I] cp-stp (plan AJ, E6700045; file-scope cp_stp, default on; =off leaves the seven units
+ * unmapped, the fail-closed state). The STP block of the CP PBL driver: "[STP_BOOT]: boot_init_stp"
+ * (0x53C6EC), the acl_stp_* HAL (0xB8D6xx..0xB8DB30) and the boot init ctor 0xB8EEDC. Base table at
+ * VA 0x119E5A0 [O]: unit n at 0xF4030000 + n*0x100000, n = 0..6 [O]. Each unit is one 0x2000 window
+ * (the highest offset the driver uses is +0x141C [O]), plain 32-bit storage: reset 0, writes read
+ * back. +0x1000 (ACL_STP_REG_READY, polled == 1 before a job) resets to 1 [I]: it is seeded when the
+ * window is created, and no reset path clears CpRegs storage, so the seed holds after a system reset.
+ * The boot path drives unit 4 (F4430000) only [O: hard-coded #4 in 0xB8EEA6]; the other six units are
+ * mapped as the same device [I].
+ * +0x1028 (interrupt factor) and +0x102C (ack/enable) are plain storage. No interrupt source is
+ * modelled and no boot-path wait on one is known [I]: INTIDs 0x86..0x89 are only enabled at boot.
+ * The +0x1400/+0x1404 bit 0 polls are runtime only and stay plain storage [U].
+ *
+ * NOT modelled: STP interrupts, any +0x1400/+0x1404 behaviour, the +0x102C W1C semantics and the
+ * function of the engine [U].
+ */
+#define CP_STP_UNITS     7
+#define CP_STP_BASE      0xF4030000ULL
+#define CP_STP_STRIDE    0x100000ULL
+#define CP_STP_SIZE      0x2000
+#define CP_STP_READY_OFF 0x1000
+static bool cp_stp = true;
+/*
+ * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
+ * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
+ * Extent [O]: the window descriptor {0xF1280000, 2, 0xF1280000, 0x20000} is written to RAM 0x1ACDC00
+ * by the CP module init 0x58823C, so the device is 0xF1280000..0xF129FFFF as one plain 32-bit
+ * storage window with byte, halfword and word access (reset 0, writes read back). Identity [I]:
+ * HDMI TX, from the strings "hdmitx r_phy_reg", "HDMI PHY ADDR Read" and "PHY i2c error" (the
+ * F128C080 byte PHY I2C block). Storage semantics [I]: no boot-path consumer branches on a value
+ * read from the window, and no poll on it is known on the boot path [O].
+ * 0xF12C0000 (4 bytes mapped by the probe) and 0xF1348000 (0x308 bytes) are one 0x1000 storage page
+ * each. Owner [U]: mapped by the hdmitx probe 0xBEC7A0..0xBEC7C6, possibly shared; not known to be
+ * HDMI registers.
+ *
+ * NOT modelled: the HDMI interrupt (INTID [U]), the +0x420 completion status (bits 1:0 = 2 is only
+ * expected on the shell command path [O]) and the PHY I2C engine; a stop that needs one names it.
+ */
+static bool cp_hdmitx = true;
 /*
  * [O] The AIC port page family of the TDL groups, in the measured first-touch
  * order of E9265 cp-run-212 (E9268 §2-§3 and §6, E9266 for the first page):
@@ -644,6 +802,7 @@ typedef struct SonyA6700CpState {
     bool cp_vout_ready;      /* E9883 cp-vout-ready: video output units 0xF1246000/0xF1247000 status +0x010 */
     bool cp_idt_sa;          /* E9870 cp-idt-sa (opt-in): IDT SA block 0xF3590000 */
     bool cp_reg_store;       /* E9870 cp-reg-store: plain storage for model-less pages */
+    bool cp_gpioint;         /* cp-gpioint: FUSB GPIO-interrupt block 0xF1030000 (file-scope state) */
     bool cp_evsel_u1;        /* E9870 cp-evsel-u1: event-router unit 1 0xF4840000 */
     bool cp_sio_xfer;        /* E9865 cp-sio-xfer: SIO block start/completion (needs cp-sio-window) */
     bool cp_sio_peer_bonobo; /* E9873 cp-sio-peer-bonobo (stand-in, opt-in): Bonobo H8 peer on SIO channel 4 (needs cp-sio-xfer) */
@@ -660,6 +819,8 @@ typedef struct SonyA6700CpState {
     char *spi0_ack;          /* E6700003 cp-spi0-ack: CP GPIO port.pin of the ACK output */
     bool pc_sample;
     bool cp_dram_ext;
+    bool cp_live_windows;   /* CP-02: the live MMU windows at 0xC0000000..0xD3FFFFFF */
+    bool cp_memcfg4_device; /* CP-03: 0xD4000000..0xDFFFFFFF is Device live, not RAM */
     char *pc_sample_probe;
     char *pc_sample_window;
     char *cp_link;
@@ -670,6 +831,7 @@ typedef struct SonyA6700CpState {
     bool cp_link_snap;       /* E9413: pair snapshots of a quiescent link (no blocker) */
     bool cp_link_dram_write; /* E9594: accept AP WRITE space CP_DRAM into guest RAM */
     uint32_t defon_explicit; /* E9605: CP_DEFON_* bits the command line set explicitly */
+    uint64_t defon2_explicit; /* 2026-12-13 owner decision: CP_DEFON2_* bits set explicitly */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
@@ -991,6 +1153,11 @@ static uint32_t cp_ospi_words[CP_OSPI_SIZE / 4];
 #define CP_OSPI_FLASH_ID_LO 0x003A80C2u
 
 static bool cp_ospi_flash_on;
+/*
+ * plan AI (cp-ospi-model, default on): the STIG engine at +0x90 and its result words +0xA0/+0xA4
+ * exist with the model, without the image. Dispatch by chip select is in cp_ospi_flash_start.
+ */
+static bool cp_ospi_stig_on;
 static uint32_t cp_ospi_cmd;        /* +0x90 as last written, bit 0 cleared */
 static uint32_t cp_ospi_rd_lo;      /* +0xA0 */
 static uint32_t cp_ospi_rd_hi;      /* +0xA4 */
@@ -998,6 +1165,16 @@ static uint8_t *cp_ospi_flash_buf;  /* constructed NOR image; read only with cp-
 static size_t cp_ospi_flash_len;
 static bool cp_ospi_nor_on;         /* E6700002, see cp_ospi_nor_stig below */
 static void cp_ospi_nor_stig(uint32_t cmd, uint64_t val);
+
+/*
+ * plan AI: the words with a producer that this model does not decode, or with a read path of
+ * their own (handled before cp_ospi_stored): refused without cp-ospi-nor [O-neg, cp-ospi-adam.md 5].
+ */
+static bool cp_ospi_producer(hwaddr word)
+{
+    return word == 0x2C || word == 0x40 || word == 0x60 || word == 0x68 || word == 0x6C ||
+           word == 0x90 || word == 0xA0 || word == 0xA4 || word == 0xBC;
+}
 
 static bool cp_ospi_stored(hwaddr word)
 {
@@ -1012,10 +1189,13 @@ static bool cp_ospi_stored(hwaddr word)
          * (CSPI_SetConfig case 0x0B, 0x15FDE8). No status meaning is decoded, so they are plain
          * read-back storage with reset value 0 [A]. They are not treated as device status.
          */
-        return cp_ospi_flash_on;
+        return cp_ospi_stig_on;
     default:
-        /* E6700002 cp-ospi-nor: the other Cadence configuration words are read/write [W]. */
-        return cp_ospi_nor_on && word < 0x100;
+        /*
+         * plan AI: the other Cadence words below 0x100 are read/write [W] with the model (the
+         * A7IV driver's register layout, cp-ospi-adam.md section 5). cp-ospi-nor keeps the same rule.
+         */
+        return word < 0x100 && (cp_ospi_nor_on || !cp_ospi_producer(word));
     }
 }
 
@@ -1078,7 +1258,8 @@ static void cp_ospi_flash_trace_request(void)
  * - Direct window CP 0xD4000000..0xDBFFFFFF [O translation 0x1600D8 / 0x161000]: Adam
  *   0x0..0x033FFFFF at +0, 0x0FE00000.. at 0xD7E00000, 0x10000000 + bank*0x04000000 at
  *   0xD8000000 with the bank register Adam 0x01010800 (0, 0x101, 0x202, 0x303). Writes only while
- *   the controller's write opcode (+0x08 bits 7:0, CSPI_SetConfig case 0xD [O 0x16047E]) is 0x12.
+ *   the controller's write opcode (+0x08 bits 7:0, CSPI_SetConfig case 0xD [O 0x16047E]) is 0x12;
+ *   plan AO: or 0x93 with extension 0x6C, the read request (cp_adam_read_request, not stored).
  *   Write regions: loader 0x0FEC0000 (0x1AB68 B, rounded to 16 [A]), app 0x0FE10000 (0x73BBC B,
  *   rounded to 16 [A]), parameter blocks 0x0FE0A300..0x0FE0A6FF and trace block
  *   0x0FE02080..0x0FE0217F (sizes undecoded: [A] bounds), NB 0x17800000 (0x2800000 B), the
@@ -1096,6 +1277,7 @@ static void cp_ospi_flash_trace_request(void)
 #define CP_ADAM_FE_SIZE    0x00200000u
 #define CP_ADAM_NB_BASE    0x17800000u
 #define CP_ADAM_NB_SIZE    0x02800000u
+#define CP_ADAM_DDR_BASE   0x10000000u   /* [I] DDR: 4 x 64 MiB banks (cp_adam_xlate, bank values 0..3 [O]) */
 #define CP_ADAM_BANK_REG   0x01010800u
 /*
  * E9428 cycle 2 [O]: OctalSPI_Adam_hw_init (0x15F854) writes its second argument once through the
@@ -1119,6 +1301,14 @@ static void cp_ospi_flash_trace_request(void)
 #define CP_ADAM_LOADER     0x0FEC0000u
 #define CP_ADAM_APP        0x0FE10000u
 #define CP_ADAM_WOP        0x12u      /* 4-byte page program, direct-window write opcode [O] */
+/*
+ * plan AO read request [O CP code: OctalSPI_Adam_dma_read 0x161694 calls 0x160AB4(0x93, 0x6C) at 0x161962, then the
+ * DMA job 0x572BFC]: write opcode 0x93 (+0x08 bits 7:0) with extension byte 0x6C (+0xE0 bits 23:16). The job writes
+ * the read length (4 bytes, at most 0x2000 = the constant at VA 0xCAE570) to the window address and reads it.
+ */
+#define CP_ADAM_ROP_REQ    0x93u
+#define CP_ADAM_ROP_EXT    0x6Cu
+#define CP_ADAM_REQ_MAX    0x2000u
 #define CP_ADAM_MAX_STATUS 32
 #define CP_ADAM_NREGION    6
 
@@ -1158,13 +1348,26 @@ typedef struct CpAdam {
 static bool cp_adam_on;
 static CpAdam cp_adam;
 static uint8_t *cp_adam_fe;          /* Adam 0x0FE00000..0x0FFFFFFF */
-static uint8_t *cp_adam_nb;          /* Adam 0x17800000..0x19FFFFFF */
+static uint8_t *cp_adam_nb;          /* Adam 0x17800000..0x19FFFFFF (adam-stub only) */
+static uint8_t *cp_adam_ddr;         /* plan AO: host pointer of adam.ddr (Adam 0x10000000..0x1FFFFFFF); the real path's NB archive */
 static QEMUTimer *cp_adam_rdy_timer;
 static qemu_irq cp_adam_p97;
 static uint32_t cp_adam_rdy_ns = 1000000;  /* [A] Adam INTROM time is [U] */
 static char *cp_adam_status_path;
 static unsigned cp_adam_nstatus;
 static struct { uint32_t boot; int64_t polls; uint32_t value; } cp_adam_status[CP_ADAM_MAX_STATUS];
+/*
+ * plan AI adam (default on, file-scope, layout-neutral; resolved at init, see cp_adam_real_create):
+ * the real Adam unit. cp_adam_real selects the real slave and window (adam-stub is then off);
+ * cp_adam_regpage is the register page 0x0101B000..7F as Adam sees it, cp_adam_status_seen is set
+ * once Adam's own code has written its status word 0x0101B004.
+ */
+static bool cp_adam_model = true;
+static bool cp_adam_model_explicit;
+static bool cp_adam_real;
+static uint8_t cp_adam_regpage[CP_ADAM_REG_SIZE];
+static bool cp_adam_status_seen;
+static CPUState *cp_adam_cpu0;
 
 static uint32_t cp_adam_pc(void)
 {
@@ -1176,12 +1379,18 @@ static uint32_t cp_adam_pc(void)
     return is_a64(&cpu->env) ? (uint32_t)cpu->env.pc : cpu->env.regs[15];
 }
 
+/* log prefix of the Adam slave: the real unit (adam=on) or the declared-script stand-in */
+static const char *cp_adam_tag(void)
+{
+    return cp_adam_real ? "adam" : "adam-stub";
+}
+
 /* Fail-closed stop; returns MEMTX_ERROR for an exact stop (runctl) after the log line. */
 static MemTxResult cp_adam_refuse(const char *what, hwaddr cpaddr, uint32_t adam,
                                   uint64_t val, bool is_write)
 {
-    fprintf(stderr, "adam-stub: REFUSE %s pc=0x%08x adam=0x%08x val=0x%08" PRIx64 "\n",
-            what, cp_adam_pc(), adam, val);
+    fprintf(stderr, "%s: REFUSE %s pc=0x%08x adam=0x%08x val=0x%08" PRIx64 "\n",
+            cp_adam_tag(), what, cp_adam_pc(), adam, val);
     cp_mmio.stop = true;
     cp_refuse_name = "adam-refuse";
     cp_unmapped(cpaddr, 4, is_write ? "write" : "read", val);  /* exits 2 without runctl */
@@ -1210,7 +1419,9 @@ static void cp_adam_log_regions(const char *when)
             continue;
         }
         if (base >= CP_ADAM_NB_BASE) {
-            p = cp_adam_nb + (base - CP_ADAM_NB_BASE);
+            /* plan AO: the real unit keeps the NB archive in adam.ddr */
+            p = cp_adam_real ? cp_adam_ddr + (base - CP_ADAM_DDR_BASE)
+                             : cp_adam_nb + (base - CP_ADAM_NB_BASE);
         } else {
             p = cp_adam_fe + (base - CP_ADAM_FE_BASE);
         }
@@ -1254,7 +1465,8 @@ static bool cp_adam_xlate(hwaddr off, uint32_t *adam)
 static void cp_adam_rdy_cb(void *opaque)
 {
     qemu_set_irq(cp_adam_p97, 1);
-    fprintf(stderr, "adam-stub: P9.7 <- 1 (BOOT_RDY [A], %u ns after P8.4)\n", cp_adam_rdy_ns);
+    fprintf(stderr, "%s: P9.7 <- 1 (BOOT_RDY [A], %u ns after P8.4)\n", cp_adam_tag(),
+            cp_adam_rdy_ns);
 }
 
 static void cp_adam_boot_req(void *opaque, int n, int level)
@@ -1264,14 +1476,14 @@ static void cp_adam_boot_req(void *opaque, int n, int level)
         return;
     }
     cp_adam.p84 = level;
-    fprintf(stderr, "adam-stub: P8.4 %d -> boot_req pc=0x%08x\n", level, cp_adam_pc());
+    fprintf(stderr, "%s: P8.4 %d -> boot_req pc=0x%08x\n", cp_adam_tag(), level, cp_adam_pc());
     if (level) {
         timer_mod(cp_adam_rdy_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + cp_adam_rdy_ns);
     } else {
         timer_del(cp_adam_rdy_timer);
         qemu_set_irq(cp_adam_p97, 0);
-        fprintf(stderr, "adam-stub: P9.7 <- 0 (P8.4 low, reset [A])\n");
+        fprintf(stderr, "%s: P9.7 <- 0 (P8.4 low, reset [A])\n", cp_adam_tag());
     }
 }
 
@@ -1396,6 +1608,53 @@ static MemTxResult cp_adam_reg_write(hwaddr cpaddr, uint32_t adam, uint32_t v)
     return cp_adam_refuse("register write", cpaddr, adam, v, true);
 }
 
+/* plan AO: what a window read can return, i.e. the range a read request may name (see cp_adam_read_request) */
+static bool cp_adam_readable(uint32_t adam, uint32_t len)
+{
+    uint64_t end = (uint64_t)adam + len;
+
+    if (adam >= CP_ADAM_REG_BASE && end <= CP_ADAM_REG_BASE + 8) {
+        return true;    /* the boot request and status words, the only register page reads */
+    }
+    return cp_adam_real && adam >= CP_ADAM_FE_BASE && end <= CP_ADAM_FE_BASE + CP_ADAM_FE_SIZE;
+}
+
+/*
+ * plan AO: window write while the write opcode is 0x93 with extension 0x6C, the CP's read request
+ * (CP_ADAM_ROP_REQ). Slave semantics [I]: the 4-byte word is the length of the read that follows, not data.
+ * Accepted: a multiple of 4 in 4..0x2000 whose range [adam, adam + len) is readable; it is logged once and
+ * not stored (register page, SRAM, region accounting and CRC stay untouched). There is no armed state, and
+ * a read is not required to follow it [U]. The NB archive written since the last log is accounted at the first
+ * request after it (the G17 poll): no boot request follows the NB write, so cp_adam_log_regions has no other trigger.
+ */
+static MemTxResult cp_adam_read_request(hwaddr cpaddr, uint32_t adam, uint64_t val, unsigned size)
+{
+    static bool logged;
+
+    if (((cp_ospi_words[0xE0 / 4] >> 16) & 0xFF) != CP_ADAM_ROP_EXT) {
+        return cp_adam_refuse("read request opcode 0x93 with extension byte != 0x6C", cpaddr, adam, val, true);
+    }
+    if (size != 4) {
+        return cp_adam_refuse("read request size", cpaddr, adam, val, true);
+    }
+    if (val < 4 || val > CP_ADAM_REQ_MAX || (val & 3)) {
+        return cp_adam_refuse("read request length", cpaddr, adam, val, true);
+    }
+    if (!cp_adam_readable(adam, val)) {
+        return cp_adam_refuse("read request range", cpaddr, adam, val, true);
+    }
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "%s: read request adam=0x%08x len=%u [O CP 0x161962, slave I] not stored, "
+                "later requests are not logged pc=0x%08x\n", cp_adam_tag(), adam, (unsigned)val,
+                cp_adam_pc());
+    }
+    if (cp_adam.region_hi[4]) {
+        cp_adam_log_regions("at the first read request after the NB write");
+    }
+    return MEMTX_OK;
+}
+
 static MemTxResult cp_adam_win_write(void *opaque, hwaddr off, uint64_t val, unsigned size,
                                      MemTxAttrs attrs)
 {
@@ -1406,6 +1665,9 @@ static MemTxResult cp_adam_win_write(void *opaque, hwaddr off, uint64_t val, uns
 
     if (!cp_adam_xlate(off, &adam)) {
         return cp_adam_refuse("window hole", cpaddr, 0, val, true);
+    }
+    if (wop == CP_ADAM_ROP_REQ) {
+        return cp_adam_read_request(cpaddr, adam, val, size);
     }
     if (wop != CP_ADAM_WOP) {
         return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
@@ -1510,7 +1772,7 @@ static const MemoryRegionOps cp_adam_win_ops = {
 
 static void cp_adam_stig_refuse(const char *why, uint32_t cmd, uint64_t val)
 {
-    fprintf(stderr, "adam-stub: REFUSE stig %s pc=0x%08x adam=0x%08x val=0x%08x\n", why,
+    fprintf(stderr, "%s: REFUSE stig %s pc=0x%08x adam=0x%08x val=0x%08x\n", cp_adam_tag(), why,
             cp_adam_pc(), cp_ospi_words[0x94 / 4], cmd);
     cp_mmio.stop = true;
     cp_refuse_name = "adam-refuse";
@@ -1552,7 +1814,7 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
         *rd_lo = 0;
         if (cp_adam.stig_logged < 64) {
             cp_adam.stig_logged++;
-            fprintf(stderr, "adam-stub: STIG op=0x72 addr=0x100 <- 0x%x (crc %s)\n", v,
+            fprintf(stderr, "%s: STIG op=0x72 addr=0x100 <- 0x%x (crc %s)\n", cp_adam_tag(), v,
                     v ? "armed" : "disarmed");
         }
         return CP_ADAM_STIG_DONE;
@@ -1564,8 +1826,457 @@ static int cp_adam_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
     *rd_lo = ~cp_adam.crc;
     if (cp_adam.stig_logged < 64) {
         cp_adam.stig_logged++;
-        fprintf(stderr, "adam-stub: STIG op=0x65 addr=0x200 -> 0x%08x (crc read, %s)\n",
-                *rd_lo, cp_adam.crc_armed ? "armed" : "not armed");
+        fprintf(stderr, "%s: STIG op=0x65 addr=0x200 -> 0x%08x (crc read, %s)\n",
+                cp_adam_tag(), *rd_lo, cp_adam.crc_armed ? "armed" : "not armed");
+    }
+    return CP_ADAM_STIG_DONE;
+}
+
+/*
+ * plan AI adam=on (default on; resolved at init, cp_adam_real_create): the real Adam unit.
+ * Labels: [O] CP code or evidence, [I] inference, [A] assumption, [U] unknown.
+ *   - Adam cores: two cortex-a7 in their own cpu-cluster (cp_adam_cpus_create, cluster-id 1) and
+ *     address space cp_adam_space: SRAM 0x0FE00000, 2 MiB [I], is one buffer that the Adam cores
+ *     (a RAM region) and the CP window both reach. The register page 0x0101B000..7F is
+ *     cp_adam_regpage. Everything else is the fail-closed catch-all (cp_adam_unmapped_ops), which
+ *     prints "adam: UNMAPPED <read|write> addr=.. size=.. val=.. pc=.." and stops like the CP's.
+ *     DDR through the window (plan AO): only the NB archive region 0x17800000..+0x2800000 [O 0x1545BA, G16]
+ *     takes 0x12 writes, into adam.ddr through the file-scope host pointer cp_adam_ddr; the rest of DDR
+ *     refuses. The write opcode 0x93 with extension 0x6C is the CP's read request, accepted and not
+ *     stored (cp_adam_read_request); every other opcode refuses.
+ *   - Boot [O E9423 G6a/G6b/G7/G13]: four security words (G6a, 0x15411C), the entry (G6b, 0x154132)
+ *     and the boot request, CPU write 0x0101B000 = 0 (G7 at 0x15417A; boot 2 in G13,
+ *     0x154408..0x154458). The value is 0: E9423 section 3 and the adam-r8 run (E9428) both
+ *     accept only 0. The first request releases Adam CPU0 at 0x0FEC0000 in AArch32 SVC with the
+ *     MMU off [A] (cp_adam_release_work: the reset state). Later requests store the word for Adam's
+ *     code. CPU1 stays held until Adam's own code releases it (phase 2, mechanism [U]).
+ *     arm_set_cpu_on is not used: its CPU lookup matches the MPIDR over all CPUs, and the Adam
+ *     MPIDR (Aff0 0/1) equals the CP cores' 0/1.
+ *   - Status [O E9423 G11]: a CP read of 0x0101B004 before Adam's code wrote it refuses, because 0
+ *     is the G11 success value.
+ */
+#define CP_ADAM_NCPU 2
+#define CP_ADAM_PT_MAX_CPUS 8   /* PT_MAX_CPUS of patch_rr_parallel_time.py: 4 CP cores + 2 Adam */
+#define CP_ADAM_RDY_NS 1000000  /* [A] P8.4 -> P9.7, as the adam-stub default */
+#define CP_ADAM_SR 0x00u        /* [A] RDSR byte: bits 7:2 clear [O 0x1608A2]; WIP and WEL clear */
+/*
+ * plan AI2 (adam=on, default on; file-scope state, layout-neutral): the devices the Adam loader
+ * needs (census adam-loader-census.md sections 3, 4 and 7). Offsets "+0x" are from the loader base
+ * 0x0FEC0000 (ld/M.txt). Labels: [O] loader code or evidence, [I] inference, [A] assumption,
+ * [U] unknown. Each rule names the loader write->poll pair it answers.
+ *   - INTROM handoff [I]: boot request 1 stores 1 at SRAM 0x0FE00100 (cp_adam_real_reg_write).
+ *   - GIC, SP804 timers, PL011, copy engine, storage pages, PHY APB, DDRC, DDR RAM and the CP
+ *     0xF8 RAM: cp_adam_devices_create. Snapshot: blob "cp-adam" instance 3 (cp_adam_dev, the
+ *     storage pages, DDRC and PHY buffers); the DDR and CP RAM are QEMU RAM blocks.
+ */
+#define CP_ADAM_GICD      0x01021000u   /* [O] GICv2 distributor */
+#define CP_ADAM_GICC      0x01022000u   /* [O] GICv2 CPU interface (PERIPHBASE 0x01020000 [I]) */
+#define CP_ADAM_NIRQ      192           /* [O] INTIDs 0..191: ICFGR stores at +0xC08..+0xC2C */
+#define CP_ADAM_TIM_INTID 51            /* [O] app table 0xFE7AD04: INTIDs 0x33..0x3A; timer t of module m = 51 + 2m + t (plan AP) */
+#define CP_ADAM_TIM_HZ    48000000u     /* [I] SP804 clock: LOAD 48000 = 1 ms tick (census 4, 0x01001000) */
+#define CP_ADAM_TIM_BASE  0x01000000u   /* [O] SP804 #0 (+0x0000, error delay), #1 (0x01001000, the loader tick: timer 0 = INTID 53 [O]), #2 (0x01002000), #3 (0x01003000, plan AP) */
+#define CP_ADAM_NTIM      4
+#define CP_ADAM_DMA_BASE  0x0100B000u   /* [I identity, O registers] memory-to-memory copy engine */
+#define CP_ADAM_UART_BASE 0x0100D000u   /* [O] PL011: IBRD 0x34, FBRD 5, LCR_H 0x60, CR 0x301 */
+#define CP_ADAM_PHY_BASE  0x02000000u   /* [O strings] Synopsys DWC DDR PHY APB, 16-bit registers at 2 x regaddr */
+#define CP_ADAM_PHY_SIZE  0x00800000u   /* [O] 4 instances x 2 MiB (id bits 21:20); PMU and mailbox at instance 0 */
+#define CP_ADAM_PHY_D0004 0x001A0008u   /* UctWriteProtShadow, mailbox status: PHY reg 0xD0004 x2 */
+#define CP_ADAM_PHY_D0031 0x001A0062u   /* mailbox ack (write 0) */
+#define CP_ADAM_PHY_D0032 0x001A0064u   /* mailbox message */
+#define CP_ADAM_PHY_D0034 0x001A0068u   /* mailbox message, second word */
+#define CP_ADAM_PHY_D0099 0x001A0132u   /* MicroReset: write 0 releases the PHY uC and posts a message */
+#define CP_ADAM_DDRC_BASE 0x03200000u   /* [U] DDR controller (loader name ddrmemc) and pad IO */
+#define CP_ADAM_DFI_INIT_NS 1000        /* [A] plan AK: dfi_init_complete latency after dfi_init_start, virtual time */
+#define CP_ADAM_DDRC_SIZE 0x00008000u   /* [O] 0x03200000..0x03207FFF (0x03205xxx pad IO inside) */
+#define CP_ADAM_DDR_SIZE  0x10000000u
+#define CP_ADAM_CPRAM_BASE 0xF8000000ULL /* [I] CP RAM for the buffer objects (census 6, loader-independent) */
+#define CP_ADAM_CPRAM_SIZE 0x01000000u   /* 16 MiB: M6 pages 0xF8000000..0xF8FFFFFF */
+#define CP_ADAM_NSTORE    12
+/*
+ * plan AO (adam=on, default on; file-scope state, layout-neutral except the added devices): the app devices on the
+ * path from its entry 0x0FE10000 to B004 = 3 (census adam-app-census.md sections 2 and 5; app fn = function of
+ * adam_app.bin). The app's own MMU maps MMIO only in 0x01000000..0x033FFFFF [O]. Labels as plan AI2.
+ *   - Cores: cortex-a7 with has_el3 (Security Extensions: the app's NSACR accesses at 0x0FE67DF4/0x0FE67DFC, fn
+ *     0xFE67DEC, are UNDEF without EL3) and CNTFRQ 12 MHz (TVAL 12000 = 1 ms tick [I]); cp_adam_cpus_create.
+ *   - Storage: 0x01019000 system-counter enable word (bit 0 by read-modify-write at 0x0FE10100 and in fn 0xFE18E0C;
+ *     the counter runs regardless, meaning [U]). GPIO ports 0x01005100..0x01005600 inside the 0x01005000 page.
+ *   - cp_adam_pl330, cp_adam_pl022: QEMU's pl330 and pl022 (devices_create).
+ *   - Left fail-closed (the catch-all stops on them): the NPU front-end 0x03002000/0x03003000 (INTID 95) and the PHY
+ *     alias 0x03100000; neither is touched before B004 = 3 [O decode, plan AP]. The census rows for the SP804 #3, the
+ *     NPU, JNP/AIF and the 0x01018000 key block were wrong: plan AP models them.
+ *   - CPU1 stays held: the app kernel is single-processor (TSysPrNum 1) [O]; the INTROM release is [U].
+ */
+/*
+ * plan AP (adam=on, default on; file-scope state, no new option): the devices the user main's Initialize loops reach
+ * through virtual dispatch (obj->vtbl[2], fn 0xFE1F274 -> fn 0xFE20C98, fn 0xFE21264 ...), all before B004 = 3
+ * (fn 0xFE1DF90). Evidence: adam-npu-jnp.md (static decode, run ao-look: 32 unmapped accesses), adam-ddrpower.md.
+ * Labels as plan AI2.
+ *   - SP804 x4 with one interrupt per timer (the sp804 patch's "timer-irq" outputs): the VIP driver's 1-unit delay
+ *     (fn 0xFE3ABC8 -> 0xFE3AC84 -> fn 0xFE37734) arms module 0 timer 1 and waits on an event flag with an infinite
+ *     timeout; the flag is set by the INTID 52 handler [O]. Module m timer t -> INTID 51 + 2m + t [O table 0xFE7AD04].
+ *   - VIPLite NPU 0x03000000 (Vivante GC register layout [I], INTID 94 not raised): storage, except 0x004 idle reads
+ *     0xFFFFFFFF [I], 0x000 clock control reads written | 0x30000 (the reset loop tests (v & 0x30000) == 0x30000 [O]),
+ *     0x010 interrupt acknowledge is read-to-clear with no source (reads 0), 0x388 reads 0 (reset loop, bit 0 clear is
+ *     good [O]). A silent NPU costs one 100 ms timeout of the init-states command, whose result is ignored [O]. The chip
+ *     ID words 0x020/0x024/0x028/0x030 are storage, reset 0 [U values; the boot path compares none, network create
+ *     later compares 0x030 with the network's target [U]].
+ *   - JNP 0x0300C000 (INTID 140) and AIF 0x0300D000 (INTID 141), neither interrupt raised: storage, the busy
+ *     registers read 0 (JNP +0x08 bit 0, AIF +0x04; the boot path only tests them [O]). The AIF LUT window (+0xE0..+0xFC)
+ *     is write-only storage on the boot path [O]. JNP/AIF Initialize runs twice (loop 1 and loop 2); storage covers it.
+ *   - Key block 0x01018000 (fn 0xFE436BC, after the DDR reprogram fn 0xFE439C4): one storage page, reset 0. +0x18
+ *     bit 3 reads 0 [U: the real value], which takes the no-write path; with bit 3 set the app writes +0x08, +0x40,
+ *     +0x00 = 0xAA02, polls +0x0C bit 5 = 1 and writes +0x10 = 0x20, which is not modelled.
+ *   - DDRC 0x03207680 bit 31 reads 0 (cp_adam_ddrc_read): the app's own write -> poll pairs 0xFE43BB2 -> 0xFE43BB4 and
+ *     0xFE43BC2 -> 0xFE43BC6 (helper fn 0xFE439A8) wait for the request bit 31 [I] to clear, so the command completes
+ *     at once. The loader's 0x7780 bit 0 rule is unchanged.
+ */
+#define CP_ADAM_CNTFRQ    12000000u     /* [I] TVAL 12000 = 1 ms (TTimPeriod 1), log time = CNTPCT / 12 us [O fn 0xFE18400, 0xFE18E0C] */
+#define CP_ADAM_GPIO_LO   0x100u        /* [O] ports 0x01005100..0x010056FF = +0x100..+0x6FF of adam.pinmux, stride 0x100 */
+#define CP_ADAM_GPIO_HI   0x700u
+#define CP_ADAM_PL330A    0x01007000u   /* [O] PL330 #0 (fn 0xFE3E47C): events -> INTIDs 91, 92, abort 93 [A split] */
+#define CP_ADAM_PL330B    0x03004000u   /* [O] PL330 #1: events -> INTIDs 142, 143, abort 144 [A split] */
+#define CP_ADAM_SSP0      0x01009000u   /* [I identity] PL022 #0: its one IRQ -> INTID 65 [A], 66..70 unwired [U] */
+#define CP_ADAM_SSP1      0x0100A000u   /* [I identity] PL022 #1: its one IRQ -> INTID 71 [A], 72..76 unwired [U] */
+
+/* plain storage page (reset 0): the loader's clock, pad, GPIO and DDR sequencer blocks [O census 4] */
+typedef struct CpAdamPage {
+    const char *name;
+    uint32_t base, size;
+    bool self_clear;            /* 0x01033080 reads 0 at once after the write (loader +0x1B14..+0x1B24) */
+    uint8_t *buf;
+} CpAdamPage;
+
+#define CP_ADAM_PAGE_GPIO 0     /* plan AO: index of the page whose +0x100..+0x6FF are the GPIO ports (the struct stays layout-neutral) */
+#define CP_ADAM_PAGE_NPU  8     /* plan AP: indices of the NPU, JNP and AIF pages (derived registers in cp_adam_npu_read) */
+#define CP_ADAM_PAGE_JNP  9
+#define CP_ADAM_PAGE_AIF  10
+
+static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
+    { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4); GPIO ports (plan AO) */
+    { "adam.crg", 0x01010000, 0x1000, false, NULL },       /* CRG; the CP's bank 0x800 and drive 0xC50 land here */
+    { "adam.gpio", 0x01013000, 0x1000, false, NULL },      /* +0x50, +0x60 */
+    { "adam.serial", 0x01032000, 0x1000, false, NULL },    /* +0x0C never busy (loader +0x0A98..+0x0B60 only if [r6+2]) */
+    { "adam.ddr-seq", 0x01033000, 0x1000, true, NULL },    /* +0x80 request/ack (loader +0x1B14, +0x1B24) */
+    { "adam.ddr-clk0", 0x03180000, 0x1000, false, NULL },  /* 0xFF stores (loader +0x25EC, +0x2600) */
+    { "adam.ddr-clk", 0x031C0000, 0x1000, false, NULL },   /* +0x120 gate (loader +0x1990) */
+    { "adam.syscnt", 0x01019000, 0x1000, false, NULL },    /* plan AO: +0x00 system-counter enable, bit 0 [I], storage */
+    { "adam.npu", 0x03000000, 0x1000, false, NULL },       /* plan AP: VIPLite NPU, register size 0x1000 [O platform struct +0x20] */
+    { "adam.jnp", 0x0300C000, 0x1000, false, NULL },       /* plan AP: JNP engine, +0x08 bit 0 busy */
+    { "adam.aif", 0x0300D000, 0x1000, false, NULL },       /* plan AP: AIF block, +0x04 busy */
+    { "adam.key", 0x01018000, 0x1000, false, NULL },       /* plan AP: key block of the DDR power library, +0x18 bit 3 = 0 */
+};
+
+typedef struct CpAdamDev {
+    uint32_t phy_msg;           /* a training message is present: set by MicroReset 0, cleared by the ack */
+    uint32_t dma[0x40 / 4];     /* copy engine +0x00..+0x3C (loader +0x1680) */
+    int64_t dfi_complete_deadline;  /* plan AK: 0x03207800 bit 0 reads 0 before this QEMU_CLOCK_VIRTUAL time */
+} CpAdamDev;
+
+static CpAdamDev cp_adam_dev;
+static uint8_t *cp_adam_phy;        /* PHY APB, 8 MiB (4 instances) */
+static uint8_t *cp_adam_ddrc;       /* DDR controller, 32 KiB */
+static AddressSpace cp_adam_as;     /* the Adam space, for the copy engine */
+static CPUState *cp_adam_cpu_all[CP_ADAM_NCPU];
+
+static void cp_adam_unmapped(const char *what, hwaddr addr, unsigned size, uint64_t val)
+{
+    /* diagnostic mmio-stop=off: log only the first distinct addresses, as the CP catch-all (the list is
+     * shared; bit 48 tags an Adam address, whose numbers overlap the CP's) */
+    if (!cp_mmio.stop && !cp_first_seen(addr | (1ULL << 48))) {
+        return;
+    }
+    fprintf(stderr, "adam: UNMAPPED %s addr=0x%08" HWADDR_PRIx " size=%u val=0x%" PRIx64
+            " pc=0x%08x\n", what, addr, size, val, cp_adam_pc());
+    fflush(stderr);
+    if (cp_mmio.stop) {
+        cp_refuse_name = "adam-unmapped";
+        if (a6700_runctl_on()) {
+            /* runctl: a recorded refusal and an exact stop replace _exit(2), as cp_unmapped */
+            a6700_runctl_event_g(cp_refuse_name, A6700_RC_REFUSED);
+            cp_refuse_pending = current_cpu != NULL;
+            return;
+        }
+        a6700_logrl_flush();
+        _exit(2);
+    }
+}
+
+static MemTxResult cp_adam_unmapped_read(void *opaque, hwaddr addr, uint64_t *data,
+                                         unsigned size, MemTxAttrs attrs)
+{
+    *data = 0;
+    cp_adam_unmapped("read", addr, size, 0);
+    return cp_take_refusal();
+}
+
+static MemTxResult cp_adam_unmapped_write(void *opaque, hwaddr addr, uint64_t val,
+                                          unsigned size, MemTxAttrs attrs)
+{
+    cp_adam_unmapped("write", addr, size, val);
+    return cp_take_refusal();
+}
+
+static const MemoryRegionOps cp_adam_unmapped_ops = {
+    .read_with_attrs = cp_adam_unmapped_read,
+    .write_with_attrs = cp_adam_unmapped_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+/* Adam's own view of the register page (its accesses; the CP side is cp_adam_real_win_*) */
+static uint64_t cp_adam_rp_read(void *opaque, hwaddr off, unsigned size)
+{
+    return off + size <= CP_ADAM_REG_SIZE ? ldn_le_p(cp_adam_regpage + off, size) : 0;
+}
+
+static void cp_adam_rp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off + size > CP_ADAM_REG_SIZE) {
+        return;
+    }
+    stn_le_p(cp_adam_regpage + off, size, val);
+    if (off <= 4 && off + size > 4) {
+        cp_adam_status_seen = true;   /* Adam's code wrote its status word 0x0101B004 */
+    }
+}
+
+static const MemoryRegionOps cp_adam_rp_ops = {
+    .read = cp_adam_rp_read,
+    .write = cp_adam_rp_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* Release of Adam CPU0 at the loader entry: cpu_reset is AArch32 SVC (Secure with has_el3, plan AO) with the MMU off [A] */
+static void cp_adam_release_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+    cs->halted = 0;
+    ARM_CPU(cs)->power_state = PSCI_ON;   /* as cp_core_release_work: the reset powers it off */
+    cpu_set_pc(cs, CP_ADAM_LOADER);
+}
+
+/* CP writes to the register page (E9423 section 3): security words, entry, boot request */
+static MemTxResult cp_adam_real_reg_write(hwaddr cpaddr, uint32_t adam, uint32_t v)
+{
+    uint32_t off = adam - CP_ADAM_REG_BASE;
+    uint32_t want = cp_adam.boots == 0 ? CP_ADAM_LOADER : CP_ADAM_APP;
+
+    if (off == 0x00) {
+        if (v != 0) {
+            return cp_adam_refuse("boot request value", cpaddr, adam, v, true);
+        }
+        if (cp_adam.boots == 2) {
+            return cp_adam_refuse("third boot request", cpaddr, adam, v, true);
+        }
+        if (cp_adam.entry != want) {
+            return cp_adam_refuse("entry does not match the image", cpaddr, adam,
+                                  cp_adam.entry, true);
+        }
+        if (cp_adam.boots == 0 && cp_adam.sec_ok != 0xF) {
+            return cp_adam_refuse("boot request without the security words", cpaddr, adam,
+                                  cp_adam.sec_ok, true);
+        }
+        stl_le_p(cp_adam_regpage, v);
+        cp_adam.bootreq = v;
+        cp_adam.boots++;
+        fprintf(stderr, "adam: boot %u request entry=0x%08x pc=0x%08x\n", cp_adam.boots,
+                cp_adam.entry, cp_adam_pc());
+        if (cp_adam.boots == 1) {
+            /*
+             * plan AI2 [I, INTROM handoff stand-in]: SRAM 0x0FE00100 := 1 before CPU0 starts. The loader's
+             * main requires it (+0x5DC4..+0x5DD0, else fatal(-2) at +0x5DD8); no Adam or CP code writes it.
+             */
+            stl_le_p(cp_adam_fe + 0x100, 1);
+            async_run_on_cpu(cp_adam_cpu0, cp_adam_release_work, RUN_ON_CPU_NULL);
+        }
+        cp_adam_log_regions(cp_adam.boots == 1 ? "at boot 1" : "at boot 2");
+        return MEMTX_OK;
+    }
+    if (off == 0x10) {
+        if (v != want) {
+            return cp_adam_refuse("entry", cpaddr, adam, v, true);
+        }
+        cp_adam.entry = v;
+        stl_le_p(cp_adam_regpage + off, v);
+        fprintf(stderr, "adam: entry <- 0x%08x\n", v);
+        return MEMTX_OK;
+    }
+    if (off >= 0x70 && off < 0x80 && !(off & 3)) {
+        unsigned i = (off - 0x70) / 4;
+
+        if (v != cp_adam_security[i]) {
+            return cp_adam_refuse("security word", cpaddr, adam, v, true);
+        }
+        cp_adam.sec_ok |= 1u << i;
+        stl_le_p(cp_adam_regpage + off, v);
+        fprintf(stderr, "adam: security[%u] = 0x%08x ok\n", i, v);
+        return MEMTX_OK;
+    }
+    return cp_adam_refuse("register write", cpaddr, adam, v, true);
+}
+
+/* CP window write, real Adam: the stub's decode (write opcode 12/ED, bank, drive) and Adam SRAM */
+static MemTxResult cp_adam_real_win_write(void *opaque, hwaddr off, uint64_t val, unsigned size,
+                                          MemTxAttrs attrs)
+{
+    hwaddr cpaddr = CP_ADAM_WIN_BASE + off;
+    uint32_t wop = cp_ospi_words[0x08 / 4] & 0xFF;
+    uint32_t adam;
+    int r;
+
+    if (!cp_adam_xlate(off, &adam)) {
+        return cp_adam_refuse("window hole", cpaddr, 0, val, true);
+    }
+    if (wop == CP_ADAM_ROP_REQ) {
+        return cp_adam_read_request(cpaddr, adam, val, size);
+    }
+    if (wop != CP_ADAM_WOP) {
+        return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
+    }
+    if (adam == CP_ADAM_BANK_REG) {
+        static const uint32_t banks[4] = { 0, 0x101, 0x202, 0x303 };
+        unsigned b;
+
+        for (b = 0; b < 4 && (size != 4 || banks[b] != val); b++) {
+        }
+        if (b == 4) {
+            return cp_adam_refuse("bank value", cpaddr, adam, val, true);
+        }
+        cp_adam.bank = b;
+        stl_le_p(cp_adam_pages[1].buf + (adam - 0x01010000u), val);   /* plan AI2: the CRG page (+0x800) */
+        return MEMTX_OK;
+    }
+    if (adam == CP_ADAM_DRIVE_REG) {
+        if (size != 4 || val >= (1u << 22)) {
+            return cp_adam_refuse("drive register value", cpaddr, adam, val, true);
+        }
+        cp_adam.drive = val;
+        stl_le_p(cp_adam_pages[1].buf + (adam - 0x01010000u), val);   /* plan AI2: the CRG page (+0xC50) */
+        fprintf(stderr, "adam: drive 0x01010C50 <- 0x%06" PRIx64 " pc=0x%08x\n", val,
+                cp_adam_pc());
+        return MEMTX_OK;
+    }
+    if (adam >= CP_ADAM_REG_BASE && adam < CP_ADAM_REG_BASE + CP_ADAM_REG_SIZE) {
+        if (size != 4) {
+            return cp_adam_refuse("register write size", cpaddr, adam, val, true);
+        }
+        return cp_adam_real_reg_write(cpaddr, adam, val);
+    }
+    /*
+     * The SRAM regions (loader, app, parameter and trace blocks) and, plan AO, the NB archive region
+     * 0x17800000..+0x2800000 [O 0x1545BA, G16] in adam.ddr, 0x12 window writes only. The rest of DDR refuses.
+     */
+    r = cp_adam_region(adam, size);
+    if (r < 0 || r > 4) {
+        return cp_adam_refuse("write address", cpaddr, adam, val, true);
+    }
+    if (r == 4) {
+        stn_le_p(cp_adam_ddr + (adam - CP_ADAM_DDR_BASE), size, val);
+    } else {
+        stn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size, val);
+    }
+    if (cp_adam.crc_armed) {
+        cp_adam_crc_bytes(val, size);
+    }
+    if (!cp_adam.region_hi[r] || adam < cp_adam.region_lo[r]) {
+        cp_adam.region_lo[r] = adam;
+    }
+    if (adam + size > cp_adam.region_hi[r]) {
+        cp_adam.region_hi[r] = adam + size;
+    }
+    if (cp_adam.win_logged < 16) {
+        cp_adam.win_logged++;
+        fprintf(stderr, "adam: write %s adam=0x%08x size=%u val=0x%" PRIx64 " pc=0x%08x\n",
+                cp_adam_regions[r].name, adam, size, val, cp_adam_pc());
+    }
+    return MEMTX_OK;
+}
+
+/* CP window read, real Adam: SRAM, the boot request word, and the status word once Adam wrote it */
+static MemTxResult cp_adam_real_win_read(void *opaque, hwaddr off, uint64_t *data, unsigned size,
+                                         MemTxAttrs attrs)
+{
+    hwaddr cpaddr = CP_ADAM_WIN_BASE + off;
+    uint32_t adam;
+
+    *data = 0;
+    if (!cp_adam_xlate(off, &adam)) {
+        return cp_adam_refuse("window hole", cpaddr, 0, 0, false);
+    }
+    if (adam >= CP_ADAM_REG_BASE && adam < CP_ADAM_REG_BASE + CP_ADAM_REG_SIZE) {
+        if (size != 4 || (adam != CP_ADAM_REG_BASE && adam != CP_ADAM_REG_BASE + 4)) {
+            return cp_adam_refuse("read address", cpaddr, adam, size, false);
+        }
+        if (adam == CP_ADAM_REG_BASE + 4 && !cp_adam_status_seen) {
+            return cp_adam_refuse("status read before Adam wrote it", cpaddr, adam, 0, false);
+        }
+        *data = ldl_le_p(cp_adam_regpage + (adam - CP_ADAM_REG_BASE));
+        return MEMTX_OK;
+    }
+    if (adam < CP_ADAM_FE_BASE || adam - CP_ADAM_FE_BASE + size > CP_ADAM_FE_SIZE) {
+        return cp_adam_refuse("read address", cpaddr, adam, size, false);
+    }
+    *data = ldn_le_p(cp_adam_fe + (adam - CP_ADAM_FE_BASE), size);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps cp_adam_real_win_ops = {
+    .read_with_attrs = cp_adam_real_win_read,
+    .write_with_attrs = cp_adam_real_win_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * The Adam slave on CS1 (plan AI; CONFIG 0x6C1 [O]: chip select 1, decode bit 9). Two-byte
+ * opcodes (opcode, inverse) [O]: 05/FA RDSR, 9F/60 RDID, and the 72/8D and 65/9A config
+ * registers of cp_adam_stig [O E9428]. Any other opcode or shape refuses.
+ */
+static int cp_adam_real_stig(uint32_t cmd, uint64_t val, uint32_t *rd_lo)
+{
+    uint32_t op = cmd >> 24;
+    bool rden = (cmd >> 23) & 1;
+    uint32_t rdbytes = ((cmd >> 20) & 7) + 1;
+    uint32_t ext = cp_ospi_words[0xE0 / 4] & 0xFF;
+    uint32_t delay = cp_ospi_words[0xB4 / 4] & 0x7F;
+    int r = cp_adam_stig(cmd, val, rd_lo);
+
+    if (r != CP_ADAM_STIG_NONE) {
+        return r;
+    }
+    if (ext != (~op & 0xFF)) {
+        cp_adam_stig_refuse("extension byte is not the inverse opcode", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (!rden) {
+        cp_adam_stig_refuse("no read phase", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (op == 0x05) {
+        /* RDSR: 1 or 2 bytes [O 0x160870, 0x160882] */
+        if (rdbytes > 2) {
+            cp_adam_stig_refuse("rdsr bytes", cmd, val);
+            return CP_ADAM_STIG_REFUSED;
+        }
+        *rd_lo = CP_ADAM_SR;
+    } else if (op == 0x9F) {
+        /* RDID: 4 bytes [O 0x15FDF4]; the ID only inside the capture window [A, E9428 cycle 6] */
+        if (rdbytes != 4) {
+            cp_adam_stig_refuse("rdid bytes", cmd, val);
+            return CP_ADAM_STIG_REFUSED;
+        }
+        *rd_lo = (delay >= CP_ADAM_RDID_WIN_LO && delay <= CP_ADAM_RDID_WIN_HI) ?
+                 CP_OSPI_FLASH_ID_LO : 0;
+    } else {
+        cp_adam_stig_refuse("opcode", cmd, val);
+        return CP_ADAM_STIG_REFUSED;
+    }
+    if (cp_adam.stig_logged < 64 && (op != 0x9F || (delay % 0x20) == 0)) {
+        cp_adam.stig_logged++;   /* RDID sweep: only every 0x20th delay is logged */
+        fprintf(stderr, "adam: STIG op=0x%02x -> 0x%08x (ext 0x%02x, delay 0x%02x)\n", op,
+                *rd_lo, ext, delay);
     }
     return CP_ADAM_STIG_DONE;
 }
@@ -1585,6 +2296,17 @@ static void cp_ospi_flash_start(uint32_t cmd, uint64_t val)
         cp_ospi_flash_trace_request();
     }
     cmd &= ~1u;  /* bit 0 is the start trigger, not stored */
+    if (cp_adam_real) {
+        /* plan AI: dispatch by chip select (CONFIG bits 13:10) and decode bit 9; CS1 decode 1 is Adam */
+        if (((cp_ospi_config >> 10) & 0xF) != 1 || !((cp_ospi_config >> 9) & 1)) {
+            cp_ospi_flash_refuse("no slave on this chip select", cmd, val);
+            return;
+        }
+        if (cp_adam_real_stig(cmd, val, &rd_lo) == CP_ADAM_STIG_REFUSED) {
+            return;
+        }
+        goto done;
+    }
     if (cp_adam_on) {  /* E9428: config registers 0x100/0x200 of the Adam slave */
         int r = cp_adam_stig(cmd, val, &rd_lo);
 
@@ -1594,6 +2316,11 @@ static void cp_ospi_flash_start(uint32_t cmd, uint64_t val)
         if (r == CP_ADAM_STIG_DONE) {
             goto done;
         }
+    }
+    if (!cp_ospi_flash_on) {
+        /* plan AI: without cp-ospi-flash (and adam) no slave is modelled, so nothing answers */
+        cp_ospi_flash_refuse("no slave modelled (cp-ospi-flash off)", cmd, val);
+        return;
     }
     if (!rden) {
         cp_ospi_flash_refuse("no read phase", cmd, val);
@@ -2199,13 +2926,13 @@ static uint64_t cp_ospi_read(void *opaque, hwaddr off, unsigned size)
 
     if (word == 0) {
         v = cp_ospi_config | CP_OSPI_CONFIG_IDLE;
-    } else if (cp_ospi_flash_on && word == 0x90) {
+    } else if (cp_ospi_stig_on && word == 0x90) {
         v = cp_ospi_cmd & ~2u;  /* completed: bit 1 (in progress) clear */
-    } else if (cp_ospi_flash_on && word == 0xA0) {
+    } else if (cp_ospi_stig_on && word == 0xA0) {
         v = cp_ospi_rd_lo;
-    } else if (cp_ospi_flash_on && word == 0xA4) {
+    } else if (cp_ospi_stig_on && word == 0xA4) {
         v = cp_ospi_rd_hi;
-    } else if (cp_ospi_flash_on && word == 0xBC) {
+    } else if (cp_ospi_stig_on && word == 0xBC) {
         v = (cp_ospi_words[0xB4 / 4] & BIT(30)) ? 0x8000 : 0;  /* PHY ready [A] */
     } else if (cp_ospi_nor_on && (word == 0x2C || word == 0x40 || word == 0x60)) {
         v = cp_ospi_nor_reg_read(word);
@@ -2233,13 +2960,15 @@ static void cp_ospi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (word == 0) {
         v = (cp_ospi_config & ~mask) | (((uint32_t)val << shift) & mask);
         cp_ospi_config = v & ~CP_OSPI_CONFIG_IDLE;
-    } else if (cp_ospi_flash_on && word == 0x90) {
+    } else if (cp_ospi_stig_on && word == 0x90) {
         v = (cp_ospi_cmd & ~mask) | (((uint32_t)val << shift) & mask);
         if (v & 1) {
             cp_ospi_flash_start(v, val);  /* start trigger: executes at the write */
         } else {
             cp_ospi_cmd = v;  /* argument stage, no start */
         }
+    } else if (cp_ospi_stig_on && (word == 0xA0 || word == 0xA4 || word == 0xBC)) {
+        /* plan AI: result words are filled by the slave and the PHY status is read-only: writes ignored */
     } else if (cp_ospi_nor_on &&
                (word == 0x1C || word == 0x2C || word == 0x40 || word == 0x60)) {
         uint32_t old = word == 0x60 ? cp_ospi_words[0x60 / 4] : (word == 0x1C ? cp_ospi_words[0x1C / 4] : 0);
@@ -4507,12 +5236,13 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
 }
 
 /*
- * E9870 cp-tpu (default on, =off restores the unmapped pages): PBL TPU counter units 0xF100F000
- * and 0xF1010000, 4 KiB each.  Source: PORT of the store rules of qemu-a6400/qemu-overlay/hw/
- * misc/cxd90045_tpu.c (independent same-family reference for the jog-dial counter at 0xF2404000,
- * not vendor truth).
- * [O] cpapp-b.bin accessors (base 0xF100B000 + (unit << 12); the two mapped units are 4 and 5, the
- *   pages the firmware reached): 0xBDE9F2 reads the 16-bit counter +0x14 (`pbl_tpu_get_data`,
+ * E9870 cp-tpu (default on, =off restores the unmapped pages): PBL TPU counter units 3..6
+ * (0xF100E000, 0xF100F000, 0xF1010000, 0xF1011000), 4 KiB each.  Source: PORT of the store rules of
+ * qemu-a6400/qemu-overlay/hw/misc/cxd90045_tpu.c (independent same-family reference for the jog-dial
+ * counter at 0xF2404000, not vendor truth).
+ * [O] cpapp-b.bin accessors (base 0xF100B000 + (unit << 12)): units 4 and 5 are the pages the firmware
+ *   reached; units 3 and 6 (plan AH) only on conditional paths [I-low]; units 7 and up collide with
+ *   cp-i2c (F1012000) and SPI0 (F1017000), so they are not mapped.  0xBDE9F2 reads the 16-bit counter +0x14 (`pbl_tpu_get_data`,
  *   pc 0xBDE9FC, R4600 per unit), 0xBDEA00 reads +0x2C bit 0 (run), 0xBDE9D0 writes the 32-bit
  *   value as two halves to +0x30/+0x34 and reads both back; the sibling's START/STOP RMW of +0x2C
  *   and its 16-bit register family (+0x00/04/08/0C, compares +0x18..+0x24, +0x28) apply.
@@ -4526,7 +5256,7 @@ static void cp_adc_create(MemoryRegion *mr0, MemoryRegion *mr1, DeviceState *gic
  * a6700-specific [A]: one channel per 0x1000 page (the sibling has three at stride 0x100).
  * [I] everything beyond the confirmed +0x14/+0x2C/+0x30/+0x34 accesses is the sibling's layout.
  * No dial pulse source and no setter is provided (no data is fabricated).  State: the register
- * words of the two new windows only (snapshot sections cp-regs 0xF100F / 0xF1010).
+ * words of the four unit windows only (snapshot sections cp-regs 0xF100E / 0xF100F / 0xF1010 / 0xF1011).
  */
 static bool cp_tpu_on;
 
@@ -4534,7 +5264,8 @@ static uint32_t cp_tpu_read(const CpRegs *r, hwaddr word, uint32_t v)
 {
     uint32_t out = 0;
 
-    if (!cp_tpu_on || (r->base != 0xF100F000ULL && r->base != 0xF1010000ULL)) {
+    /* units 3..6 only: the four windows 0xF100E000..0xF1011FFF, page-aligned bases (plan AH) */
+    if (!cp_tpu_on || r->base < 0xF100E000ULL || r->base > 0xF1011000ULL) {
         return v;
     }
     for (unsigned h = 0; h < 2; h++) {
@@ -5034,6 +5765,72 @@ static int cp_spi0_pin(const char *opt, const char *v)
 static DeviceState *cp_spi0_dev;
 static uint32_t cp_spi0_bootmode_base;   /* the cp-bootmode value given at start */
 static bool cp_spi0_held;                /* AP CP_RESET bit 0 = 0: the CP is held in reset */
+/* cp-reset-hold (default on; file-scope, layout-neutral): CP_RESET low halts only the CP cores */
+static bool cp_reset_hold = true;
+/*
+ * cp-tlb-retention (plan V, default on; file-scope, layout-neutral): the CP cores keep their stage-1
+ * translations until a TLBI covers them (patch_cp_tlb_retention.py). =off: the TLB behaves as in QEMU.
+ */
+static bool cp_tlb_retention = true;
+/*
+ * spi0-boundary-apply (plan P.1, default on; file-scope, layout-neutral): the paused-time SPI0 link.
+ * Inert (cleared at init) without cp-spi0-slave, cp-spi0-link and timebase-quantum-ns; an explicit
+ * setting that cannot take effect is refused. Needs cp-reset-hold=on (checked at init).
+ */
+static bool cp_spi0_boundary_apply = true;
+static bool cp_spi0_boundary_explicit;
+/*
+ * plan Q (file scope, resolved at init like cp_spi0_boundary_apply; no vmstate).  Q.1 pcie-prsnt-net:
+ * the CP's PRSNT net (P0.21) is a LINE frame to the AP.  Q.2 cp-pcie-b-alias: a CPU-only view with the
+ * RAM at 0xB_0000_0000 + base (only the CPUs link it).  Q.3 pcie-mem-link: the MEM frames of the link.
+ */
+static bool cp_pcie_prsnt_net = true;
+static bool cp_pcie_prsnt_explicit;
+static bool cp_pcie_mem_link = true;
+static bool cp_pcie_mem_explicit;
+static bool cp_pcie_b_alias = true;
+static bool cp_pcie_b_explicit;
+static MemoryRegion *cp_pcie_b_view;    /* the CPU view of Q.2 while cp-pcie-b-alias is on */
+
+/*
+ * plan Q.2: one RAM region below 4 GiB, aliased into the CPU view at 0xB_0000_0000 + base.  prio is the
+ * region's overlap priority in sysmem (0, or -1 for the DRAM window); the alias sits at -2000 + prio,
+ * below the view's sysmem alias (priority 0), and keeps sysmem's order among the RAM regions.
+ */
+static void cp_pcie_b_alias_add(hwaddr base, MemoryRegion *mr, uint64_t size, int prio)
+{
+    MemoryRegion *alias;
+
+    if (!cp_pcie_b_view) {
+        return;
+    }
+    alias = g_new0(MemoryRegion, 1);
+    memory_region_init_alias(alias, NULL, "cp.pcie-b-alias", mr, 0, size);
+    memory_region_add_subregion_overlap(cp_pcie_b_view, 0xB00000000ULL + base, alias, -2000 + prio);
+}
+static uint64_t cp_core_reset_pc;        /* the vCPU reset PC (the reset context's pc, set in init) */
+
+/*
+ * cp-reset-hold: a held core is reset and put in PSCI power-off (arm_set_cpu_off: power state
+ * PSCI_OFF with halt_reason HALT_PSCI, halted, EXCP_HLT), so it executes nothing and takes no
+ * interrupt. The devices, timers and the virtual clock keep running. Release resets the core and
+ * starts it at the reset PC (cp_core_reset_pc: CP_BOOTROM_BASE with cp-bootrom), as the machine
+ * reset did. arm_set_cpu_on is not used: its firmware reset would force another EL and mode.
+ */
+static void cp_core_hold_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+    arm_set_cpu_off(arm_cpu_mp_affinity(ARM_CPU(cs)));
+}
+
+static void cp_core_release_work(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_reset(cs);
+    cs->halted = 0;
+    /* a core built with start_powered_off would stay PSCI_OFF after cpu_reset: the release powers it on */
+    ARM_CPU(cs)->power_state = PSCI_ON;
+    cpu_set_pc(cs, cp_core_reset_pc);   /* as cp_reset() does for the machine reset */
+}
 
 /*
  * AP SCU writes forwarded by the AP's spi0-link [O a6700 updater ud_spicom_boot.elf -c: CP_RESET <- 0,
@@ -5062,9 +5859,22 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
     if (!(val & 1u)) {
         if (!cp_spi0_held) {
             cp_spi0_held = true;
-            vm_stop(RUN_STATE_PAUSED);
-            error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP held in reset (VM "
-                         "paused) (E6700003)\n", val);
+            if (cp_reset_hold) {
+                CPUState *cs;
+
+                CPU_FOREACH(cs) {
+                    if (cs->cluster_index != UNASSIGNED_CLUSTER_INDEX) {
+                        continue;   /* plan AI: the Adam cluster is not held by CP_RESET */
+                    }
+                    async_run_on_cpu(cs, cp_core_hold_work, RUN_ON_CPU_NULL);
+                }
+                error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP cores held in reset (PSCI "
+                             "off); the CP machine keeps running (cp-reset-hold, E6700003)\n", val);
+            } else {
+                vm_stop(RUN_STATE_PAUSED);
+                error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP held in reset (VM "
+                             "paused) (E6700003)\n", val);
+            }
         }
         return;
     }
@@ -5073,6 +5883,20 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
         return;
     }
     cp_spi0_held = false;
+    if (cp_reset_hold) {
+        CPUState *cs;
+
+        CPU_FOREACH(cs) {
+            if (cs->cluster_index != UNASSIGNED_CLUSTER_INDEX) {
+                continue;   /* plan AI: the Adam cluster is not released by CP_RESET */
+            }
+            async_run_on_cpu(cs, cp_core_release_work, RUN_ON_CPU_NULL);
+        }
+        a6700_spi0_redrive(cp_spi0_dev);
+        error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP cores released at 0x%llx "
+                     "(cp-reset-hold, E6700003)\n", val, (unsigned long long)cp_core_reset_pc);
+        return;
+    }
     qemu_system_reset(SHUTDOWN_CAUSE_GUEST_RESET);
     a6700_spi0_redrive(cp_spi0_dev);
     error_printf("a6700-cp: spi0-link AP CP_RESET <- 0x%x: CP released from reset (machine reset, "
@@ -5080,7 +5904,7 @@ static void cp_spi0_scu(void *opaque, uint32_t off, uint32_t val)
     vm_start();
 }
 
-static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
+static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio, DeviceState *gic)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_SPI0);
     const char *req_s = cp_spi0_pin_str(s->spi0_req, CP_SPI0_REQ_DEFAULT);
@@ -5100,13 +5924,37 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
         }
         qdev_prop_set_chr(dev, "chardev", chr);
     }
+    a6700_spi0_set_boundary_apply(cp_spi0_boundary_apply);   /* resolved at init; the HELLO version depends on it */
+    a6700_spi0_set_prsnt(cp_pcie_prsnt_net);                 /* plan Q.1 */
+    a6700_spi0_set_mem_link(cp_pcie_mem_link);               /* plan Q.3: HELLO version 3 */
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF1017000ULL);
     qdev_connect_gpio_out_named(gpio, "drive", ack, qdev_get_gpio_in_named(dev, "line-in", 0));
     qdev_connect_gpio_out_named(dev, "line-out", 0, qdev_get_gpio_in(gpio, req));
+    if (cp_pcie_prsnt_net) {
+        /*
+         * plan R.1: the net is P0.21 (the GPIO's "prsnt" output: WDATA when DIR is set, else 0 [A pull-down],
+         * not the "drive" level); every change is a LINE id 2 frame to the AP.
+         */
+        qdev_connect_gpio_out_named(gpio, "prsnt", 0,
+                                    qdev_get_gpio_in_named(dev, "prsnt-in", 0));
+    }
     cp_spi0_bootmode_base = cp_scu_bootmode;
     a6700_spi0_set_scu_handler(dev, cp_spi0_scu, s);
     cp_spi0_dev = dev;
+    if (cp_pcie_mem_link && !s->cp_link_dev) {
+        /*
+         * plan AM doorbell lines: CP P18.3 / P18.2 level changes are pulses on AP P17.4 / P17.3 (the peer wire [A]);
+         * AP P18.9 / P18.8 pulses land on CP INTID 290 / 289, driven straight into the GIC as the old link did
+         * (E9240 1.3: edge, core 0; SPI = INTID - 32).
+         */
+        qdev_connect_gpio_out_named(gpio, "out", 18 * 32 + 3, qdev_get_gpio_in_named(dev, "bell-in", 2));
+        qdev_connect_gpio_out_named(gpio, "out", 18 * 32 + 2, qdev_get_gpio_in_named(dev, "bell-in", 3));
+        qdev_connect_gpio_out_named(dev, "bell-out", 0, qdev_get_gpio_in(gic, 290 - 32));
+        qdev_connect_gpio_out_named(dev, "bell-out", 1, qdev_get_gpio_in(gic, 289 - 32));
+        error_printf("a6700-cp: plan AM doorbell lines on: CP P18.3 -> AP P17.4, P18.2 -> AP P17.3; AP P18.9 -> "
+                     "INTID 290, P18.8 -> INTID 289 [A wire]\n");
+    }
     error_printf("a6700-cp: SPI0 slave (a6700-spi0) at 0xF1017000, REQ in %s, ACK out %s, %s "
                  "(E6700003)\n", req_s, ack_s,
                  link ? "link on chardev (SCU CP_RESET/CP_BOOTMODE follow the AP)"
@@ -5116,6 +5964,33 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio)
 static bool cp_is_scu_plain(hwaddr abs)
 {
     return cp_scu_straps && abs >= 0xF1388F10 && abs < 0xF1388F30;
+}
+
+/*
+ * cp-ddr-phy (default on; file-scope, defined before cp_create_regs and cp_regs_write): the CP
+ * DDRC block at 0xF105A000 (plain storage, the DDRC latches and the 0xF105A2CC seed), the DDR PHY
+ * 0xF105E000..0xF1061FFF and the eFuse 0xF13B8000..0xF13B8013 (a6700-ddr.c). =off restores the
+ * cp.unmapped refusal of these windows.
+ *
+ * cp-ddrc-cmd (plan W.1; default on, needs cp-ddr-phy): the CP DDRC command model of a6700-ddr.c
+ * (WRMODE completion, INTACK bit 4, LPCMD/LPSTATE), with its own state here, as the AP's is in
+ * sony-a6700.c. The state is saved as the E9413 blob "a6700-cp-ddrc-cmd" only when on. =off keeps the
+ * DDRC plain storage (the cp-ddr-phy behaviour before plan W).
+ */
+static bool cp_ddr_phy = true;
+static bool cp_ddrc_cmd = true;
+static bool cp_ddrc_cmd_explicit;   /* cp-ddrc-cmd set by QOM (an explicit =on needs cp-ddr-phy) */
+static A6700DdrcCmdState cp_ddrc_cmd_st;
+
+/* Called from cp_regs_write after the store (any CpRegs). plan AG: the +0x810 word of the L2 groups */
+static void cp_camcore_written(CpRegs *r, hwaddr word)
+{
+    hwaddr abs = r->base + word;
+
+    if (cp_camcore && (abs == 0xF3830810ULL || abs == 0xF3930810ULL ||
+                       abs == 0xF3A30810ULL || abs == 0xF3C30810ULL)) {
+        r->r[word >> 2] &= ~(BIT(0) | BIT(16));     /* start and busy bits: complete at once, read 0 */
+    }
 }
 
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
@@ -5138,6 +6013,9 @@ static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
     v = cp_vout_ready_read(s, off & ~3ULL, v);      /* E9883: no-op unless cp-vout-ready=on */
     v = cp_sa_read(s, off & ~3ULL, v);              /* E9870: no-op unless cp-idt-sa=on */
     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
+    if (cp_ddrc_cmd && s->base == A6700_DDRC_BASE) {
+        v = a6700_ddrc_cmd_read(&cp_ddrc_cmd_st, s->r, off & ~3ULL, v);   /* plan W.1 */
+    }
     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
 }
 
@@ -5161,6 +6039,15 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     if (!s->setclr || cp_is_scu_pll(s->base + word) || cp_is_scu_plain(s->base + word)) {
         s->r[word >> 2] = v;
+        if (cp_ddr_phy && s->base == A6700_DDRC_BASE) {
+            a6700_ddrc_latch_write(s->r, word);     /* cp-ddr-phy: DDRC +0x44C latches (a6700-ddr.c) */
+        }
+        if (cp_ddrc_cmd && s->base == A6700_DDRC_BASE) {
+            unsigned shift = (off & 3) * 8;
+            uint32_t lane = (uint32_t)(MAKE_64BIT_MASK(0, size * 8) << shift);
+
+            a6700_ddrc_cmd_write(&cp_ddrc_cmd_st, s->r, word, ((uint32_t)val << shift) & lane);   /* plan W.1 */
+        }
         cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
         cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
         cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
@@ -5170,6 +6057,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         cp_evr1_written(s, word);   /* E9870: no-op unless cp-evsel-u1=on */
         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
+        cp_camcore_written(s, word);    /* plan AG: no-op unless cp-camcore=on (+0x810 bits 0/16) */
         return;
     }
     switch (word & 0xC) {
@@ -5203,6 +6091,13 @@ static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
     s->setclr = setclr;
     s->base = base;
     s->r = g_new0(uint32_t, size / 4);
+    if (cp_ddr_phy && base == A6700_DDRC_BASE) {
+        /*
+         * cp-ddr-phy seed 0xF105A2CC [O data: readback copy 0xFE0933E0 -> MIS 0x7C5, live 05]: the
+         * low byte only; bytes +1..+3 were not recovered and stay reset 0 [A].
+         */
+        s->r[0x2CC / 4] = 0x05;
+    }
     memory_region_init_io(&s->mr, NULL, &cp_regs_ops, s, name, size);
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
     {
@@ -5295,6 +6190,707 @@ static void cp_adam_create(SonyA6700CpState *s, MemoryRegion *sysmem, DeviceStat
                  "P9.4 = 1 [A]; STIG 0x65/0x72 config registers + CRC-32; window "
                  "0xD4000000..0xDBFFFFFF over cp.memcfg4; status %s\n", cp_adam_rdy_ns,
                  cp_adam_status_path ? cp_adam_status_path : "none (status reads refuse)");
+}
+
+/*
+ * plan AI: two cortex-a7 cores in their own cpu-cluster (cluster-id 1: gdbstub pid 2, the loose CP
+ * cores have the default pid). Both start powered off, so they hold until the boot release. MPIDR
+ * Aff0 = 0/1 (MPIDR & 3 is the core id the app reads [I]). Realized after the CPU children.
+ */
+static void cp_adam_cpus_create(MemoryRegion *space)
+{
+    static const char *const names[CP_ADAM_NCPU] = { "adam-cpu0", "adam-cpu1" };
+    DeviceState *cluster = qdev_new(TYPE_CPU_CLUSTER);
+
+    Object *cpuobj[CP_ADAM_NCPU];
+
+    qdev_prop_set_uint32(cluster, "cluster-id", 1);
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        cpuobj[i] = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
+        /*
+         * plan AO: a Cortex-A7 always has the Security Extensions [O ARM TRM]; the app's NSACR accesses
+         * (0x0FE67DF4/0x0FE67DFC) are UNDEF without them. The reset state is Secure SVC, which matches an INTROM
+         * handoff [I]; the loader starts there with the MMU off [A].
+         */
+        object_property_set_bool(cpuobj[i], "has_el3", true, &error_abort);
+        object_property_set_bool(cpuobj[i], "has_el2", false, &error_abort);
+        /* plan AO [I]: TVAL 12000 = 1 ms tick; QEMU's default for this core is 62.5 MHz. Before realize. */
+        object_property_set_int(cpuobj[i], "cntfrq", CP_ADAM_CNTFRQ, &error_abort);
+        object_property_set_bool(cpuobj[i], "start-powered-off", true, &error_abort);
+        object_property_set_uint(cpuobj[i], "mp-affinity", i, &error_abort);
+        object_property_set_link(cpuobj[i], "memory", OBJECT(space), &error_abort);
+        object_property_add_child(OBJECT(cluster), names[i], cpuobj[i]);
+    }
+    /*
+     * The cluster is realized before its CPUs (as xlnx-zynqmp): realizing it assigns cluster_index 1,
+     * which the vCPU realize bakes into the TB flags (tcg_cpu_init_cflags). A CPU realized first keeps
+     * the unassigned index of the loose CP cores and would share their translated blocks, although
+     * Adam 0x0FEC0000 and CP 0x0FEC0000 are different memory.
+     */
+    qdev_realize(cluster, NULL, &error_fatal);
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        qdev_realize(DEVICE(cpuobj[i]), NULL, &error_fatal);
+    }
+    cp_adam_cpu0 = CPU(cpuobj[0]);
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        cp_adam_cpu_all[i] = CPU(cpuobj[i]);   /* plan AI2: the GIC wiring reaches both cores */
+    }
+    error_printf("sony-a6700-cp: adam cores (plan AO): has_el3 (Secure SVC at reset [I]), cntfrq %u Hz [I], QEMU "
+                 "tick %u ns (%.2f ns real) [A rounding]\n", CP_ADAM_CNTFRQ,
+                 (unsigned)(NANOSECONDS_PER_SECOND / CP_ADAM_CNTFRQ), 1e9 / CP_ADAM_CNTFRQ);
+}
+
+static void cp_adam_real_reset(void *opaque)
+{
+    /* a machine reset starts the Adam boot again: the next first request releases CPU0 */
+    timer_del(cp_adam_rdy_timer);
+    cp_adam.boots = 0;
+    cp_adam.entry = 0;
+    cp_adam.sec_ok = 0;
+    cp_adam.bootreq = 0;
+    memset(cp_adam_regpage, 0, sizeof(cp_adam_regpage));
+    cp_adam_status_seen = false;
+    /* plan AI2: plain storage resets to 0 with the machine (the DDR and CP RAM keep their contents) */
+    for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
+        memset(cp_adam_pages[i].buf, 0, cp_adam_pages[i].size);
+    }
+    memset(cp_adam_ddrc, 0, CP_ADAM_DDRC_SIZE);
+    memset(cp_adam_phy, 0, CP_ADAM_PHY_SIZE);
+    memset(&cp_adam_dev, 0, sizeof(cp_adam_dev));
+}
+
+/*
+ * plan AO GPIO ports: six ports of 16 pins at 0x01005100..0x01005600 (stride 0x100) inside the one 0x01005000
+ * storage page [O census 4: table fn 0xFE1DDC4, data 0x0FE7A3F8; driver fn 0xFE3C460..0xFE3C57C, 0xFE3BE20,
+ * 0xFE3BD78/0xFE3BDCC]. Per port [O offsets, I semantics]:
+ *   - +0x04 / +0x08 write 1 << pin = set / clear the output latch, the storage word at +0x00;
+ *   - +0x24 / +0x28 set / clear the storage word at +0x20;
+ *   - +0x10 reads the latch +0x00 back (loopback of the outputs): no direction register is decoded and there is
+ *     no input source yet, so inputs read as the latch too (the wire to the CP, HIF pins 0..5, is [U]);
+ *   - the set / clear aliases read 0, as a6700-gpio and cp-gpioint [I];
+ *   - everything else stays storage [U], including the interrupt block of port 0x01005400 (INTID 0x20 + pin); no
+ *     GPIO interrupt is raised.
+ * The Adam loader's patch writes at 0x01005120..0x01005660 [O census 4] go through the same decode.
+ */
+static bool cp_adam_gpio_read(const uint8_t *buf, hwaddr off, unsigned size, uint64_t *v)
+{
+    hwaddr word = off & ~3ULL;
+    uint32_t latch;
+
+    if (off < CP_ADAM_GPIO_LO || off >= CP_ADAM_GPIO_HI) {
+        return false;
+    }
+    switch (word & 0xFF) {
+    case 0x04: case 0x08: case 0x24: case 0x28:
+        *v = 0;
+        return true;
+    case 0x10:
+        latch = ldl_le_p(buf + (off & ~0xFFULL));
+        *v = (latch >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+        return true;
+    }
+    return false;
+}
+
+static bool cp_adam_gpio_write(uint8_t *buf, hwaddr off, uint64_t val, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    unsigned shift = (off & 3) * 8;
+    uint32_t lane = ((uint32_t)val << shift) & (MAKE_64BIT_MASK(0, size * 8) << shift);
+    uint32_t reg = word & 0xFF;
+    uint8_t *latch;
+    uint32_t cur;
+
+    if (off < CP_ADAM_GPIO_LO || off >= CP_ADAM_GPIO_HI) {
+        return false;
+    }
+    switch (reg) {
+    case 0x04: case 0x08: case 0x24: case 0x28:
+        latch = buf + word - (reg & 0xF);   /* +0x00 or +0x20 of the port */
+        cur = ldl_le_p(latch);
+        stl_le_p(latch, (reg & 8) ? cur & ~lane : cur | lane);
+        return true;
+    }
+    return false;
+}
+
+/*
+ * plan AP: the derived registers of the NPU, JNP and AIF pages (the rest of each page is storage). No command is
+ * executed and no interrupt is raised, so every status the boot path polls reads "idle" [O decode adam-npu-jnp.md]:
+ *   - NPU +0x004 idle: all 20 bits set (wait-idle tests (v & 0xFFFFF) == 0xFFFFF; the reset loop tests bit 0 set) [O];
+ *   - NPU +0x000 clock control: the written value with bits 17:16 (IDLE_3D / IDLE_2D) set [I], as the reset loop
+ *     requires (v & 0x30000) == 0x30000 [O];
+ *   - NPU +0x010 interrupt acknowledge: read-to-clear, no source, so 0 [I]; +0x388 reads 0 (reset loop: bit 0 clear is
+ *     good [O]);
+ *   - JNP +0x08 bit 0 and AIF +0x04 busy read 0 [O: init refuses on bit 0 set; AIF loops while non-zero].
+ */
+static bool cp_adam_npu_read(const CpAdamPage *p, hwaddr off, unsigned size, uint64_t *v)
+{
+    hwaddr word = off & ~3ULL;
+    uint32_t w;
+
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_NPU]) {
+        switch (word) {
+        case 0x000:
+            w = ldl_le_p(p->buf) | 0x30000;
+            break;
+        case 0x004:
+            w = 0xFFFFFFFF;
+            break;
+        case 0x010:
+        case 0x388:
+            w = 0;
+            break;
+        default:
+            return false;
+        }
+    } else if (p == &cp_adam_pages[CP_ADAM_PAGE_JNP] && word == 0x08) {
+        w = ldl_le_p(p->buf + word) & ~1u;
+    } else if (p == &cp_adam_pages[CP_ADAM_PAGE_AIF] && word == 0x04) {
+        w = 0;
+    } else {
+        return false;
+    }
+    *v = (w >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+    return true;
+}
+
+/* plan AI2: storage page access (plain bytes; the self-clearing request/ack word reads 0) */
+static uint64_t cp_adam_page_read(void *opaque, hwaddr off, unsigned size)
+{
+    const CpAdamPage *p = opaque;
+    uint64_t v;
+
+    if (off + size > p->size) {
+        return 0;
+    }
+    if (p->self_clear && off == 0x80) {
+        return 0;   /* [I self-clear, O poll] 0x01033080 reads 0 at once after the write (+0x1B24 etc.) */
+    }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_read(p->buf, off, size, &v)) {
+        return v;
+    }
+    if (cp_adam_npu_read(p, off, size, &v)) {
+        return v;
+    }
+    return ldn_le_p(p->buf + off, size);
+}
+
+static void cp_adam_page_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    const CpAdamPage *p = opaque;
+
+    if (off + size > p->size) {
+        return;
+    }
+    if (p == &cp_adam_pages[CP_ADAM_PAGE_GPIO] && cp_adam_gpio_write(p->buf, off, val, size)) {
+        return;
+    }
+    stn_le_p(p->buf + off, size, val);
+}
+
+static const MemoryRegionOps cp_adam_page_ops = {
+    .read = cp_adam_page_read,
+    .write = cp_adam_page_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 copy engine (loader +0x1680, called once from +0x20E0 with count << 1 [O]): +0x00 control,
+ * +0x10 = length - 1, +0x14 source, +0x18 destination (= 0x02000000 + 2 x regaddr [O]), +0x1C/+0x20
+ * fixed, +0x28 = 0x11100000 starts the copy, +0x30 bit 16 is the busy poll (loader +0x1778 expects 0).
+ * The copy completes at once [A timing]; the registers are stored as written.
+ */
+static void cp_adam_dma_start(void)
+{
+    uint32_t len = cp_adam_dev.dma[0x10 / 4] + 1;
+    uint32_t src = cp_adam_dev.dma[0x14 / 4], dst = cp_adam_dev.dma[0x18 / 4];
+    g_autofree uint8_t *buf = NULL;
+    MemTxResult r;
+
+    if (len == 0 || len > CP_ADAM_DDR_SIZE) {
+        cp_adam_unmapped("dma length", CP_ADAM_DMA_BASE + 0x10, 4, len);
+        return;
+    }
+    buf = g_malloc(len);
+    r = address_space_read(&cp_adam_as, src, MEMTXATTRS_UNSPECIFIED, buf, len);
+    if (r == MEMTX_OK) {
+        r = address_space_write(&cp_adam_as, dst, MEMTXATTRS_UNSPECIFIED, buf, len);
+    }
+    fprintf(stderr, "adam: DMA copy src=0x%08x dst=0x%08x len=0x%x result=%u\n", src, dst, len,
+            (unsigned)r);
+    if (r != MEMTX_OK) {
+        cp_adam_unmapped("dma access", dst, len, r);
+    }
+}
+
+static uint64_t cp_adam_dma_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v;
+
+    if (off >= sizeof(cp_adam_dev.dma)) {
+        return 0;
+    }
+    v = cp_adam_dev.dma[off / 4];
+    if (off == 0x30) {
+        v &= ~(1u << 16);   /* copy done at once: busy bit clear */
+    }
+    return v;
+}
+
+static void cp_adam_dma_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off >= sizeof(cp_adam_dev.dma)) {
+        return;
+    }
+    cp_adam_dev.dma[off / 4] = val;
+    if (off == 0x28) {
+        cp_adam_dma_start();
+    }
+}
+
+static const MemoryRegionOps cp_adam_dma_ops = {
+    .read = cp_adam_dma_read,
+    .write = cp_adam_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 PHY APB (loader +0x1798 image writes, +0x15E8..+0x1674 mailbox). The firmware images are
+ * stored as written; instances 1..3 (offsets 0x200000 and up) are plain storage, and the mailbox
+ * compares below use exact instance-0 offsets, so they never match there. Mailbox [O]: MicroReset
+ * D0099 written 0 (loader +0x3760, sequence +0x3748..+0x3770 and +0x3800) posts message 0x07 (D0032)
+ * and sets D0004 bit 0 to 0; the loader reads it (+0x1614,
+ * +0x1630), writes 0 to D0031 (+0x1648) and polls bit 0 = 1 (+0x1660). Message 0x07 is a labelled
+ * stand-in for the PHY uC result [A]; D0034 is zero [U].
+ */
+static uint64_t cp_adam_phy_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint64_t v;
+
+    if (off + size > CP_ADAM_PHY_SIZE) {
+        return 0;
+    }
+    v = ldn_le_p(cp_adam_phy + off, size);
+    if (off <= CP_ADAM_PHY_D0004 && CP_ADAM_PHY_D0004 < off + size) {
+        unsigned sh = 8 * (CP_ADAM_PHY_D0004 - off);
+
+        v = (v & ~(1ULL << sh)) | ((uint64_t)!cp_adam_dev.phy_msg << sh);
+    }
+    return v;
+}
+
+static void cp_adam_phy_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off + size > CP_ADAM_PHY_SIZE) {
+        return;
+    }
+    stn_le_p(cp_adam_phy + off, size, val);
+    if (off <= CP_ADAM_PHY_D0099 && CP_ADAM_PHY_D0099 < off + size &&
+        ldn_le_p(cp_adam_phy + CP_ADAM_PHY_D0099, 2) == 0) {
+        cp_adam_dev.phy_msg = 1;
+        stw_le_p(cp_adam_phy + CP_ADAM_PHY_D0032, 0x07);   /* [A] training message 0x07 */
+        stw_le_p(cp_adam_phy + CP_ADAM_PHY_D0034, 0);      /* [U] second word, zero */
+        fprintf(stderr, "adam: PHY MicroReset release, message 0x07 posted (loader +0x3760)\n");
+    }
+    if (off <= CP_ADAM_PHY_D0031 && CP_ADAM_PHY_D0031 < off + size &&
+        ldn_le_p(cp_adam_phy + CP_ADAM_PHY_D0031, 2) == 0) {
+        cp_adam_dev.phy_msg = 0;   /* the ack (loader +0x1648), bit 0 reads 1 (+0x1660) */
+    }
+}
+
+static const MemoryRegionOps cp_adam_phy_ops = {
+    .read = cp_adam_phy_read,
+    .write = cp_adam_phy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 DDR controller. Plain storage (reset 0) with the derived bits below; each names its
+ * loader write->poll pairs. Meaning of every rule [U].
+ */
+static uint64_t cp_adam_ddrc_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t v;
+
+    if (off >= CP_ADAM_DDRC_SIZE) {
+        return 0;
+    }
+    v = ldl_le_p(cp_adam_ddrc + off);
+    if (off == 0x7800) {
+        /*
+         * plan AK [I, T A]: bit 0 = dfi_init_complete. Reset 1; it reads 0 from a write to 0x03207548
+         * that takes bit 16 (dfi_init_start) from 0 to 1 until CP_ADAM_DFI_INIT_NS later. Pairs: (a)
+         * 0x1AC4 -> 0x1AD8 expects 0; (b) 0x1C8C -> 0x1CC4 expects 1; (c) 0x2638 -> 0x2654 expects 1
+         * (live, helper 0x1404). (a) and (c) write the same 0x7548 value with the same 0x7504, 0x7508,
+         * 0x7710 and 0x7310 state, so no stateless rule exists [O]. The 0x7504 set at 0x27A4 comes
+         * before 0x2638, so the old "cleared before the poll" premise was wrong [O].
+         */
+        v = (v & ~1u) | (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= cp_adam_dev.dfi_complete_deadline);
+    } else if (off == 0x7760) {
+        /*
+         * [O] bits 11:8 read 0 (poll 0x1A14, &0xF00 == 0); bits 7:4 = 1 when the last 0x03207710 write
+         * has bit 8 set and bit 9 clear, else 0. Pairs: 0x1AA0 (0x100) -> 0x1AB0 (&0xF0 == 0x10);
+         * 0x1CD8 (RMW 0x200, reads 0x300) -> 0x1CEC (&0xF0 == 0).
+         */
+        uint32_t w710 = ldl_le_p(cp_adam_ddrc + 0x7710);
+
+        v = (v & ~0xFF0u) | ((((w710 >> 8) & 1) && !((w710 >> 9) & 1)) ? 0x10u : 0);
+    } else if (off == 0x7680) {
+        /*
+         * plan AP [O app pairs, I request bit]: bit 31 reads 0, the command completes at once. The app writes
+         * 0x87xxxxxx and polls (v & 0x80000000) == 0 through fn 0xFE439A8: 0xFE43BB2 -> 0xFE43BB4 and
+         * 0xFE43BC2 -> 0xFE43BC6. The loader's pairs poll 0x7780 bit 0 instead (the write rule below).
+         */
+        v &= ~0x80000000u;
+    }
+    return v;
+}
+
+static void cp_adam_ddrc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off >= CP_ADAM_DDRC_SIZE) {
+        return;
+    }
+    if (off == 0x7548 && ((val >> 16) & 1) && !((ldl_le_p(cp_adam_ddrc + 0x7548) >> 16) & 1)) {
+        /* plan AK: dfi_init_start 0 -> 1 arms the handshake (the 0x7548 word itself stays storage) */
+        cp_adam_dev.dfi_complete_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADAM_DFI_INIT_NS;
+    }
+    stl_le_p(cp_adam_ddrc + off, val);
+    if (off == 0x7680) {
+        /* [O pairs] 0x1A48 -> 0x1A58 and 0x1A64 -> 0x1A74 poll 0x7780 bit 0 = 1: the write sets it */
+        stl_le_p(cp_adam_ddrc + 0x7780, ldl_le_p(cp_adam_ddrc + 0x7780) | 1);
+    }
+}
+
+static const MemoryRegionOps cp_adam_ddrc_ops = {
+    .read = cp_adam_ddrc_read,
+    .write = cp_adam_ddrc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
+ * plan AI2 UART output: the PL011 chardev of the Adam side. Each completed line goes to the CP log
+ * as "adam-uart: <line>" (CR dropped, a line of 255 bytes is cut). No launcher option.
+ */
+#define TYPE_CHARDEV_CP_ADAM_UART "chardev-cp-adam-uart"
+typedef struct CpAdamUartChardev {
+    Chardev parent;
+    char line[256];
+    unsigned len;
+} CpAdamUartChardev;
+
+#define CP_ADAM_UART_CHARDEV(obj) \
+    ((CpAdamUartChardev *)object_dynamic_cast(OBJECT(obj), TYPE_CHARDEV_CP_ADAM_UART))
+
+static int cp_adam_uart_chr_write(Chardev *chr, const uint8_t *buf, int len)
+{
+    CpAdamUartChardev *u = CP_ADAM_UART_CHARDEV(chr);
+
+    for (int i = 0; i < len; i++) {
+        if (buf[i] == '\r') {
+            continue;
+        }
+        if (buf[i] == '\n' || u->len == sizeof(u->line) - 1) {
+            u->line[u->len] = '\0';
+            fprintf(stderr, "adam-uart: %s\n", u->line);
+            u->len = 0;
+            if (buf[i] == '\n') {
+                continue;
+            }
+        }
+        u->line[u->len++] = buf[i];
+    }
+    return len;
+}
+
+#if A6700_QEMU_11
+/* 11.1: returning true without CHR_EVENT_OPENED is the old be_opened = false */
+static bool cp_adam_uart_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
+{
+    return true;
+}
+#else
+static void cp_adam_uart_chr_open(Chardev *chr, ChardevBackend *backend, bool *be_opened,
+                                   Error **errp)
+{
+    *be_opened = false;
+}
+#endif
+
+static void cp_adam_uart_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
+{
+    ChardevClass *cc = CHARDEV_CLASS(oc);
+
+#if A6700_QEMU_11
+    cc->chr_open = cp_adam_uart_chr_open;
+#else
+    cc->open = cp_adam_uart_chr_open;
+#endif
+    cc->chr_write = cp_adam_uart_chr_write;
+}
+
+static Chardev *cp_adam_uart_chardev(void)
+{
+    static const TypeInfo info = {
+        .name = TYPE_CHARDEV_CP_ADAM_UART,
+        .parent = TYPE_CHARDEV,
+        .instance_size = sizeof(CpAdamUartChardev),
+        .class_init = cp_adam_uart_class_init,
+    };
+
+    if (!object_class_by_name(TYPE_CHARDEV_CP_ADAM_UART)) {
+        type_register_static(&info);
+    }
+    return qemu_chardev_new(NULL, TYPE_CHARDEV_CP_ADAM_UART, NULL, NULL, &error_fatal);
+}
+
+/*
+ * plan AI2 SP804 (qdev "sp804"): both clocks 48 MHz [I]; the sysbus IRQ merges both timers. Plan AP: each timer's own
+ * interrupt is the named GPIO output "timer-irq" (the sp804_timer_irq patch, series 0023).
+ */
+static DeviceState *cp_adam_sp804(MemoryRegion *space, uint32_t base)
+{
+    DeviceState *dev = qdev_new("sp804");
+
+    qdev_prop_set_uint32(dev, "freq0", CP_ADAM_TIM_HZ);
+    qdev_prop_set_uint32(dev, "freq1", CP_ADAM_TIM_HZ);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(space, base, sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
+    return dev;
+}
+
+/*
+ * plan AO PL330 (QEMU hw/dma/pl330.c) at 0x01007000 and 0x03004000 [O identity: the app driver fn 0xFE3E47C, "DMA330"
+ * tk_dma330_*], instantiated as cp_create_dma330 does, with the Adam space as the DMA master (a stray address hits
+ * the fail-closed catch-all). The boot path only issues DMAKILL through DBGINST0/1 and DBGCMD (fn 0xFE3FA08,
+ * 0xFE3F9B0) [O]; the whole device is modelled for the later transfers (SPIM, DMACPY, NPU buffer moves). The app only
+ * reads CR0..CR4/CRD (events bits 21:17, requests 16:12, channels 6:4), so there is nothing to decode: the
+ * configuration is the cp-dma330 one [A]: 8 channels, 32 peripheral requests, 8 events, 64-bit data, PNS/INS
+ * non-secure, manager non-secure at reset.
+ * IRQs [A]: events 0 and 1 -> INTIDs intid0 and intid0 + 1, abort -> intid0 + 2 (91/92/93 and 142/143/144 [O INTIDs
+ * 0x5B..0x5D and 0x8E..0x90 enabled in fn 0xFE3E47C]; 0x5D and 0x90 are the aborts [I], the rest of the split is [U]).
+ * Events 2..7 and the peripheral request lines stay unwired [U].
+ */
+static void cp_adam_pl330(MemoryRegion *space, DeviceState *gic, hwaddr base, unsigned intid0)
+{
+    DeviceState *dev = qdev_new("pl330");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    qdev_prop_set_uint32(dev, "num_chnls", 8);
+    qdev_prop_set_uint8(dev, "num_periph_req", 32);
+    qdev_prop_set_uint8(dev, "num_events", 8);
+    qdev_prop_set_uint8(dev, "data_width", 64);
+    qdev_prop_set_uint32(dev, "PNS", 0xFFFFFFFF);
+    qdev_prop_set_uint32(dev, "INS", 0xFFFFFFFF);
+    qdev_prop_set_uint8(dev, "mgr_ns_at_rst", 1);
+    object_property_set_link(OBJECT(dev), "memory", OBJECT(space), &error_abort);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    memory_region_add_subregion(space, base, sysbus_mmio_get_region(sbd, 0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, intid0 + 2 - 32));
+    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(gic, intid0 - 32));
+    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(gic, intid0 + 1 - 32));
+}
+
+/*
+ * plan AO PL022 SSP (QEMU hw/ssi/pl022.c) at 0x01009000 and 0x0100A000 [I identity from the access pattern: DR +0x08,
+ * SR +0x0C polled, RIS +0x18, ICR +0x20; "SPIM", fn 0xFE3CEA4, fn 0xFE3D68C..]. No slave is attached: the slaves and
+ * the CS GPIO wiring are [U], and the boot path only writes [O]. QEMU's single IRQ -> intid [A]: INTID 65 for the first
+ * and 71 for the second device (the census range 65..76, six per device); 66..70 and 72..76 stay unwired [U].
+ */
+static void cp_adam_pl022(MemoryRegion *space, DeviceState *gic, hwaddr base, unsigned intid)
+{
+    DeviceState *dev = qdev_new("pl022");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    memory_region_add_subregion(space, base, sysbus_mmio_get_region(sbd, 0));
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, intid - 32));
+}
+
+/*
+ * plan AI2 (adam=on): the Adam devices and the CP 0xF8 RAM, after the Adam cores exist. The GIC has
+ * num-cpu 2 and 192 INTIDs (QEMU arm_gic, revision 2); its IRQ/FIQ and the generic-timer PPIs of
+ * each core are wired as the CP's (cp_adam_cpus_create order, PPI base as in the CP's wiring).
+ * The copy engine uses cp_adam_as, the Adam space itself.
+ */
+static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
+{
+    DeviceState *gic = qdev_new(TYPE_ARM_GIC);
+    SysBusDevice *gicbus = SYS_BUS_DEVICE(gic);
+    DeviceState *uart;
+    MemoryRegion *mr, *ddr, *f8;
+    A6700SnapBlob *b;
+
+    qdev_prop_set_uint32(gic, "revision", 2);
+    qdev_prop_set_uint32(gic, "num-cpu", CP_ADAM_NCPU);
+    qdev_prop_set_uint32(gic, "num-irq", CP_ADAM_NIRQ);
+    qdev_prop_set_bit(gic, "has-security-extensions", false);
+    /*
+     * The Adam cores come after the 4 CP cores in QEMU's cpu_index order. arm_gic picks the banked CPU interface by
+     * cpu_index - first-cpu-index. Without this property Adam CPU0's GICC_PMR/CTLR and its banked distributor words
+     * (loader +0x0EA8..+0x1004) went to interface 4, so the loader's 1 ms tick never reached CPU0. Its `wfi` loop
+     * waiting for boot 2 (+0x5F14) then never woke (run ao-acc3).
+     */
+    qdev_prop_set_uint32(gic, "first-cpu-index", CPU(cp_adam_cpu_all[0])->cpu_index);
+    /*
+     * plan AQ: the app's tick init (0xFE45F10..0xFE45F8C) sets INTID 27's Active bit through GICD_ISACTIVER, clears its
+     * pending state, enables it and then writes GICC_EOIR = 27 with nothing in service [O]. A GIC-400 with EOImode 0
+     * deactivates the ID on that write [I], so the tick runs; QEMU ignored the write and the tick (handler 0xFE65C48)
+     * never ran (patch 0024 a6700-patch-gic_eoir_idle). Only this GIC; the CP and AP GICs keep QEMU's behaviour.
+     */
+    qdev_prop_set_bit(gic, "a6700-eoir-idle-deactivates", true);
+    sysbus_realize_and_unref(gicbus, &error_fatal);
+    memory_region_add_subregion(space, CP_ADAM_GICD, sysbus_mmio_get_region(gicbus, 0));
+    memory_region_add_subregion(space, CP_ADAM_GICC, sysbus_mmio_get_region(gicbus, 1));
+    for (unsigned i = 0; i < CP_ADAM_NCPU; i++) {
+        DeviceState *cpudev = DEVICE(cp_adam_cpu_all[i]);
+        int ppibase = (CP_ADAM_NIRQ - GIC_INTERNAL) + i * GIC_INTERNAL + GIC_NR_SGIS;
+
+        sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(gicbus, i + CP_ADAM_NCPU, qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        qdev_connect_gpio_out(cpudev, GTIMER_PHYS, qdev_get_gpio_in(gic, ppibase + 14));
+        qdev_connect_gpio_out(cpudev, GTIMER_VIRT, qdev_get_gpio_in(gic, ppibase + 11));
+        qdev_connect_gpio_out(cpudev, GTIMER_HYP, qdev_get_gpio_in(gic, ppibase + 10));
+        qdev_connect_gpio_out(cpudev, GTIMER_SEC, qdev_get_gpio_in(gic, ppibase + 13));
+    }
+
+    /*
+     * [O] SP804 #0 error delay (+0x20 timer 1 = INTID 52 is the VIP driver's 1-unit delay, plan AP), #1 the 1 ms tick
+     * (timer 0 = INTID 53), #2 timebase, #3 (plan AP, only the NPU driver). Each timer has its own interrupt:
+     * timer t of module m -> INTID 51 + 2m + t [O table 0xFE7AD04]; the combined IRQ of a module stays unwired.
+     */
+    for (unsigned m = 0; m < CP_ADAM_NTIM; m++) {
+        DeviceState *tim = cp_adam_sp804(space, CP_ADAM_TIM_BASE + m * 0x1000);
+
+        for (unsigned t = 0; t < 2; t++) {
+            qdev_connect_gpio_out_named(tim, "timer-irq", t,
+                                        qdev_get_gpio_in(gic, CP_ADAM_TIM_INTID + 2 * m + t - 32));
+        }
+    }
+
+    /* [O] PL011 at 0x0100D000, output to the log (cp_adam_uart_chardev) */
+    uart = qdev_new("pl011");
+    qdev_prop_set_chr(uart, "chardev", cp_adam_uart_chardev());
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    memory_region_add_subregion(space, CP_ADAM_UART_BASE,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0));
+
+    address_space_init(&cp_adam_as, space, "adam");
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &cp_adam_dma_ops, NULL, "adam.dma", 0x1000);
+    memory_region_add_subregion(space, CP_ADAM_DMA_BASE, mr);
+
+    /* plan AO: the app's DMA controllers and SSP controllers (cp_adam_pl330, cp_adam_pl022) */
+    cp_adam_pl330(space, gic, CP_ADAM_PL330A, 91);
+    cp_adam_pl330(space, gic, CP_ADAM_PL330B, 142);
+    cp_adam_pl022(space, gic, CP_ADAM_SSP0, 65);
+    cp_adam_pl022(space, gic, CP_ADAM_SSP1, 71);
+
+    for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
+        CpAdamPage *p = &cp_adam_pages[i];
+
+        p->buf = g_malloc0(p->size);
+        mr = g_new0(MemoryRegion, 1);
+        memory_region_init_io(mr, NULL, &cp_adam_page_ops, p, p->name, p->size);
+        memory_region_add_subregion(space, p->base, mr);
+    }
+
+    cp_adam_phy = g_malloc0(CP_ADAM_PHY_SIZE);
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &cp_adam_phy_ops, NULL, "adam.phy", CP_ADAM_PHY_SIZE);
+    memory_region_add_subregion(space, CP_ADAM_PHY_BASE, mr);
+
+    cp_adam_ddrc = g_malloc0(CP_ADAM_DDRC_SIZE);
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &cp_adam_ddrc_ops, NULL, "adam.ddrc", CP_ADAM_DDRC_SIZE);
+    memory_region_add_subregion(space, CP_ADAM_DDRC_BASE, mr);
+
+    /* [I] DDR as RAM (a QEMU RAM block, saved with the machine); no DDR init is modelled */
+    ddr = g_new0(MemoryRegion, 1);
+    memory_region_init_ram(ddr, NULL, "adam.ddr", CP_ADAM_DDR_SIZE, &error_fatal);
+    memory_region_add_subregion(space, CP_ADAM_DDR_BASE, ddr);
+    cp_adam_ddr = memory_region_get_ram_ptr(ddr);   /* plan AO: the window's NB archive writes (cp_adam_real_win_write) */
+
+    /* [I] CP RAM 0xF8000000..0xF8FFFFFF: the buffer object pages of the CP's log (census 6) */
+    f8 = g_new0(MemoryRegion, 1);
+    memory_region_init_ram(f8, NULL, "cp.adam-buffers", CP_ADAM_CPRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, CP_ADAM_CPRAM_BASE, f8);
+
+    b = a6700_snap_register("cp-adam", 3, &cp_adam_dev, sizeof(cp_adam_dev));
+    for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
+        a6700_snap_buf(b, cp_adam_pages[i].buf, cp_adam_pages[i].size);
+    }
+    a6700_snap_buf(b, cp_adam_ddrc, CP_ADAM_DDRC_SIZE);
+    a6700_snap_buf(b, cp_adam_phy, CP_ADAM_PHY_SIZE);
+    error_printf("sony-a6700-cp: adam devices (plan AI2): GIC 0x%x/0x%x 192 INTIDs, SP804 x4 48 MHz, "
+                 "PL011 0x%x (log), copy engine 0x%x, %u storage pages, PHY 8 MiB, DDRC 32 KiB, "
+                 "DDR 256 MiB, CP RAM 0xF8000000 16 MiB\n", CP_ADAM_GICD, CP_ADAM_GICC,
+                 CP_ADAM_UART_BASE, CP_ADAM_DMA_BASE, CP_ADAM_NSTORE);
+    error_printf("sony-a6700-cp: adam app devices (plan AO): PL330 0x%x INTIDs 91/92 abort 93 and 0x%x 142/143 "
+                 "abort 144 [A], PL022 0x%x INTID 65 and 0x%x INTID 71 [A] (no slave), GPIO ports "
+                 "0x01005100..0x01005600 set/clear/loopback [I] (no interrupt), 0x01019000 storage [I]; "
+                 "fail-closed: NPU front-end 0x03002000/0x03003000, 0x03100000\n",
+                 CP_ADAM_PL330A, CP_ADAM_PL330B, CP_ADAM_SSP0, CP_ADAM_SSP1);
+    error_printf("sony-a6700-cp: adam app devices (plan AP): SP804 x4 per-timer INTID 51 + 2m + t [O], NPU 0x03000000 "
+                 "(INTID 94 not raised), JNP 0x0300C000 (140), AIF 0x0300D000 (141), key block 0x01018000 storage, "
+                 "DDRC 0x03207680 bit 31 reads 0\n");
+}
+
+/*
+ * plan AI adam=on: the Adam address space (SRAM buffer, register page, fail-closed catch-all), the
+ * cluster above, the P8.4/P9.7 wiring of adam-stub (shared functions cp_adam_boot_req and
+ * cp_adam_rdy_cb), and the CP window 0xD4000000..0xDBFFFFFF over the log-only memcfg4 device.
+ * The catch-all stops on every device the model has not decoded (see cp_adam_unmapped).
+ */
+static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
+{
+    MemoryRegion *space = g_new0(MemoryRegion, 1);
+    MemoryRegion *catchall = g_new0(MemoryRegion, 1);
+    MemoryRegion *sram = g_new0(MemoryRegion, 1);
+    MemoryRegion *regs = g_new0(MemoryRegion, 1);
+    MemoryRegion *win = g_new0(MemoryRegion, 1);
+    A6700SnapBlob *b;
+
+    memset(&cp_adam, 0, sizeof(cp_adam));
+    memset(cp_adam_regpage, 0, sizeof(cp_adam_regpage));
+    cp_adam_status_seen = false;
+    cp_adam_real = true;
+    cp_adam_rdy_ns = CP_ADAM_RDY_NS;
+    cp_adam_fe = g_malloc0(CP_ADAM_FE_SIZE);
+    cp_adam_rdy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_adam_rdy_cb, NULL);
+    cp_adam_p97 = qdev_get_gpio_in(gpio, 9 * 32 + 7);
+    qdev_connect_gpio_out_named(gpio, "out", 8 * 32 + 4,
+                                qemu_allocate_irq(cp_adam_boot_req, NULL, 0));
+
+    memory_region_init(space, NULL, "adam-sysmem", 4 * GiB);
+    memory_region_init_io(catchall, NULL, &cp_adam_unmapped_ops, NULL, "adam.unmapped",
+                          4 * GiB);
+    memory_region_add_subregion_overlap(space, 0, catchall, -1000);
+    memory_region_init_ram_ptr(sram, NULL, "adam.sram", CP_ADAM_FE_SIZE, cp_adam_fe);
+    memory_region_add_subregion(space, CP_ADAM_FE_BASE, sram);
+    memory_region_init_io(regs, NULL, &cp_adam_rp_ops, NULL, "adam.regpage", CP_ADAM_REG_SIZE);
+    memory_region_add_subregion(space, CP_ADAM_REG_BASE, regs);
+    cp_adam_cpus_create(space);
+    cp_adam_devices_create(space, sysmem);
+
+    memory_region_init_io(win, NULL, &cp_adam_real_win_ops, NULL, "cp-adam-window",
+                          CP_ADAM_WIN_SIZE);
+    memory_region_add_subregion_overlap(sysmem, CP_ADAM_WIN_BASE, win, 1);
+    qemu_register_reset(cp_adam_real_reset, NULL);
+    b = a6700_snap_register("cp-adam", 0, &cp_adam, sizeof(cp_adam));
+    a6700_snap_buf(b, cp_adam_fe, CP_ADAM_FE_SIZE);
+    a6700_snap_timer(b, cp_adam_rdy_timer);
+    a6700_snap_register("cp-adam", 1, cp_adam_regpage, sizeof(cp_adam_regpage));
+    a6700_snap_register("cp-adam", 2, &cp_adam_status_seen, sizeof(cp_adam_status_seen));
+    error_printf("sony-a6700-cp: adam=on (plan AI): 2 x cortex-a7 (cluster 1, held until the boot "
+                 "request), SRAM 0x%x..0x%x [I], P8.4 -> P9.7 after %u ns [A], P9.4 = 1 [A], "
+                 "window 0xD4000000..0xDBFFFFFF over the Adam bridge\n", CP_ADAM_FE_BASE,
+                 CP_ADAM_FE_BASE + CP_ADAM_FE_SIZE - 1, cp_adam_rdy_ns);
 }
 
 /*
@@ -5441,6 +7037,90 @@ static void cp_create_pcie_ep(MemoryRegion *sysmem)
                     A6700_SNAP_FIELD(CpPcieEp, mr));
 }
 
+/*
+ * cp-gpioint (default on, =off leaves 0xF1030000 unmapped): the FUSB GPIO-interrupt block, the
+ * page after the a6700-gpio model (CXD900XX_GPIO(19) = 0xF1030000) [O GPL
+ * udif_usb_otg_gpioint.c:27-50]. Five 32-bit words: INV +0x00, TTS +0x10 (0 edge, 1 level),
+ * HE +0x20, LE +0x30 and OEMASK +0x50. Each has a SET alias at +4 (OR) and a CLR alias at +8
+ * (AND-NOT); the aliases read 0, as in a6700-gpio and the SCU. The OEMASK aliases +0x54/+0x58
+ * are [I]. Reset 0 [A]. Other offsets read 0 and ignore writes (one log line). No interrupt
+ * output: the pin sources and the INTID are unknown [U]. File-scope state (layout-neutral).
+ */
+static uint32_t cp_gpioint_reg[5];
+
+/* index of the register whose 16-byte group starts at grp, -1 when the block has none there */
+static int cp_gpioint_group(hwaddr grp)
+{
+    switch (grp) {
+    case 0x00: return 0;
+    case 0x10: return 1;
+    case 0x20: return 2;
+    case 0x30: return 3;
+    case 0x50: return 4;
+    default:   return -1;
+    }
+}
+
+static void cp_gpioint_unmodelled(hwaddr word)
+{
+    static bool logged;
+
+    if (!logged) {
+        logged = true;
+        error_printf("cp-gpioint: first access to unmodelled +0x%x (reads 0, writes ignored)\n",
+                     (unsigned)word);
+    }
+}
+
+static uint64_t cp_gpioint_read(void *opaque, hwaddr off, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    int i = cp_gpioint_group(word & ~0xFULL);
+    uint32_t v = 0;
+
+    if (i < 0 || (word & 0xC) == 0xC) {
+        cp_gpioint_unmodelled(word);
+    } else if ((word & 0xC) == 0) {
+        v = cp_gpioint_reg[i];
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void cp_gpioint_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    hwaddr word = off & ~3ULL;
+    int i = cp_gpioint_group(word & ~0xFULL);
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+    uint32_t lane = ((uint32_t)val << shift) & mask;
+
+    if (i < 0 || (word & 0xC) == 0xC) {
+        cp_gpioint_unmodelled(word);
+        return;
+    }
+    switch (word & 0xC) {
+    case 0x0: cp_gpioint_reg[i] = (cp_gpioint_reg[i] & ~mask) | lane; break;
+    case 0x4: cp_gpioint_reg[i] |= lane; break;
+    case 0x8: cp_gpioint_reg[i] &= ~lane; break;
+    }
+}
+
+static const MemoryRegionOps cp_gpioint_ops = {
+    .read = cp_gpioint_read,
+    .write = cp_gpioint_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void cp_create_gpioint(MemoryRegion *sysmem)
+{
+    MemoryRegion *mr = g_new0(MemoryRegion, 1);
+
+    memory_region_init_io(mr, NULL, &cp_gpioint_ops, NULL, "cp-gpioint", 0x1000);
+    memory_region_add_subregion_overlap(sysmem, 0xF1030000ULL, mr, 1);
+}
+
 /* cp-link publish hooks, implemented with the link endpoint further below. */
 static void cp_link_publish(CpLinkChardev *l, uint32_t off,
                             const uint8_t *bytes, uint32_t len);
@@ -5546,9 +7226,20 @@ static bool cp_dmac_ranges_overlap(uint64_t a, uint64_t alen,
     return a < b + blen && b < a + alen;
 }
 
+/*
+ * plan AO (G5): a CP local operand is any RAM-backed range in one region (cp.dram, memcfg2, memcfg3, memcfg4, the
+ * cp-dram-window), the RAM test of spi0_mem_ram_any.  It was cp.dram [0, 0x10000000) alone; a buffer in the other CP
+ * RAM was aborted by name while the firmware does not check the pull status (E9422).  The guest-owned ranges of
+ * cp_dmac_protected[] stay refused for a bank-B destination.
+ */
 static bool cp_dmac_local_ok(uint64_t addr, uint32_t len)
 {
-    return addr < CP_DMAC_LOCAL_SIZE && len <= CP_DMAC_LOCAL_SIZE - addr;
+    hwaddr xlat, l = len;
+    MemoryRegion *mr;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, addr, &xlat, &l, false, MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && !memory_region_is_rom(mr) && !memory_region_is_romd(mr) && l >= len;
 }
 
 /* C15: a peer operand's high word must be 8 and its page index 0..3. */
@@ -5566,6 +7257,57 @@ static bool cp_dmac_peer_off(uint64_t addr, uint32_t len, uint32_t *off)
     return true;
 }
 
+/*
+ * plan AM (b): with pcie-mem-link on and no cp-link chardev, the DMAC's peer is the AP's DRAM over the AP-CP link.
+ * A peer bus address 0x8_xxxxxxxx (AP PA 0x4_xxxxxxxx [I]) is reached by reverse posted stores (bank A) and reverse
+ * loads (bank B); the 512 KiB loopback shadow is not used on this path.  The cp-link harness keeps its shadow path.
+ */
+static bool cp_dmac_reverse(CpDmac *s)
+{
+    return !s->link && cp_pcie_mem_link && cp_spi0_dev != NULL;
+}
+
+/*
+ * C15 (reverse): a peer address whose 32-bit low part and len stay below 4 GiB. The CP uses two forms for the same
+ * AP DRAM word:
+ *  - high word 8: its ring peer words (0x8_03F8xxxx), the bus's bit 35, which is the AP's bit 34 (E9240 2.1);
+ *  - high word 4: the AP PA itself, which the AP puts into its request descriptors. Bank-B pulls use it, for example
+ *    src 0x4_08A15A00 in run am-b4 [O]. It goes upstream to the root complex unchanged [I].
+ * Both mean AP PA 0x4_ + low, and the link carries them in the 0x8_ form. Any other high word is refused, with no
+ * remap.  plan AO: the decision is a6700_busform_to_ap, the one the AP's reverse check shares; the first use of each
+ * (bank, high word) is logged once (G11).
+ */
+static bool cp_dmac_bus_low(unsigned bank, uint64_t addr, uint32_t len, uint32_t *low)
+{
+    static unsigned seen;       /* plan AO (G11): the first use of each (bank, high word) is logged once */
+    unsigned bit = bank * 2 + (addr >> 32 == 8);
+    uint64_t ap_pa;
+
+    if (!a6700_busform_to_ap(true, addr, len, &ap_pa)) {
+        return false;
+    }
+    *low = (uint32_t)ap_pa;
+    if (!(seen & BIT(bit))) {
+        seen |= BIT(bit);
+        cp_dmac_log("first bank %c %s with bus high word 0x%x: bus 0x%llx len 0x%x -> AP PA 0x%llx",
+                    bank ? 'B' : 'A', bank ? "load" : "store", (unsigned)(addr >> 32), (unsigned long long)addr, len,
+                    (unsigned long long)ap_pa);
+    }
+    return true;
+}
+
+/* The guest PC of the access in progress, for the named link errors (as cp_dmac_log prints it). */
+static uint64_t cp_dmac_guest_pc(void)
+{
+    ARMCPU *cpu = ARM_CPU(current_cpu);
+    CPUARMState *env = cpu ? &cpu->env : NULL;
+
+    if (!env) {
+        return 0;
+    }
+    return is_a64(env) ? env->pc : env->regs[15];
+}
+
 static void cp_dmac_update_irq(CpDmac *s)
 {
     qemu_set_irq(s->irq, s->status[0] != 0 || s->status[1] != 0);
@@ -5581,11 +7323,12 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
                                 CpDmacCopy *copies, unsigned *ncopies)
 {
     unsigned i, n = 0, k;
+    bool reverse = cp_dmac_reverse(s);     /* plan AM: the peer is the AP's DRAM over the link */
     static char reason[160];
 
-    if (llp >= CP_DMAC_LOCAL_SIZE) {
+    if (!cp_dmac_local_ok(llp, 0x18)) {
         snprintf(reason, sizeof(reason),
-                 "list entry 0 at 0x%llx is outside CP DRAM",
+                 "list entry 0 at 0x%llx is outside CP RAM",
                  (unsigned long long)llp);
         return reason;
     }
@@ -5601,9 +7344,9 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             return reason;
         }
         ea = llp + 0x18ULL * i;
-        if (ea + 0x18ULL > CP_DMAC_LOCAL_SIZE) {
+        if (!cp_dmac_local_ok(ea, 0x18)) {
             snprintf(reason, sizeof(reason),
-                     "list entry %u at 0x%llx is outside CP DRAM",
+                     "list entry %u at 0x%llx is outside CP RAM",
                      i, (unsigned long long)ea);
             return reason;
         }
@@ -5634,11 +7377,19 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             /* C9: bank A is local -> peer; a local dst is the loopback. */
             if (!cp_dmac_local_ok(src, len)) {
                 snprintf(reason, sizeof(reason),
-                         "entry %u src 0x%llx is not CP DRAM [0, 0x10000000)",
+                         "entry %u src 0x%llx is not CP RAM",
                          i, (unsigned long long)src);
                 return reason;
             }
-            if (!cp_dmac_peer_off(dst, len, &off)) {
+            if (reverse) {
+                if (!cp_dmac_bus_low(bank, dst, len, &off)) {
+                    snprintf(reason, sizeof(reason),
+                             "entry %u dst 0x%llx: high word is not 0x8 or 0x4 "
+                             "(reverse rule 0x8_/0x4_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
+                             "no remap)", i, (unsigned long long)dst);
+                    return reason;
+                }
+            } else if (!cp_dmac_peer_off(dst, len, &off)) {
                 snprintf(reason, sizeof(reason),
                          "entry %u dst 0x%llx is not the peer page set "
                          "0x8_03f80000..0x8_03ffffff",
@@ -5646,10 +7397,18 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
                 return reason;
             }
             copies[n].local = src;
-            copies[n].shadow = off;
+            copies[n].shadow = off;     /* reverse mode: the low 32 bits of the peer bus address */
         } else {
             /* C10: bank B is peer -> local, dst never guest-owned. */
-            if (!cp_dmac_peer_off(src, len, &off)) {
+            if (reverse) {
+                if (!cp_dmac_bus_low(bank, src, len, &off)) {
+                    snprintf(reason, sizeof(reason),
+                             "entry %u src 0x%llx: high word is not 0x8 or 0x4 "
+                             "(reverse rule 0x8_/0x4_xxxxxxxx = AP PA 0x4_xxxxxxxx; "
+                             "no remap)", i, (unsigned long long)src);
+                    return reason;
+                }
+            } else if (!cp_dmac_peer_off(src, len, &off)) {
                 snprintf(reason, sizeof(reason),
                          "entry %u src 0x%llx is not the peer page set "
                          "0x8_03f80000..0x8_03ffffff",
@@ -5658,7 +7417,7 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             }
             if (!cp_dmac_local_ok(dst, len)) {
                 snprintf(reason, sizeof(reason),
-                         "entry %u dst 0x%llx is not CP DRAM [0, 0x10000000)",
+                         "entry %u dst 0x%llx is not CP RAM",
                          i, (unsigned long long)dst);
                 return reason;
             }
@@ -5683,6 +7442,105 @@ static const char *cp_dmac_plan(CpDmac *s, unsigned bank, uint64_t llp,
             return NULL;                /* last data element: copy then break */
         }
     }
+}
+
+/*
+ * plan AO (G6): bank A of the reverse mode (no shadow).  Each entry's local bytes leave as posted stores to the peer
+ * bus address, in order (8/4/2/1-byte records, the split of the DW eDMA store); they are queued and leave at the CP's
+ * stop, so the done bit that follows is posted behind them.  The queue is bounded (spi0_mem_free): while a chunk does
+ * not fit, the rest of the list stays in cp_dmac_post and continues from a timer tick, one CP_DMAC_TICK of bytes per
+ * tick at A6700_PCIE_RATE_BPS [A], instead of failing.  The done bit and INTID 403 come after the last entry.  With room
+ * (the usual case) the whole list is posted at the doorbell, as before.  A refused store is named by the link and
+ * stops the VM; the list ends there.  File-scope state (layout-neutral); one list at a time, a second bank-A issue
+ * while it runs is refused.
+ */
+#define CP_DMAC_TICK  0x1000        /* bytes posted per timer tick: the AP engine's A6700_DW_CHUNK */
+enum { CP_POST_DONE, CP_POST_WAIT, CP_POST_STOP };
+static struct {
+    bool active, short_logged;
+    CpDmac *s;
+    unsigned q, n, k;               /* queue, entries, current entry */
+    uint32_t off;                   /* bytes of entry k already posted */
+    uint64_t total, pc;             /* bytes posted, the issuing guest pc (names a refusal) */
+    CpDmacCopy copies[CP_DMAC_LIST_CAP];
+    QEMUTimer *timer;
+} cp_dmac_post;
+
+/* Posts from the cursor: at most `budget` bytes, and only while the queue has room for the next 256-byte chunk. */
+static int cp_dmac_post_run(uint64_t budget)
+{
+    uint8_t buf[0x100];
+
+    while (cp_dmac_post.k < cp_dmac_post.n) {
+        const CpDmacCopy *c = &cp_dmac_post.copies[cp_dmac_post.k];
+        uint64_t bus = 0x800000000ULL | c->shadow;      /* the planner keeps the low 32 bits */
+
+        while (cp_dmac_post.off < c->len) {
+            uint32_t off = cp_dmac_post.off, chunk = MIN(c->len - off, (uint32_t)sizeof(buf)), i = 0;
+
+            if (!budget) {
+                return CP_POST_WAIT;
+            }
+            if (a6700_spi0_mem_free() < DIV_ROUND_UP(chunk, A6700_SPI0_MEM_REC_BYTES)) {
+                if (!cp_dmac_post.short_logged) {
+                    cp_dmac_post.short_logged = true;
+                    cp_dmac_log("bank A q %u: the posted-store queue is short at entry %u offset 0x%x; the rest of the "
+                                "list continues from a timer tick (plan AO)", cp_dmac_post.q, cp_dmac_post.k, off);
+                }
+                return CP_POST_WAIT;
+            }
+            address_space_rw(&address_space_memory, c->local + off, MEMTXATTRS_UNSPECIFIED, buf, chunk, false);
+            while (i < chunk) {
+                uint32_t r = chunk - i, m = r >= 8 ? 8 : r >= 4 ? 4 : r >= 2 ? 2 : 1;
+
+                if (!a6700_spi0_mem_write_rev(cp_spi0_dev, bus + off + i, ldn_le_p(buf + i, m), m,
+                                              "dmac bank A", cp_dmac_post.pc)) {
+                    return CP_POST_STOP;
+                }
+                i += m;
+            }
+            cp_dmac_post.off += chunk;
+            budget -= MIN(budget, chunk);
+        }
+        cp_dmac_log("copy bank A entry %u: local 0x%08llx -> peer bus 0x%llx len 0x%x (posted, reverse link)",
+                    cp_dmac_post.k, (unsigned long long)c->local, (unsigned long long)bus, c->len);
+        cp_dmac_post.total += c->len;
+        cp_dmac_post.k++;
+        cp_dmac_post.off = 0;
+    }
+    return CP_POST_DONE;
+}
+
+/*
+ * plan AM (b): bank B of the reverse mode: each entry is loaded from the AP's DRAM, A6700_SPI0_MEM_RD_REV_MAX bytes per
+ * frame, and written into CP DRAM once the AP has answered (the completion follows the data).  A refused access is
+ * named by the link and stops the VM; the copy stops there.
+ */
+static uint64_t cp_dmac_do_reverse(CpDmac *s, const CpDmacCopy *copies, unsigned n)
+{
+    uint64_t total = 0, pc = cp_dmac_guest_pc();
+    unsigned k;
+
+    for (k = 0; k < n; k++) {
+        uint64_t local = copies[k].local;
+        uint64_t bus = 0x800000000ULL | copies[k].shadow;   /* the planner keeps the low 32 bits */
+        uint32_t len = copies[k].len, off = 0;
+        uint8_t rbuf[A6700_SPI0_MEM_RD_REV_MAX];
+
+        while (off < len) {
+            uint32_t chunk = MIN(len - off, (uint32_t)sizeof(rbuf));
+
+            if (!a6700_spi0_mem_read_rev(cp_spi0_dev, bus + off, chunk, rbuf, "dmac bank B", pc)) {
+                return total;
+            }
+            address_space_rw(&address_space_memory, local + off, MEMTXATTRS_UNSPECIFIED, rbuf, chunk, true);
+            off += chunk;
+        }
+        cp_dmac_log("copy bank B entry %u: peer bus 0x%llx -> local 0x%08llx len 0x%x (answered by the AP)",
+                    k, (unsigned long long)bus, (unsigned long long)local, len);
+        total += len;
+    }
+    return total;
 }
 
 static uint64_t cp_dmac_do_copies(CpDmac *s, unsigned bank,
@@ -5825,6 +7683,31 @@ static void cp_peer_pull_note(uint64_t pa, const uint8_t *slot,
 static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
                              const char *plan_reason);
 
+/* The list is done: the done bit and the INTID 403 line, after the data (completion follows the data). */
+static void cp_dmac_finish(CpDmac *s, unsigned bank, unsigned q, unsigned ncopies, uint64_t total)
+{
+    s->status[bank] |= 1u << q;
+    cp_dmac_update_irq(s);
+    cp_dmac_log("done bank %c q %u: %u entries, %llu bytes; status 0x%08x, "
+                "INTID %d line %d", bank ? 'B' : 'A', q, ncopies,
+                (unsigned long long)total, s->status[bank], CP_DMAC_INTID,
+                s->status[0] != 0 || s->status[1] != 0);
+}
+
+/* plan AO (G6): one tick of a bank-A list that did not fit the posted-store queue. */
+static void cp_dmac_post_fire(void *opaque)
+{
+    int rc = cp_dmac_post_run(CP_DMAC_TICK);
+
+    if (rc == CP_POST_WAIT) {
+        timer_mod(cp_dmac_post.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)(CP_DMAC_TICK * 1000000000ULL / A6700_PCIE_RATE_BPS));
+        return;
+    }
+    cp_dmac_post.active = false;
+    cp_dmac_finish(cp_dmac_post.s, 0, cp_dmac_post.q, cp_dmac_post.n, cp_dmac_post.total);
+}
+
 static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
 {
     CpDmacCopy copies[CP_DMAC_LIST_CAP];
@@ -5855,6 +7738,11 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
                     "(no state change)", bank ? 'B' : 'A', q);
         return;
     }
+    if (bank == 0 && cp_dmac_post.active) {
+        cp_dmac_log("refused issue bank A q %u: the list of q %u is still being posted (no queueing)",
+                    q, cp_dmac_post.q);
+        return;
+    }
     /* C7: list mode only; the inline form (control 8) is never half-executed. */
     if (s->slot[bank][q][0] != 0x300) {
         cp_dmac_log("refused issue bank %c q %u: control 0x%08x is not the "
@@ -5876,20 +7764,49 @@ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
                     "INTID %d line %d", bank ? 'B' : 'A', q, reason,
                     s->status[bank], CP_DMAC_INTID,
                     s->status[0] != 0 || s->status[1] != 0);
+        if (bank == 1 && cp_dmac_reverse(s)) {
+            /*
+             * plan AO (G5): the firmware does not check the pull status (E9422 [I]), so an aborted pull would go on
+             * with an unfilled buffer, a silent data loss.  On the link it is a named stop (fail closed).
+             */
+            char what[256];
+
+            snprintf(what, sizeof(what), "bank B q %u pull aborted: %s (the firmware ignores the pull status)",
+                     q, reason);
+            a6700_spi0_mem_fail(cp_spi0_dev, "pcie-mem-dmac-pull", what);
+        }
         return;
     }
-    total = cp_dmac_do_copies(s, bank, copies, ncopies);
+    if (bank == 0 && cp_dmac_reverse(s)) {
+        /* plan AO (G6): posted with room at once, else the rest from a timer tick (cp_dmac_post_run) */
+        memcpy(cp_dmac_post.copies, copies, ncopies * sizeof(copies[0]));
+        cp_dmac_post.s = s;
+        cp_dmac_post.q = q;
+        cp_dmac_post.n = ncopies;
+        cp_dmac_post.k = cp_dmac_post.off = 0;
+        cp_dmac_post.total = 0;
+        cp_dmac_post.pc = cp_dmac_guest_pc();
+        cp_dmac_post.short_logged = false;
+        if (cp_dmac_post_run(UINT64_MAX) == CP_POST_WAIT) {
+            cp_dmac_post.active = true;
+            if (!cp_dmac_post.timer) {
+                cp_dmac_post.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_dmac_post_fire, NULL);
+            }
+            timer_mod(cp_dmac_post.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)(CP_DMAC_TICK * 1000000000ULL / A6700_PCIE_RATE_BPS));
+            return;                     /* the done bit and INTID 403 follow the last entry */
+        }
+        total = cp_dmac_post.total;
+    } else {
+        total = cp_dmac_reverse(s) ? cp_dmac_do_reverse(s, copies, ncopies)
+                                   : cp_dmac_do_copies(s, bank, copies, ncopies);
+    }
     if (bank == 0 && s->link && !cp_link_publish_flush(s->link)) {
         cp_dmac_log("bank A q %u: the peer link refused the WRITE frame; the "
                     "copy stays in the model shadow and nothing was published",
                     q);
     }
-    s->status[bank] |= 1u << q;
-    cp_dmac_update_irq(s);
-    cp_dmac_log("done bank %c q %u: %u entries, %llu bytes; status 0x%08x, "
-                "INTID %d line %d", bank ? 'B' : 'A', q, ncopies,
-                (unsigned long long)total, s->status[bank], CP_DMAC_INTID,
-                s->status[0] != 0 || s->status[1] != 0);
+    cp_dmac_finish(s, bank, q, ncopies, total);
 }
 
 static uint32_t cp_dmac_word_read(CpDmac *s, hwaddr w)
@@ -7531,6 +9448,9 @@ enum {
     CP_DEFON_VPH_PNL_FRAME = 1u << 5,
     CP_DEFON_VPH_LINE_FRAME = 1u << 6,
 };
+#define CP_DEFON2_SIO_WINDOW (1ull << 0)
+#define CP_DEFON2_SIO_XFER (1ull << 1)
+#define CP_DEFON2_SIO_PEER_BONOBO (1ull << 2)
 
 static void cp_defon_resolve(SonyA6700CpState *s)
 {
@@ -7558,6 +9478,16 @@ static void cp_defon_resolve(SonyA6700CpState *s)
     /* After cp-vph-sync: the VPH_LINE frame counter rides on the same tick, gated on its own enable. */
     CP_DEFON_DROP(!s->vph_sync || s->evr_diag_input == CP_VLF_INPUT, vph_line_frame,
                   CP_DEFON_VPH_LINE_FRAME, "cp-vph-line-frame");
+#define CP_DEFON2_DROP(cond, flag, bit, name)                                \
+    do {                                                                     \
+        if ((cond) && s->flag && !(s->defon2_explicit & (bit))) {            \
+            s->flag = false;                                                 \
+            g_string_append(inert, " " name);                                \
+        }                                                                    \
+    } while (0)
+    CP_DEFON2_DROP(!s->cp_sio_window, cp_sio_xfer, CP_DEFON2_SIO_XFER, "cp-sio-xfer");
+    CP_DEFON2_DROP(!s->cp_sio_xfer, cp_sio_peer_bonobo, CP_DEFON2_SIO_PEER_BONOBO, "cp-sio-peer-bonobo");
+#undef CP_DEFON2_DROP
 #undef CP_DEFON_DROP
     if (inert->len) {
         error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, "
@@ -7756,6 +9686,23 @@ static void cp_standin_wake_fire(void *opaque)
 }
 
 /*
+ * A log-only window (backlog CP-02/CP-03 pattern, "like the AP catch-all"): QEMU's
+ * unimplemented-device ops -- reads answer zero and are logged under LOG_UNIMP,
+ * writes are dropped and logged.  Mapped at priority -100, above the cp.unmapped
+ * catch-all (-1000) so the fail-closed catch-all still wins everywhere else, and
+ * below every modelled device (priority 0).
+ */
+static void cp_add_logonly_window(const char *name, hwaddr base, hwaddr size)
+{
+    DeviceState *dev = qdev_new(TYPE_UNIMPLEMENTED_DEVICE);
+
+    qdev_prop_set_string(dev, "name", name);
+    qdev_prop_set_uint64(dev, "size", size);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, base, -100);
+}
+
+/*
  * E9817 standin-wake-cmd2: SECOND opt-in stand-in fire.  At guest
  * standin_wake_ms2 the model re-arms the wake-guard byte pair the B7
  * receiver 0x731962 writes on a successful poll ([0x01A17846] = 1 and
@@ -7807,8 +9754,12 @@ static void cp_standin_wake_fire2(void *opaque)
     s->standin_wake_tag = NULL;
 }
 
+/* plan AF parallel-time (file-scope cp_parallel_time, copied to the core flag a6700_parallel_time at init) */
+static bool cp_parallel_time = true;
+
 static void sony_a6700_cp_init(MachineState *machine)
 {
+    a6700_parallel_time = cp_parallel_time;   /* plan AF: before the vCPUs are created */
     a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
     cp_defon_resolve(SONY_A6700_CP_MACHINE(machine));
     sony_a6700_cp_init_body(machine);
@@ -7883,9 +9834,81 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "write sets the read-only BOOTMODE strap bit 2)");
         exit(1);
     }
+    if (cp_spi0_boundary_apply && !(s->spi0_slave && s->spi0_link && *s->spi0_link && s->tb.quantum_ns)) {
+        /* plan P.1: a defaulted option without its prerequisite is inert (one line); explicit is refused */
+        if (cp_spi0_boundary_explicit) {
+            error_report("sony-a6700-cp: spi0-boundary-apply=on needs cp-spi0-slave, cp-spi0-link and "
+                         "timebase-quantum-ns (plan P.1)");
+            exit(1);
+        }
+        if (s->spi0_slave) {
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): spi0-boundary-apply\n");
+        }
+        cp_spi0_boundary_apply = false;
+    }
+    if (cp_spi0_boundary_apply && !cp_reset_hold) {
+        /* plan P.1: cp-reset-hold=off resumes the CP from the SCU path (vm_start) without the launcher's cont */
+        error_report("sony-a6700-cp: spi0-boundary-apply=on needs cp-reset-hold=on (set "
+                     "spi0-boundary-apply=off with cp-reset-hold=off)");
+        exit(1);
+    }
+    /* plan Q: defaulted options whose prerequisite is absent are inert (one line); explicit ones refuse */
+    if (cp_pcie_prsnt_net && !(s->spi0_slave && s->spi0_link && *s->spi0_link && cp_spi0_boundary_apply)) {
+        if (cp_pcie_prsnt_explicit) {
+            error_report("sony-a6700-cp: pcie-prsnt-net=on needs cp-spi0-slave, cp-spi0-link and "
+                         "spi0-boundary-apply (plan Q.1)");
+            exit(1);
+        }
+        if (s->spi0_slave) {
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): pcie-prsnt-net\n");
+        }
+        cp_pcie_prsnt_net = false;
+    }
+    if (cp_pcie_mem_link && !(s->spi0_slave && s->spi0_link && *s->spi0_link && cp_spi0_boundary_apply &&
+                              cp_pcie_b_alias)) {
+        if (cp_pcie_mem_explicit) {
+            error_report("sony-a6700-cp: pcie-mem-link=on needs cp-spi0-slave, cp-spi0-link, "
+                         "spi0-boundary-apply and cp-pcie-b-alias (plan Q.3)");
+            exit(1);
+        }
+        if (s->spi0_slave) {
+            error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                         "explicitly): pcie-mem-link\n");
+        }
+        cp_pcie_mem_link = false;
+    }
     if (s->pcie_ep && !s->loader_exec) {
         error_report("sony-a6700-cp: cp-pcie-ep=respond requires cp-loader-exec=on "
                      "(the handshake belongs to the loader stage)");
+        exit(1);
+    }
+
+    /*
+     * plan AI adam (default on): the Adam cores need the OSPI slave (cp-ospi-model) and icount.
+     * MTTCG claims one TCG context per vCPU, sized from -smp (= cp-cores), so the two Adam vCPUs
+     * fit only in the single-thread round-robin of -icount. A defaulted option whose prerequisite
+     * is absent stays inert (one line); an explicit one refuses. With adam on, adam-stub and
+     * cp-ospi-nor (other Adam or CS0 slaves) refuse: set adam=off to use them.
+     */
+    if (cp_adam_model && !(s->ospi_model && icount_enabled())) {
+        if (cp_adam_model_explicit) {
+            error_report("sony-a6700-cp: adam=on needs cp-ospi-model=on and -icount (plan AI)");
+            exit(1);
+        }
+        error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                     "explicitly): adam\n");
+        cp_adam_model = false;
+    }
+    if (cp_adam_model && s->cp_cores + 2 > CP_ADAM_PT_MAX_CPUS) {
+        error_report("sony-a6700-cp: adam=on needs cp-cores + 2 <= %d (PT_MAX_CPUS, plan AI)",
+                     CP_ADAM_PT_MAX_CPUS);
+        exit(1);
+    }
+    if (cp_adam_model && (s->adam_stub || s->ospi_nor)) {
+        error_report("sony-a6700-cp: adam=on excludes adam-stub and cp-ospi-nor (one Adam slave "
+                     "per run; set adam=off)");
         exit(1);
     }
 
@@ -7943,6 +9966,21 @@ static void sony_a6700_cp_init_body(MachineState *machine)
      * cp-loader-exec the cortex-a53 cores start in EL3 at 0xFE049000 and reach
      * cpapp only through the loader's own mailbox release and eret.
      */
+    if (cp_pcie_b_alias) {
+        /*
+         * plan Q.2 (cp-pcie-b-alias, default on): the CPUs' view is sysmem (priority 0) plus, below it, the RAM
+         * aliases at 0xB_0000_0000 + base (cp_pcie_b_alias_add).  Only the CPUs link this view, as plan L does
+         * for the AP; sysmem and the other masters keep their decode.  The view spans 1 TiB, so 0xB_xxxxxxxx is in it.
+         */
+        MemoryRegion *cpu_all = g_new0(MemoryRegion, 1);
+
+        cp_pcie_b_view = g_new0(MemoryRegion, 1);
+        memory_region_init(cp_pcie_b_view, NULL, "cp.cpu-view", 1ULL << 40);
+        memory_region_init_alias(cpu_all, NULL, "cp.cpu-view-all", sysmem, 0, 1ULL << 40);
+        memory_region_add_subregion_overlap(cp_pcie_b_view, 0, cpu_all, 0);
+        error_printf("sony-a6700-cp: cp-pcie-b-alias: CPUs see the RAM below 4 GiB at 0xB_0000_0000 + base "
+                     "(plan Q.2, CPU view only)\n");
+    }
     for (uint32_t i = 0; i < s->cp_cores; i++) {
         Object *cpuobj = object_new(machine->cpu_type);
         DeviceState *cpudev = DEVICE(cpuobj);
@@ -7970,7 +10008,13 @@ static void sony_a6700_cp_init_body(MachineState *machine)
              */
             object_property_set_int(cpuobj, "rvbar", CP_BOOTROM_BASE, &error_fatal);
         }
+        if (cp_pcie_b_view) {
+            object_property_set_link(cpuobj, "memory", OBJECT(cp_pcie_b_view), &error_abort);   /* plan Q.2 */
+        }
         qdev_realize(cpudev, NULL, &error_fatal);
+        if (cp_tlb_retention) {
+            a6700_tlbret_enable(ARM_CPU(cpuobj));   /* plan V: AArch64 walks only (cp-loader-exec) */
+        }
         sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
         sysbus_connect_irq(gicbus, i + s->cp_cores,
                            qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
@@ -7982,6 +10026,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         rctx->cpu = ARM_CPU(cpuobj);
         rctx->pc = cp_bootrom_on(s) ? CP_BOOTROM_BASE
                    : s->loader_exec ? CP_LOADER_ENTRY : CP_ENTRY;
+        cp_core_reset_pc = rctx->pc;
         qemu_register_reset(cp_reset, rctx);
     }
 
@@ -7992,11 +10037,17 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     memory_region_add_subregion_overlap(sysmem, 0, catchall, -1000);
 
     for (size_t i = 0; i < ARRAY_SIZE(cp_ram); i++) {
-        MemoryRegion *mr = g_new0(MemoryRegion, 1);
+        MemoryRegion *mr;
+
+        if (i == 3 && s->cp_memcfg4_device) {
+            continue; /* CP-03: the log-only window below replaces the RAM row. */
+        }
+        mr = g_new0(MemoryRegion, 1);
 
         memory_region_init_ram(mr, NULL, cp_ram[i].name, cp_ram[i].size,
                                &error_fatal);
         memory_region_add_subregion(sysmem, cp_ram[i].base, mr);
+        cp_pcie_b_alias_add(cp_ram[i].base, mr, cp_ram[i].size, 0);   /* plan Q.2 */
         if (i == 0) {
             low_dram = mr;
         }
@@ -8015,6 +10066,38 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
         memory_region_init_ram(ext, NULL, "cp.dram-window", 0x70000000ULL, &error_fatal);
         memory_region_add_subregion_overlap(sysmem, 0x10000000ULL, ext, -1);
+        cp_pcie_b_alias_add(0x10000000ULL, ext, 0x70000000ULL, -1);   /* plan Q.2 */
+    }
+    if (s->cp_memcfg4_device) {
+        /*
+         * [O] CP-03 (cp_mmu_live.md section 3): 0xD4000000..0xDFFFFFFF is Device,
+         * XN, privileged RW live -- not cached normal memory.  The [A] RAM mapping
+         * (cp.memcfg4) is replaced by a log-only window: reads answer zero and are
+         * logged, writes are dropped and logged, like the a6700-soc catch-all.
+         * The firmware makes no read of this window today (backlog impact note),
+         * so no run-visible change; =off restores the [A] RAM row.
+         */
+        cp_add_logonly_window("cp.memcfg4-dev", 0xD4000000ULL, 0x0C000000ULL);
+    }
+    if (s->cp_live_windows) {
+        /*
+         * [O] CP-02 (cp_mmu_live.md section 3 item 2): the live CP MMU maps
+         * 0xC0000000..0xC7FFFFFF (128 MiB WB), 0xC8000000..0xCFFFFFFF (128 MiB
+         * Device) and 0xD0000000..0xD3FFFFFF (64 MiB RO Device).  The WB span is
+         * RAM like the other DRAM rows; the Device span and the RO Device span are
+         * log-only windows (reads zero, writes dropped and logged).  The RO span's
+         * writes are the fail-closed trap: they never take effect and every one is
+         * logged, so a run reveals firmware writing a read-only window.  =off
+         * leaves all three fail-closed unmapped (the pre-CP-02 behaviour).
+         */
+        MemoryRegion *wb = g_new0(MemoryRegion, 1);
+
+        memory_region_init_ram(wb, NULL, "cp.win-c000-wb", 0x08000000ULL,
+                               &error_fatal);
+        memory_region_add_subregion(sysmem, 0xC0000000ULL, wb);
+        cp_pcie_b_alias_add(0xC0000000ULL, wb, 0x08000000ULL, 0);   /* plan Q.2 */
+        cp_add_logonly_window("cp.win-c800-dev", 0xC8000000ULL, 0x08000000ULL);
+        cp_add_logonly_window("cp.win-d000-ro", 0xD0000000ULL, 0x04000000ULL);
     }
     if (s->loader_exec) {
         /*
@@ -8038,6 +10121,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             memory_region_init_ram(mr, NULL, cp_loader_ram[i].name,
                                    cp_loader_ram[i].size, &error_fatal);
             memory_region_add_subregion(sysmem, cp_loader_ram[i].base, mr);
+            cp_pcie_b_alias_add(cp_loader_ram[i].base, mr, cp_loader_ram[i].size, 0);   /* plan Q.2 */
         }
     }
     if (cp_bootrom_on(s)) {
@@ -8046,6 +10130,30 @@ static void sony_a6700_cp_init_body(MachineState *machine)
 
     /* [A] SCU at the main machine's 0xF1388000 (RESET(4) SET/CLR seen at 0x344/0x348). */
     cp_create_regs(sysmem, "cp-scu", 0xF1388000, 0x1000, true);
+    if (cp_ddrc_cmd && !cp_ddr_phy) {
+        /* plan W.1: cp-ddrc-cmd runs on the DDRC block of cp-ddr-phy; a defaulted option is inert (one line) */
+        if (cp_ddrc_cmd_explicit) {
+            error_report("sony-a6700-cp: cp-ddrc-cmd=on needs cp-ddr-phy=on (plan W.1)");
+            exit(1);
+        }
+        error_printf("sony-a6700-cp: default-on options inert (prerequisite absent, not set "
+                     "explicitly): cp-ddrc-cmd\n");
+        cp_ddrc_cmd = false;
+    }
+    if (cp_ddr_phy) {
+        /* cp-ddr-phy (a6700-ddr.c): DDRC 0xF105A000 (+latches, +0x2CC seed), PHY and eFuse */
+        cp_create_regs(sysmem, "cp-ddrc", A6700_DDRC_BASE, A6700_DDRC_SIZE, false);
+        a6700_ddr_phy_map(true, cp_ddrc_cmd);   /* plan W.1.2/W.1.3: this PHY's SREF tail and +0x9F0 */
+        a6700_efuse_map(true);
+        if (cp_ddrc_cmd) {
+            /*
+             * plan W.1.4: the CP DDRC command state as its own E9413 blob. No pointer fields (no keep
+             * ranges); registered only with cp-ddrc-cmd on (F-054), so cp-ddrc-cmd=off keeps the old layout.
+             */
+            a6700_snap_register("a6700-cp-ddrc-cmd", (int)(A6700_DDRC_BASE >> 12), &cp_ddrc_cmd_st,
+                                sizeof(cp_ddrc_cmd_st));
+        }
+    }
     /*
      * [O] Clock/reset controller at 0xF5400000..0xF540FFFF. The accessors
      * 0xb55434..0xb554d8 read/write [0xF5400000 + 0|4|8 + off] and copy the value
@@ -8165,6 +10273,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         memset(&cp_ospi_nor, 0, sizeof(cp_ospi_nor));
         cp_ospi_nor_on = s->ospi_nor;
         cp_ospi_flash_on = s->ospi_flash;
+        cp_ospi_stig_on = true;   /* plan AI: the STIG engine is part of cp-ospi-model */
         cp_ospi_cmd = 0;
         cp_ospi_rd_lo = 0;
         cp_ospi_rd_hi = 0;
@@ -8382,13 +10491,33 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             { 0xF48A0000, "cp-store-f48a0" },   /* F48A block, contracts/f48a-block.md */
             { 0xF48A1000, "cp-store-f48a1" },
             { 0xF48A2000, "cp-store-f48a2" },
+            { 0xF48A3000, "cp-store-f48a3" },   /* F48A block, contracts/f48a-block.md */
+            { 0xF48A4000, "cp-store-f48a4" },
             { 0xF48A8000, "cp-store-f48a8" },
             { 0xF48AA000, "cp-store-f48aa" },
             { 0xF48AB000, "cp-store-f48ab" },
+            { 0xF48AC000, "cp-store-f48ac" },
             { 0xF5412000, "cp-store-f5412" },   /* cp-pipe upper page, INTID 0x21 has no source */
             { 0xF1250000, "cp-store-f125" },    /* disp panel, poll on +0x0B0 bit 0 clear */
-            { 0xF128C000, "cp-store-f128c" },   /* byte block +0x080.., reads +0x10/+0x14 */
             { 0xF3003000, "cp-store-f3003" },
+            /*
+             * plan AH: the PBL AIC port arbiter 0xF3000000..0xF3003FFF [O]: three 253-entry word
+             * tables (A/B/C) written by the setters FUN_00B44BE8.. as read-modify-write, read back
+             * into a debug word, nothing branched on; the boot stop is 0xF30024A4 (Init_Detect
+             * 0xB45860, port 182). F3010000 and F3015000 are PBL port pages written by task
+             * 0x54F828 via 0xBA9332 [I]; F500E000 has no known owner, one constant store [A].
+             */
+            { 0xF3000000, "cp-store-f3000" },
+            { 0xF3001000, "cp-store-f3001" },
+            { 0xF3002000, "cp-store-f3002" },
+            { 0xF3010000, "cp-store-f3010" },
+            { 0xF3015000, "cp-store-f3015" },
+            { 0xF500E000, "cp-store-f500e" },
+            /* FB0000 records 0-5 of Ld Config REG: +0x000=0x10, +0x100=0x05040100, same shape in all
+             * three; semantics [U] */
+            { 0xF138E000, "cp-store-f138e" },
+            { 0xF1393000, "cp-store-f1393" },
+            { 0xF1394000, "cp-store-f1394" },
         };
 
         for (unsigned i = 0; i < ARRAY_SIZE(pages); i++) {
@@ -8398,17 +10527,36 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             /* +0x30/+0x38 (PL011 offsets, [I] then, [O] by upstream since E6700002): the cp-uart=off control */
             cp_create_regs(sysmem, "cp-store-f1001", 0xF1001000, 0x1000, false);
         }
-        error_printf("sony-a6700-cp: cp-reg-store=on (E9870): %zu pages as plain storage "
-                     "(0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-                     "0xF128C000, 0xF3003000%s); semantics [U], no status/interrupt\n",
-                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1),
-                     cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)");
+        if (!s->cp_idt_sa) {
+            /* plan AH: IDT SA block and APB RAM as storage; cp-idt-sa=on maps them with its model below */
+            cp_create_regs(sysmem, "cp-store-f3590", CP_SA_BASE, 0x1000, false);
+            cp_create_regs(sysmem, "cp-store-f3591", CP_SA_BASE + 0x1000, 0x1000, false);
+        }
+        if (!cp_hdmitx) {
+            /* plan AL: 0xF128C000 is inside the cp-hdmitx window 0xF1280000..0xF129FFFF when cp-hdmitx=on */
+            cp_create_regs(sysmem, "cp-store-f128c", 0xF128C000, 0x1000, false);
+        }
+        error_printf("sony-a6700-cp: cp-reg-store=on (E9870, plan AH): %zu pages as plain storage "
+                     "(0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
+                     "0xF3000000/1000/2000, 0xF3003000, 0xF3010000, 0xF3015000, 0xF500E000, "
+                     "0xF138E000, 0xF1393000, 0xF1394000%s%s%s); "
+                     "semantics [U], no status/interrupt\n",
+                     ARRAY_SIZE(pages) + (cp_uart_pl011 ? 0 : 1) + (s->cp_idt_sa ? 0 : 2) + (cp_hdmitx ? 0 : 1),
+                     cp_uart_pl011 ? "" : ", 0xF1001000 (cp-uart=off)",
+                     s->cp_idt_sa ? "" : ", 0xF3590000/0xF3591000 (cp-idt-sa=off)",
+                     cp_hdmitx ? "" : ", 0xF128C000 (cp-hdmitx=off)");
     }
     if (s->cp_idt_sa) {
         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
 
         cp_create_regs(sysmem, "cp-idt-sa-apb", CP_SA_BASE + 0x1000, 0x1000, false);
         cp_sa_create(sa_mr, gic);
+    }
+    if (cp_hdmitx) {
+        /* plan AL [I/O/U], see cp_hdmitx above: 0xF128C000 is then mapped by this window, not cp-reg-store */
+        cp_create_regs(sysmem, "cp-hdmitx", 0xF1280000, 0x20000, false);
+        cp_create_regs(sysmem, "cp-hdmitx-f12c0", 0xF12C0000, 0x1000, false);
+        cp_create_regs(sysmem, "cp-hdmitx-f1348", 0xF1348000, 0x1000, false);
     }
     if (s->cp_disp_latch) {
         cp_disp_latch_on = true;
@@ -8429,9 +10577,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (s->cp_tpu) {
         cp_tpu_on = true;
+        cp_create_regs(sysmem, "cp-tpu3", 0xF100E000, 0x1000, false);
         cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
         cp_create_regs(sysmem, "cp-tpu5", 0xF1010000, 0x1000, false);
-        error_printf("sony-a6700-cp: cp-tpu=on (E9870): PBL TPU counters 0xF100F000 / 0xF1010000 "
+        cp_create_regs(sysmem, "cp-tpu6", 0xF1011000, 0x1000, false);
+        error_printf("sony-a6700-cp: cp-tpu=on (E9870, plan AH): PBL TPU counters units 3..6 "
+                     "0xF100E000 / 0xF100F000 / 0xF1010000 / 0xF1011000 "
                      "as store-and-read-back registers (sibling cxd90045_tpu.c rules), counter "
                      "+0x14 reads 0 until written, status +0x10 reads 0, no interrupt, no pulse "
                      "source\n");
@@ -8716,7 +10867,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, name, cp_camtdl_ports_bases[i],
                        CP_CAMTDL_PORTS_PAGE, false);
     }
-    for (unsigned i = 0; i < s->rdcl0_groups; i++) {
+    if (cp_camcore && s->rdcl0_groups) {
+        error_printf("sony-a6700-cp: cp-rdcl0-groups=%u ignored with cp-camcore=on (plan AG: "
+                     "the same pages are in the cp-camcore family)\n", (unsigned)s->rdcl0_groups);
+    }
+    for (unsigned i = 0; !cp_camcore && i < s->rdcl0_groups; i++) {
         /*
          * [A] cp-rdcl0-groups: for each of the first N groups (E9291 §8.1),
          * exactly the two measured pages B (control, E9291 §4.1 entries
@@ -8733,6 +10888,31 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, sub,
                        cp_rdcl0_group_bases[i] + CP_RDCL0_SUB_OFFSET,
                        CP_RDCL0_PAGE, false);
+    }
+    if (cp_camcore) {
+        /*
+         * [O/I] cp-camcore (plan AG, census §2-§4): the 64 pages of cp_camcore_pages above, each one
+         * plain 4 KiB register file (reset 0, writes read back, byte and half writes merge). The
+         * +0x810 word of the L2 pages is pinned by cp_camcore_written. Nothing else is non-storage.
+         */
+        for (unsigned i = 0; i < CP_CAMCORE_PAGES; i++) {
+            g_autofree char *name = g_strdup_printf("cp-camcore%d", (int)i);
+
+            cp_create_regs(sysmem, name, cp_camcore_pages[i], CP_CAMCORE_PAGE, false);
+        }
+    }
+    if (cp_stp) {
+        /*
+         * [O/I] cp-stp (plan AJ): seven plain 0x2000 STP windows; +0x1000 (ACL_STP_REG_READY)
+         * starts at 1, set on each created region as the DDRC word +0x2CC is seeded in cp_create_regs.
+         */
+        for (unsigned i = 0; i < CP_STP_UNITS; i++) {
+            g_autofree char *name = g_strdup_printf("cp-stp%d", (int)i);
+            MemoryRegion *mr = cp_create_regs(sysmem, name, CP_STP_BASE + i * CP_STP_STRIDE,
+                                              CP_STP_SIZE, false);
+
+            container_of(mr, CpRegs, mr)->r[CP_STP_READY_OFF / 4] = 1;
+        }
     }
     if (s->loader_exec) {
         /*
@@ -8767,14 +10947,19 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         /* [A] M5c: the latch is read back (RDATA = driven level) for P18.3/2. */
         qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
         qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
+    } else if (cp_pcie_mem_link && !s->cp_link_dev) {
+        /* plan AM (Rev 2): the P18.3/2 latch is read back under pcie-mem-link without a cp-link chardev */
+        qdev_prop_set_uint32(gpio, "p18-bell-mask", BIT(2) | BIT(3));
+        qdev_prop_set_bit(gpio, "p18-latch-rdata", true);
     }
     {
         /*
          * reset-high list: E9428 [A] Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset (no
          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
          */
-        g_autofree char *high = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
-                                                s->adam_stub && cp_lens_detect_open ? "," : "",
+        bool adam_boot = s->adam_stub || cp_adam_model;   /* plan AI: P9.4 = 1 for either Adam */
+        g_autofree char *high = g_strdup_printf("%s%s%s", adam_boot ? "9.4" : "",
+                                                adam_boot && cp_lens_detect_open ? "," : "",
                                                 cp_lens_detect_open ?
                                                 CP_LENS_DETECT_RESET_HIGH : "");
         if (s->spi0_slave) {
@@ -8791,8 +10976,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
+    if (s->cp_gpioint) {
+        cp_create_gpioint(sysmem);
+    }
     if (s->spi0_slave) {
-        cp_create_spi0(s, gpio);
+        cp_create_spi0(s, gpio, gic);
     }
     if (s->adam_stub) {
         if (!s->ospi_model || !s->ospi_flash || !s->dma330) {
@@ -8804,6 +10992,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     } else if (s->adam_stub_status) {
         error_report("sony-a6700-cp: adam-stub-status needs adam-stub=on");
         exit(1);
+    }
+    if (cp_adam_model) {
+        cp_adam_real_create(sysmem, gpio);
     }
     if (s->cp_link_bell_out) {
         unsigned ch;
@@ -8831,35 +11022,38 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "and P18.2 (ch 1) level change sends one BELL frame\n");
     }
 
-    if (!s->cp_image) {
+    preloads = cp_parse_preloads(s);
+    /* E6700002: the flat image is optional when cp-bootrom maps the mask ROM (cores reset there) */
+    if (!s->cp_image && !cp_bootrom_on(s)) {
         error_report("sony-a6700-cp: cp-image=<path> is required");
         exit(1);
     }
-    if (!g_file_get_contents(s->cp_image, (gchar **)&data, &len, &err)) {
-        error_report("sony-a6700-cp: cannot read %s: %s", s->cp_image,
-                     err->message);
-        exit(1);
-    }
-    if (CP_ENTRY + len > cp_ram[0].size) {
-        error_report("sony-a6700-cp: image does not fit DRAM");
-        exit(1);
-    }
-    preloads = cp_parse_preloads(s);
-    for (guint i = 0; i < preloads->len; i++) {
-        CpPreload *p = g_ptr_array_index(preloads, i);
-
-        if (p->addr < CP_ENTRY + len && p->addr + p->len > CP_ENTRY) {
-            if (!cp_range_inside(p->addr, p->len, CP_ENTRY, len)) {
-                error_report("sony-a6700-cp: cp-preload 0x%llx+0x%zx crosses "
-                             "the cp-image end", p->addr, p->len);
-                exit(1);
-            }
-            memcpy(data + (p->addr - CP_ENTRY), p->data, p->len);
-            p->image_patch = true;
+    if (s->cp_image) {
+        if (!g_file_get_contents(s->cp_image, (gchar **)&data, &len, &err)) {
+            error_report("sony-a6700-cp: cannot read %s: %s", s->cp_image,
+                         err->message);
+            exit(1);
         }
+        if (CP_ENTRY + len > cp_ram[0].size) {
+            error_report("sony-a6700-cp: image does not fit DRAM");
+            exit(1);
+        }
+        for (guint i = 0; i < preloads->len; i++) {
+            CpPreload *p = g_ptr_array_index(preloads, i);
+
+            if (p->addr < CP_ENTRY + len && p->addr + p->len > CP_ENTRY) {
+                if (!cp_range_inside(p->addr, p->len, CP_ENTRY, len)) {
+                    error_report("sony-a6700-cp: cp-preload 0x%llx+0x%zx crosses "
+                                 "the cp-image end", p->addr, p->len);
+                    exit(1);
+                }
+                memcpy(data + (p->addr - CP_ENTRY), p->data, p->len);
+                p->image_patch = true;
+            }
+        }
+        rom_add_blob_fixed("cp-image", data, len, CP_ENTRY);
+        g_free(data);
     }
-    rom_add_blob_fixed("cp-image", data, len, CP_ENTRY);
-    g_free(data);
 
     /*
      * Opt-in tomco.txt at PA 0x00100000 [O] (0x6007C8 does strncmp(0x100000,
@@ -9126,6 +11320,7 @@ static void cp_set_log_level(Object *obj, const char *value, Error **errp)
     if (!a6700_logrl_parse(value, &a6700_logrl_full)) {
         error_setg(errp, "log-level must be full or summary, got '%s'", value);
     }
+    a6700_pl330_log_full = a6700_logrl_full;    /* the DMA330 exec lines (patch_pl330_exec_limit.py) */
 }
 
 static bool cp_get_mmio_trace(Object *obj, Error **errp)
@@ -9391,6 +11586,26 @@ static void cp_set_dram_ext(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = value;
 }
 
+static bool cp_get_live_windows(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_live_windows;
+}
+
+static void cp_set_live_windows(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_live_windows = value;
+}
+
+static bool cp_get_memcfg4_device(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_memcfg4_device;
+}
+
+static void cp_set_memcfg4_device(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_memcfg4_device = value;
+}
+
 static bool cp_get_pc_sample(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->pc_sample;
@@ -9543,10 +11758,34 @@ static char *cp_get_link_status(Object *obj, Error **errp)
     return cp_link_status_json(SONY_A6700_CP_MACHINE(obj)->cp_link_dev);
 }
 
-/* E9880: the whole boundary sample in one qom-get (a6700-timebase.h). */
+/*
+ * E9880: the whole boundary sample in one qom-get (a6700-timebase.h).  plan Q: "pcie_mem" (the link's
+ * received and applied stores, loads) and "prsnt" (this CP's PRSNT net level) when those options are on.
+ */
 static char *cp_get_timebase_boundary(Object *obj, Error **errp)
 {
-    return a6700_timebase_boundary_json(cp_get_link_status(obj, errp));
+    char *extra = NULL;
+
+    if (cp_spi0_dev && cp_pcie_mem_link) {
+        char *mem = a6700_spi0_mem_json(cp_spi0_dev);
+
+        extra = g_strdup_printf(",%s", mem);
+        g_free(mem);
+    }
+    if (cp_spi0_dev && cp_pcie_prsnt_net) {
+        char *old = extra;
+
+        extra = g_strdup_printf("%s,\"prsnt\":%d", old ? old : "", a6700_spi0_prsnt_level(cp_spi0_dev));
+        g_free(old);
+    }
+    if (cp_tlb_retention) {
+        /* plan V: peak count of retained translations (CPU-wide maximum) */
+        char *old = extra;
+
+        extra = g_strdup_printf("%s,\"tlb_retention_peak\":%u", old ? old : "", a6700_tlbret_peak());
+        g_free(old);
+    }
+    return a6700_timebase_boundary_json_x(cp_get_link_status(obj, errp), extra);
 }
 
 static void cp_get_standin_wake(Object *obj, Visitor *v, const char *name,
@@ -9744,6 +11983,16 @@ static void cp_set_cp_reg_store(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = value;
 }
 
+static bool cp_get_cp_gpioint(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_gpioint;
+}
+
+static void cp_set_cp_gpioint(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_gpioint = value;
+}
+
 /* E6700002 cp-uart (default on; file-scope cp_uart_pl011, defined with its contract before cp_regs_read) */
 static bool cp_get_cp_uart(Object *obj, Error **errp)
 {
@@ -9764,6 +12013,163 @@ static bool cp_get_cp_scu_straps(Object *obj, Error **errp)
 static void cp_set_cp_scu_straps(Object *obj, bool value, Error **errp)
 {
     cp_scu_straps = value;
+}
+
+/* cp-ddr-phy (default on; file-scope cp_ddr_phy, defined before cp_create_regs) */
+static bool cp_get_cp_ddr_phy(Object *obj, Error **errp)
+{
+    return cp_ddr_phy;
+}
+
+static void cp_set_cp_ddr_phy(Object *obj, bool value, Error **errp)
+{
+    cp_ddr_phy = value;
+}
+
+/* cp-ddrc-cmd (default on; file-scope cp_ddrc_cmd, needs cp-ddr-phy): plan W.1 */
+static bool cp_get_cp_ddrc_cmd(Object *obj, Error **errp)
+{
+    return cp_ddrc_cmd;
+}
+
+static void cp_set_cp_ddrc_cmd(Object *obj, bool value, Error **errp)
+{
+    cp_ddrc_cmd = value;
+    cp_ddrc_cmd_explicit = true;
+}
+
+/* cp-camcore (default on; file-scope cp_camcore, plan AG) */
+static bool cp_get_cp_camcore(Object *obj, Error **errp)
+{
+    return cp_camcore;
+}
+
+static void cp_set_cp_camcore(Object *obj, bool value, Error **errp)
+{
+    cp_camcore = value;
+}
+
+/* cp-stp (default on; file-scope cp_stp, plan AJ) */
+static bool cp_get_cp_stp(Object *obj, Error **errp)
+{
+    return cp_stp;
+}
+
+static void cp_set_cp_stp(Object *obj, bool value, Error **errp)
+{
+    cp_stp = value;
+}
+
+/* cp-hdmitx (default on; file-scope cp_hdmitx, plan AL) */
+static bool cp_get_cp_hdmitx(Object *obj, Error **errp)
+{
+    return cp_hdmitx;
+}
+
+static void cp_set_cp_hdmitx(Object *obj, bool value, Error **errp)
+{
+    cp_hdmitx = value;
+}
+
+/* cp-reset-hold (default on; file-scope cp_reset_hold, used by cp_spi0_scu) */
+static bool cp_get_cp_reset_hold(Object *obj, Error **errp)
+{
+    return cp_reset_hold;
+}
+
+static void cp_set_cp_reset_hold(Object *obj, bool value, Error **errp)
+{
+    cp_reset_hold = value;
+}
+
+static bool cp_get_parallel_time(Object *obj, Error **errp)
+{
+    return cp_parallel_time;
+}
+
+static void cp_set_parallel_time(Object *obj, bool value, Error **errp)
+{
+    cp_parallel_time = value;
+}
+
+/* cp-tlb-retention (plan V; file-scope cp_tlb_retention, read at CPU creation) */
+static bool cp_get_cp_tlb_retention(Object *obj, Error **errp)
+{
+    return cp_tlb_retention;
+}
+
+static void cp_set_cp_tlb_retention(Object *obj, bool value, Error **errp)
+{
+    cp_tlb_retention = value;
+}
+
+/* plan P.1 spi0-boundary-apply (file-scope cp_spi0_boundary_apply, resolved at init) */
+static bool cp_get_spi0_boundary_apply(Object *obj, Error **errp)
+{
+    return cp_spi0_boundary_apply;
+}
+
+static void cp_set_spi0_boundary_apply(Object *obj, bool value, Error **errp)
+{
+    cp_spi0_boundary_apply = value;
+    cp_spi0_boundary_explicit = true;
+}
+
+/* plan Q options (file-scope, resolved at init): read the value; a set marks it explicit */
+static bool cp_get_pcie_prsnt_net(Object *obj, Error **errp)
+{
+    return cp_pcie_prsnt_net;
+}
+
+static void cp_set_pcie_prsnt_net(Object *obj, bool value, Error **errp)
+{
+    cp_pcie_prsnt_net = value;
+    cp_pcie_prsnt_explicit = true;
+}
+
+static bool cp_get_pcie_mem_link(Object *obj, Error **errp)
+{
+    return cp_pcie_mem_link;
+}
+
+static void cp_set_pcie_mem_link(Object *obj, bool value, Error **errp)
+{
+    cp_pcie_mem_link = value;
+    cp_pcie_mem_explicit = true;
+}
+
+static bool cp_get_cp_pcie_b_alias(Object *obj, Error **errp)
+{
+    return cp_pcie_b_alias;
+}
+
+static void cp_set_cp_pcie_b_alias(Object *obj, bool value, Error **errp)
+{
+    cp_pcie_b_alias = value;
+    cp_pcie_b_explicit = true;
+}
+
+/* plan P.1 spi0-apply: write true at a paused boundary (QMP qom-set); the read value is always false */
+static bool cp_get_spi0_apply(Object *obj, Error **errp)
+{
+    return false;
+}
+
+static void cp_set_spi0_apply(Object *obj, bool value, Error **errp)
+{
+    const char *why;
+
+    if (!value) {
+        return;
+    }
+    if (!cp_spi0_dev) {
+        error_setg(errp, "spi0-apply: no SPI0 slave on this machine (cp-spi0-slave, cp-spi0-link)");
+        return;
+    }
+    why = a6700_spi0_apply(cp_spi0_dev);
+    if (why) {
+        error_setg(errp, "spi0-apply: %s", why);
+    }
 }
 
 /* E6700002 cp-bootmode (file-scope cp_scu_bootmode): read-only SCU strap word +0xF10 */
@@ -9846,6 +12252,7 @@ static bool cp_get_sio_xfer(Object *obj, Error **errp)
 static void cp_set_sio_xfer(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer = value;
+    SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_XFER;
 }
 
 static void cp_get_sio_idle(Object *obj, Visitor *v, const char *name, void *opaque,
@@ -9878,6 +12285,7 @@ static bool cp_get_sio_peer_bonobo(Object *obj, Error **errp)
 static void cp_set_sio_peer_bonobo(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_sio_peer_bonobo = value;
+    SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_PEER_BONOBO;
 }
 
 static bool cp_get_vph_u2_compare(Object *obj, Error **errp)
@@ -9909,6 +12317,7 @@ static bool cp_get_sio_window(Object *obj, Error **errp)
 static void cp_set_sio_window(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->cp_sio_window = value;
+    SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_WINDOW;
 }
 
 /* E9470 cp-jpeg */
@@ -9986,6 +12395,18 @@ static void cp_set_adam_rdy_ns(Object *obj, Visitor *v, const char *name, void *
         return;
     }
     SONY_A6700_CP_MACHINE(obj)->adam_stub_rdy_ns = n;
+}
+
+/* plan AI adam (file-scope cp_adam_model; the explicit flag keeps an inert default silent) */
+static bool cp_get_adam(Object *obj, Error **errp)
+{
+    return cp_adam_model;
+}
+
+static void cp_set_adam(Object *obj, bool value, Error **errp)
+{
+    cp_adam_model = value;
+    cp_adam_model_explicit = true;
 }
 
 /* E9598 cp-vph-sync */
@@ -10199,6 +12620,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->cp_disp_latch = true;       /* E9882 */
     SONY_A6700_CP_MACHINE(obj)->cp_vout_ready = true;       /* E9883 */
     SONY_A6700_CP_MACHINE(obj)->cp_reg_store = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_gpioint = true;
     SONY_A6700_CP_MACHINE(obj)->cp_evsel_u1 = true;
     SONY_A6700_CP_MACHINE(obj)->vph_u2_compare = true;      /* E9866 */
     SONY_A6700_CP_MACHINE(obj)->vph_sync_frame = true;      /* E9866 */
@@ -10223,6 +12645,8 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->ospi_flash = false;
     SONY_A6700_CP_MACHINE(obj)->pc_sample = false;
     SONY_A6700_CP_MACHINE(obj)->cp_dram_ext = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_live_windows = true;   /* CP-02, E9605 pattern */
+    SONY_A6700_CP_MACHINE(obj)->cp_memcfg4_device = true; /* CP-03, E9605 pattern */
     SONY_A6700_CP_MACHINE(obj)->pc_sample_probe = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->pc_sample_window = g_strdup("");
     SONY_A6700_CP_MACHINE(obj)->ospi_flash_image = g_strdup("");
@@ -10232,10 +12656,12 @@ static void sony_a6700_cp_instance_init(Object *obj)
      * E9605 owner decision 2026-12-08: pure hardware models default ON (=off for
      * flag-off controls).  Kept off: cp-loader, cp-loader-exec (boot-mode
      * alternative needing the loader preloads), cp-pcie-ep (host-made JUMP answer),
-     * cp-dma330 (alternative to cp-dma-window), adam-stub*, cp-ospi-flash (needs
+     * adam-stub* (declared-script stand-in, excluded by adam), cp-ospi-flash (needs
      * an image), cp-rdcl0-groups, cp-mtg-recv-period-ns (PROBE), cp-rr-slice-ns,
      * cp-link-snap (harness-managed), mmio-stop (fail-closed guard), debug/trace.
+     * plan AI: cp-dma330 is default on (cp-dma-window is its =off fallback), adam is default on.
      */
+    SONY_A6700_CP_MACHINE(obj)->dma330 = true;
     SONY_A6700_CP_MACHINE(obj)->cp_jpeg = true;
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
@@ -10259,6 +12685,10 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0;   /* E9815: 0 = compute from the live tail */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
     SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
+    /* 2026-12-13 owner decision: every frontier option is default-on; inert without prerequisite (a6700_defon_resolve) */
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_window = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_xfer = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_peer_bonobo = true;
 }
 
 A6700_TIMEBASE_DEFINE_PROPS(sony_a6700_cp, SonyA6700CpState)
@@ -10281,7 +12711,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
 
     object_class_property_add_str(oc, "cp-image", cp_get_image, cp_set_image);
     object_class_property_set_description(oc, "cp-image",
-                                          "[param] Flat CP image loaded and entered at 0x00108000");
+                                          "[param] Flat CP image loaded and entered at 0x00108000 "
+                                          "(required unless cp-bootrom is set)");
     object_class_property_add(oc, "cp-cores", "uint32", cp_get_cores, cp_set_cores,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-cores",
@@ -10326,8 +12757,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "log-level",
                                           "[diagnostic] summary (default): high-frequency diagnostic lines "
                                           "(MMIO-TRACE) are written for the first 64 per "
-                                          "(op, addr, pc), later ones are counted and summarised "
-                                          "at exit; full: every line, as before");
+                                          "(op, addr, pc), the DMA330 pl330-reg exec lines for "
+                                          "the first 64 per (pc, op), later ones are counted and "
+                                          "summarised at exit; full: every line, as before");
     object_class_property_add_bool(oc, "mmio-trace", cp_get_mmio_trace,
                                    cp_set_mmio_trace);
     object_class_property_set_description(oc, "mmio-trace",
@@ -10466,7 +12898,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "plain-storage pages B and B+0x2000, "
                                           "reset 0, writes read back, no side "
                                           "effect; B+0x1000 (the AIF port page) "
-                                          "is never mapped by this property "
+                                          "is never mapped by this property; "
+                                          "ignored (one log line) while "
+                                          "cp-camcore=on (plan AG) "
                                           "(default: 0/none)");
     object_class_property_add_bool(oc, "cp-hs-latch", cp_get_gap_hs_latch, cp_set_gap_hs_latch);
     object_class_property_set_description(oc, "cp-hs-latch",
@@ -10487,14 +12921,15 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                    cp_set_ospi_model);
     object_class_property_set_description(oc, "cp-ospi-model",
                                           "[model] Model the OctalSPI controller at 0xF1054000: "
-                                          "CONFIG bit 31 idle reads 1, the read-back "
-                                          "verified words are plain storage, other offsets "
-                                          "stay fail-closed; default: on (E9605), =off for a control)");
+                                          "CONFIG bit 31 idle reads 1, registers are plain storage "
+                                          "except the producers 0x2C/0x40/0x60/0x68/0x6C (fail-closed), "
+                                          "STIG engine at 0x90 dispatched by chip select (CS1: adam, "
+                                          "CS0: cp-ospi-nor); default: on (E9605), =off for a control)");
     object_class_property_add_bool(oc, "cp-dma330", cp_get_dma330, cp_set_dma330);
     object_class_property_set_description(oc, "cp-dma330",
-                                          "[stand-in] E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
-                                          "with the image's INTIDs (replaces cp-dma-window); "
-                                          "default: off");
+                                          "[model] E9428/plan AI: QEMU pl330 pair at 0xF1056000/0xF1057000 "
+                                          "with the image's INTIDs (replaces cp-dma-window; "
+                                          "cp-dma-window is the =off fallback); default: on");
     object_class_property_add_bool(oc, "cp-vph-ext-window", cp_get_vph_ext_window,
                                    cp_set_vph_ext_window);
     object_class_property_set_description(oc, "cp-vph-ext-window",
@@ -10517,7 +12952,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "set; an ack write (bit 31/30) or a bit-29 clear drops "
                                           "it. Firmware-derived controller contract (E9862/E9865); "
                                           "bus idle level [A], ack self-clear [A], 8 bits per byte "
-                                          "[A], no peer attached (default: off)");
+                                          "[A], no peer attached (default: on)");
     object_class_property_add_bool(oc, "cp-sio-peer-bonobo", cp_get_sio_peer_bonobo,
                                    cp_set_sio_peer_bonobo);
     object_class_property_set_description(oc, "cp-sio-peer-bonobo",
@@ -10528,7 +12963,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0x0D frames, the values the CP reply parsers 0xA50490 and "
                                           "0xA50922 accept [A: not firmware-derived hardware]; other "
                                           "channels and unparsable frames keep the idle fill "
-                                          "(default: off)");
+                                          "(default: on)");
     object_class_property_add(oc, "cp-sio-idle", "uint32", cp_get_sio_idle, cp_set_sio_idle,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-sio-idle",
@@ -10593,6 +13028,85 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "meaning here: upstream's 'bit 0 doubles as BOOT_SERIAL_IN' is the AP (Mira) BOOTMODE [W]]; "
         "[I] same strap on the a6700 CP LSI; default 0 = EXBL header NOR boot. "
         "Only a ROM boot (cp-bootrom) reads it; cpapp does not; a non-zero value needs cp-scu-straps=on");
+    object_class_property_add_bool(oc, "cp-reset-hold", cp_get_cp_reset_hold, cp_set_cp_reset_hold);
+    object_class_property_set_description(oc, "cp-reset-hold",
+        "[model] E6700003 AP CP_RESET low (spi0-link): holds only the CP cores in reset (PSCI off, "
+        "reset again at release to the reset PC); the CP devices, timers and virtual clock keep "
+        "running, so the machine stays in lockstep. =off: the whole VM pauses (vm_stop) and a machine "
+        "reset releases it (the pre-2026-12-14 behaviour). Default on");
+    object_class_property_add_bool(oc, "parallel-time", cp_get_parallel_time,
+                                   cp_set_parallel_time);
+    object_class_property_set_description(oc, "parallel-time",
+        "[model] plan AF parallel virtual time (patch_rr_parallel_time.py): with the round-robin icount "
+        "each vCPU keeps its own clock inside a round of at most 10 us guest time, so the vCPUs' instructions "
+        "no longer add up to one shared clock (the cores run in parallel on the camera); a halted vCPU woken "
+        "by another runs again from the waker's time. Default on; =off: the upstream shared clock");
+    object_class_property_add_bool(oc, "cp-tlb-retention", cp_get_cp_tlb_retention,
+                                   cp_set_cp_tlb_retention);
+    object_class_property_set_description(oc, "cp-tlb-retention",
+        "[model] plan V (CP TLB retention, patch_cp_tlb_retention.py): the CP cores keep each "
+        "stage-1 translation made with the MMU on until a TLBI covers it (per regime, VA, ASID; IS "
+        "variants reach every CP core), across SCTLR/TTBR/TCR writes, not evicted [A]; a vCPU reset clears "
+        "them; the divergence of a retained entry from the current tables is logged once per entry. Walks "
+        "of AArch32 cores are not retained (the default cp-loader-exec=off path is unaffected). Default "
+        "on; =off: QEMU's TLB behaviour (no retained entries)");
+    object_class_property_add_bool(oc, "spi0-boundary-apply", cp_get_spi0_boundary_apply,
+                                   cp_set_spi0_boundary_apply);
+    object_class_property_set_description(oc, "spi0-boundary-apply",
+        "[model] plan P.1 (paused-time SPI0 link, cp-spi0-slave with cp-spi0-link): nothing is sent "
+        "during an epoch, frames carry a sender stamp (HELLO version 2) and are taken by spi0-apply at "
+        "the boundary; needs cp-reset-hold=on and timebase-quantum-ns; a defaulted option is dropped "
+        "with one line otherwise; default: on; =off is the on-arrival link");
+    object_class_property_add_bool(oc, "pcie-prsnt-net", cp_get_pcie_prsnt_net, cp_set_pcie_prsnt_net);
+    object_class_property_set_description(oc, "pcie-prsnt-net",
+        "[model] plan R.1 (PRSNT net, CP -> AP on the SPI0 link): the P0.21 net (WDATA when DIR is set, else 0 "
+        "[A pull-down]) is sent as LINE id 2 on every change and at each HELLO; needs cp-spi0-slave, cp-spi0-link and spi0-boundary-apply "
+        "(a defaulted option is dropped with one line otherwise); default: on; =off: no LINE id 2");
+    object_class_property_add_bool(oc, "pcie-mem-link", cp_get_pcie_mem_link, cp_set_pcie_mem_link);
+    object_class_property_set_description(oc, "pcie-mem-link",
+        "[model] plan Q.3 / AM (the CP end of the AP-CP PCIe link over the SPI0 link): posted stores from the AP "
+        "are applied to CP RAM at their AP stamps, loads are answered by the paused CP; CP -> AP posted stores and "
+        "loads are queued for the AP's boundary (bus 0x8_xxxxxxxx = AP PA 0x4_xxxxxxxx); the doorbell lines "
+        "P18.3/P18.2 -> AP P17.4/P17.3 and AP P18.9/P18.8 -> INTID 290/289 (without cp-link); HELLO version 4; "
+        "needs cp-spi0-slave, cp-spi0-link, spi0-boundary-apply and cp-pcie-b-alias (a defaulted option is dropped "
+        "with one line otherwise); default: on; =off: HELLO version 2");
+    object_class_property_add_bool(oc, "cp-pcie-b-alias", cp_get_cp_pcie_b_alias, cp_set_cp_pcie_b_alias);
+    object_class_property_set_description(oc, "cp-pcie-b-alias",
+        "[model] plan Q.2: the CPUs also see the RAM below 4 GiB at 0xB_0000_0000 + base (CPU view only; "
+        "MMIO and unmapped 0xB_ stay unmapped); default: on; =off: the CPUs' map is sysmem as before");
+    object_class_property_add_bool(oc, "spi0-apply", cp_get_spi0_apply, cp_set_spi0_apply);
+    object_class_property_set_description(oc, "spi0-apply",
+        "[harness] plan P.1 trigger: write true while PAUSED at a boundary (QMP qom-set); refused while "
+        "running; sends the held SPI0 frames and takes the queued ones; read is always false");
+    object_class_property_add_bool(oc, "cp-ddr-phy", cp_get_cp_ddr_phy, cp_set_cp_ddr_phy);
+    object_class_property_set_description(oc, "cp-ddr-phy",
+        "[model] DDR controller/PHY contract (2026-12-14, CP DGU script SPI push path): DDRC "
+        "0xF105A000..0xF105DFFF plain storage with the +0x44C latches and the 0xF105A2CC seed (low "
+        "byte 0x05), DDR PHY 0xF105E000..0xF1061FFF (4 channels, B+0x400 status driven by B+0x050, "
+        "readback seeds from the CP nor_ldr MIS) and eFuse 0xF13B8000..0xF13B8013 (read-only). Labels "
+        "per a6700-ddr.c. =off leaves these windows in the cp.unmapped refusal (default: on)");
+    object_class_property_add_bool(oc, "cp-camcore", cp_get_cp_camcore, cp_set_cp_camcore);
+    object_class_property_set_description(oc, "cp-camcore",
+        "[model] plan AG CamCore register space (census FUN_0077311A, cp-camcore-census.md): 64 CAM0/CAM1/CAM2/CLV "
+        "pages F34xx/F35xx/F36xx/F38xx/F39xx/F3Axx/F3Cxx and F3581000 as plain 4 KiB 32-bit storage (reset 0, "
+        "read back; plan AJ adds CAM2 and the +0x7000 LUT pages); the +0x810 word of F3830000/F3930000/"
+        "F3A30000/F3C30000 stores its value with bits 0 and 16 cleared (FUN_00262E34 completes at once). "
+        "B+0x1000 of the RdcL0 groups stays with cp-aif-window. Ignores cp-rdcl0-groups (one log line). "
+        "=off: these pages stay unmapped (fail-closed, the stop at F3410158). Default on");
+    object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
+    object_class_property_set_description(oc, "cp-stp",
+        "[model] plan AJ STP block (PBL STP engine, boot_init_stp, base table 0x119E5A0, E6700045): 7 units at "
+        "0xF4030000 + n*0x100000 (n = 0..6), each a 0x2000 plain 32-bit storage window (reset 0, writes read "
+        "back) with +0x1000 (ACL_STP_REG_READY) reset 1; no interrupt, job or status bit. Labels per "
+        "sony-a6700-cp.c. =off: these pages stay unmapped (fail-closed) (default: on)");
+    object_class_property_add_bool(oc, "cp-ddrc-cmd", cp_get_cp_ddrc_cmd, cp_set_cp_ddrc_cmd);
+    object_class_property_set_description(oc, "cp-ddrc-cmd",
+        "[model] plan W.1 CP DDRC command model (2026-12-15, the AP model of ddrc-cmd on the CP DDRC "
+        "0xF105A000): WRMODE EXEC completes bit 26 after 10 ns, INTACK write-1-to-clear of bits 26, 5 "
+        "and 4 (bit 4 is the group-C latch of each channel), LPCMD ENTER+SREF and LPSTATE; with the "
+        "CP DDR PHY, B+0x9F0 bits 4 and 5 and the SREF tail rule (labels per a6700-ddr.c). Needs "
+        "cp-ddr-phy=on (a defaulted option is inert without it). =off keeps the DDRC as plain storage "
+        "(default: on)");
     object_class_property_add_bool(oc, "cp-scu-straps", cp_get_cp_scu_straps, cp_set_cp_scu_straps);
     object_class_property_set_description(oc, "cp-scu-straps",
         "[model] E6700002: SCU 0xF1388F10..F2F are plain words, +0xF10 BOOTMODE read-only (= cp-bootmode); "
@@ -10602,22 +13116,40 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-reg-store", cp_get_cp_reg_store, cp_set_cp_reg_store);
     object_class_property_set_description(oc, "cp-reg-store",
         "[model] E9870: plain read/write storage (reads return the last write, reset 0, no status, "
-        "interrupt or side effect) for 11 pages the firmware touches with no model and no sibling "
-        "contract: 0xF4810000, 0xF48A0000/1000/2000/8000/A000/B000, 0xF5412000, 0xF1250000, "
-        "0xF128C000, 0xF3003000 (E9867 unmodelled list; 0xF1001000 only with cp-uart=off, it is a "
-        "PL011 otherwise); register semantics [U], a "
+        "interrupt or side effect) for 22 pages (23 with cp-hdmitx=off) the firmware touches with no model and no sibling "
+        "contract: 0xF4810000, 0xF48A0000/1000/2000/3000/4000/8000/A000/B000/C000, 0xF5412000, 0xF1250000, "
+        "(0xF128C000 only when cp-hdmitx=off), 0xF3000000/1000/2000 (PBL arbiter, plan AH), 0xF3003000, "
+        "0xF3010000, 0xF3015000, 0xF500E000, 0xF138E000, 0xF1393000, 0xF1394000 (E9867 unmodelled list; "
+        "0xF1001000 only with cp-uart=off, it is a PL011 otherwise; 0xF3590000/0xF3591000 with cp-idt-sa=off); "
+        "register semantics [U], a "
         "polled register on these pages still needs a real model (default: on, =off restores "
         "the unmapped pages)");
+    object_class_property_add_bool(oc, "cp-hdmitx", cp_get_cp_hdmitx, cp_set_cp_hdmitx);
+    object_class_property_set_description(oc, "cp-hdmitx",
+        "[model] plan AL HDMI TX device 0xF1280000..0xF129FFFF (E6700047): one 0x20000 plain 32-bit storage "
+        "window with byte, halfword and word access (reset 0, writes read back); identity [I] from the "
+        "hdmitx strings, extent [O] from the window descriptor. It replaces 0xF128C000 of cp-reg-store "
+        "(that page is mapped there only with cp-hdmitx=off). 0xF12C0000 and 0xF1348000 are 0x1000 storage "
+        "pages with owner [U] (mapped by the hdmitx probe 0xBEC7A0..0xBEC7C6, possibly shared). No "
+        "interrupt, +0x420 completion status or PHY I2C engine is modelled (default: on, =off leaves "
+        "these windows unmapped, fail-closed)");
+    object_class_property_add_bool(oc, "cp-gpioint", cp_get_cp_gpioint, cp_set_cp_gpioint);
+    object_class_property_set_description(oc, "cp-gpioint",
+        "[model] FUSB GPIO-interrupt block 0xF1030000 (GPL udif_usb_otg_gpioint.c:27-50): INV +0x00, "
+        "TTS +0x10, HE +0x20, LE +0x30, OEMASK +0x50 as 32-bit words with SET (+4) and CLR (+8) aliases "
+        "reading 0, OEMASK aliases +0x54/+0x58 [I], reset 0 [A]; other offsets read 0 and ignore writes; "
+        "no interrupt output (pin sources and INTID [U]) (default: on, =off leaves 0xF1030000 unmapped)");
     object_class_property_add_bool(oc, "cp-idt-sa", cp_get_cp_idt_sa, cp_set_cp_idt_sa);
     object_class_property_set_description(oc, "cp-idt-sa",
-        "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000 as storage), INTIDs "
+        "[stand-in] E9870: IDT SA block 0xF3590000 (+ APB RAM page 0xF3591000) job model, INTIDs "
         "0x6C..0x72, a port of the null-SA skeleton of the sibling qemu-a6400 cxd90014_sa.c (same "
         "family, not vendor truth): seven banks X = 0x100/0x140/0x200/0x300/0x400/0x500/0x600, "
         "factor X+0x04 write-1-to-clear, mask X+0x08, level IRQ = factor & mask, X+0x00 and "
         "X+0x20..0x2C and +0x080/+0x084 read 0 [A]; +0x00C bit 0 / bit 16 starts job A / B "
         "(needs +0x000 bit 0) and completes after 100 us [A] with factor bit 0 and no result "
         "data (fabricates a completion without a DSP, interrupt behaviour unconfirmed); a6700 "
-        "differences: seven banks, +0x00C command, no core id at +0x0F0 (default: off)");
+        "differences: seven banks, +0x00C command, no core id at +0x0F0 (default: off; off keeps both pages "
+        "as plain storage from cp-reg-store, so no job completes)");
     object_class_property_add_bool(oc, "cp-disp-latch", cp_get_cp_disp_latch, cp_set_cp_disp_latch);
     object_class_property_set_description(oc, "cp-disp-latch",
         "[model] E9882: display output block 0xF1250000 status +0x0B0: ready bits {0x14,0x94,0xA94} chosen "
@@ -10632,7 +13164,8 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "(DDS channel 2) at state (1, 1) [O]; no interrupt (default: on, =off restores the catch-all)");
     object_class_property_add_bool(oc, "cp-tpu", cp_get_cp_tpu, cp_set_cp_tpu);
     object_class_property_set_description(oc, "cp-tpu",
-        "[model] E9870: PBL TPU counter units 0xF100F000/0xF1010000 (pbl_tpu_get_data reads +0x14, "
+        "[model] E9870: PBL TPU counter units 3..6 0xF100E000/0xF100F000/0xF1010000/0xF1011000 (plan AH; "
+        "pbl_tpu_get_data reads +0x14, "
         "pc 0xBDE9FC), a port of the store rules of the sibling qemu-a6400 cxd90045_tpu.c (same "
         "family, not vendor truth): writes to the 16-bit slots +0x00/04/08/0C/14/18/1C/20/24/28/2C/"
         "30/34 read back (counter +0x14 reads 0 until written, run bit +0x2C), status +0x10 reads 0 "
@@ -10647,7 +13180,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "and completion: cp-sio-xfer, E9865; the E9848 'driver "
                                           "never started' reading is superseded by E9862); "
                                           "per-register semantics stay [U], no protocol traffic "
-                                          "fabricated; default: off");
+                                          "fabricated; default: on");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
     object_class_property_set_description(oc, "cp-jpeg",
                                           "[model] E9470: CP hardware JPEG codec, decode path (units "
@@ -10661,6 +13194,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "= fifo + PE-unit/SP sync completion, status "
                                           "+0x14/+0x108, W1C +0x10/+0x104, INTID 0x7B..0x7E; "
                                           "default: sync (E9605); cp-gpe=off for a control");
+    object_class_property_add_bool(oc, "adam", cp_get_adam, cp_set_adam);
+    object_class_property_set_description(oc, "adam",
+                                          "[model] plan AI: the Adam unit as a real processor: "
+                                          "two cortex-a7 cores (own cluster and SRAM 0x0FE00000) "
+                                          "behind the OSPI slave on CS1 and the CP window 0xD4000000; "
+                                          "needs cp-ospi-model and -icount; excludes adam-stub and "
+                                          "cp-ospi-nor; default: on");
     object_class_property_add_bool(oc, "adam-stub", cp_get_adam_stub, cp_set_adam_stub);
     object_class_property_set_description(oc, "adam-stub",
                                           "[stand-in] E9428/E9423 s5: fail-closed Adam contract (GPIO "
@@ -10791,6 +13331,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-dram-window",
                                           "[model] E9358 opt-in: back PA [0x10000000, 0x80000000) as RAM "
                                           "(window table row 1); default: on (E9605), =off for a control");
+    object_class_property_add_bool(oc, "cp-live-windows", cp_get_live_windows, cp_set_live_windows);
+    object_class_property_set_description(oc, "cp-live-windows",
+                                          "[model] CP-02: map 0xC0000000..0xC7FFFFFF (WB RAM), "
+                                          "0xC8000000..0xCFFFFFFF (Device) and 0xD0000000..0xD3FFFFFF "
+                                          "(RO Device, writes trapped) from the live CP MMU table; "
+                                          "default: on (E9605), =off leaves them fail-closed unmapped");
+    object_class_property_add_bool(oc, "cp-memcfg4-device", cp_get_memcfg4_device, cp_set_memcfg4_device);
+    object_class_property_set_description(oc, "cp-memcfg4-device",
+                                          "[model] CP-03: 0xD4000000..0xDFFFFFFF is Device (XN) per the "
+                                          "live CP MMU table, mapped log-only instead of RAM; "
+                                          "default: on (E9605), =off restores the [A] RAM row");
     object_class_property_add_bool(oc, "cp-pc-sample", cp_get_pc_sample, cp_set_pc_sample);
     object_class_property_set_description(oc, "cp-pc-sample",
                                           "[diagnostic] E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
