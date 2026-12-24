@@ -8083,14 +8083,15 @@ static void cp_cev_create(DeviceState *gic)
  *  eye = proximity sensor at 7-bit 0x38 on i2c0 [O CP driver 0x67AE4A/0x67BB78; real RAM: it selects 0x38 and
  *    counts no transfer errors; I ROHM RPR-0521RS by address and map].  The driver writes MODE_CONTROL 0x41 /
  *    ALS_PS_CONTROL 0x42 and reads PS data 0x44/0x45.  Its INT output is P17.23 (EYE_DET), the pin the "eye" key
- *    drives: PS reads 0x0FFF while that pin is low and PS_EN (0x41 bit 6) is set, else 0 [A levels].  Every other
- *    register reads what was written, else 0 [U].
+ *    drives: PS reads 0x0800 while that pin is low and PS_EN (0x41 bit 6) is set, else 0 [A levels; the driver
+ *    takes more than 4000 as saturation, O 0x67BCA8].  Every other register reads what was written, else 0 [U].
  *  i2c0 address without a slave: the data command ends in TX_ABRT (source 7B_ADDR_NOACK) and STOP_DET [I, DW
  *    databook].
  */
 /* test-block-begin: cp-input */
 #define CP_TOUCH_ADDR 0x20
 #define CP_EYE_ADDR 0x38
+#define CP_EYE_PS_NEAR 0x0800   /* [A] a covered reading; above 4000 the driver takes it as saturated and rechecks */
 #define CP_TOUCH_FIFO 16
 #define CP_FG_PER_DETENT 4386
 
@@ -8142,7 +8143,7 @@ static uint8_t cp_touch_reg(CpTouch *t, uint8_t a)
 static uint8_t cp_eye_reg(const CpTouch *t, uint8_t a)
 {
     if (a == 0x44 || a == 0x45) {
-        uint16_t ps = t->eye_near && (t->eye[0x41] & 0x40) ? 0x0FFF : 0;
+        uint16_t ps = t->eye_near && (t->eye[0x41] & 0x40) ? CP_EYE_PS_NEAR : 0;
 
         return a == 0x44 ? ps & 0xFF : ps >> 8;
     }

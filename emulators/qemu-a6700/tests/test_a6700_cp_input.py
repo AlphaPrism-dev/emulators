@@ -121,7 +121,7 @@ class CpInput(unittest.TestCase):
         read_ps = ["wr 10 44", "wr 10 500", "wr 10 300", "rd 10", "rd 10"]
         enable = ["wr 10 41", "wr 10 41", "wr 10 26a"]
         out = self.run_cmds(["wr 4 38", "wr 6c 1", "near 1"] + read_ps + enable + read_ps + ["near 0"] + read_ps)
-        self.assertEqual(out, ["0", "0", "ff", "f", "0", "0"])
+        self.assertEqual(out, ["0", "0", "0", "8", "0", "0"])
 
 
 if __name__ == "__main__":
