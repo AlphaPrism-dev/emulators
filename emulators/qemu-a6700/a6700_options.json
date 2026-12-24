@@ -1168,6 +1168,10 @@
     "group": "param",
     "type": "str"
    },
+   "darwin-battery-sim": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "darwin-exti-fm3": {
     "group": "model",
     "type": "bool"
@@ -1187,10 +1191,6 @@
    "darwin-link-cp": {
     "group": "harness",
     "type": "str"
-   },
-   "darwin-battery-sim": {
-    "group": "stand-in",
-    "type": "bool"
    },
    "darwin-mfs-fm3": {
     "group": "model",
