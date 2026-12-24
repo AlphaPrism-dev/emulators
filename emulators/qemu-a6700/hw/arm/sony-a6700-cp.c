@@ -5329,7 +5329,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
  * Every pin is a P17 interrupt input of cp-gpioint or a plain port: the level is part of the reset state, so
  * cp-gpioint takes it as its first reference (no edge, no level output until the firmware configures it).
  */
-#define CP_CTL_IDLE_HIGH "17.6,17.9,17.10,17.12,17.13,17.14,17.18,17.23,7.18,7.20"
+#define CP_CTL_IDLE_HIGH "17.6,17.9,17.10,17.12,17.13,17.14,17.18,17.20,17.23,7.18,7.20"
 static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
 
@@ -8063,10 +8063,284 @@ static void cp_cev_create(DeviceState *gic)
                  "write ports filled from a static test-pattern scene [I/A]\n");
 }
 
+/*
+ * cp-input (default on, =off): the body's rotary inputs and the touch panel, at the hardware level.
+ * File scope, no saved state (input state only).  Firmware contracts from cpapp-b.bin:
+ *  rear dial = TPU unit 4 (0xF100F000), control wheel = TPU unit 5 (0xF1010000): the jog manager (config Backup
+ *    0x01060020/21 = units 4/5; 0x69B724) opens them in mode 4 (phase counting, TMDR +0x04) and polls the 16-bit
+ *    counter +0x14; 1 count per detent with 16 detents (rear, value 22) and 4 counts per detent with 15 (wheel,
+ *    value 24) [O].  A setter step is that many A/B edges; phase mode 1 counts each edge [I, sibling TPU].
+ *  front dial = the FG capture block at 0xF48081E0 channel 0, position +0x08 (low 16 bits) / +0x0C, read by
+ *    CBearFgRingDial (0x856F62), key code 0x10000013 [O code, I that this ring is the front dial].  One detent is
+ *    4386 counts: (4386*60+128)>>8 = 1028, the value the camera reports per detent [I].
+ *  Direction: positive = counter up = clockwise [A].
+ *  touch = controller at 7-bit 0x20 on CP i2c0 (DW_apb_i2c 0xF1012000, INTID 429), INT on P17.20 (active low)
+ *    [O CP driver 0x6AD132/0x6ACF30, Backup 0x0101003E, TAR 0x20 in run da-5].  Not reached in a run yet: the CP
+ *    first transfers to an undecoded device at 0x38, which plain storage never completes [U].
+ *    FocalTech-style map [I]: 0x02 TD_STATUS + two 6-byte
+ *    points (XH bits 7:6 event 0 down, 1 up, 2 contact, 3 none; YH bits 7:4 id), 0x91 a counter the driver
+ *    wants to change between reads, 0xA5 power mode.  Raw range 720x480; the driver scales to 640x480 [O].
+ *    Every other register reads 0 [U].  Other I2C addresses keep the plain-storage behaviour.
+ */
+/* test-block-begin: cp-input */
+#define CP_TOUCH_ADDR 0x20
+#define CP_TOUCH_FIFO 16
+#define CP_FG_PER_DETENT 4386
+
+typedef struct CpTouch {
+    uint32_t reg[0x40];             /* DW_apb_i2c i2c0 registers */
+    uint32_t latched, abrt;
+    uint8_t rx[CP_TOUCH_FIFO];
+    unsigned nrx;
+    bool open, recv, have_ptr, aborted, read_frame;
+    uint8_t ptr, pmode, beat;
+    uint16_t x, y;
+    uint8_t ev;                     /* 0 down, 1 up, 2 contact, 3 none */
+    bool int_low;
+    unsigned ncmd, nframe;          /* transfers to 0x20 and touch-report reads, for the cp-touch log line */
+} CpTouch;
+
+static CpTouch cp_tc = { .ev = 3 };
+
+/* TPU phase counting: one A/B edge per count, only while running (+0x2C bit 0) in mode 4 (+0x04). */
+static bool cp_dial_tpu_step(uint32_t *r, int counts)
+{
+    if (!(r[0x2C >> 2] & 1) || (r[0x04 >> 2] & 0xF) != 4) {
+        return false;
+    }
+    r[0x14 >> 2] = (r[0x14 >> 2] & ~0xFFFFu) | ((r[0x14 >> 2] + counts) & 0xFFFF);
+    return true;
+}
+
+static uint8_t cp_touch_reg(CpTouch *t, uint8_t a)
+{
+    bool down = t->ev == 0 || t->ev == 2;
+
+    switch (a) {
+    case 0x02: return down;
+    case 0x03: return (t->ev << 6) | ((t->x >> 8) & 0xF);
+    case 0x04: return t->x & 0xFF;
+    case 0x05: return (t->y >> 8) & 0xF;                /* id 0 */
+    case 0x06: return t->y & 0xFF;
+    case 0x09: return 0xC0;                             /* second point: no event */
+    case 0x0B: return 0xF0;
+    case 0x91: return ++t->beat;
+    case 0xA5: return t->pmode;
+    default:   return 0;
+    }
+}
+
+/* A frame was read: a press becomes a contact, a lift is gone. */
+static void cp_touch_frame_done(CpTouch *t)
+{
+    t->ev = t->ev == 0 ? 2 : t->ev == 1 ? 3 : t->ev;
+    t->int_low = false;
+}
+
+static void cp_touch_stop(CpTouch *t)
+{
+    t->open = t->have_ptr = false;
+    if (t->read_frame) {
+        t->read_frame = false;
+        cp_touch_frame_done(t);
+    }
+}
+
+/* IC_DATA_CMD write: bit 8 read, bit 9 STOP, bit 10 RESTART */
+static void cp_touch_data_cmd(CpTouch *t, uint32_t cmd)
+{
+    bool recv = (cmd >> 8) & 1;
+
+    if (!(t->reg[0x6C >> 2] & 1) || t->aborted || (t->reg[0x04 >> 2] & 0x7F) != CP_TOUCH_ADDR) {
+        return;
+    }
+    if (!t->open || (cmd & (1u << 10)) || recv != t->recv) {
+        if (!recv) {
+            t->have_ptr = false;
+        }
+        t->open = true;
+        t->recv = recv;
+        t->latched |= (1u << 10) | (1u << 8);
+    }
+    t->ncmd++;
+    if (recv) {
+        t->read_frame |= t->ptr == 0x02;
+        t->nframe += t->ptr == 0x02;
+        if (t->nrx < CP_TOUCH_FIFO) {
+            t->rx[t->nrx++] = cp_touch_reg(t, t->ptr++);
+        } else {
+            t->latched |= 1u << 1;
+        }
+    } else if (!t->have_ptr) {
+        t->ptr = cmd & 0xFF;
+        t->have_ptr = true;
+    } else {
+        if (t->ptr == 0xA5) {
+            t->pmode = cmd & 0xFF;
+        }
+        t->ptr++;
+    }
+    if (cmd & (1u << 9)) {
+        cp_touch_stop(t);
+        t->latched |= 1u << 9;
+    }
+}
+
+static uint32_t cp_touch_raw(const CpTouch *t)
+{
+    uint32_t raw = t->latched;
+
+    if ((t->reg[0x6C >> 2] & 1) && (t->reg[0x04 >> 2] & 0x7F) == CP_TOUCH_ADDR) {
+        raw |= 1u << 4;                                 /* TX_EMPTY: commands run in the write */
+    }
+    if (t->nrx > (t->reg[0x38 >> 2] & 0xFF)) {
+        raw |= 1u << 2;
+    }
+    return raw;
+}
+
+static bool cp_touch_irq_level(const CpTouch *t)
+{
+    return (cp_touch_raw(t) & t->reg[0x30 >> 2]) != 0;
+}
+
+static uint32_t cp_touch_i2c_read(CpTouch *t, unsigned off)
+{
+    switch (off) {
+    case 0x10: {
+        uint32_t b = 0;
+
+        if (!t->nrx) {
+            t->latched |= 1u << 0;
+        } else {
+            b = t->rx[0];
+            memmove(t->rx, t->rx + 1, --t->nrx);
+        }
+        return b;
+    }
+    case 0x2C: return cp_touch_raw(t) & t->reg[0x30 >> 2];
+    case 0x34: return cp_touch_raw(t);
+    case 0x40: t->latched = 0; t->aborted = false; t->abrt = 0; return 0;
+    case 0x44: t->latched &= ~(1u << 0); return 0;
+    case 0x48: t->latched &= ~(1u << 1); return 0;
+    case 0x4C: t->latched &= ~(1u << 3); return 0;
+    case 0x54: t->latched &= ~(1u << 6); t->aborted = false; t->abrt = 0; return 0;
+    case 0x5C: t->latched &= ~(1u << 8); return 0;
+    case 0x60: t->latched &= ~(1u << 9); return 0;
+    case 0x64: t->latched &= ~(1u << 10); return 0;
+    case 0x70: return 6u | (t->nrx ? 8u : 0) | (t->nrx == CP_TOUCH_FIFO ? 16u : 0);
+    case 0x74: return 0;
+    case 0x78: return t->nrx;
+    case 0x80: return t->abrt;
+    case 0x9C: return t->reg[0x6C >> 2] & 1;
+    case 0xF4: return 0x000F0F00;                       /* [A] FIFO depth 16/16 */
+    default:   return t->reg[off >> 2];
+    }
+}
+
+static void cp_touch_i2c_write(CpTouch *t, unsigned off, uint32_t v)
+{
+    if (off == 0x10) {
+        cp_touch_data_cmd(t, v);
+        return;
+    }
+    t->reg[off >> 2] = v;
+    if (off == 0x6C && !(v & 1)) {
+        cp_touch_stop(t);
+        t->nrx = 0;
+        t->latched = 0;
+        t->aborted = false;
+    }
+}
+
+/* "x,y,down|move|up" in panel coordinates; false with t unchanged when the request makes no sense. */
+static bool cp_touch_request(CpTouch *t, const char *s)
+{
+    unsigned x, y;
+    char what[8];
+    bool down = t->ev == 0 || t->ev == 2;
+
+    if (sscanf(s, "%u,%u,%7s", &x, &y, what) != 3 || x >= 720 || y >= 480) {
+        return false;
+    }
+    if (!strcmp(what, "down")) {
+        t->ev = 0;
+    } else if (!strcmp(what, "move") && down) {
+        t->ev = 2;
+    } else if (!strcmp(what, "up") && down) {
+        t->ev = 1;
+    } else {
+        return false;
+    }
+    t->x = x;
+    t->y = y;
+    t->int_low = true;
+    return true;
+}
+
+/* "rear|wheel|front:+n|-n" -> dial index 0..2 and detents */
+static bool cp_dial_token(const char *s, int *dial, int *detents)
+{
+    static const char *const name[3] = { "rear", "wheel", "front" };
+    const char *colon = strchr(s, ':');
+    char *end;
+    long n;
+
+    if (!colon) {
+        return false;
+    }
+    n = strtol(colon + 1, &end, 10);
+    if (end == colon + 1 || *end || !n || n < -32 || n > 32) {
+        return false;
+    }
+    for (int i = 0; i < 3; i++) {
+        if ((size_t)(colon - s) == strlen(name[i]) && !strncmp(s, name[i], colon - s)) {
+            *dial = i;
+            *detents = n;
+            return true;
+        }
+    }
+    return false;
+}
+/* test-block-end: cp-input */
+
+static bool cp_input = true;
+static uint32_t cp_fg_pos;                  /* FG channel 0 position */
+static uint32_t *cp_dial_tpu_regs[2];       /* TPU units 4 (rear) and 5 (wheel) */
+static qemu_irq cp_touch_i2c_irq;
+static char *cp_input_last[2];
+
+static void cp_touch_lines(void)
+{
+    if (cp_touch_i2c_irq) {
+        qemu_set_irq(cp_touch_i2c_irq, cp_touch_irq_level(&cp_tc));
+    }
+    if (cp_ctl_gpio) {
+        qemu_set_irq(qdev_get_gpio_in(cp_ctl_gpio, 17 * 32 + 20), !cp_tc.int_low);
+    }
+}
+
 static uint64_t cp_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     CpRegs *s = opaque;
     uint32_t v = s->r[off >> 2];
+
+    if (cp_input && s->base == 0xF1012000 && off < 0x1000) {
+        bool was_low = cp_tc.int_low;
+
+        v = cp_touch_i2c_read(&cp_tc, off & ~3ULL);
+        if (was_low != cp_tc.int_low) {
+            cp_touch_lines();
+        } else if (cp_touch_i2c_irq) {
+            qemu_set_irq(cp_touch_i2c_irq, cp_touch_irq_level(&cp_tc));
+        }
+        return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+    }
+    if (cp_input && s->base + (off & ~3ULL) == 0xF48081E8) {
+        v = cp_fg_pos & 0xFFFF;
+    } else if (cp_input && s->base + (off & ~3ULL) == 0xF48081EC) {
+        v = cp_fg_pos >> 16;
+    }
 
     if (cp_is_scu_pll(s->base + off) && (v & BIT(27))) {
         v |= BIT(24);
@@ -8155,6 +8429,17 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
 
         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
+    }
+    if (cp_input && s->base == 0xF1012000 && off < 0x1000) {
+        bool was_low = cp_tc.int_low;
+
+        cp_touch_i2c_write(&cp_tc, word, v);
+        if (was_low != cp_tc.int_low) {
+            cp_touch_lines();
+        } else if (cp_touch_i2c_irq) {
+            qemu_set_irq(cp_touch_i2c_irq, cp_touch_irq_level(&cp_tc));
+        }
+        return;
     }
     cp_port_capture(s, word, v);
     if (cp_cev_write(s, word, v)) {     /* cp-camcore-events: no-op unless on */
@@ -13112,6 +13397,11 @@ static void sony_a6700_cp_init_body(MachineState *machine)
      * NOT modelled: a poll on TFE/RFNE/ACTIVITY will spin or fail.
      */
     cp_create_regs(sysmem, "cp-i2c", 0xF1012000, 5 * 0x1000, false);
+    if (cp_input) {
+        cp_touch_i2c_irq = qdev_get_gpio_in(gic, 429 - 32);   /* [O] CP i2c0 INTID 0x1AD */
+        error_printf("sony-a6700-cp: cp-input=on: touch controller 0x20 on i2c0 (INT P17.20), dials on TPU 4/5 "
+                     "and FG 0xF48081E8 (cp-dial, cp-touch) [O/I/A]\n");
+    }
     /*
      * [A] Scaffold windows reached only after the unit-config stream resolves
      * and INIT1 continues past 0xC0135E (run 040, diagnostic mmio-stop=off):
@@ -13238,8 +13528,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (s->cp_tpu) {
         cp_tpu_on = true;
         cp_create_regs(sysmem, "cp-tpu3", 0xF100E000, 0x1000, false);
-        cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false);
-        cp_create_regs(sysmem, "cp-tpu5", 0xF1010000, 0x1000, false);
+        cp_dial_tpu_regs[0] = ((CpRegs *)cp_create_regs(sysmem, "cp-tpu4", 0xF100F000, 0x1000, false)->opaque)->r;
+        cp_dial_tpu_regs[1] = ((CpRegs *)cp_create_regs(sysmem, "cp-tpu5", 0xF1010000, 0x1000, false)->opaque)->r;
         cp_create_regs(sysmem, "cp-tpu6", 0xF1011000, 0x1000, false);
         error_printf("sony-a6700-cp: cp-tpu=on (E9870, plan AH): PBL TPU counters units 3..6 "
                      "0xF100E000 / 0xF100F000 / 0xF1010000 / 0xF1011000 "
@@ -14810,6 +15100,67 @@ static char *cp_get_gpio_pin(Object *obj, Error **errp)
 static void cp_set_gpio_pin(Object *obj, const char *value, Error **errp)
 {
     cp_set_ctl(value, 1, errp);
+    if (cp_gpioint_reg[2] | cp_gpioint_reg[3]) {    /* does the edge reach the GIC? (HE/LE/OEMASK of port 17) */
+        error_printf("sony-a6700-cp: cp-gpio-pin %s: cp-gpioint HE 0x%x LE 0x%x OEMASK 0x%x\n", value,
+                     cp_gpioint_reg[2], cp_gpioint_reg[3], cp_gpioint_reg[4]);
+    }
+}
+
+/* cp-input (default on) and its runtime inputs; contract before cp_regs_read */
+static bool cp_get_cp_input(Object *obj, Error **errp)
+{
+    return cp_input;
+}
+
+static void cp_set_cp_input(Object *obj, bool value, Error **errp)
+{
+    cp_input = value;
+}
+
+static char *cp_get_dial(Object *obj, Error **errp)
+{
+    return g_strdup(cp_input_last[0] ? cp_input_last[0] : "");
+}
+
+static void cp_set_dial(Object *obj, const char *value, Error **errp)
+{
+    int dial, n;
+
+    if (!cp_input || !cp_dial_token(value, &dial, &n)) {
+        error_setg(errp, "cp-dial: '%s' is not rear|wheel|front:+-1..32 (needs cp-input)", value);
+        return;
+    }
+    if (dial == 2) {
+        cp_fg_pos += n * CP_FG_PER_DETENT;
+    } else if (!cp_dial_tpu_regs[dial] || !cp_dial_tpu_step(cp_dial_tpu_regs[dial], n * (dial ? 4 : 1))) {
+        error_printf("sony-a6700-cp: cp-dial %s: TPU unit %d is not counting, edges lost\n", value, 4 + dial);
+    }
+    g_free(cp_input_last[0]);
+    cp_input_last[0] = g_strdup(value);
+}
+
+static char *cp_get_touch(Object *obj, Error **errp)
+{
+    return g_strdup(cp_input_last[1] ? cp_input_last[1] : "");
+}
+
+static void cp_set_touch(Object *obj, const char *value, Error **errp)
+{
+    bool was_low = cp_tc.int_low;
+
+    if (!cp_input || !cp_touch_request(&cp_tc, value)) {
+        error_setg(errp, "cp-touch: '%s' is not x<720,y<480,down|move|up (move/up need a finger down)", value);
+        return;
+    }
+    if (was_low && cp_ctl_gpio) {   /* an unread report: pulse INT so the new one has an edge */
+        qemu_set_irq(qdev_get_gpio_in(cp_ctl_gpio, 17 * 32 + 20), 1);
+    }
+    cp_touch_lines();
+    error_printf("sony-a6700-cp: cp-touch %s: cp-gpioint OEMASK 0x%x, i2c0 enable %u tar 0x%x mask 0x%x, "
+                 "%u commands, %u report reads\n", value, cp_gpioint_reg[4], cp_tc.reg[0x6C >> 2] & 1,
+                 cp_tc.reg[0x04 >> 2], cp_tc.reg[0x30 >> 2], cp_tc.ncmd, cp_tc.nframe);
+    g_free(cp_input_last[1]);
+    cp_input_last[1] = g_strdup(value);
 }
 
 /* E9870 cp-evsel-u1 */
@@ -15976,6 +16327,17 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-gpio-pin",
         "[harness] bv-controls: CP GPIO input level, <port>.<pin>=<0|1> separated by '/' (e.g. "
         "17.9=0); goes through the a6700-gpio input line and the cp-gpioint interrupt stage");
+    object_class_property_add_bool(oc, "cp-input", cp_get_cp_input, cp_set_cp_input);
+    object_class_property_set_description(oc, "cp-input",
+        "[model] touch controller on CP i2c0 (0x20, INT P17.20), rear dial and control wheel on TPU units 4/5, "
+        "front dial on the FG capture block; contracts from cpapp-b.bin (default: on, =off leaves the "
+        "i2c0 and FG words plain storage)");
+    object_class_property_add_str(oc, "cp-dial", cp_get_dial, cp_set_dial);
+    object_class_property_set_description(oc, "cp-dial",
+        "[harness] turn a dial: rear|wheel|front:+n|-n detents (positive = clockwise [A])");
+    object_class_property_add_str(oc, "cp-touch", cp_get_touch, cp_set_touch);
+    object_class_property_set_description(oc, "cp-touch",
+        "[harness] finger on the panel: x,y,down|move|up in 720x480 panel coordinates");
     object_class_property_add_bool(oc, "cp-evsel-u1", cp_get_cp_evsel_u1, cp_set_cp_evsel_u1);
     object_class_property_set_description(oc, "cp-evsel-u1",
         "[model] E9870: event-router unit 1 at 0xF4840000, a mirror of the unit-2 model (same IP "

@@ -734,6 +734,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-dial": {
+    "group": "harness",
+    "type": "str"
+   },
    "cp-disp-latch": {
     "group": "model",
     "type": "bool"
@@ -807,6 +811,10 @@
     "type": "str"
    },
    "cp-imager-p2s": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-input": {
     "group": "model",
     "type": "bool"
    },
@@ -1017,6 +1025,10 @@
    "cp-tlb-retention": {
     "group": "model",
     "type": "bool"
+   },
+   "cp-touch": {
+    "group": "harness",
+    "type": "str"
    },
    "cp-tpu": {
     "group": "model",
