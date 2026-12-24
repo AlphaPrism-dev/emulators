@@ -7523,6 +7523,8 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio, DeviceState *
         qdev_connect_gpio_out_named(gpio, "prsnt", 0,
                                     qdev_get_gpio_in_named(dev, "prsnt-in", 0));
     }
+    /* the CP's XPOWEROFF (P1.3): every change is a LINE id 7 frame to the AP */
+    qdev_connect_gpio_out_named(gpio, "cpoff", 0, qdev_get_gpio_in_named(dev, "cpoff-in", 0));
     cp_spi0_bootmode_base = cp_scu_bootmode;
     a6700_spi0_set_scu_handler(dev, cp_spi0_scu, s);
     cp_spi0_dev = dev;

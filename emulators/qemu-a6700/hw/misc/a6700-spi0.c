@@ -282,6 +282,7 @@ struct A6700Spi0State {
     qemu_irq irq;
     qemu_irq line_out;
     qemu_irq prsnt_out;        /* plan Q.1 AP: the CP's PRSNT net (plan R.1: direct, no inverter) */
+    qemu_irq cpoff_out;        /* AP: the CP's XPOWEROFF net (LINE id 7) */
     CharBackend chr;
     uint32_t role;
 
@@ -302,6 +303,8 @@ struct A6700Spi0State {
     int local_level;
     int prsnt_remote;          /* plan Q.1 AP: the CP's PRSNT level (0 until a frame, plan R.1) */
     int local_prsnt;           /* plan Q.1 CP: the PRSNT level this side drives (0 until driven, plan R.1) */
+    int cpoff_remote;          /* AP: the CP's XPOWEROFF level (0 until a frame) */
+    int local_cpoff;           /* CP: the XPOWEROFF level this side drives */
     int sync_max;              /* -1: no SYNC pending */
     uint32_t discard;          /* words of an XFER sent before a reset, dropped on return */
     uint32_t overruns, xfers, words, logged, cfg_logged;
@@ -1292,6 +1295,12 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
         spi0_master_resp(s, p, len / 2);
         return;
     case A6700_SPI0_LINK_LINE:
+        if (len == 2 && p[0] == A6700_SPI0_LINE_CP_OFF && p[1] <= 1 && master) {
+            s->cpoff_remote = p[1];
+            qemu_set_irq(s->cpoff_out, s->cpoff_remote);
+            error_printf("a6700-spi0 (%s): peer XPOWEROFF -> %u\n", spi0_side(s), p[1]);
+            return;
+        }
         if (len == 2 && p[0] == A6700_SPI0_LINE_PRSNT && p[1] <= 1 && master && spi0_prsnt_on) {
             /* plan Q.1 (R.1): the CP's PRSNT net (CP -> AP), direct to P17.7 */
             s->prsnt_remote = p[1];
@@ -1409,6 +1418,8 @@ static void spi0_event(void *opaque, QEMUChrEvent event)
         qemu_set_irq(s->line_out, 1);
         s->prsnt_remote = 0;                 /* plan R.1: no peer drives the net, so it is pulled down */
         qemu_set_irq(s->prsnt_out, 0);
+        s->cpoff_remote = 0;
+        qemu_set_irq(s->cpoff_out, 0);
     }
 }
 
@@ -1928,6 +1939,21 @@ static void spi0_prsnt_in(void *opaque, int n, int level)
     spi0_send_prsnt(s);
 }
 
+/* CP: its XPOWEROFF output (P1.3 as driven); every change is a LINE id 7 frame to the AP */
+static void spi0_cpoff_in(void *opaque, int n, int level)
+{
+    A6700Spi0State *s = opaque;
+    uint8_t b[2] = { A6700_SPI0_LINE_CP_OFF, !!level };
+
+    if (s->local_cpoff == !!level) {
+        return;
+    }
+    s->local_cpoff = !!level;
+    if (s->role == A6700_SPI0_ROLE_SLAVE && spi0_greeted(s)) {
+        spi0_send(s, A6700_SPI0_LINK_LINE, b, sizeof(b));
+    }
+}
+
 /*
  * plan AM doorbell: every level change of a sender pin is one MEM_LINE pulse, stamped now and queued with the
  * stores (a pulse never coalesces with a store).  in 0 = AP P18.9 (id 3), 1 = AP P18.8 (id 4), 2 = CP P18.3
@@ -1977,6 +2003,7 @@ static void spi0_reset(DeviceState *dev)
     /* the peer keeps driving its line across our reset (created after the GPIO block) */
     qemu_set_irq(s->line_out, s->remote_level);
     qemu_set_irq(s->prsnt_out, s->prsnt_remote);
+    qemu_set_irq(s->cpoff_out, s->cpoff_remote);
     spi0_update_irq(s);
 }
 
@@ -1997,6 +2024,8 @@ static void spi0_realize(DeviceState *dev, Error **errp)
     s->local_level = 1;
     s->prsnt_remote = 0;                     /* plan R.1: pulled down until a frame / the CP's drive */
     s->local_prsnt = 0;
+    s->cpoff_remote = 0;
+    s->local_cpoff = 0;
     s->sync_max = -1;
     s->last_tx = 0xFFFF;
     s->flush_bh = qemu_bh_new(spi0_master_flush, s);
@@ -2022,6 +2051,8 @@ static void spi0_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->line_out, "line-out", 1);
     qdev_init_gpio_in_named(DEVICE(obj), spi0_prsnt_in, "prsnt-in", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->prsnt_out, "prsnt-out", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), spi0_cpoff_in, "cpoff-in", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->cpoff_out, "cpoff-out", 1);
     qdev_init_gpio_in_named(DEVICE(obj), spi0_bell_in, "bell-in", 4);
     qdev_init_gpio_out_named(DEVICE(obj), spi0_bell_out, "bell-out", 4);
 }

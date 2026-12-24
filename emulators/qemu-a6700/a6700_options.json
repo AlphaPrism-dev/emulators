@@ -292,6 +292,10 @@
     "group": "harness",
     "type": "str"
    },
+   "cp-off-net": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-opt-reply": {
     "group": "stand-in",
     "type": "bool"

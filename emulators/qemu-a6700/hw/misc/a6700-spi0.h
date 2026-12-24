@@ -39,6 +39,8 @@
 #define A6700_SPI0_LINE_AP_P18_8  4
 #define A6700_SPI0_LINE_CP_P18_3  5
 #define A6700_SPI0_LINE_CP_P18_2  6
+/* LINE id 7 (CP -> AP): the CP's XPOWEROFF level, its P1.3, wired to AP P1.3 (the AP's C2M_OFF) */
+#define A6700_SPI0_LINE_CP_OFF    7
 
 /* plan Q.3 / AM MEM_RD_RESP status */
 #define A6700_SPI0_MEM_OK          0  /* the n bytes follow */

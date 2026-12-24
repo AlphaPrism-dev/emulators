@@ -5844,6 +5844,14 @@ static uint32_t a6700_gpio_drive_last[A6700_GPIO_NPORT];
 #define A6700_PRSNT_CP_PIN 21
 static qemu_irq a6700_gpio_prsnt_line;
 static uint32_t a6700_gpio_prsnt_last;
+/*
+ * CP XPOWEROFF (CP P1.3, [O] the CP's tomco.txt xpoweroff_port_ch=1/bit=3): the CP firmware sets it as its
+ * last act before the WFE halt. It is the AP's C2M_OFF input, P1.3 ([O] Backup 0xF909B5/B6, upm.ko
+ * inacting_cp waits for 1). The net is WDATA when DIR is set and 0 otherwise [A: pull-down].
+ */
+#define A6700_CPOFF_PIN (1 * A6700_GPIO_NPIN + 3)
+static qemu_irq a6700_gpio_cpoff_line;
+static uint32_t a6700_gpio_cpoff_last;
 
 static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
 {
@@ -5855,6 +5863,22 @@ static void a6700_gpio_drive_update(A6700GpioState *s, unsigned p)
     for (b = 0; changed; b++, changed >>= 1) {
         if (changed & 1) {
             qemu_set_irq(a6700_gpio_drive_line[p * A6700_GPIO_NPIN + b], (now >> b) & 1);
+        }
+    }
+    if (p == A6700_CPOFF_PIN / A6700_GPIO_NPIN) {
+        uint32_t off = ((s->out[p] & s->dir[p]) >> (A6700_CPOFF_PIN % A6700_GPIO_NPIN)) & 1;
+
+        static uint32_t latch_dir;
+        uint32_t ld = ((s->out[p] >> (A6700_CPOFF_PIN % A6700_GPIO_NPIN)) & 1) |
+                      (((s->dir[p] >> (A6700_CPOFF_PIN % A6700_GPIO_NPIN)) & 1) << 1);
+
+        if (ld != latch_dir) {
+            latch_dir = ld;
+            error_printf("a6700-gpio1: P1.3 latch %u dir %u\n", ld & 1, ld >> 1);
+        }
+        if (off != a6700_gpio_cpoff_last) {
+            a6700_gpio_cpoff_last = off;
+            qemu_set_irq(a6700_gpio_cpoff_line, off);
         }
     }
     if (p == 0) {
@@ -6277,6 +6301,7 @@ static void a6700_gpio_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), a6700_gpio_drive_line, "drive",
                              A6700_GPIO_NPORT * A6700_GPIO_NPIN);
     qdev_init_gpio_out_named(DEVICE(obj), &a6700_gpio_prsnt_line, "prsnt", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &a6700_gpio_cpoff_line, "cpoff", 1);
 }
 
 static const VMStateDescription vmstate_a6700_gpio = {
@@ -21081,6 +21106,19 @@ static void sony_a6700_set_cp_udate(Object *obj, Visitor *v, const char *name,
     ((SonyA6700MachineState *)obj)->cp_udate_ms = value;
 }
 
+/* cp-off-net: file scope keeps the rung layout */
+static bool a6700_cp_off_net = true;
+
+static bool sony_a6700_get_cp_off_net(Object *obj, Error **errp)
+{
+    return a6700_cp_off_net;
+}
+
+static void sony_a6700_set_cp_off_net(Object *obj, bool value, Error **errp)
+{
+    a6700_cp_off_net = value;
+}
+
 /*
  * bt-hci: BCM4339 Bluetooth on uart3 (a6700-bcm-bt.h); file scope keeps the rung layout.
  */
@@ -22904,6 +22942,11 @@ static void a6700_create_spi0(SonyA6700MachineState *ms, DeviceState *gic)
          */
         qdev_connect_gpio_out_named(dev, "prsnt-out", 0,
                                     qdev_get_gpio_in(ms->gpio_dev, A6700_PRSNT_GPIO_LINE));
+    }
+    if (a6700_cp_off_net && ms->gpio_dev) {
+        /* the CP's XPOWEROFF enters AP P1.3 as its pad input (the AP's C2M_OFF) */
+        qdev_connect_gpio_out_named(dev, "cpoff-out", 0,
+                                    qdev_get_gpio_in(ms->gpio_dev, A6700_CPOFF_PIN));
     }
     a6700_spi0_dev = dev;
     a6700_spi0_set_rev_check(dev, a6700_spi0_rev_check, NULL);     /* plan AM: CP -> AP stores and loads */
@@ -26292,6 +26335,11 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[model] BCM4339 Wi-Fi as an SDIO card on the MMC2 "
                                           "host 0xF10D8000, SPI 178; scans find nothing, no "
                                           "network backend (default on)");
+    object_class_property_add_bool(oc, "cp-off-net", sony_a6700_get_cp_off_net,
+                                   sony_a6700_set_cp_off_net);
+    object_class_property_set_description(oc, "cp-off-net",
+                                          "[model] the CP's XPOWEROFF (CP P1.3) on AP P1.3 over the SPI0 "
+                                          "link: the AP's power-off waits for it (default on)");
     object_class_property_add_bool(oc, "bt-hci", sony_a6700_get_bt_hci,
                                    sony_a6700_set_bt_hci);
     object_class_property_set_description(oc, "bt-hci",
