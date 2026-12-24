@@ -471,6 +471,16 @@ static void spi0_send_line(A6700Spi0State *s)
     }
 }
 
+/* The CP's XPOWEROFF level, a LINE id 7 frame to the AP. */
+static void spi0_send_cpoff(A6700Spi0State *s)
+{
+    uint8_t b[2] = { A6700_SPI0_LINE_CP_OFF, (uint8_t)s->local_cpoff };
+
+    if (s->role == A6700_SPI0_ROLE_SLAVE && spi0_greeted(s)) {
+        spi0_send(s, A6700_SPI0_LINK_LINE, b, sizeof(b));
+    }
+}
+
 /* plan Q.1: the CP's PRSNT net level, a stamped LINE frame on every change and once per HELLO. */
 static void spi0_send_prsnt(A6700Spi0State *s)
 {
@@ -1270,6 +1280,9 @@ static void spi0_handle(A6700Spi0State *s, uint8_t type, const uint8_t *p, uint3
         }
         spi0_send_line(s);
         spi0_send_prsnt(s);
+        if (s->local_cpoff) {
+            spi0_send_cpoff(s);         /* driven before the link opened; the peer assumes 0 */
+        }
         if (master) {
             spi0_kick(s);
         }
@@ -1943,15 +1956,12 @@ static void spi0_prsnt_in(void *opaque, int n, int level)
 static void spi0_cpoff_in(void *opaque, int n, int level)
 {
     A6700Spi0State *s = opaque;
-    uint8_t b[2] = { A6700_SPI0_LINE_CP_OFF, !!level };
 
     if (s->local_cpoff == !!level) {
         return;
     }
     s->local_cpoff = !!level;
-    if (s->role == A6700_SPI0_ROLE_SLAVE && spi0_greeted(s)) {
-        spi0_send(s, A6700_SPI0_LINK_LINE, b, sizeof(b));
-    }
+    spi0_send_cpoff(s);
 }
 
 /*
