@@ -3606,7 +3606,8 @@ static void dw_line_send(unsigned id, bool level)
  * (0x2AA8C, else error class 6 code 0x20, which the AP shows as a camera error); at rest the firmware requires <= 521
  * (0x144E2).  With MCU revision >= 2 each position is a rising edge of INT00_2 that captures the timer by DMA.
  * So one release plays one course on both signals: the sensor's value for the comparator path and a pulse on INT00_2
- * for the capture path.  The drive P66 changing (recharge) returns the sensor to its rest value.
+ * for the capture path.  A completed recharge (P65 falls) returns the sensor to its rest value: state 7 still reads
+ * the closed blades after it has set P66 [O co-sim].
  * [I] P4C releases the curtain and the pulse follows the sensor's three crossings.  [A] the times and values.
  */
 /* test-block-begin: darwin-curtain */
@@ -3762,6 +3763,8 @@ static void dw_shutter_fire(void *opaque)
     dw_shutter_set(busy);
     if (busy) {
         timer_mod(dw_shutter_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DW_SHUTTER_CHARGE_NS);
+    } else {
+        dw_curtain_open();      /* [A] the finished charge has moved the blades back */
     }
 }
 
@@ -3773,7 +3776,6 @@ static void dw_shutter_update(void)
         return;
     }
     dw_shutter_drive = drive;
-    dw_curtain_open();
     error_printf("sony-a6700-darwin: shutter drive P66 %u (icount %" PRId64 ")\n", drive, dw_icount());
     if (!dw_shutter_timer) {
         dw_shutter_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_shutter_fire, NULL);
