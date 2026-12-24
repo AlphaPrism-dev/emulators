@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH 28/29] a6700 patch rr_stop_park
+
+Round-robin TCG with -icount: after a stop the vCPU thread ran one more pass and
+dropped the BQL before it parked. The main thread ran vm_stop(), and sometimes the
+next cont, before or after that point as the host scheduled it, so the vCPU cursor
+(the core rotation), the parallel-time round and queued CPU work after the resume
+depended on host timing: same binary, different guest interleaving under load.
+The thread now parks inside rr_wait_io_event() holding the BQL from the stop
+request until the resume.
+---
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index af3296b..51c042c 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -363,29 +363,46 @@ static void rr_stop_kick_timer(void)
+     }
+ }
+ 
++static void rr_pt_close_round(void);
++
+ static void rr_wait_io_event(void)
+ {
+     CPUState *cpu;
+ 
+-    while (all_cpu_threads_idle()) {
+-        if (!rr_any_vcpu_stopped()) {
+-            rr_stop_kick_timer();   /* a6700: a stop keeps the kick phase */
+-            /*
+-             * a6700 (patch_icount_det.py, E9463): -icount sleep=off warp here, with every
+-             * slice accounted, instead of in the main loop; the caller's
+-             * icount_handle_deadline() then runs the due timers in this thread.
+-             */
+-            if (icount_det_warp()) {
+-                break;
++    for (;;) {
++        while (all_cpu_threads_idle()) {
++            if (!rr_any_vcpu_stopped()) {
++                rr_stop_kick_timer();   /* a6700: a stop keeps the kick phase */
++                /*
++                 * a6700 (patch_icount_det.py, E9463): -icount sleep=off warp here, with every
++                 * slice accounted, instead of in the main loop; the caller's
++                 * icount_handle_deadline() then runs the due timers in this thread.
++                 */
++                if (icount_det_warp()) {
++                    break;
++                }
+             }
++            qemu_cond_wait_bql(first_cpu->halt_cond);
+         }
+-        qemu_cond_wait_bql(first_cpu->halt_cond);
+-    }
+ 
+-    rr_start_kick_timer();
++        rr_start_kick_timer();
+ 
+-    CPU_FOREACH(cpu) {
+-        qemu_process_cpu_events_common(cpu);
++        CPU_FOREACH(cpu) {
++            qemu_process_cpu_events_common(cpu);
++        }
++
++        /*
++         * a6700: a stop is parked here, until the resume, without giving up the BQL in between.
++         * Returning to the caller would let it drop the BQL while the vm_stop() or even the next
++         * cont raced it: the vCPU cursor, the parallel-time round and the timers it then ran
++         * depended on which thread the host let in first.
++         */
++        if (!icount_enabled() || !rr_any_vcpu_stopped()) {
++            return;
++        }
++        if (tcg_rr_pt_open() && !rr_resume.valid) {
++            rr_pt_close_round();    /* a stop between rounds: the next one opens after the resume */
++        }
+     }
+ }
+ 
