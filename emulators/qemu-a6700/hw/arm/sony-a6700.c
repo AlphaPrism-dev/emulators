@@ -4095,7 +4095,10 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
  * AP SABIN vector units (0xF3070000, 0xF3080000, 0xF3170000, 0xF3180000), the engines the
  * av-cam core runs microcode on (images "sa_sabin_*", header magic 0x91130AAA).  [O] av-cam
  * driver: program address +0x30/+0x60, parameter block addresses (word addresses) +0x110..,
- * +0x00 bit0 interrupt enable, +0x04 bit0 run, interrupts INTID 0x57..0x5A.
+ * +0x00 bit0 interrupt enable, +0x04 bit0 run.  Each unit has three interrupt channels with
+ * status +0x100, pending +0x104 (write 1 to clear) and enable +0x108 (channels 1 and 2 at
+ * +0x140 and +0x200); channel 0 is the end of a job.  [O] av-cam's handler table: INTID
+ * 0x2A + 3 * unit for channel 0.  [A] its pending bit 0, and that the run bit drops.
  * The program is recognised by its image name and done at high level; so far only
  * SA_FILL_0x01 (the VGA picture's black fill in front of a playback resize).  An unknown
  * program stays running: the firmware's watchdog reports it.  Its parameter block [I]:
@@ -4106,20 +4109,21 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
 #define A6700_APSABIN_DRAM      0x400000000ULL    /* 32-bit bus addresses of AP DRAM */
 #define A6700_APSABIN_MAX_DIM   8192
 #define A6700_APSABIN_BYTES_PER_US 1000           /* [A] the time a job takes */
+#define A6700_APSABIN_PENDING   (0x104 / 4)
+#define A6700_APSABIN_ENABLE    (0x108 / 4)
 
 typedef struct A6700ApSabin {
     MemoryRegion mr;
     qemu_irq irq;
     QEMUTimer *timer;
     uint32_t r[A6700_APSABIN_SIZE / 4];
-    bool done;
     bool level;
     unsigned refused;
 } A6700ApSabin;
 
 static void a6700_apsabin_update(A6700ApSabin *s)
 {
-    bool level = s->done && (s->r[0] & 1) && (s->r[1] & 1);
+    bool level = (s->r[0] & 1) && (s->r[A6700_APSABIN_PENDING] & s->r[A6700_APSABIN_ENABLE] & 0xFF);
 
     if (level != s->level) {
         s->level = level;
@@ -4131,7 +4135,9 @@ static void a6700_apsabin_done(void *opaque)
 {
     A6700ApSabin *s = opaque;
 
-    s->done = true;
+    s->r[1] &= ~1u;
+    s->r[0x100 / 4] |= 1;
+    s->r[A6700_APSABIN_PENDING] |= 1;
     a6700_apsabin_update(s);
 }
 
@@ -4184,6 +4190,11 @@ static void a6700_apsabin_write(void *opaque, hwaddr offset, uint64_t value, uns
     A6700ApSabin *s = opaque;
     uint32_t old = s->r[offset / 4];
 
+    if (offset == A6700_APSABIN_PENDING * 4) {
+        s->r[offset / 4] = old & ~(uint32_t)value;
+        a6700_apsabin_update(s);
+        return;
+    }
     s->r[offset / 4] = value;
     if (offset == 4) {
         if ((value & 1) && !(old & 1)) {
@@ -4198,7 +4209,6 @@ static void a6700_apsabin_write(void *opaque, hwaddr offset, uint64_t value, uns
             }
         } else if (!(value & 1)) {
             timer_del(s->timer);
-            s->done = false;
         }
     }
     a6700_apsabin_update(s);
@@ -4217,7 +4227,6 @@ static const VMStateDescription vmstate_a6700_apsabin = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(r, A6700ApSabin, A6700_APSABIN_SIZE / 4),
-        VMSTATE_BOOL(done, A6700ApSabin),
         VMSTATE_BOOL(level, A6700ApSabin),
         VMSTATE_TIMER_PTR(timer, A6700ApSabin),
         VMSTATE_END_OF_LIST()
@@ -4231,7 +4240,7 @@ static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
     for (unsigned i = 0; i < ARRAY_SIZE(base); i++) {
         A6700ApSabin *s = g_new0(A6700ApSabin, 1);
 
-        s->irq = qdev_get_gpio_in(gic, 0x57 - 32 + i);
+        s->irq = qdev_get_gpio_in(gic, 0x2A - 32 + 3 * i);
         s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_apsabin_done, s);
         memory_region_init_io(&s->mr, NULL, &a6700_apsabin_ops, s, "a6700-apsabin",
                               A6700_APSABIN_SIZE);
