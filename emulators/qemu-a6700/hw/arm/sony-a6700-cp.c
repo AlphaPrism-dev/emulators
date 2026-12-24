@@ -3986,6 +3986,46 @@ static struct {
     char *stems[CP_PNL_KEEP];
 } cp_pnl;
 
+/*
+ * cp-panel-dcs (default on, =off is the control): the DCS commands the rear panel itself obeys.
+ *   [O] the CP's display output port 0xF1250000 takes one packet header per write of +0x06C
+ *       (0x724DFA): byte 0 = data type, bytes 1 and 2 = the two header bytes.
+ *   [O] the panel driver's record table holds DT 0x15 cmd 0x36 (DCS set_address_mode), whose
+ *       parameter its mode scripts set to 0x00 / 0x40 / 0x80 / 0xC0 (PNL message 3), and DT 0x05
+ *       cmds 0x28 / 0x29 / 0x10 / 0x11 (display off / on, sleep in / out).
+ *   [W] MIPI DCS: address mode bit 6 reverses the column order, bit 7 the page order.
+ *   [I] the panel's columns are the horizontal axis of the 720 x 480 picture.
+ *   [A] the panel shows pictures until a display-off or sleep-in command arrives.
+ * The picture is the one on the glass in its own frame; touch positions stay in that frame.
+ * Long packets, other commands, the transfer status and read-back are not modelled.
+ */
+#define CP_PNL_DSI_BASE     0xF1250000ULL
+#define CP_PNL_DSI_HDR      0x6C
+static bool cp_panel_dcs = true;
+static struct {
+    uint8_t address_mode;
+    bool display_off, sleeping;
+} cp_dcs;
+
+static void cp_panel_dcs_header(uint32_t hdr)
+{
+    unsigned dt = hdr & 0x3F, cmd = (hdr >> 8) & 0xFF, arg = (hdr >> 16) & 0xFF;
+
+    if (dt == 0x15 && cmd == 0x36) {
+        cp_dcs.address_mode = arg;
+    } else if (dt == 0x05 && (cmd == 0x28 || cmd == 0x29)) {
+        cp_dcs.display_off = cmd == 0x28;
+    } else if (dt == 0x05 && (cmd == 0x10 || cmd == 0x11)) {
+        cp_dcs.sleeping = cmd == 0x10;
+    } else {
+        return;
+    }
+    error_printf("a6700-cp-panel: DCS 0x%02x 0x%02x at %" PRId64 " ns: address mode 0x%02x, display "
+                 "%s, sleep %s\n", cmd, dt == 0x15 ? arg : 0, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                 cp_dcs.address_mode, cp_dcs.display_off ? "off" : "on",
+                 cp_dcs.sleeping ? "in" : "out");
+}
+
 static void cp_panel_forget_old(void)
 {
     char *stem = cp_pnl.stems[cp_pnl.emitted % CP_PNL_KEEP];
@@ -4190,6 +4230,10 @@ static void cp_panel_frame(int64_t now)
     }
     cp_pnl.ticks++;
     cp_panel_video_frame();
+    if (cp_dcs.display_off || cp_dcs.sleeping) {
+        cp_panel_black("the panel is switched off (DCS display off / sleep in)", now);
+        return;
+    }
     video = cp_pnl.vid_w != 0;
     if (!cp_pnl.latched && !video) {
         cp_panel_black("VPH OSD port R5 is not armed (the CP selected no buffer)", now);
@@ -4249,7 +4293,11 @@ static void cp_panel_frame(int64_t now)
                 for (int i = 0; i < 3; i++) {
                     c[i] = (c[i] * a + (v8[i] * 15 + 127) / 255 * (15 - a) + 7) / 15;
                 }
-                stw_le_p(out + 2 * ((size_t)y * w + x), (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
+                uint32_t gx = cp_dcs.address_mode & 0x40 ? w - 1 - x : x;
+                uint32_t gy = cp_dcs.address_mode & 0x80 ? h - 1 - y : y;
+
+                stw_le_p(out + 2 * ((size_t)gy * w + gx),
+                         (uint16_t)((c[0] << 12) | (c[1] << 8) | (c[2] << 4) | 15));
             }
         }
         if (same && !memcmp(out, cp_pnl.img, bytes)) {
@@ -4267,6 +4315,10 @@ static void cp_panel_frame(int64_t now)
 /* After the store of a VPH extension-window word: GO of port R5 latches the registers, a clear stops it. */
 static void cp_panel_written(CpRegs *r, hwaddr word)
 {
+    if (cp_pnl.on && cp_panel_dcs && r->base == CP_PNL_DSI_BASE && word == CP_PNL_DSI_HDR) {
+        cp_panel_dcs_header(r->r[CP_PNL_DSI_HDR >> 2]);
+        return;
+    }
     if (!cp_pnl.on || r->base != CP_PNL_EXT_BASE) {
         return;
     }
@@ -4294,6 +4346,7 @@ static void cp_panel_create(void)
         error_printf("sony-a6700-cp: cp-panel=on inert: no scanout-dir, the panel picture is not written\n");
         return;
     }
+    a6700_snap_register("cp-panel-dcs", 0, &cp_dcs, sizeof(cp_dcs));
     cp_pnl.on = true;
     cp_pnl.t0_wall_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     error_printf("sony-a6700-cp: cp-panel=on: VPH OSD port R5 0xF42A1480 latched at GO, scanned out at the "
@@ -15604,6 +15657,16 @@ static void cp_set_cp_panel_video(Object *obj, bool value, Error **errp)
     cp_panel_video = value;
 }
 
+static bool cp_get_cp_panel_dcs(Object *obj, Error **errp)
+{
+    return cp_panel_dcs;
+}
+
+static void cp_set_cp_panel_dcs(Object *obj, bool value, Error **errp)
+{
+    cp_panel_dcs = value;
+}
+
 /* cp-isp (default on; file-scope, layout-neutral) */
 static bool cp_get_cp_isp(Object *obj, Error **errp)
 {
@@ -16533,6 +16596,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "[model] panel picture: the buffer the CP latches in VPH OSD port R5 (0xF42A1480) at GO, scanned out at the "
         "VPH_PNL tick (needs cp-vph-sync, cp-vph-ext-window and scanout-dir) as rgba4444 over black; an unarmed "
         "port gives a black panel; default: on, =off for a control");
+    object_class_property_add_bool(oc, "cp-panel-dcs", cp_get_cp_panel_dcs, cp_set_cp_panel_dcs);
+    object_class_property_set_description(oc, "cp-panel-dcs",
+        "[model] the rear panel obeys the DCS packets sent through 0xF1250000 +0x06C: address mode "
+        "0x36 (bit 6 mirrors columns, bit 7 pages [W]) and display off / sleep in = black picture; "
+        "needs cp-panel=on (default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-panel-video", cp_get_cp_panel_video, cp_set_cp_panel_video);
     object_class_property_set_description(oc, "cp-panel-video",
         "[model] video plane of cp-panel: VPH port R4 (0xF42A1400) with GO set is read at the VPH_PNL tick (address "
