@@ -97,6 +97,7 @@ typedef struct SonyA6700DarwinState {
 #define DW_CSIO_REGS    0x100       /* [W MP 1.19 p.711] the MFS block: 0x100 bytes; CSIO registers +0x00..+0x1F */
 #define DW_BAUD_NS      25          /* [A] idle count: 8 baud clocks of (BGR + 1) MFS clocks, 40 MHz = 25 ns */
 #define DW_EXTI_CH      32          /* [W MP §4 p.427] INT00..INT31 */
+#define DW_EXTI_PULSE_PORT 16       /* input word 16: not a GPIO port, the signal of a pad whose pin is unknown */
 
 typedef struct DwCsio {
     uint8_t reg[DW_CSIO_REGS];      /* SMR +0x00, SCR +0x01, ESCR +0x04, SSR +0x05, BGR +0x0C/+0x0D, FCR0 +0x14,
@@ -455,6 +456,11 @@ static unsigned exti_field(const uint32_t *w, unsigned ch)
 
 static bool exti_pin(unsigned ch, unsigned alt, unsigned *port, unsigned *pin)
 {
+    if (ch == 0 && alt == 3) {          /* INT00_2: the shutter's position pulse (darwin-shutter) [A] */
+        *port = DW_EXTI_PULSE_PORT;
+        *pin = 0;
+        return true;
+    }
     if (alt > 1) {
         return false;
     }
@@ -2328,6 +2334,14 @@ static bool bt_iosel_nonzero(unsigned o, unsigned size, uint32_t val)
 
 /* ------------------------------------------------------------------ file-scope state */
 
+/*
+ * darwin-mcu-rev [A], default on: 0x4002F000 bits 1:0.  The firmware reads it once (0x6988): revision = field + 1, and
+ * only asks "revision >= 2" (0x69B4).  With revision 1 the boot-time watch on ADC unit 1 keeps the comparator callback
+ * slot and the first curtain event of a shot is lost, so a camera that takes pictures reads at least 1 there [I]; the
+ * value itself is not measured [U].  =off: 0.
+ */
+#define DW_MCU_REV_CODE     1       /* [A] revision 2 */
+static bool dw_mcu_rev_on = true;
 enum { BK_STORE, BK_RAZ, BK_CRG, BK_IRQMON, BK_GPIO, BK_ADC, BK_CRC, BK_MFS5, BK_MFS0,
        BK_MFS3, BK_DMAC, BK_LVD, BK_EXTI, BK_MFS,       /* BK_MFS: MFS ch.1, 2, 4, 6, 7 (plan Z.1) */
        BK_BT,                                           /* BK_BT: Base Timer (plan AQ); base-timer=off: BK_STORE */
@@ -2350,7 +2364,7 @@ static DwBlock dw_blocks[] = {
     { 0x40025000, 0x1000, BK_BT,     "base-timer" },
     { 0x40027000, 0x0200, BK_ADC,    "adc" },
     { 0x4002E000, 0x1000, BK_STORE,  "cr-trim" },
-    { 0x4002F000, 0x1000, BK_RAZ,    "blk-2f000" },
+    { 0x4002F000, 0x1000, BK_RAZ,    "blk-2f000" },  /* +0 bits 1:0: the MCU revision (darwin-mcu-rev) */
     { 0x40030000, 0x1000, BK_EXTI,   "ext-int" },
     { 0x40031000, 0x1000, BK_IRQMON, "irq-batch" },
     { 0x40033000, 0x1000, BK_GPIO,   "gpio" },
@@ -2878,10 +2892,11 @@ static bool irqmon_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
  */
 static void dw_dmac_request(unsigned idreq, bool level);
 static void dw_dmac_service(void);
+static bool dw_int00_level;         /* INT00_2, driven by darwin-shutter */
 static void dw_exti_update(void)
 {
     static const uint8_t lines[] = { 4, 5, 6, 7, 8, 11, 12, 13, 41 };
-    uint16_t inp[16];
+    uint16_t inp[17];
     DwExti nvic;
     uint32_t drq = st_get(0x31000, 4);
 
@@ -2894,6 +2909,7 @@ static void dw_exti_update(void)
         in = (in & ~dw.pin_mask[p]) | (dw.pin_level[p] & dw.pin_mask[p]);
         inp[p] = in & 0xFFFF;
     }
+    inp[DW_EXTI_PULSE_PORT] = dw_int00_level;
     exti_sample(&dw.exti, inp);
     /* DRQSEL bits 28..31 route INT00..INT03 to the DMAC as IDREQ[28..31] instead of the NVIC [W MP p.283] */
     nvic = dw.exti;
@@ -4563,9 +4579,27 @@ static void dw_dmac_request(unsigned idreq, bool level)
     dw_drq[idreq] = level;
 }
 
+/*
+ * The firmware never writes IRQCMODE [O], and its vectors give channels 4..7 their own IRQ 42..45 (stubs 0x652C..0x6538)
+ * beside IRQ 38, whose handler serves channels 0..3 [O].  The MFS6/7 lines of the IRQCMODE 1 layout share the numbers,
+ * so a channel line is only written when it changes [A: not both in use].  dmac_update_irq passes the level of all
+ * channels, so IRQ 38 also follows channels 4..7 as before (the handler skips a channel without a status).
+ */
+static uint8_t dw_dmac_lines;       /* the last level of IRQ 42..45 */
+
 static void dw_dmac_irq(bool level)
 {
     qemu_set_irq(dw.nvic[DW_IRQ_DMAC], level);
+    for (unsigned n = 4; n < DW_DMAC_CH; n++) {
+        const DwDmacCh *c = &dw_dmac.ch[n];
+        unsigned ss = dmac_ss(c);
+        bool l = (ss == DMA_SS_OK && (c->b & DMB_CI)) || (ss >= DMA_SS_ADDR && ss <= DMA_SS_DST && (c->b & DMB_EI));
+
+        if (l != ((dw_dmac_lines >> (n - 4)) & 1)) {
+            dw_dmac_lines ^= 1u << (n - 4);
+            qemu_set_irq(dw.nvic[42 + n - 4], l);
+        }
+    }
 }
 
 static bool dw_dmac_refused(void)
@@ -5698,7 +5732,7 @@ static uint64_t dw_io_read(void *opaque, hwaddr addr, unsigned size)
     }
     o = off + DW_IO_BASE - b->base;
     switch (b->kind) {
-    case BK_RAZ:    v = 0; break;
+    case BK_RAZ:    v = b->base == 0x4002F000 && !o && dw_mcu_rev_on ? DW_MCU_REV_CODE : 0; break;
     case BK_CRG:    v = crg_read(off, o, size); break;
     case BK_IRQMON: ok = irqmon_read(off, o, size, &v); break;
     case BK_EXTI:   ok = exti_read(off, o, size, &v); break;
@@ -6540,6 +6574,16 @@ static void dw_set_shutter(Object *obj, bool value, Error **errp)
     dw_shutter_on = value;
 }
 
+static bool dw_get_mcu_rev(Object *obj, Error **errp)
+{
+    return dw_mcu_rev_on;
+}
+
+static void dw_set_mcu_rev(Object *obj, bool value, Error **errp)
+{
+    dw_mcu_rev_on = value;
+}
+
 static bool dw_get_ocu(Object *obj, Error **errp)
 {
     return dw_ocu_on;
@@ -6718,6 +6762,10 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
     object_class_property_set_description(oc, "darwin-ocu",
                                           "[model] 32-bit free-run timer and output compare at 0x40023000, NVIC 32/33 "
                                           "(exposure and mechanism times) (default: on, =off: stored registers)");
+    object_class_property_add_bool(oc, "darwin-mcu-rev", dw_get_mcu_rev, dw_set_mcu_rev);
+    object_class_property_set_description(oc, "darwin-mcu-rev",
+                                          "[model] MCU revision field at 0x4002F000: revision 2 [A] (default: on, "
+                                          "=off: reads 0, revision 1)");
     object_class_property_add_bool(oc, "darwin-shutter", dw_get_shutter, dw_set_shutter);
     object_class_property_set_description(oc, "darwin-shutter",
                                           "[model] shutter unit: a rising edge of the drive P66 starts a charge during "

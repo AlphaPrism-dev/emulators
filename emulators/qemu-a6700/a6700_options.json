@@ -1272,6 +1272,10 @@
     "group": "model",
     "type": "bool"
    },
+   "darwin-mcu-rev": {
+    "group": "model",
+    "type": "bool"
+   },
    "darwin-pmic-addr": {
     "group": "param",
     "type": "str"
