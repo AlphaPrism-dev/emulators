@@ -5111,6 +5111,8 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
 #define A6700_TIMER_CTRL_START   (1u << 12)
 #define A6700_TIMER_CTRL_COMPARE (1u << 8)
 #define A6700_TIMER_CTRL_IRQ     (1u << 1)
+#define A6700_TIMER_CTRL_MODE    (3u << 4)
+#define A6700_TIMER_CTRL_ONESHOT (1u << 4)
 #define A6700_TIMER_CLR_PENDING  (1u << 0)
 #define A6700_TIMER_CLR_COUNT    (1u << 4)
 #define A6700_TIMER_NCH_IRQ      4
@@ -5118,6 +5120,14 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
 
 #define TYPE_A6700_TIMER "a6700-timer"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700TimerState, A6700_TIMER)
+
+/*
+ * A one-shot match (ctrl bits 5:4 = 01) ends the run and clears START: the CP driver refuses to
+ * set up a channel whose START reads 1 (0xBDE7AE), and nothing in its ISR clears it, so the lens
+ * handshake's second poll on channel 10 is never armed otherwise.  Set by the CP machine with
+ * cp-lens (the a6400 timer model has the same rule); file-scope, layout-neutral.
+ */
+bool a6700_timer_oneshot_stop;
 
 typedef struct A6700TimerChan {
     struct A6700TimerState *s;
@@ -5174,6 +5184,11 @@ static void a6700_timer_match(void *opaque)
 
     ch->pending = true;
     ch->armed = false;
+    if (a6700_timer_oneshot_stop && (ch->ctrl & A6700_TIMER_CTRL_MODE) == A6700_TIMER_CTRL_ONESHOT) {
+        ch->base_count = a6700_timer_counter(ch);
+        ch->running = false;
+        ch->ctrl &= ~A6700_TIMER_CTRL_START;
+    }
     qemu_log_mask(LOG_UNIMP, "a6700-timer%u: compare match cmp=0x%x count=0x%x\n",
                   (unsigned)(ch - ch->s->ch), ch->cmp, a6700_timer_counter(ch));
     a6700_timer_update_irq(ch);

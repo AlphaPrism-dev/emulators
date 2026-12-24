@@ -5869,6 +5869,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic, bool dmy)
 static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
 static bool cp_lens;          /* cp-lens: a generic lens on the mount (hw/misc/a6700-lens.c) */
+extern bool a6700_timer_oneshot_stop;   /* sony-a6700.c, a6700-timer */
 
 /*
  * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
@@ -15834,6 +15835,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (cp_lens) {
         if (s->cp_gpioint && s->dma330) {
             a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32));
+            a6700_timer_oneshot_stop = true;
         } else {
             error_printf("sony-a6700-cp: cp-lens inert: needs cp-gpioint and cp-dma330\n");
         }
