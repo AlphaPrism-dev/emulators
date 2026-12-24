@@ -5079,7 +5079,9 @@ static void cp_siop_create(void)
 #define CP_FRC0_INTID           0x25        /* INT_NO_FRC0 */
 #define CP_RTG0_INTID           0x26        /* INT_NO_RTG0 */
 #define CP_CAMV_INPUT           22
-#define CP_CAMV_CLK_HZ          27000000ULL /* [U] see above; E9648's 54 MHz reading is for VPH_PNL/RECV */
+#define CP_CAMV_CLK_HZ          54000000ULL /* [I] as the other MTG periods (E9648): real CP RAM's
+                                             * live view history steps 33.37 ms and two sequence
+                                             * counts per picture, so camera V is 59.94 Hz */
 
 typedef struct CpCamV {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
