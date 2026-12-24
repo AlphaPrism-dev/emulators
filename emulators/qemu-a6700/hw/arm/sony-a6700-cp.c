@@ -8576,7 +8576,7 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     if (why) {
         return why;
     }
-    a6700_rc_scale(src, in.lb, sw, sh, dst, out.lb, dw, dh, hstep, vstep, 0);
+    a6700_rc_scale(src, in.lb, sw, sh, dst, out.lb, dw, dh, hstep, vstep);
     if (wr[0] & CP_RC_REVERSE) {
         /*
          * [I] +0x00 bit 3: the port runs backwards from its start address, which is the line's last pixel

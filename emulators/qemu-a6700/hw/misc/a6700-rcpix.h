@@ -21,20 +21,19 @@ static inline uint8_t a6700_rc_sample(const uint8_t *src, uint32_t pitch, uint32
 }
 
 /*
- * Bilinear 4:2:2 resize, packed lines of sp / dp bytes.  'c' is the chroma byte of a pixel (0 or 1); Cb or Cr
- * sit every second pixel.  hstep and vstep are source pixels per destination pixel in 1/4096.
+ * Bilinear 4:2:2 resize, packed lines of sp / dp bytes.  A pixel is C then Y; Cb or Cr sit every second pixel.  hstep and vstep are source pixels per destination pixel in 1/4096.
  * [A] the first sample is on the first source pixel.
  */
 static inline void a6700_rc_scale(const uint8_t *src, uint32_t sp, uint32_t sw, uint32_t sh, uint8_t *dst,
-                                  uint32_t dp, uint32_t dw, uint32_t dh, uint32_t hstep, uint32_t vstep, unsigned c)
+                                  uint32_t dp, uint32_t dw, uint32_t dh, uint32_t hstep, uint32_t vstep)
 {
     for (uint32_t y = 0; y < dh; y++) {
         for (uint32_t x = 0; x < dw; x++) {
             uint8_t *d = dst + (size_t)y * dp + 2 * x;
 
-            d[c] = a6700_rc_sample(src + 2 * (x & 1) + c, sp, sw / 2, sh, 4, (uint64_t)(x / 2) * hstep,
+            d[0] = a6700_rc_sample(src + 2 * (x & 1), sp, sw / 2, sh, 4, (uint64_t)(x / 2) * hstep,
                                    (uint64_t)y * vstep);
-            d[c ^ 1] = a6700_rc_sample(src + (c ^ 1), sp, sw, sh, 2, (uint64_t)x * hstep, (uint64_t)y * vstep);
+            d[1] = a6700_rc_sample(src + 1, sp, sw, sh, 2, (uint64_t)x * hstep, (uint64_t)y * vstep);
         }
     }
 }

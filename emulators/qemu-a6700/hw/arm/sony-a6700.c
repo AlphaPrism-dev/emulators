@@ -4258,7 +4258,8 @@ static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
  * +0x00 bit 0 GO, bits 2:1 format, bit 3 direction, bit 5 fill; +0x0C fill word; +0x18 bits 9:8 bus
  * address bits 33:32, +0x20 address; +0x24 line bytes; +0x28 gap; +0x2C lines - 1.  Done: a fill of the
  * write port and a resize of both ports with the scaler on.  Anything else (copy, other format or
- * direction) keeps GO and is reported.  [I] format 0 is luma first (format 1 on the CP: chroma first).
+ * direction) keeps GO and is reported.  Pixels are C then Y as the CP's [O playback resize, format 0 on the
+ * AP and 1 on the CP; the meaning of the format code is [U]].
  * [I] INTID 0x22 + unit (six equal handlers in av-cam's table), level = status AND enable.
  */
 #define A6700_APRC_UNITS    6
@@ -4349,7 +4350,7 @@ static bool a6700_aprc_resize(const uint32_t *rd, const uint32_t *wr, const uint
     if (!a6700_aprc_plane(rd, src, false)) {
         return false;
     }
-    a6700_rc_scale(src, slb, sw, sh, dst, dlb, dw, dh, hstep, vstep, fmt == 0);
+    a6700_rc_scale(src, slb, sw, sh, dst, dlb, dw, dh, hstep, vstep);
     return a6700_aprc_plane(wr, dst, true);
 }
 
