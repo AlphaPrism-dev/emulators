@@ -8232,15 +8232,16 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
  *       the read port (+0x200) and the write port (+0x280) (channel table 0x10E391C, same port layout as DSTLV).
  *   [O] a fill programs only the write port: the generic AIC geometry words, the fill word +0x0C (0xB44680) and
  *       +0x00 bit 5, then GO (+0x00 bit 0).  The job-end routine 0xB89146 reads the write port's status nibble.
- *   [I] engine order = INTID order 0x38 / 0x3A / 0x3C / 0x3E (handlers 0x52E2D0..0x52E4C8, one per object), level =
- *       status AND enable.  [A] the fill ends at the GO.  Any other job keeps GO, logged once.
+ *   [O] unit table 0xE77EDC: the engines at 0xF4040000 / 0xF4060000 / 0xF4070000 (channels 0x62/63, 64/65, 66/67)
+ *       carry 0x27 / 0x29 / 0x2A; [I] their job-end INTIDs are 0x4C / 0x4E / 0x4F (handlers 0x52E6C0.., which call
+ *       0xB89146), level = status AND enable.  [A] the fill ends at the GO.  Any other job keeps GO, logged once.
  */
-#define CP_RC_INTID     0x38
 #define CP_RC_R_PORT    0x200
 #define CP_RC_W_PORT    0x280
 #define CP_RC_FILL      0x20
 
-static const hwaddr cp_rc_page[] = { 0xF4021000ULL, 0xF4041000ULL, 0xF4061000ULL, 0xF4071000ULL };
+static const hwaddr cp_rc_page[] = { 0xF4041000ULL, 0xF4061000ULL, 0xF4071000ULL };
+static const uint8_t cp_rc_intid[] = { 0x4C, 0x4E, 0x4F };
 static qemu_irq cp_rc_irq[ARRAY_SIZE(cp_rc_page)];  /* file scope: the snapshot blob layout stays */
 static uint32_t cp_rc_fills;
 static bool cp_rc_refused;
@@ -8381,7 +8382,7 @@ static void cp_cev_create(DeviceState *gic)
         cp_cev_irq_dst[n] = qdev_get_gpio_in(gic, CP_CEV_DST_INTID + 2 * n - 32);
     }
     for (unsigned n = 0; n < ARRAY_SIZE(cp_rc_irq); n++) {
-        cp_rc_irq[n] = qdev_get_gpio_in(gic, CP_RC_INTID + 2 * n - 32);
+        cp_rc_irq[n] = qdev_get_gpio_in(gic, cp_rc_intid[n] - 32);
     }
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_cev_fire, m);
     b = a6700_snap_register("cp-camcore-events", 0, m, sizeof(*m));
