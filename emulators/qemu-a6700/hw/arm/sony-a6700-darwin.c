@@ -2632,11 +2632,12 @@ static uint32_t dw_mfs_irqmon(unsigned ch);
  * layout and bit positions of the FM family's 32-bit FRT and OCU, which the driver 0x1B19C-0x1B4F0 matches]. TCCP +0x00,
  * TCDT +0x04, TCSA +0x08 (CLK 3:0, SCLR 4, STOP 6), OCCP0/1 +0x14/+0x18, OCS +0x1C (CST 0/1, IOE 4/5, IOP 6/7:
  * written 0 clears, 1 keeps). The count clock is PCLK 10 MHz [I] / 2^CLK: with CLK = 1 the firmware's 5 ticks per us
- * (0xAF44) [O]. A compare match sets IOP; IOP and IOE drive NVIC 32, and IRQ032MON bits 0/1 name the channel (handler
- * 0x1B23B) [O code]. The mechanism sequencer's exposure times run on it.
+ * (0xAF44) [O]. A compare match sets IOP. Channel 0 drives NVIC 32 and channel 1 NVIC 33 while IOP and IOE are set;
+ * bit 0 of IRQ032MON / IRQ033MON names it (handlers 0x1B23B / 0x1B405) [O code]. The mechanism sequencer's exposure
+ * times run on it.
  */
 #define DW_OCU_PCLK_NS  100     /* [I] */
-#define DW_OCU_IRQ      32
+#define DW_OCU_IRQ      32      /* ch. 0; ch. 1 is the next one */
 static bool dw_ocu_on = true;
 static struct {
     uint32_t tccp, occp[2], count;      /* count: at base_ns */
@@ -2663,7 +2664,9 @@ static int64_t dw_ocu_tick_ns(void)
 
 static void dw_ocu_line(void)
 {
-    qemu_set_irq(dw.nvic[DW_OCU_IRQ], (dw_ocu.ocs >> 6 & dw_ocu.ocs >> 4 & 3) != 0);
+    for (unsigned ch = 0; ch < 2; ch++) {
+        qemu_set_irq(dw.nvic[DW_OCU_IRQ + ch], dw_ocu.ocs >> 6 & dw_ocu.ocs >> 4 & BIT(ch) ? 1 : 0);
+    }
 }
 
 /* advances the count to now and sets IOP for every match passed on the way */
@@ -2791,8 +2794,10 @@ static bool irqmon_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
         *v = word_part(dw_bt_irq31mon(), 0x90, o, size);
         return true;
     }
-    if (dw_ocu_on && o >= 0x94 && o + size <= 0x98) {         /* IRQ032MON, the compare channels */
-        *v = word_part(dw_ocu.ocs >> 6 & dw_ocu.ocs >> 4 & 3, 0x94, o, size);
+    if (dw_ocu_on && o >= 0x94 && o + size <= 0x9C && o + size <= (o & ~3u) + 4) {  /* IRQ032MON, IRQ033MON */
+        unsigned ch = (o - 0x94) / 4;
+
+        *v = word_part(dw_ocu.ocs >> (6 + ch) & dw_ocu.ocs >> (4 + ch) & 1, 0x94 + 4 * ch, o, size);
         return true;
     }
     if (o + size <= 4) {
