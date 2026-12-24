@@ -19,8 +19,9 @@
 set -e
 
 # The same sources give the same binary (the boot checkpoints are bound to its hash): QEMU's decodetree writes its
-# functions in the order of a Python set, which changes per process without a fixed seed.
-export PYTHONHASHSEED=0
+# functions in the order of a Python set, which changes per process without a fixed seed, and Apple's linker stores the
+# time stamp of every object file.
+export PYTHONHASHSEED=0 ZERO_AR_DATE=1
 
 REV=""
 while [ $# -gt 0 ]; do
