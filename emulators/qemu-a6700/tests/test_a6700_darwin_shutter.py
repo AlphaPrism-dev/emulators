@@ -128,8 +128,8 @@ class DarwinShutterPath(unittest.TestCase):
         self.assertEqual(out, ["768 1", "0", "256 1", "0", "768 1", "0"])
 
     def test_cam_turn_gives_the_switch_order_the_sequencer_waits_for(self):
-        # bits P25, P26, P60: P25 rises, then P26 low and high, then P60 low and high, then P25 low again
-        self.assertEqual(_run(CAM.replace("@CAM@", _block("darwin-cam"))), ["6 7 5 7 3 7 6 "])
+        # bits P25, P26, P60: P25 rises, P26 low and high, P25 falls, then P60 low (stop: P25 also low) and high
+        self.assertEqual(_run(CAM.replace("@CAM@", _block("darwin-cam"))), ["6 7 5 7 6 2 6 "])
 
 
 if __name__ == "__main__":

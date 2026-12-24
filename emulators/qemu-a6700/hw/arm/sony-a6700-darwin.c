@@ -3686,18 +3686,20 @@ static void dw_curtain_update(void)
 /*
  * darwin-shutter, the cam motor of the shutter unit [I]: P40 (with P41 low) drives it and three switches report its
  * position: P25 (INT01), P26 (INT02) and P60 (INT16).  [O code] the sequencer (object 0x3ADEC, started after an
- * exposure's curtain travel) waits for P25 high, then P26 low and high, then P60 low, each with a debounce of 500 us,
- * stops the motor and reports error 6/0x14 when a switch does not change within its time (about 400 ms).  [A] one
- * turn of 60 ms: P25 low in 55..5, P26 low in 15..25, P60 low in 35..45; it starts at 0 and does not coast.
+ * exposure's curtain travel) waits for P25 high, then P26 low and high, then P60 low, stops the motor and waits for
+ * P25 low, each with a debounce of 500 us; it reports error 6 when a switch does not change within its time (about
+ * 400 ms).  So at the stop position P60 and P25 are both low.  [A] one turn of 60 ms: P25 low in 30..5, P26 low in
+ * 15..25, P60 low in 35..45; the rest position is 36 ms and the motor does not coast.
  */
 /* test-block-begin: darwin-cam */
 #define DW_CAM_TURN_NS  (60 * 1000000LL)    /* [A] */
+#define DW_CAM_REST_NS  (36 * 1000000LL)    /* [A] */
 
 /* the switch levels (bit 0 P25, 1 P26, 2 P60) at a position, and the time to the next change */
 static unsigned dw_cam_levels(int64_t pos, int64_t *next)
 {
-    static const int ms[] = { 5, 15, 25, 35, 45, 55, 65 };
-    static const uint8_t lv[] = { 6, 7, 5, 7, 3, 7, 6 };    /* the levels before each edge */
+    static const int ms[] = { 5, 15, 25, 30, 35, 45, 65 };
+    static const uint8_t lv[] = { 6, 7, 5, 7, 6, 2, 6 };    /* the levels before each edge */
     int64_t t = pos % DW_CAM_TURN_NS;
     unsigned i = 0;
 
@@ -3708,7 +3710,7 @@ static unsigned dw_cam_levels(int64_t pos, int64_t *next)
     return lv[i];
 }
 /* test-block-end: darwin-cam */
-static int64_t dw_cam_pos, dw_cam_since = -1;   /* position when stopped; start of the running motor, -1: stopped */
+static int64_t dw_cam_pos = DW_CAM_REST_NS, dw_cam_since = -1;   /* position when stopped; start of the running motor, -1: stopped */
 static QEMUTimer *dw_cam_timer;
 
 static void dw_cam_apply(void *opaque)
@@ -3879,7 +3881,7 @@ static void dw_line_reset(void *opaque)
     if (dw_cam_timer) {
         timer_del(dw_cam_timer);
     }
-    dw_cam_pos = 0;
+    dw_cam_pos = DW_CAM_REST_NS;
     dw_cam_since = -1;
     dw_cam_apply(NULL);
     dw_ocu =(typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
