@@ -5042,6 +5042,7 @@ static void dw_link_frame(unsigned who, uint8_t type, const uint8_t *p, uint32_t
             return;
         }
         a6700_sio_count_frame(false);
+        a6700_sio_count_frame(true);    /* as above */
         dw_capreq_receive(p[1], (int64_t)ldq_le_p(p + 2));
         return;
     }
