@@ -928,6 +928,7 @@ typedef struct SonyA6700CpState {
     bool vph_pnl_frame;      /* E9644: VPH_PNL frame -> MTG VFC2 0xF5411484 += 1 and unit-2 input 15 */
     bool vph_line_frame;     /* E9797: VPH_LINE frame -> MTG VFC3 0xF54114BC += 1 and unit-2 input 16 */
     bool camv_sync;          /* E9767: camera V -> MTG VFC0 0xF5411414 += 1, unit-0 input 22 and unit-0 timers */
+    bool camv_dmy;           /* cp-camv-dmy: DMYCAMLV V -> unit-0 input 25 */
     bool mtg_ref_tick;       /* E9770: MTG REF_HD / REF_24 -> INTID 0xCA / 0xCD, VFC9 0xF541164C += 1 */
     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
     uint32_t front_media_ms;   /* E9789 co-sim front media contract: fire time (guest ms after CP init), 0 = off */
@@ -5074,10 +5075,25 @@ static void cp_siop_create(void)
  *   [I] the bit is the field signal of camera V and toggles once per camera V.
  *   [A] its phase (0 before the first V; the restart above aligns the firmware to either phase),
  *       and that it changes at the same instant as the event.  The stored word is not changed.
- * Nothing else is created: inputs other than 22, unit 1, every other register and all memory stay
+ *   Dummy camera V (cp-camv-dmy, default on):
+ *   [O] the CamV setup registers 0x4CB300 ("DummyCamOutV") with 0x795736(2, 0x19, 1, ..) at
+ *       0x4CAB84: unit 0, channel 2, input 25; the handler sets flag 0x39 bit 0x40, the only
+ *       thing VD_CamOut 0x4D0114 waits for before "DMYCAMOUT wait timeout".
+ *   [O] the firmware programs the CDC copy of camera V: MTG_REG_CDC_DMYCAMLV_SEL +0x150 = 1,
+ *       MTG_REG_CDC_DMYCAMLV_OFST +0x154 = 0xD3C8 (names from its debug table 0xB68C10).
+ *   [O] real CP RAM in live view: the dummy V time stamp 0x19B62D8 lies 2007 unit-0 counts after
+ *       the previous camera V stamp (0x19B62D0 - 33366): 2007 counts = 0xD3C8 clocks of 54 MHz.
+ *   [I] so input 25 pulses once per camera V, OFST clocks after it, while the DMYCAMLV generator
+ *       +0x8C8 is enabled and SEL is not 0.  Which generator SEL = 1 names is [U].
+ *   The other dummy handlers (unit 1 input 23, unit 2 input 19) are not modelled.
+ * Nothing else is created: inputs other than 22 and 25, unit 1, every other register and all memory stay
  * as they are, and there is no reply.  The blob "cp-camv-sync" exists only with the option on.
  */
 #define CP_CAMV_GEN_OFF         0x888       /* MTG CAM0_1 period/enable */
+#define CP_CAMV_DMY_OFF         0x8C8       /* MTG DMYCAMLV period/enable */
+#define CP_CAMV_DMY_INPUT       25          /* [O] handler 0x4CB300 */
+#define CP_CAMV_DMY_SEL_OFF     0x150       /* MTG_REG_CDC_DMYCAMLV_SEL */
+#define CP_CAMV_DMY_OFST_OFF    0x154       /* MTG_REG_CDC_DMYCAMLV_OFST, 54 MHz clocks */
 #define CP_CAMV_VFC_EN_OFF      0x1404      /* MTG_REG_VFC_EN */
 #define CP_CAMV_CNT_OFF         0x1414      /* MTG_REG_VFC0_MAIN_L */
 #define CP_FRC0_BASE            0xF4830000ULL
@@ -5103,6 +5119,9 @@ typedef struct CpCamV {
     uint32_t counted;
     uint32_t rtg_fires;
     uint32_t last_period_ns;
+    bool dmy;                   /* cp-camv-dmy */
+    QEMUTimer *dmy_timer;       /* DMYCAMLV V pulse (keep) */
+    uint32_t dmy_ticks;
 } CpCamV;
 
 static CpCamV *cp_camv;
@@ -5114,11 +5133,16 @@ static bool cp_camv_field;
 
 static void cp_cev_vsync(int64_t now, uint32_t period_ns);
 
-static uint32_t cp_camv_period_ns(const CpCamV *m)
+static uint32_t cp_camv_gen_ns(const CpCamV *m, uint32_t gen)
 {
-    uint64_t clocks = (uint64_t)(m->pipe_r[CP_CAMV_GEN_OFF >> 2] & 0x3FFFFFF) + 1;
+    uint64_t clocks = (uint64_t)(m->pipe_r[gen >> 2] & 0x3FFFFFF) + 1;
 
     return muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_CAMV_CLK_HZ);
+}
+
+static uint32_t cp_camv_period_ns(const CpCamV *m)
+{
+    return cp_camv_gen_ns(m, CP_CAMV_GEN_OFF);
 }
 
 static bool cp_camv_enabled(const CpCamV *m)
@@ -5153,14 +5177,54 @@ static void cp_camv_arm(CpCamV *m, int64_t now)
     timer_mod(m->tick_timer, m->next_ns);
 }
 
+/* One pulse on a unit-0 event input: set and latch every channel that selects it. */
+static uint32_t cp_camv_input(CpCamV *m, uint32_t input, int64_t now)
+{
+    uint32_t hit = 0;
+    int ch;
+
+    for (ch = 0; ch < 8; ch++) {
+        if ((m->u0[0x10 >> 2] & BIT(ch)) && m->u0[(0x40 >> 2) + ch] == input &&
+            m->u0[(0x60 >> 2) + input] != 0) {
+            hit |= BIT(ch);
+            m->u0[(0x20 >> 2) + ch] = cp_camv_counter(m, now);     /* channel latch */
+        }
+    }
+    m->u0[0x04 >> 2] |= hit;
+    return hit;
+}
+
+static void cp_camv_dmy_tick(void *opaque)
+{
+    CpCamV *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t hit = cp_camv_input(m, CP_CAMV_DMY_INPUT, now);
+
+    cp_camv_update_lines(m);
+    m->dmy_ticks++;
+    if (m->dmy_ticks <= 4 || m->dmy_ticks % 100 == 0) {
+        error_printf("a6700-cp-camv-sync: dummy camera V %u at %" PRId64 " ns: input %u, "
+                     "channels 0x%x set\n", m->dmy_ticks, now, CP_CAMV_DMY_INPUT, hit);
+    }
+}
+
+/* At each camera V: the CDC dummy live view V follows OFST clocks later. */
+static void cp_camv_dmy_arm(CpCamV *m, int64_t now)
+{
+    if (m->dmy && (m->pipe_r[CP_CAMV_DMY_OFF >> 2] & BIT(31)) &&
+        m->pipe_r[CP_CAMV_DMY_SEL_OFF >> 2]) {
+        timer_mod(m->dmy_timer, now + muldiv64(m->pipe_r[CP_CAMV_DMY_OFST_OFF >> 2],
+                                               NANOSECONDS_PER_SECOND, CP_CAMV_CLK_HZ));
+    }
+}
+
 static void cp_camv_tick(void *opaque)
 {
     CpCamV *m = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t *cnt = &m->pipe_r[CP_CAMV_CNT_OFF >> 2];
     bool en = m->pipe_r[CP_CAMV_VFC_EN_OFF >> 2] & BIT(0);
-    uint32_t hit = 0;
-    int ch;
+    uint32_t hit;
 
     if (!cp_camv_enabled(m)) {
         return;                 /* disabled between arm and expiry: no pulse, no re-arm */
@@ -5171,14 +5235,8 @@ static void cp_camv_tick(void *opaque)
         *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
         m->counted++;
     }
-    for (ch = 0; ch < 8; ch++) {
-        if ((m->u0[0x10 >> 2] & BIT(ch)) && m->u0[(0x40 >> 2) + ch] == CP_CAMV_INPUT &&
-            m->u0[(0x60 >> 2) + CP_CAMV_INPUT] != 0) {
-            hit |= BIT(ch);
-            m->u0[(0x20 >> 2) + ch] = cp_camv_counter(m, now);     /* channel latch */
-        }
-    }
-    m->u0[0x04 >> 2] |= hit;
+    hit = cp_camv_input(m, CP_CAMV_INPUT, now);
+    cp_camv_dmy_arm(m, now);
     cp_camv_field = !cp_camv_field;         /* before the event handlers run */
     cp_camv_update_lines(m);
     cp_cev_vsync(now, m->last_period_ns);   /* cp-camcore-events: no-op unless on and the sensor streams */
@@ -5345,7 +5403,7 @@ static void cp_camv_vm_state(void *opaque, bool running, RunState state)
     cp_camv_update_lines(m);
 }
 
-static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
+static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic, bool dmy)
 {
     CpCamV *m = g_new0(CpCamV, 1);
     A6700SnapBlob *b;
@@ -5356,6 +5414,8 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
     m->irq_rtg = qdev_get_gpio_in(gic, CP_RTG0_INTID - 32);
     m->tick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_camv_tick, m);
     m->rtg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_camv_rtg_fire, m);
+    m->dmy = dmy;
+    m->dmy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_camv_dmy_tick, m);
     b = a6700_snap_register("cp-camv-sync", 0, m, sizeof(*m));
     a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, pipe_r));
     a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, u0));
@@ -5365,6 +5425,9 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic)
     a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, rtg_timer));
     a6700_snap_timer(b, m->tick_timer);
     a6700_snap_timer(b, m->rtg_timer);
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, dmy));
+    a6700_snap_keep(b, A6700_SNAP_FIELD(CpCamV, dmy_timer));
+    a6700_snap_timer(b, m->dmy_timer);
     cp_camv = m;
     qemu_add_vm_change_state_handler(cp_camv_vm_state, m);
     error_printf("sony-a6700-cp: cp-camv-sync=on (E9767): MTG CAM0_1 0xF5410888 (54 MHz [I]) -> "
@@ -13790,7 +13853,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         MemoryRegion *u0_mr = cp_create_regs(sysmem, "cp-dev-f483", CP_FRC0_BASE, 0x1000, false);
 
         if (s->camv_sync) {     /* E9767 (opt-in until verified) */
-            cp_camv_create(cp_camv_pending_pipe, container_of(u0_mr, CpRegs, mr), gic);
+            cp_camv_create(cp_camv_pending_pipe, container_of(u0_mr, CpRegs, mr), gic,
+                           s->camv_dmy);
         }
     }
     {
@@ -16018,6 +16082,16 @@ static void cp_set_mtg_ref_tick(Object *obj, bool value, Error **errp)
 }
 
 /* E9767 cp-camv-sync (opt-in until verified) */
+static bool cp_get_camv_dmy(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->camv_dmy;
+}
+
+static void cp_set_camv_dmy(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->camv_dmy = value;
+}
+
 static bool cp_get_camv_sync(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->camv_sync;
@@ -16208,6 +16282,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->vph_pnl_frame = true;
     SONY_A6700_CP_MACHINE(obj)->vph_line_frame = true;
     SONY_A6700_CP_MACHINE(obj)->camv_sync = true;
+    SONY_A6700_CP_MACHINE(obj)->camv_dmy = true;
     SONY_A6700_CP_MACHINE(obj)->mtg_ref_tick = true;
     SONY_A6700_CP_MACHINE(obj)->vph_sync = true;
     SONY_A6700_CP_MACHINE(obj)->cp_link_bell_out = true;
@@ -16886,6 +16961,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0xF54109A8 bit 31 and VFC_EN 0xF5411404 bit 3 are set) "
                                           "and pulses unit-2 router input 16 (sys-event 1); needs "
                                           "cp-vph-sync=on (default: on, =off for a control)");
+    object_class_property_add_bool(oc, "cp-camv-dmy", cp_get_camv_dmy, cp_set_camv_dmy);
+    object_class_property_set_description(oc, "cp-camv-dmy",
+        "[model] the dummy live view camera V: unit-0 event input 25 (handler 0x4CB300) pulses "
+        "MTG_REG_CDC_DMYCAMLV_OFST +0x154 clocks after each camera V while DMYCAMLV +0x8C8 is "
+        "enabled and SEL +0x150 is set [I, phase matches real CP RAM]; needs cp-camv-sync=on "
+        "(default: on, =off for a control)");
     object_class_property_add_bool(oc, "cp-camv-sync", cp_get_camv_sync, cp_set_camv_sync);
     object_class_property_set_description(oc, "cp-camv-sync",
                                           "[model] E9767: camera V sync: while bit 31 of MTG CAM0_1 "
