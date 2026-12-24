@@ -10427,8 +10427,11 @@ static const MemoryRegionOps cp_zpd_ops = {
  * ORs them into enable +0x50 / +0x54; the handler 0x7726A4 reads each status word and writes it back.
  * [O] Real CP RAM: handler 0x7726A5 sits in the interrupt table with INTID 48 [I: table layout]; the
  * SGC1 sequencer 0x7745D6 subscribes group A bit 0. 0x266AC4 starts SGC1 by writing +0x100C = 0x1000x.
- * [I] Group A bit 0 is the SGC1 period pulse while +0x100C bit 16 is set. [A] The period is one
- * 59.94 Hz frame, not derived from the programmed counts. Group B has no modelled source.
+ * [I] While +0x100C bit 16 is set the SGC1 V generator runs: group A bit 0 at each period start, group B
+ * bit 0 at the end of that period's readout. Group B is subscribed (0x76F9FC) only by the still request
+ * made at exposure, whose second completion 0x492BB0 the CP waits for. [A] The period is one 59.94 Hz
+ * frame and the readout takes 3/4 of it (as the CLV end of cp-camcore-events); neither is derived from
+ * the programmed counts. The pulses carry no data: no capture is modelled here.
  */
 #define CP_SGC_INTID      48
 #define CP_SGC_STATUS     0xF3480048ULL      /* +0x48 A, +0x4C B, +0x50 enable A, +0x54 enable B */
@@ -10441,6 +10444,7 @@ typedef struct CpSgc {
     QEMUTimer *timer;
     qemu_irq irq;
     uint32_t status[2], enable[2], run;
+    uint32_t phase;             /* 0: next event is the period start, 1: the readout end */
 } CpSgc;
 
 static void cp_sgc_update(CpSgc *m)
@@ -10452,9 +10456,11 @@ static void cp_sgc_tick(void *opaque)
 {
     CpSgc *m = opaque;
 
-    m->status[0] |= 1;
+    m->status[m->phase] |= 1;
     cp_sgc_update(m);
-    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
+    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                        CP_SGC_PERIOD_NS * (m->phase ? 1 : 3) / 4);
+    m->phase ^= 1;
 }
 
 static uint64_t cp_sgc_status_read(void *opaque, hwaddr off, unsigned size)
@@ -10489,6 +10495,7 @@ static void cp_sgc_run_write(void *opaque, hwaddr off, uint64_t v, unsigned size
     if (!(v & CP_SGC_RUN_BIT)) {
         timer_del(m->timer);
     } else if (!timer_pending(m->timer)) {
+        m->phase = 0;
         timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
     }
 }
