@@ -4161,8 +4161,9 @@ static void mfs5_idle_arm(void)
 /* test-block-begin: darwin-batsim */
 /*
  * [stand-in] A simulated power pack without authentication support, NOT an NP-FZ100. It answers the ordinary requests of
- * the Darwin pack link: register reads (0x30) and commands (0x50, 0xC0, 0xC1). It truthfully reports that it does not
- * support authentication (the register reads 0) and leaves the decision to the firmware. It never answers 0xCC.
+ * the Darwin pack link: register reads (0x30, 0x3C) and the camera's commands. It truthfully reports that it does not
+ * support authentication (the register reads 0) and leaves the decision to the firmware. It answers no authentication
+ * message and never sends 0xCC.
  *
  * Link layer, decoded from the Darwin frame builder 0x10830 and parser 0x10DB0 [O]: each message byte travels as the pair
  * (0x80, byte), TDR carries the inverse of it, a message is b0, b1, b2 (low nibble: payload count), payload, check.
@@ -4171,8 +4172,8 @@ static void mfs5_idle_arm(void)
  */
 typedef struct {
     uint8_t msg[12];             /* the request being received */
-    uint8_t next[6], next_len;   /* the reply for the next window */
-    uint8_t out[6], out_len;     /* the reply of this window */
+    uint8_t next[12], next_len;  /* the reply for the next window */
+    uint8_t out[12], out_len;    /* the reply of this window */
     unsigned at;                 /* character index in this window */
     bool in, done;               /* in a window; the request is complete */
 } DwBatSim;
@@ -4216,31 +4217,50 @@ static uint8_t batsim_check(const uint8_t *m, unsigned n)
 }
 
 /* a complete request: build the reply for the next window */
+/* the 0xCC messages with which the firmware's start-up list tells the pack about the camera (table 0x38900) [O] */
+static bool batsim_camera_write(uint8_t b1, uint8_t b2)
+{
+    static const uint8_t tab[][2] = {
+        { 0x2A, 0x14 }, { 0x36, 0x16 }, { 0x3C, 0x13 }, { 0x53, 0x11 }, { 0x30, 0x16 }, { 0x40, 0x12 },
+    };
+
+    for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
+        if (tab[i][0] == b1 && tab[i][1] == b2) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void batsim_request(DwBatSim *s)
 {
     uint8_t b0 = s->msg[0], b1 = s->msg[1], b2 = s->msg[2];
     unsigned n;
 
     s->next_len = 0;
-    if (b0 == 0x30) {
-        n = 1;
-    } else if (b0 == 0x50 || b0 == 0x5C || b0 == 0xC0 || b0 == 0xC1) {
+    if (b0 == 0x30 || b0 == 0x3C) {                     /* read of one register or of a block */
+        n = b2 & 0x0F;
+        if (n > 8) {
+            return;
+        }
+    } else if (b0 == 0x50 || b0 == 0xC0 || b0 == 0xC1 || b0 == 0x5C ||
+               (b0 == 0xCC && batsim_camera_write(b1, b2))) {
         /*
-         * 0x5C carries the seed of the optional payload scrambling. A real pack answers it in kind and scrambles from
-         * then on; this stand-in answers it with an empty data message, so the link stays plain [A].
+         * Acknowledged with an empty data message. 0x5C carries the seed of the optional payload scrambling: a real
+         * pack answers it in kind and scrambles from then on; this one does not, so the link stays plain [A].
          */
         n = 0;
     } else if (!b0 && !b1 && !b2) {
         n = 0;                                          /* the idle message of a link start */
     } else {
-        return;                                         /* unknown, and 0xCC: no reply */
+        return;                                         /* unknown, any other 0xCC included: no reply */
     }
     /* the idle message is answered in kind: the firmware then sends its first request [I, the answer is A] */
     s->next[0] = b0 ? 0x3C : 0;
     s->next[1] = b1;
     s->next[2] = (b2 & 0xF0) | n;
-    if (n) {
-        s->next[3] = batsim_reg(b2 >> 4, b1);
+    for (unsigned i = 0; i < n; i++) {
+        s->next[3 + i] = batsim_reg(b2 >> 4, (uint8_t)(b1 + i));
     }
     s->next[3 + n] = batsim_check(s->next, n);
     s->next_len = 4 + n;

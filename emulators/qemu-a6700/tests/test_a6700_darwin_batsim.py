@@ -76,6 +76,11 @@ class BatSimTests(unittest.TestCase):
         self.assertEqual(set(first), {0xFF})
         self.assertEqual(second[1:8:2], [0, 0, 0, 0x92])        # check of an all-zero message (0x12D3E)
 
+    def test_block_read_returns_consecutive_registers(self):
+        read = (0x3C, 0x0E, 0x12, 0, 0)                         # group 1, registers 0x0E and 0x0F
+        _, second = self.run_windows(read, read)
+        self.assertEqual(second[1:10:2][:5], [0x3C, 0x0E, 0x12, 800 & 0xFF, 800 >> 8])
+
 
 if __name__ == "__main__":
     unittest.main()
