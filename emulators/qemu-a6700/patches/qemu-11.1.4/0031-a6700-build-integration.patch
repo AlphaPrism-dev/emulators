@@ -5,7 +5,7 @@ Subject: [PATCH 31/31] a6700 build integration
 
 ---
  hw/arm/Kconfig                      | 13 +++++++++++++
- hw/arm/meson.build                  | 11 +++++++++++
+ hw/arm/meson.build                  | 12 ++++++++++++
  include/exec/address-spaces.h       |  2 ++
  include/exec/memory.h               |  2 ++
  include/hw/boards.h                 |  2 ++
@@ -14,7 +14,7 @@ Subject: [PATCH 31/31] a6700 build integration
  include/hw/qdev-properties-system.h |  2 ++
  include/hw/qdev-properties.h        |  2 ++
  include/hw/sysbus.h                 |  2 ++
- 10 files changed, 40 insertions(+)
+ 10 files changed, 41 insertions(+)
  create mode 100644 include/exec/address-spaces.h
  create mode 100644 include/exec/memory.h
  create mode 100644 include/hw/boards.h
@@ -49,7 +49,7 @@ diff --git a/hw/arm/meson.build b/hw/arm/meson.build
 index 4233a80..c900a22 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
-@@ -1,5 +1,16 @@
+@@ -1,5 +1,17 @@
  arm_common_ss = ss.source_set()
  arm_common_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('virt.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('a6700-ckpt.c'))
@@ -57,6 +57,7 @@ index 4233a80..c900a22 100644
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-spi0.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-lens.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpjpeg.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ldec.c'))
