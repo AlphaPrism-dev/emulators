@@ -72,7 +72,7 @@ class BatSimTests(unittest.TestCase):
         self.assertEqual([b & 0x7F for b in second[2:9:2]], [0, 0, 0, 0])
 
     def test_idle_message_is_answered_with_an_idle_message(self):
-        first, second = self.run_windows((0, 0, 0, 0), (0, 0, 0, 0))
+        first, second = self.run_windows((0, 0, 0), (0, 0, 0))
         self.assertEqual(set(first), {0xFF})
         self.assertEqual(second[1:8:2], [0, 0, 0, 0x92])        # check of an all-zero message (0x12D3E)
 
