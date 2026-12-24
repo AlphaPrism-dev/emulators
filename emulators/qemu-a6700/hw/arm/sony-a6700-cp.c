@@ -8190,6 +8190,7 @@ static const hwaddr cp_cev_page[] = {
     CP_CEV_FOPD2,                                       /* second port page of the FOPD unit */
     0xF3410000ULL, 0xF3510000ULL,                       /* CamCore0/1 L0 containers (still raw stage) */
     0xF3411000ULL, 0xF3511000ULL,                       /* their port pages */
+    0xF3822000ULL, 0xF3922000ULL, 0xF382F000ULL,        /* port pages of the CamCore0/1 development units */
 };
 enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
 #define CP_CEV_L0_PAGE  12                              /* cp_cev_page index of CamCore0's L0 */
@@ -8214,6 +8215,12 @@ static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3580380ULL, false },       /* AIF167, FOPD source */
     { 0xF3582200ULL, true },        /* AIF168, FOPD focus detection output */
     { 0xF3582300ULL, true },        /* AIF170, FOPD focus detection output */
+    /* [O trace, channel table] the live view in movie mode goes through the L0 stage of CamCore0/1 */
+    { 0xF3411400ULL, true },  { 0xF3411480ULL, true },  { 0xF3511400ULL, true },  { 0xF3511480ULL, true },
+    { 0xF3822200ULL, false }, { 0xF3822300ULL, false }, { 0xF3822380ULL, true },
+    { 0xF3922200ULL, false }, { 0xF3922300ULL, false }, { 0xF3922380ULL, true },
+    { 0xF382F200ULL, false }, { 0xF382F280ULL, false }, { 0xF382F300ULL, true },  { 0xF382F380ULL, true },
+    { 0xF3580200ULL, false }, { 0xF3580280ULL, false }, { 0xF3582400ULL, true },
 };
 /* file scope, not CpCev: the snapshot blob layout stays (section 10) */
 static uint32_t cp_cev_dma_frames;
@@ -8301,11 +8308,28 @@ static bool cp_cev_is_fopd(hwaddr port)
     return page == cp_cev_page[CEV_PIG] || page == CP_CEV_FOPD2;
 }
 
+/*
+ * Does the L0 stage of CamCore n run for the live view (movie mode)? [O] the firmware enables the L0 PIG events
+ * (+0x70) and writes the head run word; [I] with the raw writer armed the L0 frame is a still one (cp-sgc-irq).
+ */
+static bool cp_cev_l0_live(unsigned n)
+{
+    CpRegs *l0 = cp_cev_regs[CP_CEV_L0_PAGE + n];
+    hwaddr raw = n ? 0xF3511380ULL : 0xF3411380ULL;
+    CpRegs *p = cp_cev_at(raw);
+
+    return l0 && (l0->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS) && (l0->r[CP_CEV_HEAD_RUN >> 2] & 1) &&
+           !(p && (p->r[(raw - p->base) >> 2] & 1));
+}
+
 /* Is the CLV stage of this port page started (see [I] above)? */
 static bool cp_cev_stage_started(hwaddr port)
 {
     if (cp_cev_is_fopd(port)) {                                     /* FOPD: its own GO block */
         return cp_cev_regs[CEV_PIG]->r[CP_CEV_FOPD_GO >> 2] & 1;
+    }
+    if (port < 0xF3C00000ULL) {                 /* F34x/F38x CamCore0, F35x/F39x CamCore1 */
+        return cp_cev_l0_live(((port >> 20) & 0xF) == 5 || ((port >> 20) & 0xF) == 9);
     }
     /* F3C1 / F3C2 / F3C3 -> CLV L0..L2; the TDLLV and DSTLV ports follow L2 */
     unsigned n = port < 0xF3C40000ULL ? ((port >> 16) & 0xF) - 1 : 2;
@@ -8453,6 +8477,12 @@ static void cp_cev_fire(void *opaque)
     case 2:
         for (unsigned n = 0; n < 3; n++) {
             cp_cev_set(cp_cev_regs[n], CP_CEV_STAT, CP_CEV_ENABLE, m->step == 1 ? BIT(26) : BIT(27));
+        }
+        for (unsigned n = 0; n < 2; n++) {
+            if (cp_cev_l0_live(n)) {
+                cp_cev_set(cp_cev_regs[CP_CEV_L0_PAGE + n], CP_CEV_STAT, CP_CEV_ENABLE,
+                           m->step == 1 ? BIT(26) : BIT(27));
+            }
         }
         cp_zpd_frame(m->step == 2);
         if (m->step == 2) {
