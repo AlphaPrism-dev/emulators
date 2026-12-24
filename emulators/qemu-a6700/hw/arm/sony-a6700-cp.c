@@ -10735,8 +10735,8 @@ static const MemoryRegionOps cp_zpd_ops = {
  * ORs them into enable +0x50 / +0x54; the handler 0x7726A4 reads each status word and writes it back.
  * [O] Real CP RAM: handler 0x7726A5 sits in the interrupt table with INTID 48 [I: table layout]; the
  * SGC1 sequencer 0x7745D6 subscribes group A bit 0. 0x266AC4 starts SGC1 by writing +0x100C = 0x1000x.
- * [I] While +0x100C bit 16 is set the SGC1 V generator runs: group A bit 0 at each frame start, group B
- * bit 0 at the end of that frame's readout.  A frame of the live view (cp-camcore-events, camera V) anchors the
+ * [I] +0x100C bit 16 starts the SGC1 V generator; it runs while +0x1000 bit 0 (set by Sgc1 slot 2, 0x77474E) is
+ * set: group A bit 0 at each frame start, group B bit 0 at the end of that frame's readout.  A frame of the live view (cp-camcore-events, camera V) anchors the
  * generator: A with its V, B 3/4 period later (as its CLV end, [A]).  Without one the generator runs on its own
  * [A] (period one 59.94 Hz frame [A]).
  *
@@ -10756,11 +10756,16 @@ static const MemoryRegionOps cp_zpd_ops = {
  * [O] +0x1010 bit 0 is set before the run write +0x100C; a start with +0x100C bit 0 clear first requires it to read 0
  * ("SGC1 start failed" else, 0x266CE0).  [I] the hardware clears it when it takes the start: at once without
  * +0x100C bit 0, else at the next frame start.
- * [O] The stop (0x2668D0) writes 0x10000 to +0x100C (run bit still set, no external V), then latches the line
- * (+0x1014); with no line running (0x3FFF) it waits for +0x1010 bit 0 to read 0.  It then clears +0x1000 and polls
- * +0x1010 bit 16 (0x266A34).  It does not clear the +0x100C run bit.
+ * [O] The stop (Sgc1::Deactivate 0x2668D0) sets both compares to none, writes 0x10000 to +0x100C (run bit still set,
+ * no external V), then latches the line (+0x1014).  It waits until the line is 5 .. V total - 3 (or, with no line,
+ * until +0x1010 bit 0 reads 0), clears +0x1000 and polls +0x1010 bit 16 without sleeping (0x266A34, slot 6).  It does
+ * not clear the +0x100C run bit, and it does not touch the group at +0x000.
+ * [I] bit 16 is "generator running"; after +0x1000 is cleared the current frame is completed and no new one starts
+ * (the line window keeps the write away from a frame boundary).
  */
+#define CP_SGC_ENABLE     0xF3481000ULL
 #define CP_SGC_START      0xF3481010ULL
+#define CP_SGC_BUSY_BIT   BIT(16)
 #define CP_SGC_VTOTAL     0xF3481020ULL
 /*
  * [O] the exposure request programs up to two general interrupts of SGC1 at a line of the frame (+0x1054 / +0x1050,
@@ -10947,13 +10952,28 @@ static void cp_sgc_update(CpSgc *m)
     qemu_set_irq(m->irq, ((m->status[0] & m->enable[0]) | (m->status[1] & m->enable[1])) != 0);
 }
 
-/* The generator took the start request. */
-static void cp_sgc_started(void)
+/* Hardware-owned bits of +0x1010: 0 start request (cleared when taken), 16 running. */
+static void cp_sgc_start_bits(uint32_t clear, uint32_t set)
 {
     uint32_t v = address_space_ldl_le(&address_space_memory, CP_SGC_START, MEMTXATTRS_UNSPECIFIED, NULL);
 
-    if (v & 1) {
-        address_space_stl_le(&address_space_memory, CP_SGC_START, v & ~1u, MEMTXATTRS_UNSPECIFIED, NULL);
+    if (((v & ~clear) | set) != v) {
+        address_space_stl_le(&address_space_memory, CP_SGC_START, (v & ~clear) | set, MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+}
+
+/* The frame boundary after +0x1000 was cleared. */
+static void cp_sgc_stop(CpSgc *m)
+{
+    static unsigned seen;
+
+    timer_del(m->timer);
+    for (unsigned n = 0; n < 2; n++) {
+        timer_del(cp_sgc_blank_timer[n]);
+    }
+    cp_sgc_start_bits(CP_SGC_BUSY_BIT, 0);
+    if (seen++ < 4) {
+        error_printf("a6700-cp-sgc: SGC1 stopped at %" PRId64 " ns\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
 }
 
@@ -10962,7 +10982,11 @@ static void cp_sgc_frame_start(CpSgc *m, int64_t now)
 {
     int64_t still;
 
-    cp_sgc_started();
+    if (!(address_space_ldl_le(&address_space_memory, CP_SGC_ENABLE, MEMTXATTRS_UNSPECIFIED, NULL) & 1)) {
+        cp_sgc_stop(m);
+        return;
+    }
+    cp_sgc_start_bits(1, CP_SGC_BUSY_BIT);
     m->status[0] |= 1;
     cp_sgc_update(m);
     for (unsigned n = 0; n < 2; n++) {
@@ -10984,7 +11008,7 @@ static void cp_sgc_frame_start(CpSgc *m, int64_t now)
 /* A live view frame started (cp_cev_vsync): it is the generator's frame, unless a still is in readout. */
 static void cp_sgc_vsync(int64_t now)
 {
-    if (cp_sgc && (cp_sgc->run & CP_SGC_RUN_BIT) && !cp_still_busy) {
+    if (cp_sgc && timer_pending(cp_sgc->timer) && !cp_still_busy) {
         cp_sgc_frame_start(cp_sgc, now);
     }
 }
@@ -11038,20 +11062,10 @@ static void cp_sgc_run_write(void *opaque, hwaddr off, uint64_t v, unsigned size
     CpSgc *m = opaque;
 
     m->run = v;
-    if (!(v & CP_SGC_RUN_BIT)) {
-        timer_del(m->timer);
-        for (unsigned n = 0; n < 2; n++) {
-            if (cp_sgc_blank_timer[n]) {
-                timer_del(cp_sgc_blank_timer[n]);
-            }
-        }
-        cp_still_busy = 0;
-        return;
-    }
     if (!(v & 1)) {
-        cp_sgc_started();       /* no external V to wait for */
+        cp_sgc_start_bits(1, 0);        /* no external V to wait for */
     }
-    if (!timer_pending(m->timer)) {
+    if ((v & CP_SGC_RUN_BIT) && !timer_pending(m->timer)) {
         m->phase = 0;
         timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
     }
