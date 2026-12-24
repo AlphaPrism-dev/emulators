@@ -264,8 +264,9 @@ static uint16_t cpgpe_blend(const uint32_t *pe, uint16_t src, uint16_t dst)
  * CME draw, started by PE[0xB00] <- 1: op PE[0xB10] 0xE1 fill16 (colour 0xB07, no blend) or
  * 0x03 blit16 (source 0xB11; blend mode 0xB01 0/1/3), destination 0xB12, size 0xB13 =
  * (w - 1) | (h - 1) << 16, pads 0xB14 = dst << 16 | src. Anything else writes nothing.
+ * false = the draw was refused or failed.
  */
-static void cpgpe_draw(A6700CpGpeUnit *u)
+static bool cpgpe_draw(A6700CpGpeUnit *u)
 {
     const uint32_t *pe = u->pe;
     uint32_t op = pe[0xB10] & 0xFF, mode = pe[0xB01];
@@ -289,7 +290,7 @@ static void cpgpe_draw(A6700CpGpeUnit *u)
         cpgpe_log(u->s, "unit %u CMF draw REFUSED (not modelled or outside RAM): op 0x%02x "
                   "blend 0x%x factors 0x%08x %ux%u src 0x%08x dst 0x%08x\n", u->n, op, mode,
                   pe[0xB02], w, h, src, dst);
-        return;
+        return false;
     }
     drow = g_new(uint16_t, w);
     srow = g_new(uint16_t, w);
@@ -317,16 +318,18 @@ static void cpgpe_draw(A6700CpGpeUnit *u)
                   "dst 0x%08x%s\n", u->n, u->draws, op == 0xE1 ? "fill16" : "blit16", mode,
                   w, h, src, dst, ok ? "" : " FAILED");
     }
+    return ok;
 }
 
 /*
  * One ring command: register-set packets {reg << 16 | 0xE000 | (pairs - 1), value, ...} with an
  * optional 0xDECAFACE after each. PE[0xB00] <- 1 draws at once; PE[0] <- 1 is the PE-unit sync
- * (bank 0 |= 0x01000000 after the whole command), PE[0] <- 0 is fire-and-forget.
+ * (bank 0 |= 0x01000000 after the whole command), PE[0] <- 0 is fire-and-forget. A command with
+ * a refused or failed draw signals no completion.
  */
 static void cpgpe_cmf_run(A6700CpGpeUnit *u, const uint32_t *w, uint32_t n)
 {
-    bool sync = false;
+    bool sync = false, drawn = true;
     uint32_t i = 0;
 
     while (i < n) {
@@ -351,7 +354,7 @@ static void cpgpe_cmf_run(A6700CpGpeUnit *u, const uint32_t *w, uint32_t n)
             u->pe[reg] = val;
             if (reg == 0xB00 && (val & 1)) {
                 u->pe[reg] = 0;
-                cpgpe_draw(u);
+                drawn &= cpgpe_draw(u);
             } else if (reg == 0) {
                 sync = val & 1;
                 u->pe[0] = 0;
@@ -361,7 +364,9 @@ static void cpgpe_cmf_run(A6700CpGpeUnit *u, const uint32_t *w, uint32_t n)
             i++;
         }
     }
-    if (sync) {
+    if (sync && !drawn) {
+        cpgpe_log(u->s, "unit %u CMF command had a refused or failed draw, no completion\n", u->n);
+    } else if (sync) {
         u->status[0] |= CPGPE_PE_SYNC;
         u->pe_syncs[0]++;
         cpgpe_update(u);

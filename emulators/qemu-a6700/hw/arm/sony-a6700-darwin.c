@@ -4265,7 +4265,7 @@ static bool batsim_answers(uint8_t b0, uint8_t b1, uint8_t b2)
     switch (b0) {
     case 0x00:
         return !b1 && !b2;                              /* the idle message of a link start */
-    case 0x30: case 0x3C: case 0x50: case 0x5C: case 0xC0: case 0xC1:
+    case 0x30: case 0x3C: case 0x5C:
         return true;
     case 0xCC:
         return batsim_camera_write(b1, b2);
@@ -6181,7 +6181,7 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "NP-FZ100, on MFS2: it answers the ordinary requests and truthfully reports "
                                           "that it does not support authentication. The firmware does not certify it "
                                           "and asks the user whether to continue using this battery; after OK the "
-                                          "camera works normally (shown in one 22 s run) (default: on, =off: no pack; "
+                                          "shooting screen and menu respond (one 22 s run) (default: on, =off: no pack; "
                                           "needs darwin-mfs2-wire)");
     object_class_property_add_bool(oc, "darwin-mfs2-wire", dw_get_mfs2_wire, dw_set_mfs2_wire);
     object_class_property_set_description(oc, "darwin-mfs2-wire",
