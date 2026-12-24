@@ -8391,6 +8391,7 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
  *   [O] handler table 0xE8BEF0 (INTID, handler) and each handler's engine object (0x52E6C0.., which call
  *       0xB89146, needing the status nibble of every port of the job): the job-end INTIDs below;
  *       [I] level = status AND enable.
+ *   [I] write port +0x00 bit 3 reverses the direction (cp_rc_resize).
  *   [A] bilinear with the first sample on the first source pixel; the phase and filter words (+0x0C, +0x10, +0x20,
  *       +0x24) are [U] and unused.  [A] the job runs CP_RC_NS after the GO.  Any other job keeps GO, logged once.
  *       A job in flight is not part of a snapshot [A].
@@ -8399,6 +8400,7 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
 #define CP_RC_R_PORT    0x200
 #define CP_RC_W_PORT    0x280
 #define CP_RC_FILL      0x20
+#define CP_RC_REVERSE   0x8
 #define CP_RC_FORMAT    0x6
 #define CP_RC_FORMAT_YC 0x2
 #define CP_RC_MAX       0x2000          /* [A] bound on line bytes and lines before anything is allocated */
@@ -8480,6 +8482,26 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
             d[1] = cp_rc_sample(src + 1, in.lb, sw, sh, 2, (uint64_t)x * hstep, (uint64_t)y * vstep);
         }
     }
+    if (wr[0] & CP_RC_REVERSE) {
+        /*
+         * [I] +0x00 bit 3: the port runs backwards from its start address, which is the line's last pixel
+         * (display resize of playback: last pixel of the buffer, gap -608, a 180 degree turn), so a line
+         * steps by gap - line bytes.  [A] Cb stays on even pixels.
+         */
+        for (uint32_t y = 0; y < dh; y++) {
+            uint8_t *line = dst + (size_t)y * out.lb;
+            g_autofree uint8_t *fwd = g_memdup2(line, out.lb);
+
+            for (uint32_t x = 0; x < dw; x++) {
+                uint8_t *d = line + 2 * (dw - 1 - x);
+
+                d[0] = fwd[2 * ((x & ~1u) | ((dw - 1 - x) & 1))];
+                d[1] = fwd[2 * x + 1];
+            }
+        }
+        out.lo -= out.lb - 2;
+        out.gap -= 2 * out.lb;
+    }
     return cp_aic_lines_rw(&out, dst, true);
 }
 
@@ -8510,10 +8532,8 @@ static void cp_rc_run(void *opaque)
         return;                     /* the read port is not started yet; its GO schedules the job again */
     } else if ((rd[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC || (wr[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC) {
         why = "port format is not decoded";
-    } else if ((rd[0] | wr[0]) & 0x18) {
-        error_printf("a6700-cp-rc: reverse resize: read +0x00 %x addr %08x gap %d, write +0x00 %x addr %08x "
-                     "gap %d\n", rd[0], rd[8], (int)rd[10], wr[0], wr[8], (int)wr[10]);
-        why = "reverse direction is not decoded";
+    } else if ((rd[0] & (CP_RC_REVERSE | 0x10)) || (wr[0] & 0x10)) {
+        why = "port direction is not decoded";
     } else {
         why = cp_rc_resize(rd, wr, sc);
     }
