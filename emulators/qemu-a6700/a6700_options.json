@@ -1188,6 +1188,10 @@
     "group": "harness",
     "type": "str"
    },
+   "darwin-battery-sim": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "darwin-mfs-fm3": {
     "group": "model",
     "type": "bool"

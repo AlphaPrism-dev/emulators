@@ -4158,9 +4158,168 @@ static void mfs5_idle_arm(void)
     dw_mfs_idle_arm(5);
 }
 
+/* test-block-begin: darwin-batsim */
+/*
+ * [stand-in] A simulated power pack without authentication support, NOT an NP-FZ100. It answers the ordinary requests of
+ * the Darwin pack link: register reads (0x30) and commands (0x50, 0xC0, 0xC1). It truthfully reports that it does not
+ * support authentication (the register reads 0) and leaves the decision to the firmware. It never answers 0xCC.
+ *
+ * Link layer, decoded from the Darwin frame builder 0x10830 and parser 0x10DB0 [O]: each message byte travels as the pair
+ * (0x80, byte), TDR carries the inverse of it, a message is b0, b1, b2 (low nibble: payload count), payload, check.
+ * A reply carries its own b0 and b1, so it goes out in the window of the next request [I]; the pack drives SIN with its
+ * own line (two data wires) [A].
+ */
+typedef struct {
+    uint8_t msg[12];             /* the request being received */
+    uint8_t next[6], next_len;   /* the reply for the next window */
+    uint8_t out[6], out_len;     /* the reply of this window */
+    unsigned at;                 /* character index in this window */
+    bool in, done;               /* in a window; the request is complete */
+} DwBatSim;
+
+/*
+ * Register values by (group, register); every other register reads 0 [U]. The meanings are read from the Darwin register
+ * handlers [I], the values are chosen [A]: state of charge 80 %, 800 of 1000 capacity units, a room-temperature code.
+ */
+static uint8_t batsim_reg(unsigned group, unsigned reg)
+{
+    static const struct { uint8_t group, reg, value; } tab[] = {
+        { 0, 0x32, 0x80 },                              /* temperature, raw code */
+        { 1, 0x02, 0x84 },                              /* temperature */
+        { 1, 0x04, 80 },                                /* state of charge, percent */
+        { 1, 0x0E, 800 & 0xFF }, { 1, 0x0F, 800 >> 8 }, /* remaining capacity */
+        { 1, 0x4C, 1000 & 0xFF }, { 1, 0x4D, 1000 >> 8 },   /* full capacity */
+    };
+
+    for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
+        if (tab[i].group == group && tab[i].reg == reg) {
+            return tab[i].value;
+        }
+    }
+    return 0;
+}
+
+/* the check byte of a reply of n payload bytes (Darwin 0x12D3E) [O]; bit 7 set: the reply needs nothing further [I] */
+static uint8_t batsim_check(const uint8_t *m, unsigned n)
+{
+    unsigned t = 4, exp;
+
+    if (!n) {
+        exp = ((m[1] + 0x1F) & 0x70) | ((m[1] ^ (m[2] + m[0] + 2)) & 0x0F);
+    } else {
+        for (unsigned i = 0; i < n + 3; i++) {
+            t += (m[i] >> 4) + (m[i] & 0x0F);
+        }
+        exp = m[1] ^ (t & 0xFF);
+    }
+    return 0x80 | (exp & 0x7F);
+}
+
+/* a complete request: build the reply for the next window */
+static void batsim_request(DwBatSim *s)
+{
+    uint8_t b0 = s->msg[0], b1 = s->msg[1], b2 = s->msg[2];
+    unsigned n;
+
+    s->next_len = 0;
+    if (b0 == 0x30) {
+        n = 1;
+    } else if (b0 == 0x50 || b0 == 0xC0 || b0 == 0xC1) {
+        n = 0;
+    } else {
+        return;                                         /* unknown, and 0xCC: no reply */
+    }
+    s->next[0] = 0x3C;
+    s->next[1] = b1;
+    s->next[2] = (b2 & 0xF0) | n;
+    if (n) {
+        s->next[3] = batsim_reg(b2 >> 4, b1);
+    }
+    s->next[3 + n] = batsim_check(s->next, n);
+    s->next_len = 4 + n;
+}
+
+/* one character of the link: tdr is the byte Darwin sends, the result is the byte on SIN */
+static uint8_t batsim_char(DwBatSim *s, uint8_t tdr)
+{
+    uint8_t x = ~tdr, sin;
+    unsigned at;
+
+    if (!s->in || (s->done && x == 0x80)) {             /* a new window begins with its first marker */
+        if (x != 0x80) {
+            return 0xFF;
+        }
+        memcpy(s->out, s->next, sizeof(s->out));
+        s->out_len = s->next_len;
+        s->next_len = 0;
+        s->at = 0;
+        s->in = true;
+        s->done = false;
+    }
+    at = s->at++;
+    sin = at / 2 < s->out_len ? (at & 1 ? s->out[at / 2] : 0x80) : 0xFF;
+    if (s->done) {
+        return sin;                                     /* the padding after the request */
+    }
+    if (!(at & 1)) {
+        if (x != 0x80) {
+            s->in = false;                              /* not a request: wait for the next marker */
+        }
+    } else {
+        unsigned i = at / 2, n;
+
+        s->msg[i] = x;
+        n = i >= 2 ? s->msg[2] & 0x0F : 0;
+        if (n > 8) {
+            s->in = false;
+        } else if (i >= 2 && i == n + 3) {              /* the check slot ends the request */
+            s->done = true;
+            batsim_request(s);
+        }
+    }
+    return sin;
+}
+/* test-block-end: darwin-batsim */
+
+static DwBatSim dw_batsim;
+static bool dw_batsim_on = true;            /* darwin-battery-sim [stand-in] */
+static bool dw_batsim_set;
+
+/* one line for each distinct request, so a run shows what the firmware asked for */
+static void dw_batsim_log(const uint8_t *m)
+{
+    static uint32_t seen[128];
+    static unsigned nseen;
+    uint32_t key = (m[0] << 16) | (m[1] << 8) | m[2];
+
+    for (unsigned i = 0; i < nseen; i++) {
+        if (seen[i] == key) {
+            return;
+        }
+    }
+    if (nseen < 128) {
+        seen[nseen++] = key;
+        error_printf("sony-a6700-darwin: battery-sim request %02x %02x %02x (icount %" PRId64 ")\n",
+                     m[0], m[1], m[2], dw_icount());
+    }
+}
+
 /* the SIN byte of MFS2 (Z.3): the wire model of the pins (MP p.503, p.492 Table 2-2, p.506) */
 static uint8_t dw_mfs2_sin(void)
 {
+    /*
+     * The pack is on the port that the firmware selects with EPFR07 bit 31 [I]: with the port's pins released from
+     * P48/P49, this is the path of the camera's own pack (the single slot of this body).
+     */
+    if (dw_batsim_on && (st_get(0x3361C, 4) & (1u << 31))) {
+        bool was = dw_batsim.done;
+        uint8_t sin = batsim_char(&dw_batsim, dw_mfs[2].x.sh);
+
+        if (dw_batsim.done && !was) {
+            dw_batsim_log(dw_batsim.msg);
+        }
+        return sin;
+    }
     return mfs2_sin_byte(st_get(0x33010, 4), st_get(0x33210, 4), st_get(0x33410, 4), &dw_mfs[2].csio,
                          dw_mfs[2].x.sh, dw_mfs2_single, dw_mfs2_pull_hi);
 }
@@ -5538,6 +5697,14 @@ static void sony_a6700_darwin_init(MachineState *machine)
         }
         error_printf("sony-a6700-darwin: darwin-mfs2-wire inert (darwin-mfs-fm3=off) [A]\n");
     }
+    if (dw_batsim_on && (!dw_mfs_fm3 || !dw_mfs2_wire)) {
+        if (dw_batsim_set) {
+            error_report("darwin-battery-sim=on requires darwin-mfs-fm3=on and darwin-mfs2-wire=on");
+            exit(1);
+        }
+        dw_batsim_on = false;
+        error_printf("sony-a6700-darwin: darwin-battery-sim inert (no MFS2 line) [A]\n");
+    }
     error_setg(&dw.blocker, "sony-a6700-darwin: the peripheral and link state is not migrated");
     migrate_add_blocker(&dw.blocker, &error_fatal);
     error_printf("sony-a6700-darwin: darwin_core.bin (%zu bytes) at 0x%x, VTOR 0x%x, SYSCLK %u Hz, "
@@ -5771,6 +5938,17 @@ static void dw_set_nvic_level_yield(Object *obj, bool value, Error **errp)
     dw_nvic_level_yield = value;
 }
 
+static bool dw_get_batsim(Object *obj, Error **errp)
+{
+    return dw_batsim_on;
+}
+
+static void dw_set_batsim(Object *obj, bool value, Error **errp)
+{
+    dw_batsim_on = value;
+    dw_batsim_set = true;
+}
+
 static bool dw_get_mfs2_wire(Object *obj, Error **errp)
 {
     return dw_mfs2_wire;
@@ -5924,6 +6102,12 @@ static void sony_a6700_darwin_class_init(ObjectClass *oc, A6700_CLASS_DATA *data
                                           "[model] patch 0025: an NVIC level IRQ that returns with its line still high "
                                           "is pending again but an already pending exception of the same priority runs "
                                           "first (MFS5 RX/TX ISR pair); default: on, =off: QEMU's lowest number first");
+    object_class_property_add_bool(oc, "darwin-battery-sim", dw_get_batsim, dw_set_batsim);
+    object_class_property_set_description(oc, "darwin-battery-sim",
+                                          "[stand-in] simulated power pack without authentication support, not an "
+                                          "NP-FZ100, on MFS2: it answers the ordinary requests and truthfully reports "
+                                          "that it does not support authentication; the firmware decides what to do "
+                                          "with it (default: on, =off: no pack; needs darwin-mfs2-wire)");
     object_class_property_add_bool(oc, "darwin-mfs2-wire", dw_get_mfs2_wire, dw_set_mfs2_wire);
     object_class_property_set_description(oc, "darwin-mfs2-wire",
                                           "[stand-in] E6700011 Z.3: MFS2 (ch.2) on the board pins P48 (SIN2) and P49 "
