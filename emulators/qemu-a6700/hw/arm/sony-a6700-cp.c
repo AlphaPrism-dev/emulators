@@ -7619,6 +7619,11 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 #define CP_SCENE_H      1382
 #define CP_SCENE_BLACK  512
 #define CP_SCENE_WHITE  16383
+#define CP_SCENE_BOX    192         /* the moving square: a black rim around a white core */
+#define CP_SCENE_STEP   24          /* its step per sensor frame */
+
+/* The sensor frame being delivered (CpCev.frames; file scope, not saved). */
+static uint32_t cp_scene_frame;
 
 /* 8-bit R, G, B of the pattern at one sensor position. */
 static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
@@ -7626,10 +7631,17 @@ static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
     static const uint8_t bar[8] = { 7, 6, 3, 2, 5, 4, 1, 0 };     /* bit 2 R, bit 1 G, bit 0 B */
     bool mark = (x >= 32 && x < 64 && y >= 32 && y < 224) || (x >= 32 && x < 160 && y >= 192 && y < 224);
     unsigned rgb = bar[x * 8 / CP_SCENE_W];
+    /* [A] a square that crosses the middle of the picture, placed by the frame count, so motion shows */
+    unsigned bx = x - cp_scene_frame * CP_SCENE_STEP % (CP_SCENE_W - CP_SCENE_BOX);
+    unsigned by = y - (CP_SCENE_H - CP_SCENE_BOX) / 2;
 
     if (x < CP_SCENE_FRAME || y < CP_SCENE_FRAME || x >= CP_SCENE_W - CP_SCENE_FRAME ||
         y >= CP_SCENE_H - CP_SCENE_FRAME) {
         c[0] = c[1] = c[2] = 255;
+    } else if (bx < CP_SCENE_BOX && by < CP_SCENE_BOX) {
+        bool core = bx - CP_SCENE_BOX / 4 < CP_SCENE_BOX / 2 && by - CP_SCENE_BOX / 4 < CP_SCENE_BOX / 2;
+
+        c[0] = c[1] = c[2] = core ? 255 : 0;
     } else if (mark) {
         c[0] = c[1] = c[2] = 0;
     } else if (y < CP_SCENE_H * 2 / 3) {
@@ -7792,6 +7804,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
 #define CP_CEV_PIG_BITS     (BIT(28) | BIT(29))
 #define CP_CEV_PORT_LINK    (BIT(11) | BIT(12))     /* on-chip: IIB buffer or IIL line link */
 #define CP_CEV_HEAD_RUN    0x400           /* offset in the CamHead page (L0, L2) */
+#define CP_CEV_FOPD_GO     0x400           /* offset in the FOPD page: +X00 of its unit */
 #define CP_CEV_LANE_SET     0x670           /* offsets in the link page */
 #define CP_CEV_LANE_CLR     0x674
 
@@ -7811,11 +7824,13 @@ static const hwaddr cp_cev_load[] = {   /* load request words of the capture uni
     0xF3580D10ULL, 0xF3580E10ULL, 0xF3580F10ULL,                        /* FopdRcraw */
 };                                      /* ZpdAif +0x200 and ZpdPre +0xC10: page 0xF5800000, cp_zpd_write */
 
+#define CP_CEV_FOPD2        0xF3582000ULL
 static const hwaddr cp_cev_page[] = {
     0xF3C10000ULL, 0xF3C20000ULL, 0xF3C30000ULL,        /* CLV L0..L2 containers */
     0xF3580000ULL, CP_SLVLINK_BASE,                     /* event status page, sensor link */
     0xF3C11000ULL, 0xF3C22000ULL, 0xF3C32000ULL,        /* port pages of the CLV capture ports */
     0xF3C80000ULL, 0xF3C90000ULL, 0xF3D90000ULL,        /* TDLLV page, DSTLV0/1 windows */
+    CP_CEV_FOPD2,                                       /* second port page of the FOPD unit */
 };
 enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
 static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
@@ -7823,6 +7838,11 @@ static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
  * [O] the live view capture ports (channel table 0x10E391C): CLV ch41..50, TDLLV ch81..83 and DSTLV0/1 ch73..80.
  * [I] TDLLV and DSTLV take their input from CLV L2 (ch49 -> IIB4 -> ch81), so their frame ends with the L2 frame.
  * write: a W port (+0x280 / +0x380 of the DSTLV groups), else a read port.
+ * [O] AIF167 and AIF168 (FOPD unit, started by 0x262740 through 0xB45370; channel table entries 0xF3580380 and
+ * 0xF3582200) refuse the next start while GO is still set.  [I] They end with the frame like the others while the unit
+ * runs (+0x400 bit 0); AIF168 is a read port by its offset.  [U] the content of a focus detection frame:
+ * nothing is detected; an on-chip destination gets no data, a DRAM one the scene luminance like every write port [A].
+ * [U] a completion interrupt: none is raised.
  */
 static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C11400ULL, true },  { 0xF3C11480ULL, true },  { 0xF3C22200ULL, false }, { 0xF3C22400ULL, true },
@@ -7830,6 +7850,8 @@ static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C80200ULL, false }, { 0xF3C80300ULL, true },  { 0xF3C80380ULL, true },
     { 0xF3C91200ULL, false }, { 0xF3C91280ULL, true },  { 0xF3C91300ULL, false }, { 0xF3C91380ULL, true },
     { 0xF3D91200ULL, false }, { 0xF3D91280ULL, true },  { 0xF3D91300ULL, false }, { 0xF3D91380ULL, true },
+    { 0xF3580380ULL, true },        /* AIF167, FOPD focus detection output */
+    { 0xF3582200ULL, false },       /* AIF168, FOPD source */
 };
 /* file scope, not CpCev: the snapshot blob layout stays (section 10) */
 static uint32_t cp_cev_dma_frames;
@@ -7889,6 +7911,11 @@ static bool cp_cev_streaming(void)
 /* Is the CLV stage of this port page started (see [I] above)? */
 static bool cp_cev_stage_started(hwaddr port)
 {
+    hwaddr page = port & ~(hwaddr)0xFFF;
+
+    if (page == cp_cev_page[CEV_PIG] || page == CP_CEV_FOPD2) {     /* FOPD: its own GO block */
+        return cp_cev_regs[CEV_PIG]->r[CP_CEV_FOPD_GO >> 2] & 1;
+    }
     /* F3C1 / F3C2 / F3C3 -> CLV L0..L2; the TDLLV and DSTLV ports follow L2 */
     unsigned n = port < 0xF3C40000ULL ? ((port >> 16) & 0xF) - 1 : 2;
     CpRegs *c = cp_cev_regs[n];
@@ -7984,6 +8011,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     }
     /* the W0 ports of DSTLV0/1 (ch76, ch80) write the live view frame */
     yc = addr == 0xF3C91380ULL || addr == 0xF3D91380ULL;
+    cp_scene_frame = m->frames;
     why = cp_cev_dma(w, cp_cev_port[i].write, yc);
     if (why) {
         if (!(cp_cev_dma_refused & (1u << i))) {
@@ -16633,11 +16661,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "CLV L0..L2 PIG start/end (status 0xF3Cn0068 bits 26/27, INTID 0x34), CamLV PIG start/end (status "
         "0xF3580794 bits 28/29, INTID 0x6A), GO cleared on the on-chip link ports, the capture units' load "
         "request words read 0 (taken at once); at the frame end a DRAM write port of a started stage gets the "
-        "scene of the simulated sensor, a static test pattern (colour bars, grey ramp, frame, corner mark) [A], "
+        "scene of the simulated sensor, a test pattern (colour bars, grey ramp, frame, corner mark, a square that "
+        "moves with the frame count) [A], "
         "reduced to the geometry of its registers: DSTLV W0 (the live view frame) in colour as YC 4:2:2 at one byte "
         "per pixel, any other port as luminance [A]; then GO is cleared; a DSTLV R0/W0 port end sets "
         "its status bit in the port group page 0xF3C91000/0xF3D91000 (W1C, enable +8) and raises INTID 0x42/0x44 "
-        "[I/A], so the resize engine ends its job and starts the next; frame timing [A]. =off "
+        "[I/A], so the resize engine ends its job and starts the next; the focus detection ports AIF167/168 end with the "
+        "frame too (no detection result [U]); frame timing [A]. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
