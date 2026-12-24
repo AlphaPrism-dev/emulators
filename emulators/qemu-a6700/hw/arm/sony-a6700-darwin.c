@@ -4226,10 +4226,13 @@ static void batsim_request(DwBatSim *s)
         n = 1;
     } else if (b0 == 0x50 || b0 == 0xC0 || b0 == 0xC1) {
         n = 0;
+    } else if (!b0 && !b1 && !b2) {
+        n = 0;                                          /* the idle message of a link start */
     } else {
         return;                                         /* unknown, and 0xCC: no reply */
     }
-    s->next[0] = 0x3C;
+    /* the idle message is answered in kind: the firmware then sends its first request [I, the answer is A] */
+    s->next[0] = b0 ? 0x3C : 0;
     s->next[1] = b1;
     s->next[2] = (b2 & 0xF0) | n;
     if (n) {
