@@ -281,10 +281,15 @@ static void a6700_wl_scan(uint32_t event, uint16_t sync_id)
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200 * SCALE_MS);
 }
 
-/* CDC ioctl: every request succeeds; only what the driver needs back is filled in */
+/*
+ * CDC ioctl: requests succeed, and only what the driver needs back is filled in.  One exception:
+ * [A] "bus:rxglom" is refused (the live chip takes it), so the host keeps the plain SDPCM header
+ * instead of the longer glom one, which this model does not parse.
+ */
 static void a6700_wl_ioctl(const uint8_t *cdc, uint32_t n)
 {
     static const char ver[] = "wl0: QEMU BCM4339 model version 6.37.39.137\n";
+    static const char cap[] = "sta ap p2p mchan ";     /* features in the image's name */
     static const uint8_t chans[] = { 1, 6, 11, 36, 40, 44, 48 };
     uint8_t r[16 + 1024] = { 0 };
     uint32_t cmd = ldl_le_p(cdc), len = lduw_le_p(cdc + 4);
@@ -322,6 +327,8 @@ static void a6700_wl_ioctl(const uint8_t *cdc, uint32_t n)
     case 262:                       /* WLC_GET_VAR */
         if (A6700_WL_VAR("cur_etheraddr") && olen >= 6) {
             memcpy(out, a6700_wl_mac, 6);
+        } else if (A6700_WL_VAR("cap") && olen >= sizeof(cap)) {
+            memcpy(out, cap, sizeof(cap));
         } else if (A6700_WL_VAR("ver") && olen >= sizeof(ver)) {
             memcpy(out, ver, sizeof(ver));
         } else if (A6700_WL_VAR("chanspec") && olen >= 4) {
@@ -336,7 +343,9 @@ static void a6700_wl_ioctl(const uint8_t *cdc, uint32_t n)
         }
         break;
     case 263:                       /* WLC_SET_VAR */
-        if (A6700_WL_VAR("chanspec") && in >= sizeof("chanspec") + 4) {
+        if (A6700_WL_VAR("bus:rxglom")) {
+            status = -23;                               /* BCME_UNSUPPORTED */
+        } else if (A6700_WL_VAR("chanspec") && in >= sizeof("chanspec") + 4) {
             a6700_wl.chanspec = ldl_le_p(p + sizeof("chanspec"));
         } else if (A6700_WL_VAR("escan") && in >= sizeof("escan") + 8) {
             a6700_wl_scan(69, lduw_le_p(p + sizeof("escan") + 6));
