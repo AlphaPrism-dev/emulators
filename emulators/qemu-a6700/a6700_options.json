@@ -726,6 +726,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-camera-posture": {
+    "group": "model",
+    "type": "str"
+   },
    "cp-camtdl-ports": {
     "group": "param",
     "type": "uint32"

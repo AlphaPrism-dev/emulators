@@ -4953,6 +4953,17 @@ static CpSioPeer *cp_siop;
 
 static uint32_t cp_siop_status_frames;
 
+/*
+ * cp-camera-posture (part of cp-sio-peer-bonobo): the two acceleration sensors behind the MCU.  [O] In real CP
+ * RAM both reply kinds carry, at bytes 10..15 and 16..21, two three-axis s16 vectors, (-8100, -100, -200) and
+ * (8200, -300, -400): about one g of 8192 on the first axis, opposite signs.  [I] That axis is the camera's
+ * vertical.  [A] The model is the camera level and at rest: exactly one g on it, nothing on the other two.
+ * "inverted" turns both signs, "off" sends zero vectors (no gravity: a camera in free fall).  [U] Which of the
+ * other axes is the lens axis, so no portrait posture is offered.
+ */
+#define CP_SIOP_ONE_G 8192
+static int cp_siop_up = 1;          /* 1 level, -1 inverted, 0 off */
+
 static void cp_siop_status(uint8_t *w)
 {
     static uint32_t last_cmd, changes;
@@ -4972,7 +4983,15 @@ static void cp_siop_status(uint8_t *w)
     memset(w, 0, CP_SIOP_STATUS_LEN);
     w[2] = kind;                            /* 0xA8BFBA wants 7, 0xA8C31C wants 8 */
     w[3] = kind == 0x07 ? 4 : 0;
-    ck = (w[2] | (w[3] << 8)) ^ 0x0F0F;     /* all other covered halfwords are 0 */
+    uint16_t g = (uint16_t)(cp_siop_up * CP_SIOP_ONE_G);
+    uint16_t a = (uint16_t)-g;
+
+    w[10] = a & 0xFF;
+    w[11] = a >> 8;
+    w[16] = g & 0xFF;
+    w[17] = g >> 8;
+    /* both vectors lie inside the covered halfwords of either kind; all other covered halfwords are 0 */
+    ck = (w[2] | (w[3] << 8)) ^ a ^ g ^ 0x0F0F;
     w[38] = ck & 0xFF;
     w[39] = ck >> 8;
 }
@@ -16901,6 +16920,24 @@ static void cp_set_sio_peer_bonobo(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_PEER_BONOBO;
 }
 
+static char *cp_get_camera_posture(Object *obj, Error **errp)
+{
+    return g_strdup(cp_siop_up > 0 ? "level" : cp_siop_up < 0 ? "inverted" : "off");
+}
+
+static void cp_set_camera_posture(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "level")) {
+        cp_siop_up = 1;
+    } else if (!strcmp(value, "inverted")) {
+        cp_siop_up = -1;
+    } else if (!strcmp(value, "off")) {
+        cp_siop_up = 0;
+    } else {
+        error_setg(errp, "cp-camera-posture: level, inverted or off, not '%s'", value);
+    }
+}
+
 static bool cp_get_vph_u2_compare(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->vph_u2_compare;
@@ -17637,6 +17674,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "0xA50922 accept [A: not firmware-derived hardware]; other "
                                           "channels and unparsable frames keep the idle fill "
                                           "(default: on)");
+    object_class_property_add_str(oc, "cp-camera-posture", cp_get_camera_posture, cp_set_camera_posture);
+    object_class_property_set_description(oc, "cp-camera-posture",
+                                          "[model] the acceleration vectors in the MCU status frames of "
+                                          "cp-sio-peer-bonobo: level (default), inverted or off (zero "
+                                          "vectors)");
     object_class_property_add(oc, "cp-sio-idle", "uint32", cp_get_sio_idle, cp_set_sio_idle,
                               NULL, NULL);
     object_class_property_set_description(oc, "cp-sio-idle",
