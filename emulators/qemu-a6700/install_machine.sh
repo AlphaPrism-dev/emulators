@@ -58,6 +58,8 @@ cp "$HERE/hw/misc/a6700-ldec-lz77.h" "$SRC/hw/misc/a6700-ldec-lz77.h"
 # CP hardware JPEG codec, decode path (E9470); created only with cp-jpeg=on on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-cpjpeg.c" "$SRC/hw/misc/a6700-cpjpeg.c"
 cp "$HERE/hw/misc/a6700-cpjpeg-dec.h" "$SRC/hw/misc/a6700-cpjpeg-dec.h"
+# Sony compressed raw encoder of the CP still frame: pure header, also compiled by tests/test_a6700_arw2.py.
+cp "$HERE/hw/misc/a6700-arw2.h" "$SRC/hw/misc/a6700-arw2.h"
 # CP GPE FIFO accounting (E9502); created only with cp-gpe=fifo on sony-a6700-cp.
 cp "$HERE/hw/misc/a6700-cpgpe.c" "$SRC/hw/misc/a6700-cpgpe.c"
 # SPI0 PL022 with master and slave mode + the AP<->CP SPI0 link (E6700003); created only with

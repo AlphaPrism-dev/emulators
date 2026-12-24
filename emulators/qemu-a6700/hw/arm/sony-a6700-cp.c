@@ -68,6 +68,7 @@
 #include "a6700-snap.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
+#include "../misc/a6700-arw2.h"
 #include "../misc/a6700-ddr.h"
 
 #define CP_ENTRY        0x00108000ULL
@@ -7812,8 +7813,8 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 /*
  * The scene of the simulated sensor [A]: a static test pattern (owner decision) in sensor coordinates, as RAW
  * samples.  Active area 2072 x 1382 = the geometry of the L0 write ports (+0x24 = 4144 bytes of 16-bit containers,
- * 1382 lines) [I].  CFA order RGGB, 14-bit samples, black level 512 [A]: no sensor register or CamCore setting that
- * fixes them is decoded.  Upper two thirds: 8 colour bars (white, yellow, cyan, green, magenta, red, blue, black);
+ * 1382 lines) [I].  CFA order RGGB, 14-bit samples, black level 512, white 16383: what the camera's own raw files
+ * declare [O]; no sensor register or CamCore setting that fixes them is decoded.  Upper two thirds: 8 colour bars (white, yellow, cyan, green, magenta, red, blue, black);
  * below: a grey ramp, black at the left; a white frame at the edge, 8 lines wide so it survives the reduction to
  * the 720 x 480 panel; a black "L" in the top left corner.
  */
@@ -7862,6 +7863,18 @@ static unsigned cp_scene_raw(unsigned x, unsigned y)
     uint8_t c[3];
 
     cp_scene_rgb(x, y, c);
+    return CP_SCENE_BLACK + c[(y & 1) + (x & 1)] * (CP_SCENE_WHITE - CP_SCENE_BLACK) / 255;
+}
+
+/*
+ * The still frame samples the same scene at w x h sensor positions: the picture scaled, the Bayer phase that of the
+ * still position.  [O] RGGB, black 512, white 16383 are what the camera's own raw files declare.
+ */
+static unsigned cp_scene_still_raw(unsigned x, unsigned y, unsigned w, unsigned h)
+{
+    uint8_t c[3];
+
+    cp_scene_rgb((uint64_t)x * CP_SCENE_W / w, (uint64_t)y * CP_SCENE_H / h, c);
     return CP_SCENE_BLACK + c[(y & 1) + (x & 1)] * (CP_SCENE_WHITE - CP_SCENE_BLACK) / 255;
 }
 
@@ -7993,6 +8006,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
  *       clear words of one lane enable mask; the set bits are kept in the +0x670 storage word.
  *   [I] GO is cleared only when the CLV stage of the port is started: its +0x70 enable has a PIG bit and, for
  *       L0 / L2, the head run word +0x400 bit 0 is set (0x76CA98 / 0x76CC26).  No run word of L1 is decoded.
+ *   The still raw frame (CamCore0/1 L0, ports ch30/ch31) is delivered by cp-sgc-irq, see there.
  *   [A] a frame runs only while the sensor register 0x019E holds 1 (cp-imager-p2s), 0xF34906D0 bit 0 is set and
  *       the lane enable mask is not empty; order camera V, CamLV start, CLV start, CLV end, CamLV end; times
  *       period/128, period/64, period*3/4 and period*3/4 + period/128 after camera V.
@@ -8035,8 +8049,11 @@ static const hwaddr cp_cev_page[] = {
     0xF3C11000ULL, 0xF3C22000ULL, 0xF3C32000ULL,        /* port pages of the CLV capture ports */
     0xF3C80000ULL, 0xF3C90000ULL, 0xF3D90000ULL,        /* TDLLV page, DSTLV0/1 windows */
     CP_CEV_FOPD2,                                       /* second port page of the FOPD unit */
+    0xF3410000ULL, 0xF3510000ULL,                       /* CamCore0/1 L0 containers (still raw stage) */
+    0xF3411000ULL, 0xF3511000ULL,                       /* their port pages */
 };
 enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
+#define CP_CEV_L0_PAGE  12                              /* cp_cev_page index of CamCore0's L0 */
 static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
 /*
  * [O] the live view capture ports (channel table 0x10E391C): CLV ch41..50, TDLLV ch81..83 and DSTLV0/1 ch73..80.
@@ -8105,6 +8122,9 @@ static void cp_zpd_frame(bool end);
 #define CP_CEV_DST_INTID    0x42            /* DSTLV0; DSTLV1 is +2 */
 #define CP_CEV_DST_PAGE     9               /* cp_cev_page index of the DSTLV0 window */
 static qemu_irq cp_cev_irq_dst[2];          /* file scope: the snapshot blob layout stays */
+/* [O] handlers 0x2667B8 (CAM0) / 0x2667F8 (CAM1) service L0..L2 of one camera like 0x266838 does CLV; [I] INTIDs. */
+#define CP_CEV_L0_INTID     0x32            /* CamCore0; CamCore1 is +1 */
+static qemu_irq cp_cev_irq_l0[2];
 static uint32_t cp_cev_dst_ends;
 
 static CpRegs *cp_cev_at(hwaddr abs)
@@ -8160,6 +8180,14 @@ static void cp_cev_lines(CpCev *m)
     if (cp_cev_regs[CEV_PIG]) {
         pig = cp_cev_regs[CEV_PIG]->r[CP_CEV_PIG_STAT >> 2] &
               cp_cev_regs[CEV_PIG]->r[CP_CEV_PIG_ENABLE >> 2] & CP_CEV_PIG_BITS;
+    }
+    for (unsigned n = 0; n < 2; n++) {
+        CpRegs *c = cp_cev_regs[CP_CEV_L0_PAGE + n];
+
+        if (c) {
+            qemu_set_irq(cp_cev_irq_l0[n],
+                         (c->r[CP_CEV_STAT >> 2] & c->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS) != 0);
+        }
     }
     qemu_set_irq(m->irq_clv, clv != 0);
     qemu_set_irq(m->irq_pig, pig != 0);
@@ -8290,6 +8318,8 @@ static void cp_cev_fire(void *opaque)
 }
 
 /* Camera V (cp_camv_tick): start one frame if the sensor is awake and the link is started. */
+static void cp_sgc_vsync(int64_t now);
+
 static void cp_cev_vsync(int64_t now, uint32_t period_ns)
 {
     CpCev *m = cp_cev;
@@ -8300,6 +8330,7 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
     m->vsync_ns = now;
     m->period_ns = period_ns;
     m->step = 0;
+    cp_sgc_vsync(now);      /* cp-sgc-irq: groups A and B follow this frame */
     if (!m->frames++) {
         error_printf("a6700-cp-camcore-events: first sensor frame at %" PRId64 " ns, period %u ns\n",
                      now, period_ns);
@@ -8520,7 +8551,8 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
         }
         return false;
     }
-    if (r->base >= 0xF3C10000ULL && r->base <= 0xF3C30000ULL && !(r->base & 0xFFFF)) {
+    if ((r->base >= 0xF3C10000ULL && r->base <= 0xF3C30000ULL && !(r->base & 0xFFFF)) ||
+        r == cp_cev_regs[CP_CEV_L0_PAGE] || r == cp_cev_regs[CP_CEV_L0_PAGE + 1]) {
         w1c = word == CP_CEV_STAT || word == CP_CEV_STAT + 4;
         enable = word == CP_CEV_ENABLE;
     } else if (r == cp_cev_regs[CEV_PIG]) {
@@ -8569,6 +8601,9 @@ static void cp_cev_create(DeviceState *gic)
     }
     for (unsigned n = 0; n < 2; n++) {
         cp_cev_irq_dst[n] = qdev_get_gpio_in(gic, CP_CEV_DST_INTID + 2 * n - 32);
+    }
+    for (unsigned n = 0; n < 2; n++) {
+        cp_cev_irq_l0[n] = qdev_get_gpio_in(gic, CP_CEV_L0_INTID + n - 32);
     }
     for (unsigned n = 0; n < ARRAY_SIZE(cp_rc_irq); n++) {
         cp_rc_irq[n] = qdev_get_gpio_in(gic, cp_rc_intid[n] - 32);
@@ -10482,21 +10517,31 @@ static const MemoryRegionOps cp_zpd_ops = {
 };
 
 /*
- * cp-sgc-irq: the SGC frame interrupt of the CamCore group (still capture waits for it).
+ * cp-sgc-irq: the SGC frame interrupt of the CamCore group (still capture waits for it), and the still frame it
+ * paces.
  *
  * [O] Driver: subscribe (0x266262..) clears its bits in status +0x48 (group A) / +0x4C (group B) and
  * ORs them into enable +0x50 / +0x54; the handler 0x7726A4 reads each status word and writes it back.
  * [O] Real CP RAM: handler 0x7726A5 sits in the interrupt table with INTID 48 [I: table layout]; the
  * SGC1 sequencer 0x7745D6 subscribes group A bit 0. 0x266AC4 starts SGC1 by writing +0x100C = 0x1000x.
- * [I] While +0x100C bit 16 is set the SGC1 V generator runs: group A bit 0 at each period start, group B
- * bit 0 at the end of that period's readout. Group B is subscribed (0x76F9FC) only by the still request
- * made at exposure, whose second completion 0x492BB0 the CP waits for. [A] The period is one 59.94 Hz
- * frame and the readout takes 3/4 of it (as the CLV end of cp-camcore-events); neither is derived from
- * the programmed counts. The pulses carry no data: no capture is modelled here.
+ * [I] While +0x100C bit 16 is set the SGC1 V generator runs: group A bit 0 at each frame start, group B
+ * bit 0 at the end of that frame's readout.  A frame of the live view (cp-camcore-events, camera V) anchors the
+ * generator: A with its V, B 3/4 period later (as its CLV end, [A]).  Without one the generator runs on its own
+ * [A] (period one 59.94 Hz frame [A]).
+ *
+ * The still frame (needs cp-camcore-events): [A] the sensor's still trigger is the next A at which a raw port is
+ * armed: the firmware started W0 of CamCore0 (ch30, 0xF3411380) or CamCore1 (ch31, 0xF3511380), enabled its L0
+ * PIG events (+0x70) and the sensor link is up.  It raises that L0's start event (bit 26, INTID 0x32/0x33), reads
+ * out for lines / V total of the period ([I] V total = SGC1 +0x1020[13:0]), then writes the raw frame, raises the
+ * end event (bit 27), ends the ports (W1, on chip to focus detection, too) and only then the generator's group B.
+ * [O] The port words: line 0xC40, gap 0xC40, 4168 lines, space 1, start 0 and 0xC40: two halves of one 6272-byte
+ * picture.  [O] the camera's raw files hold it as one 8 bit per pixel compressed strip of that size; [I] the port
+ * data is that strip's format (a6700-arw2.h).  The picture is the sensor scene (test pattern).
  */
 #define CP_SGC_INTID      48
 #define CP_SGC_STATUS     0xF3480048ULL      /* +0x48 A, +0x4C B, +0x50 enable A, +0x54 enable B */
 #define CP_SGC_RUN        0xF348100CULL
+#define CP_SGC_VTOTAL     0xF3481020ULL
 #define CP_SGC_RUN_BIT    BIT(16)
 #define CP_SGC_PERIOD_NS  (1001 * NANOSECONDS_PER_SECOND / 60000)
 
@@ -10508,20 +10553,179 @@ typedef struct CpSgc {
     uint32_t phase;             /* 0: next event is the period start, 1: the readout end */
 } CpSgc;
 
+/* file scope: the snapshot blob layout stays */
+static CpSgc *cp_sgc;
+static int64_t cp_sgc_readout_ns;
+static unsigned cp_still_busy;          /* bit per CamCore with a frame in readout */
+static uint16_t cp_still_code[16384];
+
+static const hwaddr cp_still_w0[2] = { 0xF3411380ULL, 0xF3511380ULL };     /* raw writers ch30, ch31 */
+static const hwaddr cp_still_w1[2] = { 0xF3411400ULL, 0xF3511400ULL };     /* ch32, ch33, on chip */
+
+static uint32_t *cp_still_port(hwaddr addr)
+{
+    CpRegs *r = cp_cev_at(addr);
+
+    return r ? &r->r[(addr - r->base) >> 2] : NULL;
+}
+
+/* One raw write port's part of the frame; NULL when written, else why not. */
+static const char *cp_still_write(const uint32_t *regs, unsigned frame)
+{
+    g_autofree uint16_t *pix = NULL;
+    g_autofree uint8_t *out = NULL;
+    uint32_t width, x0, last_sy[2] = { UINT32_MAX, UINT32_MAX };
+    CpAicPort p;
+
+    cp_aic_port_get(regs, &p);
+    if (((p.hi >> 8) & 3) != 1 || p.gap < 0 || p.gap > 0x4000 || !p.lb || p.lb > 0x4000 ||
+        p.lb % A6700_ARW2_SPAN || p.lines > 0x2000) {
+        return "raw port geometry is not the decoded one";
+    }
+    width = p.lb + p.gap;
+    x0 = p.lo % width;
+    if (x0 + p.lb > width || x0 % A6700_ARW2_SPAN) {
+        return "strip does not fit its line pitch";
+    }
+    for (uint32_t y = 0; y < p.lines; y++) {
+        int64_t pa = cp_aic_line_pa(&p, y);
+
+        if (pa < 0 || !cp_aic_is_ram(pa, p.lb, true)) {
+            return "address is not backed by memory";
+        }
+    }
+    if (!cp_still_code[16383]) {
+        a6700_arw2_table(cp_still_code);
+    }
+    cp_scene_frame = frame;
+    pix = g_new(uint16_t, p.lb);
+    out = g_malloc(2 * (size_t)p.lb);       /* the last encoded line of each Bayer row parity */
+    for (uint32_t y = 0; y < p.lines; y++) {
+        uint8_t *line = out + (y & 1) * (size_t)p.lb;
+        uint32_t sy = (uint64_t)y * CP_SCENE_H / p.lines;
+
+        if (sy != last_sy[y & 1]) {
+            for (uint32_t x = 0; x < p.lb; x++) {
+                pix[x] = cp_scene_still_raw(x0 + x, y, width, p.lines);
+            }
+            a6700_arw2_line(pix, p.lb, line, cp_still_code);
+            last_sy[y & 1] = sy;
+        }
+        if (address_space_write(&address_space_memory, (hwaddr)cp_aic_line_pa(&p, y), MEMTXATTRS_UNSPECIFIED,
+                                line, p.lb) != MEMTX_OK) {
+            return "memory write failed";
+        }
+    }
+    return NULL;
+}
+
+/* A frame start of the generator: take a still frame if a raw port is armed.  Returns its readout time, else 0. */
+static int64_t cp_still_start(void)
+{
+    CpRegs *link = cp_cev_regs[CEV_LINK];
+    unsigned armed = 0;
+    uint32_t lines = 0, vtotal;
+
+    if (!cp_cev || cp_still_busy || !link || !(link->r[0x6D0 >> 2] & 1) || !link->r[CP_CEV_LANE_SET >> 2]) {
+        return 0;
+    }
+    for (unsigned n = 0; n < 2; n++) {
+        CpRegs *l0 = cp_cev_regs[CP_CEV_L0_PAGE + n];
+        uint32_t *w = cp_still_port(cp_still_w0[n]);
+
+        if (l0 && w && (w[0] & 1) && (l0->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS)) {
+            armed |= 1u << n;
+            lines = (w[11] & 0xFFFF) + 1;
+        }
+    }
+    if (!armed) {
+        return 0;
+    }
+    cp_still_busy = armed;
+    for (unsigned n = 0; n < 2; n++) {
+        if (armed & (1u << n)) {
+            cp_cev_set(cp_cev_regs[CP_CEV_L0_PAGE + n], CP_CEV_STAT, CP_CEV_ENABLE, BIT(26));
+        }
+    }
+    cp_cev_lines(cp_cev);
+    vtotal = address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED, NULL) & 0x3FFF;
+    error_printf("a6700-cp-still: frame start, CamCore mask %u, %u lines of V total %u\n", armed, lines, vtotal);
+    return vtotal > lines ? CP_SGC_PERIOD_NS * lines / vtotal : CP_SGC_PERIOD_NS * 3 / 4;
+}
+
+static void cp_still_end(void)
+{
+    for (unsigned n = 0; n < 2; n++) {
+        uint32_t *w = cp_still_port(cp_still_w0[n]), *w1 = cp_still_port(cp_still_w1[n]);
+        const char *why;
+
+        if (!(cp_still_busy & (1u << n))) {
+            continue;
+        }
+        if (!w || !(w[0] & 1)) {
+            continue;                   /* stopped within the frame */
+        }
+        why = cp_still_write(w, cp_cev->frames);
+        if (why) {
+            error_printf("a6700-cp-still: port 0x%" HWADDR_PRIx " keeps GO: %s\n", cp_still_w0[n], why);
+            continue;
+        }
+        w[0] &= ~1u;
+        if (w1 && (w1[0] & CP_CEV_PORT_LINK)) {
+            w1[0] &= ~1u;
+        }
+        error_printf("a6700-cp-still: raw frame written by port 0x%" HWADDR_PRIx ", address 0x%08x, %u bytes x "
+                     "%u lines\n", cp_still_w0[n], w[8], w[9], (w[11] & 0xFFFF) + 1);
+        cp_cev_set(cp_cev_regs[CP_CEV_L0_PAGE + n], CP_CEV_STAT, CP_CEV_ENABLE, BIT(27));
+    }
+    cp_still_busy = 0;
+    cp_cev_lines(cp_cev);
+}
+
 static void cp_sgc_update(CpSgc *m)
 {
     qemu_set_irq(m->irq, ((m->status[0] & m->enable[0]) | (m->status[1] & m->enable[1])) != 0);
 }
 
+/* Group A at a frame start; the timer then ends the readout (group B). */
+static void cp_sgc_frame_start(CpSgc *m, int64_t now)
+{
+    int64_t still;
+
+    m->status[0] |= 1;
+    cp_sgc_update(m);
+    still = cp_still_start();
+    cp_sgc_readout_ns = still ? still : CP_SGC_PERIOD_NS * 3 / 4;
+    m->phase = 1;
+    timer_mod(m->timer, now + cp_sgc_readout_ns);
+}
+
+/* A live view frame started (cp_cev_vsync): it is the generator's frame, unless a still is in readout. */
+static void cp_sgc_vsync(int64_t now)
+{
+    if (cp_sgc && (cp_sgc->run & CP_SGC_RUN_BIT) && !cp_still_busy) {
+        cp_sgc_frame_start(cp_sgc, now);
+    }
+}
+
 static void cp_sgc_tick(void *opaque)
 {
     CpSgc *m = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    m->status[m->phase] |= 1;
-    cp_sgc_update(m);
-    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                        CP_SGC_PERIOD_NS * (m->phase ? 1 : 3) / 4);
-    m->phase ^= 1;
+    if (m->phase) {
+        if (cp_still_busy) {
+            cp_still_end();
+        }
+        m->status[1] |= 1;
+        cp_sgc_update(m);
+        m->phase = 0;
+        timer_mod(m->timer, now + MAX(CP_SGC_PERIOD_NS - cp_sgc_readout_ns, CP_SGC_PERIOD_NS / 64));
+    } else if (cp_cev && cp_cev_streaming()) {
+        timer_mod(m->timer, now + CP_SGC_PERIOD_NS);    /* the next camera V starts the frame */
+    } else {
+        cp_sgc_frame_start(m, now);
+    }
 }
 
 static uint64_t cp_sgc_status_read(void *opaque, hwaddr off, unsigned size)
@@ -10555,6 +10759,7 @@ static void cp_sgc_run_write(void *opaque, hwaddr off, uint64_t v, unsigned size
     m->run = v;
     if (!(v & CP_SGC_RUN_BIT)) {
         timer_del(m->timer);
+        cp_still_busy = 0;
     } else if (!timer_pending(m->timer)) {
         m->phase = 0;
         timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_SGC_PERIOD_NS);
@@ -10581,6 +10786,7 @@ static void cp_create_sgc(MemoryRegion *sysmem, DeviceState *gic)
     CpSgc *m = g_new0(CpSgc, 1);
     A6700SnapBlob *b;
 
+    cp_sgc = m;
     m->irq = qdev_get_gpio_in(gic, CP_SGC_INTID - 32);
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sgc_tick, m);
     memory_region_init_io(&m->status_mr, NULL, &cp_sgc_status_ops, m, "cp-sgc-status", 16);
@@ -16983,8 +17189,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(E9237 §8.2, E9245; default: 9 (E9605), 0 for a control)");
     object_class_property_add_bool(oc, "cp-sgc-irq", cp_get_sgc_irq, cp_set_sgc_irq);
     object_class_property_set_description(oc, "cp-sgc-irq",
-                                          "[model] SGC1 frame interrupt (INTID 48 [I], period 59.94 Hz [A]) "
-                                          "and its status/enable words over cp-f348-window (default: on)");
+                                          "[model] SGC1 frame interrupt (INTID 48 [I]): group A at a frame start, "
+                                          "B at its readout end, anchored to the live view frame, else 59.94 Hz [A]; "
+                                          "paces the still frame into the raw ports 0xF3411380/0xF3511380 "
+                                          "(with cp-camcore-events) (default: on)");
     object_class_property_add_bool(oc, "cp-f348-window", cp_get_f348_window,
                                    cp_set_f348_window);
     object_class_property_set_description(oc, "cp-f348-window",
