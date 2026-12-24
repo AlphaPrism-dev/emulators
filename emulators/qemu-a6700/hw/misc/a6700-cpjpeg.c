@@ -54,8 +54,8 @@
  * decode raises status bit 0x1 [I].
  *
  * Output format [I]: 2 bytes per pixel (dgi_jpeg_common_make_rsl_image 0x00526098 scales the
- * stride by 2), written through the address generator; byte order per pixel {Y, C} with C = Cb on
- * even and Cr on odd pixels [A]; 4:2:0 chroma is repeated on both lines of a pair [A].  Pixels of
+ * stride by 2), written through the address generator; byte order per pixel {C, Y} with C = Cb on
+ * even and Cr on odd pixels [I: the playback screen's black fill word 0x00800080]; 4:2:0 chroma is repeated on both lines of a pair [A].  Pixels of
  * the generator outside the decoded (MCU-padded) picture are not written [U what the codec does].
  *
  * Address space [O, conversion table 0x00CD07E0 + window table 0x00CD0960]: AIF hi 0 = CP PA
@@ -460,8 +460,8 @@ static void cpj_run(void *opaque)
                         if (!ident) {
                             cpj_matrix(s, n, yv, img.cb[ci], img.cr[ci], px);
                         }
-                        chunk[2 * i] = px[0];
-                        chunk[2 * i + 1] = (x & 1) ? px[2] : px[1];
+                        chunk[2 * i] = (x & 1) ? px[2] : px[1];
+                        chunk[2 * i + 1] = px[0];
                         npx++;
                     }
                 }

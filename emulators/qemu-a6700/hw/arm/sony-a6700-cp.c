@@ -3867,13 +3867,8 @@ static bool cp_aic_is_ram(int64_t pa, uint32_t len, bool write)
  * Whole plane of a port, line by line, to or from CP physical memory; NULL when it worked, else why.
  * Guest-programmed addresses reach RAM only; the whole plane is validated before the first access.
  */
-static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
+static const char *cp_aic_lines_rw(const CpAicPort *p, uint8_t *buf, bool write)
 {
-    const char *why = cp_aic_check(p);
-
-    if (why) {
-        return why;
-    }
     for (uint32_t i = 0; i < p->lines; i++) {
         int64_t pa = cp_aic_line_pa(p, i);
 
@@ -3888,6 +3883,13 @@ static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
         }
     }
     return NULL;
+}
+
+static const char *cp_aic_plane_rw(const CpAicPort *p, uint8_t *buf, bool write)
+{
+    const char *why = cp_aic_check(p);
+
+    return why ? why : cp_aic_lines_rw(p, buf, write);
 }
 
 /*
@@ -8226,77 +8228,143 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
 }
 
 /*
- * The resize / copy / fill engines ("rc"), part of cp-camcore-events: today the fill job only (rcct_Fill 0x534E00,
- * the playback screen's black frame), which the SDF still-decode module waits for.
- *   [O] one 0x1000 page per engine holds status (+0x000, four bits per port, write 1 to clear), enable (+0x008),
- *       the read port (+0x200) and the write port (+0x280) (channel table 0x10E391C, same port layout as DSTLV).
- *   [O] a fill programs only the write port: the generic AIC geometry words, the fill word +0x0C (0xB44680) and
- *       +0x00 bit 5, then GO (+0x00 bit 0).  The job-end routine 0xB89146 reads the write port's status nibble.
+ * The resize / copy / fill engines ("rc"), part of cp-camcore-events: the two jobs of the playback screen (rcct,
+ * rcct_Fill 0x534E00), which the SDF still-decode module waits for: a black fill and the resize of the decoded JPEG.
+ *   [O] per engine one 0x1000 page holds status (+0x000, four bits per port, write 1 to clear), enable (+0x008), the
+ *       read port (+0x200) and the write port (+0x280) (channel table 0x10E391C, same port layout as DSTLV); the
+ *       next page is the scaler.  Port words are the generic AIC ones; +0x00 bit 0 GO, bits 2:1 format (1 here).
+ *   [O] a fill programs only the write port: geometry, the fill word +0x0C (0xB44680) and +0x00 bit 5.
+ *   [O] a resize programs both ports and the scaler (0xB89F2C..): +0x00 bit 0 on, +0x18 / +0x1C horizontal and
+ *       vertical source step in 1/4096 pixel, +0x28 / +0x2C source and destination width << 16 | height.
+ *   [I] pixels are two bytes, C then Y, C = Cb on even and Cr on odd pixels (the black fill word is 0x00800080).
  *   [O] unit table 0xE77EDC: the engines at 0xF4040000 / 0xF4060000 / 0xF4070000 (channels 0x62/63, 64/65, 66/67)
  *       carry 0x27 / 0x29 / 0x2A; [I] their job-end INTIDs are 0x4C / 0x4E / 0x4F (handlers 0x52E6C0.., which call
- *       0xB89146), level = status AND enable.  [A] the fill ends at the GO.  Any other job keeps GO, logged once.
+ *       0xB89146, needing the status nibble of every port of the job), level = status AND enable.
+ *   [A] bilinear with the first sample on the first source pixel; the phase and filter words (+0x0C, +0x10, +0x20,
+ *       +0x24) are [U] and unused.  [A] the job ends at the GO.  Any other job keeps GO, logged once.
  */
 #define CP_RC_R_PORT    0x200
 #define CP_RC_W_PORT    0x280
 #define CP_RC_FILL      0x20
+#define CP_RC_FORMAT    0x6
+#define CP_RC_FORMAT_YC 0x2
+#define CP_RC_MAX       0x2000          /* [A] bound on line bytes and lines before anything is allocated */
 
 static const hwaddr cp_rc_page[] = { 0xF4041000ULL, 0xF4061000ULL, 0xF4071000ULL };
 static const uint8_t cp_rc_intid[] = { 0x4C, 0x4E, 0x4F };
 static qemu_irq cp_rc_irq[ARRAY_SIZE(cp_rc_page)];  /* file scope: the snapshot blob layout stays */
-static uint32_t cp_rc_fills;
+static uint32_t cp_rc_jobs;
 static bool cp_rc_refused;
+
+static bool cp_rc_bounded(const CpAicPort *p)
+{
+    return p->lb && !(p->lb & 3) && p->lb <= CP_RC_MAX && p->lines <= CP_RC_MAX && ((p->hi >> 8) & 3) != 2;
+}
 
 static const char *cp_rc_fill(const uint32_t *regs)
 {
     g_autofree uint8_t *buf = NULL;
-    const char *why;
     CpAicPort p;
 
     cp_aic_port_get(regs, &p);
-    why = cp_aic_check(&p);
-    if (why) {
-        return why;
-    }
-    if (p.lb & 3) {
-        return "fill line is not a whole number of fill words";
+    if (!cp_rc_bounded(&p)) {
+        return "fill geometry not decodable";
     }
     buf = g_malloc((size_t)p.lb * p.lines);
     for (size_t i = 0; i < (size_t)p.lb * p.lines; i += 4) {
         stl_le_p(buf + i, regs[0x0C / 4]);
     }
-    why = cp_aic_plane_rw(&p, buf, true);
-    if (!why && !cp_rc_fills++) {
-        error_printf("a6700-cp-rc: first fill: space %u address 0x%08x, %u bytes x %u lines, word 0x%08x\n",
-                     (p.hi >> 8) & 3, p.lo, p.lb, p.lines, regs[0x0C / 4]);
+    return cp_aic_lines_rw(&p, buf, true);
+}
+
+/* One sample of a plane of 16-bit pixels at (x, y) in 1/4096, byte 'k' of the pixel, 'step' bytes apart. */
+static uint8_t cp_rc_sample(const uint8_t *src, uint32_t pitch, uint32_t n, uint32_t h, unsigned step, uint64_t x,
+                            uint64_t y)
+{
+    uint32_t x0 = MIN(x >> 12, n - 1), x1 = MIN(x0 + 1, n - 1), y0 = MIN(y >> 12, h - 1), y1 = MIN(y0 + 1, h - 1);
+    uint32_t fx = x & 0xFFF, fy = y & 0xFFF;
+    const uint8_t *a = src + (size_t)y0 * pitch, *b = src + (size_t)y1 * pitch;
+    uint32_t top = a[x0 * step] * (4096 - fx) + a[x1 * step] * fx;
+    uint32_t bot = b[x0 * step] * (4096 - fx) + b[x1 * step] * fx;
+
+    return ((uint64_t)top * (4096 - fy) + (uint64_t)bot * fy + (1 << 23)) >> 24;
+}
+
+static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc)
+{
+    g_autofree uint8_t *src = NULL, *dst = NULL;
+    uint32_t hstep = sc[0x18 / 4], vstep = sc[0x1C / 4], sw, sh, dw, dh;
+    CpAicPort in, out;
+    const char *why;
+
+    cp_aic_port_get(rd, &in);
+    cp_aic_port_get(wr, &out);
+    sw = in.lb / 2, sh = in.lines, dw = out.lb / 2, dh = out.lines;
+    if (!(sc[0] & 1) || !cp_rc_bounded(&in) || !cp_rc_bounded(&out) || !hstep || !vstep ||
+        sc[0x28 / 4] != (sw << 16 | sh) || sc[0x2C / 4] != (dw << 16 | dh)) {
+        return "scaler and port geometry do not describe a resize";
     }
-    return why;
+    src = g_malloc((size_t)in.lb * in.lines);
+    dst = g_malloc((size_t)out.lb * out.lines);
+    why = cp_aic_lines_rw(&in, src, false);
+    if (why) {
+        return why;
+    }
+    for (uint32_t y = 0; y < dh; y++) {
+        for (uint32_t x = 0; x < dw; x++) {
+            uint8_t *d = dst + (size_t)y * out.lb + 2 * x;
+            /* chroma: the Cb or Cr samples sit every second pixel */
+            d[0] = cp_rc_sample(src + 2 * (x & 1), in.lb, sw / 2, sh, 4, (uint64_t)(x / 2) * hstep,
+                                (uint64_t)y * vstep);
+            d[1] = cp_rc_sample(src + 1, in.lb, sw, sh, 2, (uint64_t)x * hstep, (uint64_t)y * vstep);
+        }
+    }
+    return cp_aic_lines_rw(&out, dst, true);
 }
 
 static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
 {
     hwaddr abs = r->base + word, page = abs & ~(hwaddr)0xFFF;
-    uint32_t off = abs & 0xFFF, *regs;
+    uint32_t off = abs & 0xFFF, *regs, *rd, *wr;
+    const char *why = NULL;
+    bool fill, resize;
     unsigned n = 0;
 
     while (n < ARRAY_SIZE(cp_rc_page) && cp_rc_page[n] != page) {
         n++;
     }
-    if (n == ARRAY_SIZE(cp_rc_page) || (off != 0 && off != 8 && off != CP_RC_W_PORT)) {
+    if (n == ARRAY_SIZE(cp_rc_page) || (off != 0 && off != 8 && off != CP_RC_R_PORT && off != CP_RC_W_PORT)) {
         return false;
     }
     regs = &r->r[(page - r->base) >> 2];
+    rd = &regs[CP_RC_R_PORT >> 2];
+    wr = &regs[CP_RC_W_PORT >> 2];
     if (off == 0) {
         regs[0] &= ~v;
     } else {
         r->r[word >> 2] = v;
     }
-    if (off == CP_RC_W_PORT && (v & 1)) {
-        const char *why = !(v & CP_RC_FILL) || (regs[CP_RC_R_PORT >> 2] & 1) ?
-                          "only the fill job is modelled" : cp_rc_fill(&regs[CP_RC_W_PORT >> 2]);
-
+    fill = off == CP_RC_W_PORT && (v & 1) && (v & CP_RC_FILL);
+    /* a resize starts when both ports have GO */
+    resize = (off == CP_RC_R_PORT || off == CP_RC_W_PORT) && (rd[0] & wr[0] & 1) && !(wr[0] & CP_RC_FILL);
+    if (fill) {
+        why = cp_rc_fill(wr);
+    } else if (resize) {
+        why = (rd[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC || (wr[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC ?
+              "port format is not decoded" : cp_rc_resize(rd, wr, &regs[0x1000 >> 2]);
+    }
+    if (fill || resize) {
         if (!why) {
-            r->r[word >> 2] = v & ~1u;
+            wr[0] &= ~1u;
             regs[0] |= 1u << 4;             /* the write port's nibble */
+            if (resize) {
+                rd[0] &= ~1u;
+                regs[0] |= 1u;
+            }
+            if (cp_rc_jobs++ < 16) {
+                error_printf("a6700-cp-rc: %s done: space %u address 0x%08x, %u bytes x %u lines\n",
+                             fill ? "fill" : "resize", (wr[6] >> 8) & 3, wr[8], wr[9], (wr[11] & 0xFFFF) + 1);
+            }
         } else if (!cp_rc_refused) {
             cp_rc_refused = true;
             error_printf("a6700-cp-rc: port 0x%" HWADDR_PRIx " keeps GO (0x%08x): %s\n", abs, v, why);
