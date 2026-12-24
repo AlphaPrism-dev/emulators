@@ -3219,6 +3219,9 @@ static void mfs5_idle_arm(void);
  * frame is applied in events: character k starts at stamp + muldiv(k, T, n) (its TX byte leaves TDR) and ends at
  * stamp + muldiv(k + 1, T, n) (its AP byte enters FIFO2), so the last event lands at stamp + T. The stale check is
  * per character, and the frame counts as applied after its last event. =off (either option): one frame at the stamp.
+ * The slave enable of a frame is the one at the XFER for the AP, whose answer leaves then, and the one at the stamp for
+ * the CP, whose answer leaves at the frame's end: Darwin may still disable or re-arm the slave before the frame starts.
+ * A slave that is off at the start stays unheard for that frame, as after a cut inside it [A].
  */
 #define DW_SIO_GRAIN_NS 31      /* [I] icount shift 5: a stop overshoots its boundary by 0..31 ns */
 
@@ -3228,7 +3231,7 @@ typedef struct DwSioRec {
     uint32_t seq, n;
     unsigned who;               /* plan AR: the master, 0 = AP, 1 = CP (its answer is what the events shift out, sent at the end) */
     unsigned ev;                /* plan Y.2: events done (2 per character, or 1 for a whole frame) */
-    bool on;                    /* slave enable at the answer */
+    bool on;                    /* slave enable at the answer (AP) or at the frame's start (CP, set by event 0) */
     bool chars;                 /* plan Y.2: applied per character (darwin-mfs-fm3 on, T > 0, slave on) */
     bool cut;                   /* plan AV: the slave was disabled inside this CP frame; the rest of its events move nothing */
     uint32_t lost, under;       /* plan Y.2: overrun and underrun counts of the events so far */
@@ -3565,7 +3568,7 @@ static void dw_sio_slave_off(void)
     DwSioRec *r = g_queue_peek_head(&dw_sioq);
     static unsigned logged;
 
-    if (!r || !r->who || !r->chars || r->cut || r->ev >= dw_sio_nev(r) ||
+    if (!r || !r->who || !r->chars || r->cut || !r->ev || r->ev >= dw_sio_nev(r) ||
         r->stamp > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
         return;
     }
@@ -3583,6 +3586,10 @@ static void dw_sio_slave_off(void)
 /* plan Y.2: the next event of a frame: a character's event, or the whole frame's apply at its stamp. */
 static void dw_sio_event(DwSioRec *r)
 {
+    if (r->who && !r->ev) {             /* the CP's frame starts now; its answer has not left yet */
+        r->on = mfs5_slave_on();
+        r->chars = r->chars && r->on;
+    }
     if (r->chars) {
         dw_sio_char_event(r);
         return;
@@ -3648,7 +3655,8 @@ static void dw_sio_receive(unsigned who, uint32_t seq, int64_t stamp, int64_t t_
     r->n = n;
     r->who = who;
     r->on = mfs5_slave_on();
-    r->chars = dw_mfs_fm3 && t_ns > 0 && r->on;   /* plan Y.2: per character; =off or T = 0: one frame at the stamp */
+    /* plan Y.2: per character; =off or T = 0: one frame at the stamp. The CP's slave state is read at the stamp. */
+    r->chars = dw_mfs_fm3 && t_ns > 0 && (who || r->on);
     memcpy(r->in, in, n);
     if (!who) {
         DwCsio peek = dw_mfs[5].csio;      /* plan X.1: the answer is the shift of a copy; the apply shifts the real state */
@@ -3670,7 +3678,8 @@ static void dw_sio_receive(unsigned who, uint32_t seq, int64_t stamp, int64_t t_
         error_printf("sony-a6700-darwin: XFER #%" PRIu64 " %s seq %u, %u bytes, stamp %" PRId64 " ns "
                      "(Darwin %" PRId64 " ns), T %" PRId64 " ns %s, %s: byte0 0x%02x, answer byte0 0x%02x "
                      "(icount %" PRId64 ")\n", dw.xfers, dw_master[who], seq, n, stamp, at, t_ns,
-                     r->chars ? "per character" : "one frame", r->on ? "answered" : "slave off",
+                     r->chars ? "per character" : "one frame",
+                     who ? "answered at its end" : r->on ? "answered" : "slave off",
                      in[0], who ? 0 : r->ans[0], dw_icount());
     }
     /* plan U.1.2: the AP's cut, in Darwin's clock; plan AR: the CP's is the end of T plus the settle, after the last event */
