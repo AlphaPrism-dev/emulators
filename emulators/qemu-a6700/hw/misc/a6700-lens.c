@@ -13,6 +13,9 @@
  *   - UART PL011 0xF1001000 moved by the DMAC at 0xF1058000 (PL080 register layout): channel 0
  *     receives (source request 9), channel 1 transmits (destination request 8, words), TC
  *     interrupt INTID 0x17B.  The UART itself stays QEMU's pl011 (its FIFOs stay empty).
+ *   - The driver's DMA buffers are in on-chip memory at 0xF6000000 (transmit at +0, three
+ *     receive buffers of 0x240 from +0x440, pointers at 0x1939B4C / 0x1939C40); one page of
+ *     RAM [I size].
  * Frame (parser 0x3F9700): F0, length u16, type (1 = per V, 2 = sync, 3 = async), sequence,
  * items [id][payload of a length fixed per id and direction, table at 0x11D4E0E], 16-bit byte
  * sum over bytes 1..length-4, 55.
@@ -26,6 +29,7 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "qemu/error-report.h"
+#include "qapi/error.h"
 #include "qemu/timer.h"
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
@@ -78,6 +82,7 @@ typedef struct A6700Lens {
 } A6700Lens;
 
 static A6700Lens lens;
+static MemoryRegion lens_sram;
 
 #define lens_warn(...) do {                                   \
         if (lens.nwarn < 8) {                                 \
@@ -451,6 +456,9 @@ void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_ir
     memory_region_init_io(&lens.mr, NULL, &lens_dmac_ops, NULL, "a6700-lens.dmac",
                           A6700_LENS_DMAC_SIZE);
     memory_region_add_subregion_overlap(sysmem, A6700_LENS_DMAC_BASE, &lens.mr, 2);
+    memory_region_init_ram(&lens_sram, NULL, "a6700-lens.sram", A6700_LENS_SRAM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion_overlap(sysmem, A6700_LENS_SRAM_BASE, &lens_sram, 2);
     b = a6700_snap_register("cp-lens", 0, &lens, sizeof(lens));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, mr));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, cs_body));
