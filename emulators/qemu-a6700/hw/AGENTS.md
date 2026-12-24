@@ -38,7 +38,9 @@ Applies under `emulators/qemu-a6700/hw/`. It adds to [../AGENTS.md](../AGENTS.md
   - No log line per access, line or frame by default: the first few, then a count.
   - New state is in the boot checkpoint (next rule), so that the fast start stays the default for every run.
   - The report of a package names the host seconds per guest second before and after when the model runs in live view,
-    at boot or on large data. A slowdown over 5 % needs a reason.
+    at boot or on large data. A slowdown over 5 % needs a reason. Compare two resumed runs made directly after each other
+    (`host_time` in `summary.json`): with other agents' runs beside it the same work took up to twice the wall and CPU
+    seconds, so a number from an earlier run says nothing.
   - Speed-ups are default on. No option that has to be set to get the fast path.
 - Boot checkpoint: a new `.c` file in `sources.txt` includes `a6700-ckpt.h` after QEMU's headers and before the machine's
   own. Variables that change at run time must not point to memory GLib or QEMU allocated (`GString`, `GArray`, `FILE`,
