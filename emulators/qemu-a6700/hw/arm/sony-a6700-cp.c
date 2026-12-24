@@ -68,6 +68,7 @@
 #include "a6700-logrl.h"
 #include "a6700-sha.h"
 #include "a6700-snap.h"
+#include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-arw2.h"
@@ -8555,19 +8556,6 @@ static const char *cp_rc_fill(const uint32_t *regs)
     return cp_aic_lines_rw(&p, buf, true);
 }
 
-/* One sample of a plane of 16-bit pixels at (x, y) in 1/4096, byte 'k' of the pixel, 'step' bytes apart. */
-static uint8_t cp_rc_sample(const uint8_t *src, uint32_t pitch, uint32_t n, uint32_t h, unsigned step, uint64_t x,
-                            uint64_t y)
-{
-    uint32_t x0 = MIN(x >> 12, n - 1), x1 = MIN(x0 + 1, n - 1), y0 = MIN(y >> 12, h - 1), y1 = MIN(y0 + 1, h - 1);
-    uint32_t fx = x & 0xFFF, fy = y & 0xFFF;
-    const uint8_t *a = src + (size_t)y0 * pitch, *b = src + (size_t)y1 * pitch;
-    uint32_t top = a[x0 * step] * (4096 - fx) + a[x1 * step] * fx;
-    uint32_t bot = b[x0 * step] * (4096 - fx) + b[x1 * step] * fx;
-
-    return ((uint64_t)top * (4096 - fy) + (uint64_t)bot * fy + (1 << 23)) >> 24;
-}
-
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc)
 {
     g_autofree uint8_t *src = NULL, *dst = NULL;
@@ -8588,15 +8576,7 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     if (why) {
         return why;
     }
-    for (uint32_t y = 0; y < dh; y++) {
-        for (uint32_t x = 0; x < dw; x++) {
-            uint8_t *d = dst + (size_t)y * out.lb + 2 * x;
-            /* chroma: the Cb or Cr samples sit every second pixel */
-            d[0] = cp_rc_sample(src + 2 * (x & 1), in.lb, sw / 2, sh, 4, (uint64_t)(x / 2) * hstep,
-                                (uint64_t)y * vstep);
-            d[1] = cp_rc_sample(src + 1, in.lb, sw, sh, 2, (uint64_t)x * hstep, (uint64_t)y * vstep);
-        }
-    }
+    a6700_rc_scale(src, in.lb, sw, sh, dst, out.lb, dw, dh, hstep, vstep, 0);
     if (wr[0] & CP_RC_REVERSE) {
         /*
          * [I] +0x00 bit 3: the port runs backwards from its start address, which is the line's last pixel

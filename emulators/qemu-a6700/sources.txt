@@ -22,6 +22,7 @@ hw/misc/a6700-cpgpe.c hw/misc/a6700-cpgpe.c
 hw/misc/a6700-spi0.c hw/misc/a6700-spi0.c
 hw/misc/a6700-spi0.h hw/misc/a6700-spi0.h
 hw/misc/a6700-busform.h hw/misc/a6700-busform.h
+hw/misc/a6700-rcpix.h hw/misc/a6700-rcpix.h
 hw/misc/a6700-sio.c hw/misc/a6700-sio.c
 hw/misc/a6700-sio.h hw/misc/a6700-sio.h
 hw/misc/a6700-ddr.c hw/misc/a6700-ddr.c

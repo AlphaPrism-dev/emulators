@@ -60,6 +60,10 @@
     "group": "harness",
     "type": "str"
    },
+   "aprc": {
+    "group": "model",
+    "type": "bool"
+   },
    "apsabin": {
     "group": "model",
     "type": "bool"

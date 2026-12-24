@@ -68,6 +68,7 @@ cp "$HERE/hw/misc/a6700-spi0.c" "$SRC/hw/misc/a6700-spi0.c"
 cp "$HERE/hw/misc/a6700-spi0.h" "$SRC/hw/misc/a6700-spi0.h"
 # AP <-> CP PCIe bus address forms (plan AO): pure header, also compiled by tests/test_a6700_busform.py.
 cp "$HERE/hw/misc/a6700-busform.h" "$SRC/hw/misc/a6700-busform.h"
+cp "$HERE/hw/misc/a6700-rcpix.h" "$SRC/hw/misc/a6700-rcpix.h"
 # AP SIO channel 0 + the AP<->Darwin link (a6700-sio) and the Darwin sub-MCU machine (E6700011); the
 # device exists only with darwin-link on sony-a6700, the machine only with -M sony-a6700-darwin.
 cp "$HERE/hw/misc/a6700-sio.c" "$SRC/hw/misc/a6700-sio.c"

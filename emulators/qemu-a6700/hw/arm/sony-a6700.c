@@ -65,6 +65,7 @@
 #include "a6700-bcm-wlan.h"
 #include "a6700-logrl.h"
 #include "a6700-sha.h"
+#include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-sio.h"
@@ -4250,6 +4251,205 @@ static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
 }
 
 /*
+ * AP "rc" resize engines, six units (table of the av-cam RC driver [O]: 0xF30A0000 .. 0xF30C0000,
+ * 0xF31A0000 .. 0xF31C0000).  Per unit the page +0x1000 is the engine (status +0x000, four bits per
+ * port, write 1 to clear; enable +0x008; read port +0x200, write port +0x280) and the page +0x2000 the
+ * scaler: the same block as the CP's engines (sony-a6700-cp.c, "rc"), with the same port words:
+ * +0x00 bit 0 GO, bits 2:1 format, bit 3 direction, bit 5 fill; +0x0C fill word; +0x18 bits 9:8 bus
+ * address bits 33:32, +0x20 address; +0x24 line bytes; +0x28 gap; +0x2C lines - 1.  Done: a fill of the
+ * write port and a resize of both ports with the scaler on.  Anything else (copy, other format or
+ * direction) keeps GO and is reported.  [I] format 0 is luma first (format 1 on the CP: chroma first).
+ * [I] INTID 0x22 + unit (six equal handlers in av-cam's table), level = status AND enable.
+ */
+#define A6700_APRC_UNITS    6
+#define A6700_APRC_SIZE     0x2000
+#define A6700_APRC_R        0x200
+#define A6700_APRC_W        0x280
+#define A6700_APRC_SC       0x1000
+#define A6700_APRC_FILL     0x20
+#define A6700_APRC_MAX      0x2000              /* [A] bound on line bytes and lines */
+
+typedef struct A6700ApRc {
+    MemoryRegion mr;
+    qemu_irq irq;
+    QEMUTimer *timer;
+    uint32_t r[A6700_APRC_SIZE / 4];
+    bool level;
+    unsigned unit, jobs;
+    bool refused;
+} A6700ApRc;
+
+static void a6700_aprc_update(A6700ApRc *s)
+{
+    bool level = (s->r[0] & s->r[8 / 4]) != 0;
+
+    if (level != s->level) {
+        s->level = level;
+        qemu_set_irq(s->irq, level);
+    }
+}
+
+/* Whole plane of a port from or to a packed buffer. */
+static bool a6700_aprc_plane(const uint32_t *p, uint8_t *buf, bool write)
+{
+    uint32_t lo = p[0x20 / 4], lb = p[0x24 / 4], lines = (p[0x2C / 4] & 0xFFFF) + 1;
+    int64_t step = (int64_t)lb + (int32_t)p[0x28 / 4];
+
+    if ((p[0x18 / 4] >> 8 & 3) != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < lines; i++) {
+        int64_t a = (int64_t)lo + i * step;
+
+        if (a < 0 || a + lb > 0x100000000LL ||
+            address_space_rw(&address_space_memory, A6700_APSABIN_DRAM + a, MEMTXATTRS_UNSPECIFIED,
+                             buf + (size_t)i * lb, lb, write) != MEMTX_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool a6700_aprc_shape(const uint32_t *p)
+{
+    uint32_t lb = p[0x24 / 4];
+
+    return lb && !(lb & 3) && lb <= A6700_APRC_MAX && (p[0x2C / 4] & 0xFFFF) < A6700_APRC_MAX &&
+           !(p[0] & 0x18);
+}
+
+static bool a6700_aprc_fill(const uint32_t *wr)
+{
+    uint32_t lb = wr[0x24 / 4], lines = (wr[0x2C / 4] & 0xFFFF) + 1;
+    g_autofree uint8_t *buf = NULL;
+
+    if (!a6700_aprc_shape(wr)) {
+        return false;
+    }
+    buf = g_malloc((size_t)lb * lines);
+    for (size_t i = 0; i < (size_t)lb * lines; i += 4) {
+        stl_le_p(buf + i, wr[0x0C / 4]);
+    }
+    return a6700_aprc_plane(wr, buf, true);
+}
+
+static bool a6700_aprc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc)
+{
+    uint32_t slb = rd[0x24 / 4], dlb = wr[0x24 / 4];
+    uint32_t sw = slb / 2, sh = (rd[0x2C / 4] & 0xFFFF) + 1, dw = dlb / 2, dh = (wr[0x2C / 4] & 0xFFFF) + 1;
+    uint32_t hstep = sc[0x18 / 4], vstep = sc[0x1C / 4], fmt = rd[0] >> 1 & 3;
+    g_autofree uint8_t *src = NULL, *dst = NULL;
+
+    if (!a6700_aprc_shape(rd) || !a6700_aprc_shape(wr) || fmt > 1 || (wr[0] >> 1 & 3) != fmt ||
+        !(sc[0] & 1) || !hstep || !vstep || sc[0x28 / 4] != (sw << 16 | sh) || sc[0x2C / 4] != (dw << 16 | dh)) {
+        return false;
+    }
+    src = g_malloc((size_t)slb * sh);
+    dst = g_malloc((size_t)dlb * dh);
+    if (!a6700_aprc_plane(rd, src, false)) {
+        return false;
+    }
+    a6700_rc_scale(src, slb, sw, sh, dst, dlb, dw, dh, hstep, vstep, fmt == 0);
+    return a6700_aprc_plane(wr, dst, true);
+}
+
+static void a6700_aprc_run(void *opaque)
+{
+    A6700ApRc *s = opaque;
+    uint32_t *rd = &s->r[A6700_APRC_R / 4], *wr = &s->r[A6700_APRC_W / 4];
+    bool fill = wr[0] & A6700_APRC_FILL;
+
+    if (!(wr[0] & 1) || (!fill && !(rd[0] & 1))) {
+        return;                 /* stopped, or the read port's GO is still to come */
+    }
+    if (fill ? !a6700_aprc_fill(wr) : !a6700_aprc_resize(rd, wr, &s->r[A6700_APRC_SC / 4])) {
+        if (!s->refused) {
+            const uint32_t *sc = &s->r[A6700_APRC_SC / 4];
+
+            s->refused = true;
+            error_report("a6700-aprc: unit %u keeps GO: unknown job (read %x 0x%08x %u x %u, write %x 0x%08x "
+                         "%u x %u, scaler %x %08x %08x)", s->unit, rd[0], rd[8], rd[9], rd[11] + 1, wr[0], wr[8],
+                         wr[9], wr[11] + 1, sc[0], sc[0x28 / 4], sc[0x2C / 4]);
+        }
+        return;
+    }
+    wr[0] &= ~1u;
+    s->r[0] |= 1u << 4;         /* the write port's nibble */
+    if (!fill) {
+        rd[0] &= ~1u;
+        s->r[0] |= 1u;
+    }
+    if (s->jobs++ < 8) {
+        error_report("a6700-aprc: unit %u %s done: 0x%08x, %u bytes x %u lines", s->unit, fill ? "fill" : "resize",
+                     wr[8], wr[9], (wr[11] & 0xFFFF) + 1);
+    }
+    a6700_aprc_update(s);
+}
+
+static uint64_t a6700_aprc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    A6700ApRc *s = opaque;
+
+    return s->r[offset / 4];
+}
+
+static void a6700_aprc_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    A6700ApRc *s = opaque;
+
+    if (offset == 0) {
+        s->r[0] &= ~(uint32_t)value;
+    } else {
+        s->r[offset / 4] = value;
+    }
+    if ((offset == A6700_APRC_R || offset == A6700_APRC_W) && (value & 1)) {
+        uint32_t *wr = &s->r[A6700_APRC_W / 4];
+
+        /* [A] 1 GB/s of destination bytes, as the SABIN units */
+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  MAX(1000, (uint64_t)(wr[9] & 0x3FFF) * ((wr[11] & 0x1FFF) + 1)));
+    }
+    a6700_aprc_update(s);
+}
+
+static const MemoryRegionOps a6700_aprc_ops = {
+    .read = a6700_aprc_read,
+    .write = a6700_aprc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static const VMStateDescription vmstate_a6700_aprc = {
+    .name = "a6700-aprc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r, A6700ApRc, A6700_APRC_SIZE / 4),
+        VMSTATE_BOOL(level, A6700ApRc),
+        VMSTATE_TIMER_PTR(timer, A6700ApRc),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void a6700_create_aprc(MemoryRegion *sysmem, DeviceState *gic)
+{
+    static const hwaddr base[A6700_APRC_UNITS] = {
+        0xF30A0000, 0xF30B0000, 0xF30C0000, 0xF31A0000, 0xF31B0000, 0xF31C0000,
+    };
+
+    for (unsigned i = 0; i < A6700_APRC_UNITS; i++) {
+        A6700ApRc *s = g_new0(A6700ApRc, 1);
+
+        s->unit = i;
+        s->irq = qdev_get_gpio_in(gic, 0x22 - 32 + i);
+        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_aprc_run, s);
+        memory_region_init_io(&s->mr, NULL, &a6700_aprc_ops, s, "a6700-aprc", A6700_APRC_SIZE);
+        memory_region_add_subregion_overlap(sysmem, base[i] + 0x1000, &s->mr, 1);
+        vmstate_register(NULL, (int)(base[i] >> 12), &vmstate_a6700_aprc, s);
+    }
+}
+
+/*
  * display-scanout=on: the stage-1 diagnostic tap (see the block comment above the
  * A6700Scanout type). Everything below only reads guest DRAM and writes host files
  * under scanout-dir; it never touches guest-visible state, and a NULL tap is the
@@ -6755,6 +6955,7 @@ typedef struct SonyA6700MachineState {
     MachineState parent_obj;
     bool gpe_execute;
     bool apsabin;
+    bool aprc;
     bool sfifo_complete;
     bool gpe_draw;
     bool gpe_draw_spc;          /* E9444 opt-in: SPC sprites + CME PE[0xB00] start */
@@ -19936,6 +20137,16 @@ static void sony_a6700_set_apsabin(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->apsabin = value;
 }
 
+static bool sony_a6700_get_aprc(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->aprc;
+}
+
+static void sony_a6700_set_aprc(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->aprc = value;
+}
+
 static bool sony_a6700_get_sfifo_complete(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -22279,6 +22490,7 @@ static void sony_a6700_instance_init(Object *obj)
      */
     s->gpe_execute = true;
     s->apsabin = true;
+    s->aprc = true;
     s->sfifo_complete = true;
     s->gpe_draw = true;
     s->gpe_draw_spc = true;    /* E9846; =off control, drops when gpe-draw=off */
@@ -24705,6 +24917,9 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->apsabin) {
         a6700_create_apsabin(sysmem, gic);
     }
+    if (ms->aprc) {
+        a6700_create_aprc(sysmem, gic);
+    }
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
@@ -25524,6 +25739,12 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
     object_class_property_set_description(oc, "apsabin",
                                           "[model] The AP SABIN vector units at 0xF3070000.. "
                                           "(default: on, =off for a control)");
+    object_class_property_add_bool(oc, "aprc",
+                                   sony_a6700_get_aprc,
+                                   sony_a6700_set_aprc);
+    object_class_property_set_description(oc, "aprc",
+                                          "[model] The AP resize engines at 0xF30A0000.. (default: on, "
+                                          "=off for a control)");
     object_class_property_add_bool(oc, "sfifo-complete",
                                    sony_a6700_get_sfifo_complete,
                                    sony_a6700_set_sfifo_complete);
