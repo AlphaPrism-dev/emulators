@@ -4237,7 +4237,8 @@ static void cp_panel_video_frame(void)
     ww = win & 0xFFFF;
     wh = win >> 16;
     why = cp_aic_check(&p);
-    if (!why && (p.lb & 1)) {
+    /* a plain pair is four bytes (C Y C Y), a compressed stand-in pair two */
+    if (!why && (p.lb & (cp_pnl_r4_plain ? 3 : 1))) {
         why = "line size is not a whole number of pixel pairs";
     }
     if (!why && (!ww || !wh || ww > CP_PNL_WIN_MAX || wh > CP_PNL_WIN_MAX)) {
