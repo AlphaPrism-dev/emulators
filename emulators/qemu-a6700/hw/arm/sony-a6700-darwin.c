@@ -2372,6 +2372,8 @@ typedef struct DwState {
     /* ADC scan FIFOs */
     uint32_t adc_fifo[2][DW_ADC_FIFO];
     unsigned adc_n[2], adc_convs, adc_empty_logs;
+    uint32_t adc_pfifo[2][4];                   /* priority conversion FIFO */
+    unsigned adc_pn[2];
     /* CRC unit */
     uint16_t crc;
     /* MFS5 CSIO slave (plan X.1: registers and FIFOs in csio) and EXTI (plan X.2) */
@@ -2985,6 +2987,10 @@ static bool gpio_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
  * below it; it does not need SCIE [A, the firmware never sets SCIE on the unit 1 DMA scan, 0x616E/0x15ADA].  OVRIE && SOVR
  * is the overrun interrupt.  The priority conversion interrupt (PCIE) is not used by the firmware [O 0x5D4E, 0x616E] and
  * stays a REFUSE.
+ * Priority conversion by software [I FM3; O 0x5FA4..0x6074, used by the shutter-side worker 0x15452 on unit 0 ch 7]:
+ * PFNS +0x18 (FIFO stages - 1), PCCR +0x19 (0 PSTR, 1 PHEN, 2 PEEN, 4 PFCLR, 5 POVR, 6 PFUL, 7 PEMP), PCIS +0x20
+ * (bits 7:3 the channel of a software start), PCFD +0x1C laid out as SCFD.  PSTR converts that channel at once [A] and
+ * sets PCIF when the FIFO holds its stage count.  The timer start (PHEN) is a REFUSE; no external trigger is modelled.
  * Timer start: SCCR.SHEN starts one scan round per trigger of the source SCTSL (+0x39) selects.  The only source the
  * firmware selects is 0xB (0x60BC in the capture event path, 0x134A8, with Base Timer ch.9 set up next to it) [O]; 0xB = Base
  * Timer ch.9 and the trigger on its underflow are [I]; any other value is a REFUSE.
@@ -3086,6 +3092,26 @@ static void adc_update_irq(unsigned u)
         dw_adc_req[u] = req;
         dw_dmac_request(5 + u, req);
         dw_dmac_service();
+    }
+}
+
+static void adc_convert_priority(unsigned u)
+{
+    uint32_t base = 0x27000 + 0x100 * u;
+    unsigned ch = dw.io[base + 0x20] >> 3, stages = (dw.io[base + 0x18] & 3) + 1;
+
+    if (dw.adc_val[u][ch] < 0) {
+        dw_refuse("adc unit %u ch %u: priority conversion without a darwin-adc value (add %u.%u:<12-bit>)",
+                  u, ch, u, ch);
+        return;
+    }
+    if (dw.adc_pn[u] >= stages) {
+        dw.io[base + 0x19] |= 0x20;                            /* POVR */
+        return;
+    }
+    dw.adc_pfifo[u][dw.adc_pn[u]++] = adc_result(dw.io[base] & 0x40, dw.adc_val[u][ch], ch);
+    if (dw.adc_pn[u] == stages) {
+        dw.io[base + 1] |= 0x40;                               /* PCIF */
     }
 }
 
@@ -3243,6 +3269,13 @@ static bool adc_read(uint32_t off, uint32_t o, unsigned size, uint32_t *v)
         adc_update_irq(u);                                     /* the FIFO level may have dropped */
         return true;
     }
+    if (r >= 0x1C && r < 0x20) {
+        return adc_scfd_read(dw.adc_pfifo[u], &dw.adc_pn[u], r - 0x10, size, v);
+    }
+    if (r <= 0x19 && r + size > 0x19) {                        /* PCCR PEMP and PFUL follow the FIFO */
+        dw.io[off - r + 0x19] = (dw.io[off - r + 0x19] & 0x3F) | (dw.adc_pn[u] ? 0 : 0x80) |
+                                (dw.adc_pn[u] > (dw.io[off - r + 0x18] & 3) ? 0x40 : 0);
+    }
     if (r <= 9 && r + size > 9) {                              /* SCCR SEMP and SFUL follow the FIFO */
         dw.io[off - r + 9] = (dw.io[off - r + 9] & 0x3F) | adc_sccr_flags(dw.adc_n[u], dw.io[off - r + 8]);
     }
@@ -3259,8 +3292,8 @@ static bool adc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 {
     unsigned u = o >> 8, r0 = o & 0xFF;
 
-    if (u > 1 || (r0 < 0x10 && r0 + size > 0x0C)) {
-        return false;                                         /* SCFD is read only */
+    if (u > 1 || (r0 < 0x10 && r0 + size > 0x0C) || (r0 < 0x20 && r0 + size > 0x1C)) {
+        return false;                                         /* SCFD and PCFD are read only */
     }
     for (unsigned i = 0; i < size; i++) {
         unsigned r = r0 + i;
@@ -3296,6 +3329,20 @@ static bool adc_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
                 dw_adc_trig_timer[u] = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_adc_trig_fire, (void *)(uintptr_t)u);
             }
             dw_adc_trig_arm(u);
+        } else if (r == 0x19) {
+            *p = (*p & b & 0x20) | (b & 0x0E);                 /* POVR: write 0 clears; PSTR and PFCLR read 0 */
+            if (b & 0x10) {
+                dw.adc_pn[u] = 0;
+                *p &= ~0x20;
+            }
+            if (b & 0x02) {
+                dw_refuse("adc unit %u: PCCR 0x%02x enables the timer start of the priority conversion "
+                          "(not modelled)", u, b);
+                return true;
+            }
+            if (b & 1) {
+                adc_convert_priority(u);
+            }
         } else {
             *p = b;
         }
