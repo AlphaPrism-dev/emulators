@@ -3546,6 +3546,45 @@ static void dw_line_send(unsigned id, bool level)
     dw_link_send(1, DW_LINK_LINE, b, sizeof(b));
 }
 
+/*
+ * darwin-shutter, the blade sensor (ADC unit 1 ch 8, lit by P53).  [O code] the firmware takes a reading above its
+ * threshold for blades closed: at rest it requires one at or below (0x144E2), after the exposure one above (0x2AA8C,
+ * else error class 6 code 0x20, which the AP shows as a camera error).
+ * [I] The blades close when the exposure ends, the fall of P1A that follows EXP_READY (no software write was found
+ * for the second curtain), and leave that position when the drive P66 changes.  [A] the value in the closed position.
+ */
+/* test-block-begin: darwin-blades */
+#define DW_BLADES_CLOSED_ADC    0xC00       /* [A] 12 bits */
+enum { DW_BLADES_EXP_READY, DW_BLADES_P1A_FALL, DW_BLADES_DRIVE, DW_BLADES_RESET };
+typedef struct DwBlades {
+    bool armed, closed;
+} DwBlades;
+
+static bool dw_blades_event(DwBlades *b, int ev)
+{
+    switch (ev) {
+    case DW_BLADES_EXP_READY:
+        b->armed = true;
+        break;
+    case DW_BLADES_P1A_FALL:
+        if (b->armed) {
+            b->armed = false;
+            b->closed = true;
+        }
+        break;
+    case DW_BLADES_DRIVE:
+        b->closed = false;
+        break;
+    default:
+        b->armed = b->closed = false;
+    }
+    return b->closed;
+}
+/* test-block-end: darwin-blades */
+static DwBlades dw_blades;
+static int32_t dw_blades_rest;      /* the sensor's value outside the closed position */
+static void dw_blades_apply(int ev);
+
 /* Darwin P1A (port 1 pin 10): the exposure hotline, DW_LINE_P1A (a6700-sio.h).  Sent like P09. */
 static bool dw_p1a_now(void)
 {
@@ -3572,6 +3611,9 @@ static void dw_line_update(void)
     }
     if (dw_p1a_now() != dw_p1a_level) {
         dw_p1a_level = !dw_p1a_level;
+        if (!dw_p1a_level) {
+            dw_blades_apply(DW_BLADES_P1A_FALL);
+        }
         if (dw_lk[1].hello_ok) {
             dw_line_send(DW_LINE_P1A, dw_p1a_level);
         }
@@ -3611,6 +3653,24 @@ static bool dw_shutter_on = true;
 static bool dw_shutter_drive, dw_shutter_busy;  /* file scope, layout-neutral */
 static QEMUTimer *dw_shutter_timer;
 
+static void dw_blades_apply(int ev)
+{
+    bool was = dw_blades.closed, closed;
+
+    if (!dw_shutter_on) {
+        return;
+    }
+    closed = dw_blades_event(&dw_blades, ev);
+    if (closed == was) {
+        return;
+    }
+    if (closed) {
+        dw_blades_rest = dw.adc_val[1][8];
+    }
+    dw.adc_val[1][8] = closed ? DW_BLADES_CLOSED_ADC : dw_blades_rest;
+    error_printf("sony-a6700-darwin: shutter blades %s (icount %" PRId64 ")\n", closed ? "closed" : "open", dw_icount());
+}
+
 static void dw_shutter_set(bool busy)
 {
     dw_shutter_busy = busy;
@@ -3638,6 +3698,7 @@ static void dw_shutter_update(void)
         return;
     }
     dw_shutter_drive = drive;
+    dw_blades_apply(DW_BLADES_DRIVE);
     error_printf("sony-a6700-darwin: shutter drive P66 %u (icount %" PRId64 ")\n", drive, dw_icount());
     if (!dw_shutter_timer) {
         dw_shutter_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dw_shutter_fire, NULL);
@@ -3664,6 +3725,7 @@ static void dw_line_reset(void *opaque)
         dw_pin_set(0x6, 0x5, false);    /* P65 rests low */
     }
     dw_shutter_drive = dw_shutter_busy = false;
+    dw_blades_apply(DW_BLADES_RESET);
     dw_ocu =(typeof(dw_ocu)){ .tccp = UINT32_MAX, .tcsa = 0x40 };
     if (dw_ocu_timer) {
         timer_del(dw_ocu_timer);
@@ -3725,6 +3787,9 @@ static void dw_cp_line_apply(void *opaque)
     error_printf("sony-a6700-darwin: %s %u (icount %" PRId64 ")\n", dw_cp_lines[i].name, dw_cp_line_level[i],
                  dw_icount());
     dw_pin_set(0x2, dw_cp_lines[i].pin, dw_cp_line_level[i]);
+    if (i == 1 && dw_cp_line_level[i]) {
+        dw_blades_apply(DW_BLADES_EXP_READY);
+    }
     dw_exti_update();
 }
 
