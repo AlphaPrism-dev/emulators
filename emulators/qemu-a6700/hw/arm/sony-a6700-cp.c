@@ -684,10 +684,13 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_defect[] = {
  *     F4C48000; image converter DCVP F54C0000. Names [I]; extents are the pages the literals reach [I].
  * Plain storage; no status, interrupt or transfer.
  *
- * One handshake, on the port page F35A0000: the stop 0x799EEA writes 0 to +0x100 and loops while +0x110
+ * On the port page F35A0000, the PRC unit: the stop 0x799EEA writes 0 to +0x100 and loops while +0x110
  * reads nonzero (0x799F12; +0x110 bit 0 is set by 0x79A064), so a write of 0 to +0x100 clears +0x110
- * [O poll, A immediate]. +0x4 is write-1-clear status (read and written back by 0x277D6C) [I]; nothing
- * sets it, so it stays 0.
+ * [O poll, A immediate]. +0x4 is write-1-clear status, +0x8 its enable (read and written back by the handler
+ * 0x277D6C, INTID 0x75; bit 1 = job end) [O].  [I] writing 1 to +0x110 starts a job.  [A] a job started before the
+ * still frame ends with that frame (cp-camcore-events), with bit 1.  [U] the live view jobs' end: none is raised
+ * (ending them starts the Adam face path, which is not modelled).  [U] the format of its output planes: nothing is
+ * written.
  */
 static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
     { 0xF5801000ULL, 0xF000 }, { 0xF300C000ULL, 0x2000 }, { 0xF3021000ULL, 0x1000 },
@@ -700,6 +703,9 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
 #define CP_ISP_PORT_STATUS  0x004
 #define CP_ISP_PORT_STOP    0x100
 #define CP_ISP_PORT_ACTIVE  0x110
+#define CP_ISP_PORT_ENABLE  0x008
+#define CP_PRC_INTID        0x75
+#define CP_PRC_END          BIT(1)
 /*
  * [I/O/U] cp-hdmitx (plan AL, E6700047; file-scope cp_hdmitx, default on; =off leaves the three
  * windows unmapped, the fail-closed state, and cp-reg-store keeps mapping 0xF128C000 as before).
@@ -3173,6 +3179,74 @@ typedef struct CpRegs {
     hwaddr base;
     bool setclr;
 } CpRegs;
+
+/* cp-isp PRC job end (see cp_isp_live); file scope: the snapshot blob layout stays. */
+static qemu_irq cp_prc_irq;
+static CpRegs *cp_prc_page;             /* the page while a started job has not ended or been stopped */
+
+/*
+ * The IDT's still object detection job (part of cp-camcore-events), page 0xF3590000: [O] unit 3 has status +0x304
+ * (write 1 to clear), enable +0x308 (the job sets 0xFF) and INTID 0x6F (handler 0x79898C); status value 1 runs the
+ * job's callback (0x855200).  [I] a write of 1 to +0x310 starts a job; it ends 5 ms later [A].  [O] the still job
+ * enables unit 3 after the start; [I] the status latches only for an enabled unit (the live view jobs never enable
+ * or clear it, they poll the busy words).  [U] the result format: nothing is written (no object detected).
+ */
+#define CP_IDT_BASE         0xF3590000ULL
+#define CP_IDT_STAT         0x304
+#define CP_IDT_ENABLE       0x308
+#define CP_IDT_START        0x310
+#define CP_IDT_INTID        0x6F
+static qemu_irq cp_idt_irq;
+static QEMUTimer *cp_idt_timer;
+static CpRegs *cp_idt_page;
+
+static void cp_idt_lines(CpRegs *s)
+{
+    qemu_set_irq(cp_idt_irq, (s->r[CP_IDT_STAT >> 2] & s->r[CP_IDT_ENABLE >> 2]) != 0);
+}
+
+static void cp_idt_end(void *opaque)
+{
+    if (cp_idt_page->r[CP_IDT_ENABLE >> 2]) {
+        cp_idt_page->r[CP_IDT_STAT >> 2] |= 1;
+        cp_idt_lines(cp_idt_page);
+    }
+}
+
+static bool cp_idt_write(CpRegs *s, hwaddr word, uint32_t v)
+{
+    if (!cp_idt_irq || s->base != CP_IDT_BASE) {
+        return false;
+    }
+    if (word == CP_IDT_STAT || word == CP_IDT_ENABLE) {
+        s->r[word >> 2] = word == CP_IDT_STAT ? s->r[word >> 2] & ~v : v;
+        cp_idt_lines(s);
+        return true;
+    }
+    if (word == CP_IDT_START && (v & 1)) {
+        cp_idt_page = s;
+        timer_mod(cp_idt_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
+    }
+    return false;
+}
+
+static void cp_prc_lines(CpRegs *s)
+{
+    if (cp_prc_irq) {
+        qemu_set_irq(cp_prc_irq, (s->r[0x004 >> 2] & s->r[0x008 >> 2]) != 0);
+    }
+}
+
+/* The still frame ended: a started job has had its pixel input. */
+static void cp_prc_frame_end(void)
+{
+    if (cp_prc_page && cp_prc_irq) {
+        cp_prc_page->r[0x110 >> 2] = 0;
+        cp_prc_page->r[0x004 >> 2] |= BIT(1);
+        cp_prc_lines(cp_prc_page);
+        cp_prc_page = NULL;
+    }
+}
 
 /*
  * E9551 cp-mtg-recv-tick=on (opt-in, default off): the MTG "RECV" sync tick, CP INTID 0xFB
@@ -8166,6 +8240,16 @@ static qemu_irq cp_cev_irq_dst[2];          /* file scope: the snapshot blob lay
 /* [O] handlers 0x2667B8 (CAM0) / 0x2667F8 (CAM1) service L0..L2 of one camera like 0x266838 does CLV; [I] INTIDs. */
 #define CP_CEV_L0_INTID     0x32            /* CamCore0; CamCore1 is +1 */
 static qemu_irq cp_cev_irq_l0[2];
+/*
+ * The FOPD job of the still (part of cp-camcore-events): [O] it subscribes FopdCam0PigInterruption (start 0x77150E
+ * bit 28, end 0x771604 bit 29) for FOPD unit 0: status 0xF3580764 (write 1 to clear), enable +4, INTID 0x68 (handler
+ * 0x77271C).  [I] The events are CamCore0's pixel input of the still frame: start and end with it.  Its on-chip
+ * source ports ch164/165 then are consumed.  [U] what it detects: nothing is written.
+ */
+#define CP_FOPD0_STAT       0x764
+#define CP_FOPD0_ENABLE     0x768
+#define CP_FOPD0_INTID      0x68
+static qemu_irq cp_cev_irq_fopd0;
 static uint32_t cp_cev_dst_ends;
 
 static CpRegs *cp_cev_at(hwaddr abs)
@@ -8232,6 +8316,11 @@ static void cp_cev_lines(CpCev *m)
     }
     qemu_set_irq(m->irq_clv, clv != 0);
     qemu_set_irq(m->irq_pig, pig != 0);
+    if (cp_cev_regs[CEV_PIG]) {
+        uint32_t *f = cp_cev_regs[CEV_PIG]->r;
+
+        qemu_set_irq(cp_cev_irq_fopd0, (f[CP_FOPD0_STAT >> 2] & f[CP_FOPD0_ENABLE >> 2]) != 0);
+    }
     for (unsigned n = 0; n < 2; n++) {
         CpRegs *d = cp_cev_regs[CP_CEV_DST_PAGE + n];
 
@@ -8639,8 +8728,8 @@ static bool cp_cev_write(CpRegs *r, hwaddr word, uint32_t v)
         w1c = word == CP_CEV_STAT || word == CP_CEV_STAT + 4;
         enable = word == CP_CEV_ENABLE;
     } else if (r == cp_cev_regs[CEV_PIG]) {
-        w1c = word == CP_CEV_PIG_STAT;
-        enable = word == CP_CEV_PIG_ENABLE;
+        w1c = word == CP_CEV_PIG_STAT || word == CP_FOPD0_STAT;
+        enable = word == CP_CEV_PIG_ENABLE || word == CP_FOPD0_ENABLE;
     } else if (r == cp_cev_regs[CP_CEV_DST_PAGE] || r == cp_cev_regs[CP_CEV_DST_PAGE + 1]) {
         w1c = word == CP_CEV_DST_STAT;
         enable = word == CP_CEV_DST_ENABLE;
@@ -8687,6 +8776,12 @@ static void cp_cev_create(DeviceState *gic)
     }
     for (unsigned n = 0; n < 2; n++) {
         cp_cev_irq_l0[n] = qdev_get_gpio_in(gic, CP_CEV_L0_INTID + n - 32);
+    }
+    cp_cev_irq_fopd0 = qdev_get_gpio_in(gic, CP_FOPD0_INTID - 32);
+    cp_idt_irq = qdev_get_gpio_in(gic, CP_IDT_INTID - 32);
+    cp_idt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_idt_end, NULL);
+    if (cp_isp) {
+        cp_prc_irq = qdev_get_gpio_in(gic, CP_PRC_INTID - 32);
     }
     for (unsigned n = 0; n < ARRAY_SIZE(cp_rc_irq); n++) {
         cp_rc_irq[n] = qdev_get_gpio_in(gic, cp_rc_intid[n] - 32);
@@ -9215,13 +9310,21 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             v &= ~1u;
         }
     }
-    if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the one port handshake */
-        if (word == CP_ISP_PORT_STATUS) {
-            s->r[word >> 2] &= ~v;
+    if (cp_idt_write(s, word, v)) {         /* cp-camcore-events: no-op unless on */
+        return;
+    }
+    if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the PRC unit */
+        if (word == CP_ISP_PORT_STATUS || word == CP_ISP_PORT_ENABLE) {
+            s->r[word >> 2] = word == CP_ISP_PORT_STATUS ? s->r[word >> 2] & ~v : v;
+            cp_prc_lines(s);
             return;
+        }
+        if (word == CP_ISP_PORT_ACTIVE && (v & 1)) {
+            cp_prc_page = s;
         }
         if (word == CP_ISP_PORT_STOP && !v) {
             s->r[CP_ISP_PORT_ACTIVE >> 2] = 0;
+            cp_prc_page = NULL;
         }
     }
     if (!s->setclr || cp_is_scu_pll(s->base + word) || cp_is_scu_plain(s->base + word)) {
@@ -10627,6 +10730,14 @@ static const MemoryRegionOps cp_zpd_ops = {
 #define CP_SGC_STATUS     0xF3480048ULL      /* +0x48 A, +0x4C B, +0x50 enable A, +0x54 enable B */
 #define CP_SGC_RUN        0xF348100CULL
 #define CP_SGC_VTOTAL     0xF3481020ULL
+/*
+ * [O] the exposure request programs up to two general interrupts of SGC1 at a line of the frame (+0x1054 / +0x1050,
+ * line in the low half, 0x3FFE3FFE = none; 0x774AC6, "Trans end" = readout transferred).  Their callbacks run from
+ * XSYNC_CAM0_BLANK (INTID 0xBC, handler 0x772716, no status register: a pulse).  [I] the compare raises it.
+ */
+#define CP_SGC_COMPARE    0xF3481050ULL
+#define CP_SGC_NO_COMPARE 0x3FFE3FFEu
+#define CP_SGC_BLANK_INTID 0xBC
 #define CP_SGC_RUN_BIT    BIT(16)
 #define CP_SGC_PERIOD_NS  (1001 * NANOSECONDS_PER_SECOND / 60000)
 
@@ -10641,6 +10752,13 @@ typedef struct CpSgc {
 /* file scope: the snapshot blob layout stays */
 static CpSgc *cp_sgc;
 static int64_t cp_sgc_readout_ns;
+static qemu_irq cp_sgc_blank_irq;
+static QEMUTimer *cp_sgc_blank_timer[2];
+
+static void cp_sgc_blank(void *opaque)
+{
+    qemu_irq_pulse(cp_sgc_blank_irq);
+}
 static unsigned cp_still_busy;          /* bit per CamCore with a frame in readout */
 static uint16_t cp_still_code[16384];
 
@@ -10705,6 +10823,8 @@ static const char *cp_still_write(const uint32_t *regs, unsigned frame)
 }
 
 /* A frame start of the generator: take a still frame if a raw port is armed.  Returns its readout time, else 0. */
+static void cp_still_fopd(bool end);
+
 static int64_t cp_still_start(void)
 {
     CpRegs *link = cp_cev_regs[CEV_LINK];
@@ -10732,13 +10852,26 @@ static int64_t cp_still_start(void)
             cp_cev_set(cp_cev_regs[CP_CEV_L0_PAGE + n], CP_CEV_STAT, CP_CEV_ENABLE, BIT(26));
         }
     }
-    cp_cev_lines(cp_cev);
     if (armed & 1) {
         cp_zpd_frame(false);            /* the ZPD pre-read of CamCore0's frame */
+        cp_still_fopd(false);
     }
+    cp_cev_lines(cp_cev);
     vtotal = address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED, NULL) & 0x3FFF;
     error_printf("a6700-cp-still: frame start, CamCore mask %u, %u lines of V total %u\n", armed, lines, vtotal);
     return vtotal > lines ? CP_SGC_PERIOD_NS * lines / vtotal : CP_SGC_PERIOD_NS * 3 / 4;
+}
+
+/* The FOPD job's Cam0 PIG events of the still frame (unit 0); at its end the source ports are consumed. */
+static void cp_still_fopd(bool end)
+{
+    uint32_t *r0 = cp_still_port(0xF3580200ULL), *r1 = cp_still_port(0xF3580280ULL);
+
+    cp_cev_set(cp_cev_regs[CEV_PIG], CP_FOPD0_STAT, CP_FOPD0_ENABLE, end ? BIT(29) : BIT(28));
+    if (end && r0 && r1) {
+        r0[0] &= ~1u;
+        r1[0] &= ~1u;
+    }
 }
 
 static void cp_still_end(void)
@@ -10769,6 +10902,10 @@ static void cp_still_end(void)
                      "%u lines\n", cp_still_w0[n], w[8], w[9], (w[11] & 0xFFFF) + 1);
         cp_cev_set(cp_cev_regs[CP_CEV_L0_PAGE + n], CP_CEV_STAT, CP_CEV_ENABLE, BIT(27));
     }
+    if (cp_still_busy & 1) {
+        cp_still_fopd(true);
+        cp_prc_frame_end();
+    }
     cp_still_busy = 0;
     cp_cev_lines(cp_cev);
 }
@@ -10785,6 +10922,16 @@ static void cp_sgc_frame_start(CpSgc *m, int64_t now)
 
     m->status[0] |= 1;
     cp_sgc_update(m);
+    for (unsigned n = 0; n < 2; n++) {
+        uint32_t at = address_space_ldl_le(&address_space_memory, CP_SGC_COMPARE + 4 * n, MEMTXATTRS_UNSPECIFIED,
+                                           NULL);
+        uint32_t total = address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED,
+                                              NULL) & 0x3FFF;
+
+        if (at && at != CP_SGC_NO_COMPARE && (at & 0xFFFF) < total) {
+            timer_mod(cp_sgc_blank_timer[n], now + CP_SGC_PERIOD_NS * (at & 0xFFFF) / total);
+        }
+    }
     still = cp_still_start();
     cp_sgc_readout_ns = still ? still : CP_SGC_PERIOD_NS * 3 / 4;
     m->phase = 1;
@@ -10879,6 +11026,10 @@ static void cp_create_sgc(MemoryRegion *sysmem, DeviceState *gic)
 
     cp_sgc = m;
     m->irq = qdev_get_gpio_in(gic, CP_SGC_INTID - 32);
+    cp_sgc_blank_irq = qdev_get_gpio_in(gic, CP_SGC_BLANK_INTID - 32);
+    for (unsigned n = 0; n < 2; n++) {
+        cp_sgc_blank_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sgc_blank, NULL);
+    }
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sgc_tick, m);
     memory_region_init_io(&m->status_mr, NULL, &cp_sgc_status_ops, m, "cp-sgc-status", 16);
     memory_region_add_subregion_overlap(sysmem, CP_SGC_STATUS, &m->status_mr, 1);
