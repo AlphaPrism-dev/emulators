@@ -3810,9 +3810,11 @@ static void dw_supply_update(void)
  * co-sim: a P65 that stays high there blocks the capture) [O code]. After setting P66 high the firmware waits for
  * P65 high (states 0x17, 0x18) [O code]; it sets P66 low with a time stamp before an exposure (state 0x0F, 0x1D298).
  * So: a rising edge of P66 starts a charge during which P65 reads high; P66 low ends it. That the two pins are one
- * mechanism is [I]; the start delay and the charge time are [A].
+ * mechanism is [I]; the start delay and the charge time are [A].  P65 must rise only after the exposure-end fall of
+ * P1A: state 0x18 (0x1D87E) raises P1A again once P65 is high, and that second pulse ends the CP's MkOpen wait on its
+ * P11.15; with an early P65 the pin is still high and there is no edge [O code + co-sim].  No drive data gives the delay.
  */
-#define DW_SHUTTER_START_NS     (1 * 1000000LL)     /* [A] */
+#define DW_SHUTTER_START_NS     (20 * 1000000LL)    /* [A] above the 4.8..6 ms to the exposure-end fall */
 #define DW_SHUTTER_CHARGE_NS    (100 * 1000000LL)   /* [A] */
 static bool dw_shutter_drive, dw_shutter_busy;  /* file scope, layout-neutral */
 static QEMUTimer *dw_shutter_timer;
