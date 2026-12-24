@@ -8075,15 +8075,22 @@ static void cp_cev_create(DeviceState *gic)
  *    4386 counts: (4386*60+128)>>8 = 1028, the value the camera reports per detent [I].
  *  Direction: positive = counter up = clockwise [A].
  *  touch = controller at 7-bit 0x20 on CP i2c0 (DW_apb_i2c 0xF1012000, INTID 429), INT on P17.20 (active low)
- *    [O CP driver 0x6AD132/0x6ACF30, Backup 0x0101003E, TAR 0x20 in run da-5].  Not reached in a run yet: the CP
- *    first transfers to an undecoded device at 0x38, which plain storage never completes [U].
+ *    [O CP driver 0x6AD132/0x6ACF30, Backup 0x0101003E, TAR 0x20 in run da-5].
  *    FocalTech-style map [I]: 0x02 TD_STATUS + two 6-byte
  *    points (XH bits 7:6 event 0 down, 1 up, 2 contact, 3 none; YH bits 7:4 id), 0x91 a counter the driver
  *    wants to change between reads, 0xA5 power mode.  Raw range 720x480; the driver scales to 640x480 [O].
- *    Every other register reads 0 [U].  Other I2C addresses keep the plain-storage behaviour.
+ *    Every other register reads 0 [U].
+ *  eye = proximity sensor at 7-bit 0x38 on i2c0 [O CP driver 0x67AE4A/0x67BB78; real RAM: it selects 0x38 and
+ *    counts no transfer errors; I ROHM RPR-0521RS by address and map].  The driver writes MODE_CONTROL 0x41 /
+ *    ALS_PS_CONTROL 0x42 and reads PS data 0x44/0x45.  Its INT output is P17.23 (EYE_DET), the pin the "eye" key
+ *    drives: PS reads 0x0FFF while that pin is low and PS_EN (0x41 bit 6) is set, else 0 [A levels].  Every other
+ *    register reads what was written, else 0 [U].
+ *  i2c0 address without a slave: the data command ends in TX_ABRT (source 7B_ADDR_NOACK) and STOP_DET [I, DW
+ *    databook].
  */
 /* test-block-begin: cp-input */
 #define CP_TOUCH_ADDR 0x20
+#define CP_EYE_ADDR 0x38
 #define CP_TOUCH_FIFO 16
 #define CP_FG_PER_DETENT 4386
 
@@ -8098,6 +8105,8 @@ typedef struct CpTouch {
     uint8_t ev;                     /* 0 down, 1 up, 2 contact, 3 none */
     bool int_low;
     unsigned ncmd, nframe;          /* transfers to 0x20 and touch-report reads, for the cp-touch log line */
+    uint8_t eye[0x100];             /* proximity sensor registers, as written */
+    bool eye_near;                  /* EYE_DET pin low */
 } CpTouch;
 
 static CpTouch cp_tc = { .ev = 3 };
@@ -8130,6 +8139,16 @@ static uint8_t cp_touch_reg(CpTouch *t, uint8_t a)
     }
 }
 
+static uint8_t cp_eye_reg(const CpTouch *t, uint8_t a)
+{
+    if (a == 0x44 || a == 0x45) {
+        uint16_t ps = t->eye_near && (t->eye[0x41] & 0x40) ? 0x0FFF : 0;
+
+        return a == 0x44 ? ps & 0xFF : ps >> 8;
+    }
+    return t->eye[a];
+}
+
 /* A frame was read: a press becomes a contact, a lift is gone. */
 static void cp_touch_frame_done(CpTouch *t)
 {
@@ -8151,7 +8170,15 @@ static void cp_touch_data_cmd(CpTouch *t, uint32_t cmd)
 {
     bool recv = (cmd >> 8) & 1;
 
-    if (!(t->reg[0x6C >> 2] & 1) || t->aborted || (t->reg[0x04 >> 2] & 0x7F) != CP_TOUCH_ADDR) {
+    unsigned addr = t->reg[0x04 >> 2] & 0x7F;
+
+    if (!(t->reg[0x6C >> 2] & 1) || t->aborted) {
+        return;
+    }
+    if (addr != CP_TOUCH_ADDR && addr != CP_EYE_ADDR) {
+        t->abrt = 1u << 0;                              /* 7B_ADDR_NOACK */
+        t->latched |= (1u << 6) | (1u << 9);
+        t->aborted = true;
         return;
     }
     if (!t->open || (cmd & (1u << 10)) || recv != t->recv) {
@@ -8162,12 +8189,15 @@ static void cp_touch_data_cmd(CpTouch *t, uint32_t cmd)
         t->recv = recv;
         t->latched |= (1u << 10) | (1u << 8);
     }
-    t->ncmd++;
+    t->ncmd += addr == CP_TOUCH_ADDR;
     if (recv) {
-        t->read_frame |= t->ptr == 0x02;
-        t->nframe += t->ptr == 0x02;
+        if (addr == CP_TOUCH_ADDR) {
+            t->read_frame |= t->ptr == 0x02;
+            t->nframe += t->ptr == 0x02;
+        }
         if (t->nrx < CP_TOUCH_FIFO) {
-            t->rx[t->nrx++] = cp_touch_reg(t, t->ptr++);
+            t->rx[t->nrx++] = addr == CP_EYE_ADDR ? cp_eye_reg(t, t->ptr) : cp_touch_reg(t, t->ptr);
+            t->ptr++;
         } else {
             t->latched |= 1u << 1;
         }
@@ -8175,7 +8205,9 @@ static void cp_touch_data_cmd(CpTouch *t, uint32_t cmd)
         t->ptr = cmd & 0xFF;
         t->have_ptr = true;
     } else {
-        if (t->ptr == 0xA5) {
+        if (addr == CP_EYE_ADDR) {
+            t->eye[t->ptr] = cmd & 0xFF;
+        } else if (t->ptr == 0xA5) {
             t->pmode = cmd & 0xFF;
         }
         t->ptr++;
@@ -8190,7 +8222,7 @@ static uint32_t cp_touch_raw(const CpTouch *t)
 {
     uint32_t raw = t->latched;
 
-    if ((t->reg[0x6C >> 2] & 1) && (t->reg[0x04 >> 2] & 0x7F) == CP_TOUCH_ADDR) {
+    if (t->reg[0x6C >> 2] & 1) {
         raw |= 1u << 4;                                 /* TX_EMPTY: commands run in the write */
     }
     if (t->nrx > (t->reg[0x38 >> 2] & 0xFF)) {
@@ -8309,6 +8341,7 @@ static uint32_t cp_fg_pos;                  /* FG channel 0 position */
 static uint32_t *cp_dial_tpu_regs[2];       /* TPU units 4 (rear) and 5 (wheel) */
 static qemu_irq cp_touch_i2c_irq;
 static char *cp_input_last[2];
+static uint32_t cp_gpioint_pin, cp_gpioint_seen;    /* port 17 levels, defined with cp-gpioint */
 
 static void cp_touch_lines(void)
 {
@@ -8433,6 +8466,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (cp_input && s->base == 0xF1012000 && off < 0x1000) {
         bool was_low = cp_tc.int_low;
 
+        cp_tc.eye_near = cp_gpioint_seen & ~cp_gpioint_pin & (1u << 23);    /* reads run in the write */
         cp_touch_i2c_write(&cp_tc, word, v);
         if (was_low != cp_tc.int_low) {
             cp_touch_lines();

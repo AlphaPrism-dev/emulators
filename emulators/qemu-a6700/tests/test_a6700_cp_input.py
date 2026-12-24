@@ -51,6 +51,9 @@ int main(void)
             scanf("%63s", s);
             d = cp_touch_request(&cp_tc, s);
             printf("%d %d\n", d, cp_tc.int_low);
+        } else if (!strcmp(cmd, "near")) {
+            scanf("%u", &a);
+            cp_tc.eye_near = a;
         } else if (!strcmp(cmd, "int")) {
             printf("%d\n", cp_tc.int_low);
         }
@@ -108,9 +111,17 @@ class CpInput(unittest.TestCase):
         self.assertEqual(frames[2][:2], ["0", "42"])                  # lift
         self.assertEqual(frames[3][:2], ["0", "c2"])                  # nothing
 
-    def test_touch_ignores_another_address(self):
-        out = self.run_cmds(["wr 4 38", "wr 6c 1", "wr 10 02", "wr 10 300", "rd 78"])
-        self.assertEqual(out, ["0"])
+    def test_unanswered_address_aborts(self):
+        """TX_EMPTY for any target; the data command ends in TX_ABRT (7-bit NOACK) and STOP_DET until cleared."""
+        out = self.run_cmds(["wr 4 39", "wr 6c 1", "rd 34", "wr 10 02", "wr 10 300", "rd 34", "rd 80", "rd 78",
+                             "rd 54", "rd 34"])
+        self.assertEqual(out, ["10", "250", "1", "0", "0", "210"])
+
+    def test_eye_sensor_reports_proximity_only_when_enabled_and_near(self):
+        read_ps = ["wr 10 44", "wr 10 500", "wr 10 300", "rd 10", "rd 10"]
+        enable = ["wr 10 41", "wr 10 41", "wr 10 26a"]
+        out = self.run_cmds(["wr 4 38", "wr 6c 1", "near 1"] + read_ps + enable + read_ps + ["near 0"] + read_ps)
+        self.assertEqual(out, ["0", "0", "ff", "f", "0", "0"])
 
 
 if __name__ == "__main__":
