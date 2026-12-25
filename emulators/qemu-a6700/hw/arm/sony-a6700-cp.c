@@ -70,6 +70,7 @@
 #include "a6700-logrl.h"
 #include "a6700-sha.h"
 #include "a6700-snap.h"
+#include "hw/misc/a6700-sabin.h"
 #include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-aspi.h"
@@ -713,6 +714,84 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
     { 0xF5440000ULL, 0x1000 }, { 0xF5450000ULL, 0x1000 }, { 0xF5460000ULL, 0x1000 },
     { 0xF5470000ULL, 0x1000 }, { 0xF5480000ULL, 0x1000 },
 };
+/*
+ * cp-sacore: the CP's five SA / ZIMA cores (base table 0x00E849F0, register block of
+ * hw/misc/a6700-sabin.h) at command level.  [O] CP image: end of job is channel 0 of core n,
+ * INTID 0x7F + 3 * n (handler records 0x00E8C96C), which the SA manager task turns into its
+ * reply to the driver (98 A3).  A ZIMA core gets the program as 0xA0000000 | address bits 23:0
+ * at +0x08, the others at +0x30.  [A] for ZIMA the segment is found by the image header in CP
+ * RAM; [A] the job ends after one audio block with the event bits the firmware enabled.  [A] no
+ * output is written and no result, level or detection is produced: the buffers stay as the CP
+ * left them.  A program without one of the names below stays running and is logged once.
+ */
+#define CP_SACORE_BASE      0xF5440000ULL
+#define CP_SACORE_STRIDE    0x10000ULL
+#define CP_SACORE_INTID     0x7F
+#define CP_SACORE_BLOCK_NS  21333333    /* [A] 1024 samples at 48 kHz */
+
+/* 1: a known program at prog, 0: a header with another name, -1: no program header there */
+static int cp_sacore_header(uint32_t prog, char *tag)
+{
+    static const char *const known[] = { "MN_SAZNRSA07", "SA_Z_STA0x00", "SA_STPL_SA07" };
+    uint8_t hdr[0x20];
+    hwaddr xlat, len = sizeof(hdr);
+
+    if (prog < A6700_SABIN_HDR) {
+        return -1;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {        /* RAM only: a search must not touch a device */
+        MemoryRegion *mr = address_space_translate(&address_space_memory,
+                                                   prog - A6700_SABIN_HDR, &xlat, &len,
+                                                   false, MEMTXATTRS_UNSPECIFIED);
+        if (!memory_region_is_ram(mr)) {
+            return -1;
+        }
+    }
+    if (address_space_read(&address_space_memory, prog - A6700_SABIN_HDR,
+                           MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) != MEMTX_OK ||
+        ldl_le_p(hdr) != A6700_SABIN_MAGIC) {
+        return -1;
+    }
+    memcpy(tag, hdr + 0x14, 12);
+    tag[12] = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(known); i++) {
+        if (!strcmp(tag, known[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int64_t cp_sacore_run(A6700Sabin *s)
+{
+    bool zima = (s->r[0x08 / 4] >> 24) == 0xA0;
+    uint32_t low = s->r[0x08 / 4] & 0xFFFFFF;
+    char tag[13] = "?";
+
+    for (unsigned seg = 0; seg < (zima ? 256 : 1); seg++) {
+        int found = cp_sacore_header(zima ? seg << 24 | low : s->r[0x30 / 4], tag);
+
+        if (found == 1) {
+            return CP_SACORE_BLOCK_NS;
+        }
+        if (found == 0) {
+            break;
+        }
+    }
+    if (!s->refused++) {
+        error_report("a6700-cp-sacore: unknown program \"%s\" (+0x08 0x%08x, +0x30 0x%08x): "
+                     "not completed", tag, s->r[0x08 / 4], s->r[0x30 / 4]);
+    }
+    return -1;
+}
+
+static const VMStateDescription vmstate_cp_sacore = {
+    .name = "a6700-cp-sacore",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = A6700_SABIN_VMSTATE_FIELDS,
+};
+
 #define CP_ISP_PORT_BASE    0xF35A0000ULL
 #define CP_ISP_PORT_STATUS  0x004
 #define CP_ISP_PORT_STOP    0x100
@@ -962,6 +1041,7 @@ typedef struct SonyA6700CpState {
     uint32_t defon_explicit; /* E9605: CP_DEFON_* bits the command line set explicitly */
     uint64_t defon2_explicit; /* 2026-12-13 owner decision: CP_DEFON2_* bits set explicitly */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
+    bool cp_sacore;          /* SA / ZIMA cores: end of job at command level */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
                               * E9503: "sync" = fifo + PE/SP sync completion, status, INTID 0x7B.. */
@@ -15781,6 +15861,16 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "[A], +0xD0 commands complete at once [A], lane RX valid stays 0 [I]) and link controller "
                      "0xF3490000 (plain storage, lock status stays 0 [I])\n");
     }
+    if (s->cp_sacore) {
+        for (unsigned n = 0; n < 5; n++) {
+            /* above cp-isp's plain storage at the same pages */
+            a6700_sabin_create(sysmem, CP_SACORE_BASE + n * CP_SACORE_STRIDE, 2,
+                               qdev_get_gpio_in(gic, CP_SACORE_INTID + 3 * n - 32),
+                               "a6700-cp-sacore", &vmstate_cp_sacore, 0, cp_sacore_run);
+        }
+        error_printf("sony-a6700-cp: cp-sacore=on: SA cores 0xF5440000..0xF5480000, job end at "
+                     "command level (INTID 0x7F + 3 * core), no output produced [A]\n");
+    }
     if (s->cp_jpeg) {
         /*
          * E9470 cp-jpeg=on (default off): the five codec units 0xF55A0000 + n * 0x10000
@@ -17878,6 +17968,16 @@ static void cp_set_sio_window(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_WINDOW;
 }
 
+static bool cp_get_sacore(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_sacore;
+}
+
+static void cp_set_sacore(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_sacore = value;
+}
+
 /* E9470 cp-jpeg */
 static bool cp_get_jpeg(Object *obj, Error **errp)
 {
@@ -18312,6 +18412,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
      */
     SONY_A6700_CP_MACHINE(obj)->dma330 = true;
     SONY_A6700_CP_MACHINE(obj)->cp_jpeg = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_sacore = true;
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
     SONY_A6700_CP_MACHINE(obj)->mtg_status = true;
@@ -18942,6 +19043,13 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "never started' reading is superseded by E9862); "
                                           "per-register semantics stay [U], no protocol traffic "
                                           "fabricated; default: on");
+    object_class_property_add_bool(oc, "cp-sacore", cp_get_sacore, cp_set_sacore);
+    object_class_property_set_description(oc, "cp-sacore",
+                                          "[model] CP SA / ZIMA cores 0xF5440000..0xF5480000: a "
+                                          "known program ends after one audio block with its "
+                                          "interrupt (INTID 0x7F + 3 * core); the microcode is "
+                                          "not run and no output, level or detection is produced "
+                                          "[A]; default: on, =off for a control");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
     object_class_property_set_description(oc, "cp-jpeg",
                                           "[model] E9470: CP hardware JPEG codec, decode path and baseline 4:2:2 "

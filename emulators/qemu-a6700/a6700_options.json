@@ -1034,6 +1034,10 @@
     "group": "param",
     "type": "uint32"
    },
+   "cp-sacore": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-scu-cmd": {
     "group": "model",
     "type": "bool"
