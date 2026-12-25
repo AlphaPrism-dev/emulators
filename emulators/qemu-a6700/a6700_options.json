@@ -456,6 +456,10 @@
     "group": "model",
     "type": "bool"
    },
+   "imola": {
+    "group": "model",
+    "type": "bool"
+   },
    "ldec": {
     "group": "model",
     "type": "bool"
@@ -649,10 +653,6 @@
     "type": "bool"
    },
    "sysv-clock": {
-    "group": "model",
-    "type": "bool"
-   },
-   "imola": {
     "group": "model",
     "type": "bool"
    },
