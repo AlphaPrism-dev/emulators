@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 18/19] a6700 patch sdhci_tuning
+
+---
+ hw/sd/sdhci.c         | 14 ++++++++++++++
+ include/hw/sd/sdhci.h |  1 +
+ 2 files changed, 15 insertions(+)
+
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 61b5160..0efd923 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -477,10 +477,23 @@ static void sdhci_read_block_from_card(SDHCIState *s)
+ 
+     if (FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+         /* Device is in tuning */
++        if (s->a6700_tuning_read) {
++            /* a6700: clock the tuning block in; the data port does not see it */
++            uint16_t tuning_size = (s->hostctl1 & SDHC_CTRL_8BITBUS) ? 128 : 64;
++
++            if (blk_size != tuning_size) {
++                qemu_log_mask(LOG_GUEST_ERROR, "sdhci: tuning block of %u bytes, %u expected\n",
++                              blk_size, tuning_size);
++            }
++            sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
++        }
+         s->hostctl2 &= ~R_SDHC_HOSTCTL2_EXECUTE_TUNING_MASK;
+         s->hostctl2 |= R_SDHC_HOSTCTL2_SAMPLING_CLKSEL_MASK;
+         s->prnsts &= ~(SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ |
+                        SDHC_DATA_INHIBIT);
++        if (s->a6700_tuning_read && (s->norintstsen & SDHC_NISEN_RBUFRDY)) {
++            s->norintsts |= SDHC_NIS_RBUFRDY;
++        }
+         goto read_done;
+     }
+ 
+@@ -1732,6 +1745,7 @@ static const Property sdhci_sysbus_properties[] = {
+                      adma64_16byte, false),
+     DEFINE_PROP_BOOL("a6700-boot-op", SDHCIState, a6700_boot_op, false),
+     DEFINE_PROP_BOOL("v4-blkcnt32", SDHCIState, v4_blkcnt32, false),
++    DEFINE_PROP_BOOL("a6700-tuning-read", SDHCIState, a6700_tuning_read, false),
+ };
+ 
+ static void sdhci_sysbus_init(Object *obj)
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index b935ca4..1a5e616 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -105,6 +105,7 @@ struct SDHCIState {
+     bool a6700_boot_paused;
+     uint8_t a6700_bootctl;     /* +0x2A bits 7:5 as written */
+     bool v4_blkcnt32;      /* opt-in: v4 32-bit block count at 0x00 */
++    bool a6700_tuning_read; /* a6700: CMD21 tuning block read from the card */
+     /*
+      * Optional producer-readiness gate for card-bound ADMA descriptors
+      * (sony-a6700 crypt-window-wait).  The callback returns true when the

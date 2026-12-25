@@ -39,6 +39,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qom/object.h"
+#include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define TYPE_CXD90045_DWC3 "cxd90045-dwc3"
 OBJECT_DECLARE_SIMPLE_TYPE(CxdDwc3State, CXD90045_DWC3)

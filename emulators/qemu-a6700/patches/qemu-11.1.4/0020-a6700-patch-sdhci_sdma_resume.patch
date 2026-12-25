@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 20/21] a6700 patch sdhci_sdma_resume
+
+Plan AD: resume an SDMA multi-block transfer at a buffer boundary. The SD Host Controller
+Simplified Specification (version not verified here), section "SDMA System Address /
+Argument 2 Register": the host driver writes the next system address to resume an SDMA
+transfer that stopped at a buffer boundary. The SYSAD write was accepted only while no data
+transfer was active, so the paused transfer of the sony-a6700 AP loader (CMD18 eMMC read into
+the crypt window, 512 KiB boundary) never resumed. A write that reaches the top byte during an
+active SDMA multi-block transfer (DMA and multi-block enabled, blkcnt != 0) now stores the
+address and continues with sdhci_sdma_transfer_multi_blocks(). No field is added; writes while
+no transfer is active and the v4 32-bit block count path are unchanged.
+---
+ hw/sd/sdhci.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 0efd923..536bfc6 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -1364,6 +1364,13 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+                 SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA) {
+                 sdhci_sdma_transfer(s);
+             }
++        } else if (!(mask & 0xFF000000) && s->blkcnt &&
++                   (s->trnmod & SDHC_TRNS_DMA) &&
++                   (s->trnmod & SDHC_TRNS_MULTI) &&
++                   SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA) {
++            /* SDMA paused at a buffer boundary: the next address resumes it */
++            MASKED_WRITE(s->sdmasysad, mask, value);
++            sdhci_sdma_transfer_multi_blocks(s);
+         }
+         break;
+     case SDHC_BLKSIZE:
