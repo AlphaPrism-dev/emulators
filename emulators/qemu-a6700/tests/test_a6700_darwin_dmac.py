@@ -29,7 +29,7 @@ HARNESS = r"""
 #define TDR 0x40038508u
 #define RDR 0x4003850Cu
 static bool refused;
-static bool irq_level;
+static uint8_t irq_pending;
 static uint8_t ram[0x1000];
 static uint8_t tdr_out[512];
 static unsigned tdr_n, rdr_next;
@@ -39,7 +39,7 @@ static void dw_refuse(const char *fmt, ...)
     refused = true;
 }
 static bool dw_dmac_bus(bool write, uint32_t addr, uint8_t *buf, unsigned size);
-static void dw_dmac_irq(bool level) { irq_level = level; }
+static void dw_dmac_irq(uint8_t pending) { irq_pending = pending; }
 static bool dw_dmac_refused(void) { return refused; }
 @BODY@
 static bool dw_dmac_bus(bool write, uint32_t addr, uint8_t *buf, unsigned size)
@@ -101,7 +101,9 @@ int main(void)
             }
             printf("\n");
         } else if (!strcmp(cmd, "irq")) {
-            printf("%d\n", irq_level);
+            printf("%d\n", irq_pending != 0);
+        } else if (!strcmp(cmd, "mask")) {                /* one bit per channel: 0..3 are IRQ 38, 4..7 IRQ 42..45 */
+            printf("%x\n", irq_pending);
         } else if (!strcmp(cmd, "refused")) {
             printf("%d\n", refused);
         } else {
@@ -211,6 +213,12 @@ class DarwinDmac(unittest.TestCase):
         self.assertEqual(out[2:4], ["2000000c", "2000010c"])
         self.assertEqual(out[4:7], ["10", "1b", "0"])
         self.assertEqual(out[7], "1")
+
+    def test_interrupt_is_reported_per_channel(self):
+        ci = (1 << 26) | (1 << 19)                                       # half-word block, CI; ST with EB
+        cmds = ["wr 0 4 80000000"] + setup(2, 0x20000000, 0x20000100, ci, 0xA0000000) + ["mask"]
+        cmds += setup(6, 0x20000000, 0x20000200, ci, 0xA0000000) + ["mask", "wr 34 4 80000", "mask"]
+        self.assertEqual(self.run_cmds(cmds), ["4", "44", "40"])
 
     def test_software_fill_with_a_fixed_source_repeats_the_word(self):
         cmds = ["wr 0 4 80000000"] + [f"ram {i:x} {0xAA + i:x}" for i in range(4)]

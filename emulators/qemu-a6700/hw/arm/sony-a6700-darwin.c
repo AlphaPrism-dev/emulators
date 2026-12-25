@@ -4377,8 +4377,8 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
  * DMACA, DMACB, DMACSA, DMACDA, EB alias, PB alias) checks EB through the alias, then its worker 0x6392 writes DMACSA,
  * DMACDA, DMACB and, last, DMACA with EB; the handler 0x6500 (NVIC 38) calls 0x64C6 for each of channels 0..3 whose
  * DMACB has EI/CI and a non-zero SS; 0x64C6 clears SS (bits 18:16) and hands the old SS to the completion callback 0xBA0C.
- * Interrupt [W MP Table 7-1 p.273-274]: IRQCMODE 1 puts all DMAC channels on IRQ 38 (the firmware's table word at 0x43D4 is
- * 0x6501 = handler 0x6500 for vector 54 = IRQ 38; the NVIC gets the shared line).  The default-on request path is the
+ * Interrupt: channels 0..3 on IRQ 38 (the firmware's table word at 0x43D4 is 0x6501 = handler 0x6500 for vector 54 =
+ * IRQ 38), channels 4..7 on IRQ 42..45 (see dw_dmac_irq).  The default-on request path is the
  * peripheral interrupt signal routed by DRQSEL [W MP p.283-284]: request n = DRQSEL bit n (MFS5 RX bit 22, TX bit 23; the
  * entry 3 descriptors at 0x39598 select IS 0x36 and 0x37 [O], [I] for the other channels).
  * Users [O, the only callers of the start 0x643E through the table word 0x37880]: channel 6 (0x15ADA: ADC unit 1 scan, IS 0x26,
@@ -4398,10 +4398,11 @@ static void dw_serve_xfer(uint32_t seq, const uint8_t *in, uint32_t n)
  * behaviour (SS 2 on a stop) is kept as it was.  Refused (prohibited by the manual): MS 3, TW 3, IS 1..0x1F, ST with IS
  * or with demand or with EM, demand with BC.
  */
-#define DW_IRQ_DMAC     38
+#define DW_IRQ_DMAC     38      /* channels 0..3 */
+#define DW_IRQ_DMAC4    42      /* channel 4; 5..7 follow */
 /* the bus, the NVIC line and the refusal state of the machine (the unit test of this block stubs them) */
 static bool dw_dmac_bus(bool write, uint32_t addr, uint8_t *buf, unsigned size);
-static void dw_dmac_irq(bool level);
+static void dw_dmac_irq(uint8_t pending);
 static bool dw_dmac_refused(void);
 
 /* test-block-begin: darwin-dmac */
@@ -4450,15 +4451,17 @@ static void dmac_set_ss(DwDmacCh *c, unsigned ss)
 
 static void dmac_update_irq(void)
 {
-    bool irq = false;
+    uint8_t pending = 0;
 
     for (unsigned n = 0; n < DW_DMAC_CH; n++) {
         const DwDmacCh *c = &dw_dmac.ch[n];
         unsigned ss = dmac_ss(c);
 
-        irq |= (ss == DMA_SS_OK && (c->b & DMB_CI)) || (ss >= DMA_SS_ADDR && ss <= DMA_SS_DST && (c->b & DMB_EI));
+        bool l = (ss == DMA_SS_OK && (c->b & DMB_CI)) || (ss >= DMA_SS_ADDR && ss <= DMA_SS_DST && (c->b & DMB_EI));
+
+        pending |= l << n;
     }
-    dw_dmac_irq(irq);
+    dw_dmac_irq(pending);
 }
 
 static bool dmac_active(const DwDmacCh *c)
@@ -4734,25 +4737,15 @@ static void dw_dmac_request(unsigned idreq, bool level)
 }
 
 /*
- * The firmware never writes IRQCMODE [O], and its vectors give channels 4..7 their own IRQ 42..45 (stubs 0x652C..0x6538)
- * beside IRQ 38, whose handler serves channels 0..3 [O].  The MFS6/7 lines of the IRQCMODE 1 layout share the numbers,
- * so a channel line is only written when it changes [A: not both in use].  dmac_update_irq passes the level of all
- * channels, so IRQ 38 also follows channels 4..7 as before (the handler skips a channel without a status).
+ * The firmware's vectors give channels 4..7 their own IRQ 42..45 (stubs 0x652C..0x6538) beside IRQ 38, whose handler
+ * serves channels 0..3 [O]; this is the DMAC assignment of IRQCMODE 0 for those lines [W MP Table 7-1 p.272-273], and
+ * the firmware never writes IRQCMODE [O].  Bit n of pending = channel n has an interrupt.
  */
-static uint8_t dw_dmac_lines;       /* the last level of IRQ 42..45 */
-
-static void dw_dmac_irq(bool level)
+static void dw_dmac_irq(uint8_t pending)
 {
-    qemu_set_irq(dw.nvic[DW_IRQ_DMAC], level);
+    qemu_set_irq(dw.nvic[DW_IRQ_DMAC], pending & 0x0F);
     for (unsigned n = 4; n < DW_DMAC_CH; n++) {
-        const DwDmacCh *c = &dw_dmac.ch[n];
-        unsigned ss = dmac_ss(c);
-        bool l = (ss == DMA_SS_OK && (c->b & DMB_CI)) || (ss >= DMA_SS_ADDR && ss <= DMA_SS_DST && (c->b & DMB_EI));
-
-        if (l != ((dw_dmac_lines >> (n - 4)) & 1)) {
-            dw_dmac_lines ^= 1u << (n - 4);
-            qemu_set_irq(dw.nvic[42 + n - 4], l);
-        }
+        qemu_set_irq(dw.nvic[DW_IRQ_DMAC4 + n - 4], (pending >> n) & 1);
     }
 }
 
@@ -4795,10 +4788,13 @@ static void dw_drq_changed(void)
 
 /*
  * NVIC lines of a channel under IRQCMODE 1 [W MP Table 7-1 p.271-274, the layout of the X1 notes]: ch.0..3 share one line
- * for RX, TX and status; ch.4..7 have an RX line and a TX line (ch.4 19/20, ch.5 21/22, ch.6 42/43, ch.7 44/45).
+ * for RX, TX and status; ch.4 and ch.5 have an RX line and a TX line (ch.4 19/20, ch.5 21/22).  The lines of ch.6 and
+ * ch.7 (42..45) belong to DMAC channels 4..7 in this part's vectors [O, dw_dmac_irq], so ch.6 and ch.7 have no NVIC
+ * line here; their DMAC requests are kept.
  */
-static const uint8_t dw_mfs_rx_irq[DW_MFS_CH] = { 15, 16, 17, 18, 19, DW_IRQ_MFS5_RX, 42, 44 };
-static const uint8_t dw_mfs_tx_irq[DW_MFS_CH] = { 15, 16, 17, 18, 20, DW_IRQ_MFS5_TX, 43, 45 };
+#define DW_MFS_IRQ_CH   6
+static const uint8_t dw_mfs_rx_irq[DW_MFS_IRQ_CH] = { 15, 16, 17, 18, 19, DW_IRQ_MFS5_RX };
+static const uint8_t dw_mfs_tx_irq[DW_MFS_IRQ_CH] = { 15, 16, 17, 18, 20, DW_IRQ_MFS5_TX };
 
 static void dw_mfs_irq(unsigned ch)
 {
@@ -4812,7 +4808,9 @@ static void dw_mfs_irq(unsigned ch)
     dw_drq[rb + 1] = tx && (drq & BIT(rb + 1));
     rx = rx && !(drq & BIT(rb));
     tx = tx && !(drq & BIT(rb + 1));
-    if (dw_mfs_rx_irq[ch] == dw_mfs_tx_irq[ch]) {
+    if (ch >= DW_MFS_IRQ_CH) {
+        /* no NVIC line */
+    } else if (dw_mfs_rx_irq[ch] == dw_mfs_tx_irq[ch]) {
         qemu_set_irq(dw.nvic[dw_mfs_rx_irq[ch]], rx || tx);
     } else {
         qemu_set_irq(dw.nvic[dw_mfs_rx_irq[ch]], rx);

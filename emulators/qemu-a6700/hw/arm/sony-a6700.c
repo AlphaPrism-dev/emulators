@@ -4234,6 +4234,16 @@ static const VMStateDescription vmstate_a6700_apsabin = {
     },
 };
 
+static void a6700_apsabin_reset(void *opaque)
+{
+    A6700ApSabin *s = opaque;
+
+    timer_del(s->timer);
+    memset(s->r, 0, sizeof(s->r));
+    s->level = false;
+    qemu_set_irq(s->irq, 0);
+}
+
 static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
 {
     static const hwaddr base[] = { 0xF3070000, 0xF3080000, 0xF3170000, 0xF3180000 };
@@ -4247,6 +4257,7 @@ static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
                               A6700_APSABIN_SIZE);
         memory_region_add_subregion_overlap(sysmem, base[i], &s->mr, 1);
         vmstate_register(NULL, (int)(base[i] >> 12), &vmstate_a6700_apsabin, s);
+        qemu_register_reset(a6700_apsabin_reset, s);
     }
 }
 
@@ -4432,6 +4443,17 @@ static const VMStateDescription vmstate_a6700_aprc = {
     },
 };
 
+static void a6700_aprc_reset(void *opaque)
+{
+    A6700ApRc *s = opaque;
+
+    timer_del(s->timer);
+    memset(s->r, 0, sizeof(s->r));
+    s->level = false;
+    s->refused = false;
+    qemu_set_irq(s->irq, 0);
+}
+
 static void a6700_create_aprc(MemoryRegion *sysmem, DeviceState *gic)
 {
     static const hwaddr base[A6700_APRC_UNITS] = {
@@ -4447,6 +4469,7 @@ static void a6700_create_aprc(MemoryRegion *sysmem, DeviceState *gic)
         memory_region_init_io(&s->mr, NULL, &a6700_aprc_ops, s, "a6700-aprc", A6700_APRC_SIZE);
         memory_region_add_subregion_overlap(sysmem, base[i] + 0x1000, &s->mr, 1);
         vmstate_register(NULL, (int)(base[i] >> 12), &vmstate_a6700_aprc, s);
+        qemu_register_reset(a6700_aprc_reset, s);
     }
 }
 
