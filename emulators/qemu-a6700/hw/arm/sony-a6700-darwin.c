@@ -4743,7 +4743,7 @@ static void dw_dmac_request(unsigned idreq, bool level)
  */
 static void dw_dmac_irq(uint8_t pending)
 {
-    qemu_set_irq(dw.nvic[DW_IRQ_DMAC], pending & 0x0F);
+    qemu_set_irq(dw.nvic[DW_IRQ_DMAC], (pending & 0x0F) != 0);
     for (unsigned n = 4; n < DW_DMAC_CH; n++) {
         qemu_set_irq(dw.nvic[DW_IRQ_DMAC4 + n - 4], (pending >> n) & 1);
     }
