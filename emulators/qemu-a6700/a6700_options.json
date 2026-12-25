@@ -24,6 +24,14 @@
     "group": "param",
     "type": "str"
    },
+   "ap-ccg-hpi": {
+    "group": "model",
+    "type": "bool"
+   },
+   "ap-dram-lo-alias": {
+    "group": "model",
+    "type": "bool"
+   },
    "ap-keys": {
     "group": "param",
     "type": "str"
@@ -51,6 +59,22 @@
    "ap-uart-boot": {
     "group": "harness",
     "type": "str"
+   },
+   "aprc": {
+    "group": "model",
+    "type": "bool"
+   },
+   "apsabin": {
+    "group": "model",
+    "type": "bool"
+   },
+   "bcm-wlan": {
+    "group": "model",
+    "type": "bool"
+   },
+   "bt-hci": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-adf-016a-reply": {
     "group": "stand-in",
@@ -276,6 +300,10 @@
     "group": "harness",
     "type": "str"
    },
+   "cp-off-net": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-opt-reply": {
     "group": "stand-in",
     "type": "bool"
@@ -332,6 +360,14 @@
     "group": "harness",
     "type": "str"
    },
+   "ddr-phy": {
+    "group": "model",
+    "type": "bool"
+   },
+   "ddrc-cmd": {
+    "group": "model",
+    "type": "bool"
+   },
    "display-scanout": {
     "group": "diagnostic",
     "type": "bool"
@@ -352,12 +388,24 @@
     "group": "param",
     "type": "uint32"
    },
+   "emmc-live-regs": {
+    "group": "stand-in",
+    "type": "bool"
+   },
    "emmc-rom-sleep": {
     "group": "stand-in",
     "type": "bool"
    },
    "emmc-rom-warm": {
     "group": "stand-in",
+    "type": "bool"
+   },
+   "emmc-rpmb-size": {
+    "group": "param",
+    "type": "uint32"
+   },
+   "gic-live-targets": {
+    "group": "model",
     "type": "bool"
    },
    "gpe-draw": {
@@ -369,6 +417,10 @@
     "type": "bool"
    },
    "gpe-execute": {
+    "group": "model",
+    "type": "bool"
+   },
+   "gpio-absent-fault": {
     "group": "model",
     "type": "bool"
    },
@@ -384,7 +436,19 @@
     "group": "param",
     "type": "str"
    },
+   "gpio-rom-reset": {
+    "group": "model",
+    "type": "bool"
+   },
+   "gpio-seed-live": {
+    "group": "model",
+    "type": "bool"
+   },
    "hwtimer-irq": {
+    "group": "model",
+    "type": "bool"
+   },
+   "i2c-designware": {
     "group": "model",
     "type": "bool"
    },
@@ -400,12 +464,52 @@
     "group": "param",
     "type": "str"
    },
+   "parallel-time": {
+    "group": "model",
+    "type": "bool"
+   },
    "pcie-ep": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-ep-caps-live": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-iatu-unrolled": {
     "group": "model",
     "type": "bool"
    },
    "pcie-link-gen3": {
     "group": "stand-in",
+    "type": "bool"
+   },
+   "pcie-mem-cp-map": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-mem-link": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-ob-aperture": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-phy-size-256k": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-phy-sram-ready": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "pcie-prsnt-net": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-rc-caps-live": {
+    "group": "model",
     "type": "bool"
    },
    "pcie-rtsta-w1c": {
@@ -416,11 +520,19 @@
     "group": "model",
     "type": "bool"
    },
+   "pciedma-dw": {
+    "group": "model",
+    "type": "bool"
+   },
    "pciedma-irq-mask": {
     "group": "model",
     "type": "bool"
    },
    "pciedma-strict": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pl330-abort-line": {
     "group": "model",
     "type": "bool"
    },
@@ -460,19 +572,39 @@
     "group": "diagnostic",
     "type": "uint32"
    },
+   "scu-cmd": {
+    "group": "model",
+    "type": "bool"
+   },
    "scu-decode": {
     "group": "model",
     "type": "bool"
    },
+   "scu-seed": {
+    "group": "model",
+    "type": "bool"
+   },
+   "scu-size-2k": {
+    "group": "model",
+    "type": "bool"
+   },
    "sd-card-detect": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "sd-slot": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "sfifo-complete": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sio-boundary-apply": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sio-xfer-time": {
     "group": "model",
     "type": "bool"
    },
@@ -487,6 +619,14 @@
    "spi0-ack": {
     "group": "param",
     "type": "str"
+   },
+   "spi0-apply": {
+    "group": "harness",
+    "type": "bool"
+   },
+   "spi0-boundary-apply": {
+    "group": "model",
+    "type": "bool"
    },
    "spi0-link": {
     "group": "harness",
@@ -534,6 +674,10 @@
    }
   },
   "sony-a6700-cp": {
+   "adam": {
+    "group": "model",
+    "type": "bool"
+   },
    "adam-stub": {
     "group": "stand-in",
     "type": "bool"
@@ -558,6 +702,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-adc-port": {
+    "group": "harness",
+    "type": "str"
+   },
    "cp-aif-family": {
     "group": "param",
     "type": "uint32"
@@ -578,6 +726,18 @@
     "group": "param",
     "type": "str"
    },
+   "cp-camcore": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-camcore-events": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-camera-posture": {
+    "group": "model",
+    "type": "str"
+   },
    "cp-camtdl-ports": {
     "group": "param",
     "type": "uint32"
@@ -586,13 +746,33 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-camv-dmy": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-camv-sync": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-cec": {
     "group": "model",
     "type": "bool"
    },
    "cp-cores": {
     "group": "param",
     "type": "uint32"
+   },
+   "cp-ddr-phy": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-ddrc-cmd": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-dial": {
+    "group": "harness",
+    "type": "str"
    },
    "cp-disp-latch": {
     "group": "model",
@@ -603,7 +783,7 @@
     "type": "bool"
    },
    "cp-dma330": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "cp-dmac-model": {
@@ -630,6 +810,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-frc-2mhz": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-front-media": {
     "group": "param",
     "type": "uint32"
@@ -637,6 +821,18 @@
    "cp-gpe": {
     "group": "param",
     "type": "str"
+   },
+   "cp-gpio-pin": {
+    "group": "harness",
+    "type": "str"
+   },
+   "cp-gpioint": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-hdmitx": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-hs-latch": {
     "group": "model",
@@ -649,6 +845,18 @@
    "cp-image": {
     "group": "param",
     "type": "str"
+   },
+   "cp-imager-p2s": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-input": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-isp": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-jpeg": {
     "group": "model",
@@ -686,12 +894,20 @@
     "group": "harness",
     "type": "str"
    },
+   "cp-live-windows": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-loader": {
     "group": "stand-in",
     "type": "bool"
    },
    "cp-loader-exec": {
     "group": "stand-in",
+    "type": "bool"
+   },
+   "cp-memcfg4-device": {
+    "group": "model",
     "type": "bool"
    },
    "cp-mtg-recv-period-ns": {
@@ -726,6 +942,18 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "cp-panel": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-panel-dcs": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-panel-video": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-pc-sample": {
     "group": "diagnostic",
     "type": "bool"
@@ -737,6 +965,10 @@
    "cp-pc-sample-window": {
     "group": "diagnostic",
     "type": "str"
+   },
+   "cp-pcie-b-alias": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-pcie-ep": {
     "group": "param",
@@ -758,6 +990,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-reset-hold": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-rr-slice-ns": {
     "group": "param",
     "type": "uint32"
@@ -770,12 +1006,24 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-sgc-irq": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-sio-idle": {
     "group": "param",
     "type": "uint32"
    },
+   "cp-sio-link": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-sio-link-chardev": {
+    "group": "harness",
+    "type": "str"
+   },
    "cp-sio-peer-bonobo": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "cp-sio-window": {
@@ -783,6 +1031,10 @@
     "type": "bool"
    },
    "cp-sio-xfer": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-slvsec": {
     "group": "model",
     "type": "bool"
    },
@@ -802,6 +1054,10 @@
     "group": "stand-in",
     "type": "bool"
    },
+   "cp-stp": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-tdlaif-ports": {
     "group": "param",
     "type": "uint32"
@@ -810,11 +1066,23 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-tlb-retention": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-touch": {
+    "group": "harness",
+    "type": "str"
+   },
    "cp-tpu": {
     "group": "model",
     "type": "bool"
    },
    "cp-uart": {
+    "group": "model",
+    "type": "bool"
+   },
+   "cp-vfxmix": {
     "group": "model",
     "type": "bool"
    },
@@ -870,6 +1138,30 @@
     "group": "param",
     "type": "str"
    },
+   "parallel-time": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-mem-link": {
+    "group": "model",
+    "type": "bool"
+   },
+   "pcie-prsnt-net": {
+    "group": "model",
+    "type": "bool"
+   },
+   "scanout-dir": {
+    "group": "param",
+    "type": "str"
+   },
+   "spi0-apply": {
+    "group": "harness",
+    "type": "bool"
+   },
+   "spi0-boundary-apply": {
+    "group": "model",
+    "type": "bool"
+   },
    "standin-wake-cmd": {
     "group": "stand-in",
     "type": "uint32"
@@ -904,9 +1196,33 @@
    }
   },
   "sony-a6700-darwin": {
+   "base-timer": {
+    "group": "model",
+    "type": "bool"
+   },
+   "board-pin": {
+    "group": "harness",
+    "type": "str"
+   },
+   "board-power-on": {
+    "group": "model",
+    "type": "bool"
+   },
    "darwin-adc": {
     "group": "param",
     "type": "str"
+   },
+   "darwin-battery-sim": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "darwin-exti-fm3": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-i2c-0x6b": {
+    "group": "model",
+    "type": "bool"
    },
    "darwin-image": {
     "group": "param",
@@ -916,8 +1232,88 @@
     "group": "harness",
     "type": "str"
    },
+   "darwin-link-cp": {
+    "group": "harness",
+    "type": "str"
+   },
+   "darwin-mcu-rev": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-mfs-fm3": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-mfs2-pull": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-mfs2-wire": {
+    "group": "stand-in",
+    "type": "bool"
+   },
+   "darwin-mfs2-wiring": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-mfs3-i2c": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-ocu": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-pd-ccg": {
+    "group": "model",
+    "type": "bool"
+   },
    "darwin-pins": {
     "group": "param",
+    "type": "str"
+   },
+   "darwin-pmbus-nvm": {
+    "group": "model",
+    "type": "str"
+   },
+   "darwin-pmbus-rails": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-pmic": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-pmic-addr": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-pwrmon": {
+    "group": "model",
+    "type": "bool"
+   },
+   "darwin-pwrmon-shunt-uv": {
+    "group": "param",
+    "type": "str"
+   },
+   "darwin-shutter": {
+    "group": "model",
+    "type": "bool"
+   },
+   "nvic-level-yield": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sio-boundary-apply": {
+    "group": "model",
+    "type": "bool"
+   },
+   "sio-vclock-offset-ns": {
+    "group": "harness",
+    "type": "int"
+   },
+   "timebase-boundary": {
+    "group": "harness",
     "type": "str"
    }
   }

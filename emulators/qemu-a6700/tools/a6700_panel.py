@@ -45,8 +45,11 @@ GET  /events            SSE: hello (snapshot), lines, frame, json, state, timeli
 GET  /status, /snapshot JSON run state / the hello snapshot
 GET  /frame.png?side=ap&surface=N   newest complete tap frame of that surface
 GET  /keys.live.txt     the applied live key events as an ap-keys schedule (replay input)
+GET  /a6700_panel_camera.js, /a6700_panel_camera.css   the camera model (same origin, no CDN)
 POST /key/<down|up|tap>/NAME {hold_ms}  live keys, only with the runner's --webui-control
                         (ap-keys-live, E6700008); else 409 with the reason
+POST /touch/<press|move|release|tap> {x, y, hold_ms}   rear LCD touch (touch_request() lines);
+                        409 while no key model is named "touch"
 POST /observer {on}     OBSERVER mode (QMP timebase-boundary each second), refused (409) while
                         a runner or the link harness owns the run's QMP socket
 POST /run/stop          SIGTERM to the owning runner (it stops its own QEMU)
@@ -130,16 +133,20 @@ def default_pair_root():
 
 # --- screen -------------------------------------------------------------------------------
 
-def rgba4444_to_png(raw, width, height, stride_px):
+def rgba4444_to_png(raw, width, height, stride_px, half_turn=False):
     """Tap raw (RGBA4444, little-endian 16-bit, nibble x 0x11 per channel) -> RGBA PNG bytes.
 
     Same nibble rule as tools/research/a6700_fbdump.convert_to_rgba: R bits 12..15, G 8..11,
-    B 4..7, A 0..3.  Alpha is kept, so a transparent window stays transparent in the browser."""
+    B 4..7, A 0..3.  Alpha is kept, so a transparent window stays transparent in the browser.
+    half_turn: rotate the picture by 180 degrees (screen_half_turned())."""
     if stride_px < width or len(raw) < stride_px * 2 * height:
         raise ValueError("raw too short for the declared geometry")
     rows = []
     for y in range(height):
-        row = raw[y * stride_px * 2: y * stride_px * 2 + width * 2]
+        sy = height - 1 - y if half_turn else y
+        row = raw[sy * stride_px * 2: sy * stride_px * 2 + width * 2]
+        if half_turn:
+            row = b"".join(row[i:i + 2] for i in range(width * 2 - 2, -1, -2))
         out = bytearray(width * 4 + 1)                  # filter byte 0 first
         o = 1
         for i in range(0, width * 2, 2):
@@ -158,6 +165,29 @@ def rgba4444_to_png(raw, width, height, stride_px):
             chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
             chunk(b"IDAT", zlib.compress(b"".join(rows), 1)) +
             chunk(b"IEND", b""))
+
+
+#: Hinge positions in which the side-hinged screen itself is physically turned upside down as seen by
+#: its viewer [I] (derived from the hinge geometry; the firmware's panel address mode matches it).
+HALF_TURN_HINGES = ("hinge-selfie", "hinge-turned")
+
+
+def screen_half_turned(keys_log):
+    """True when the last hinge position applied in this run's keys.live.jsonl is a turned one: the
+    scanout picture is the glass in its own frame, the viewer sees it rotated by 180 degrees."""
+    turned = False
+    try:
+        lines = Path(keys_log).read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            key = json.loads(line).get("key")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(key, str) and key.startswith("hinge-"):
+            turned = key in HALF_TURN_HINGES
+    return turned
 
 
 def newest_frame(scan_dir):
@@ -422,7 +452,7 @@ class Panel:
         if self.active and self.active["scan_dir"]:
             found = newest_frame(self.active["scan_dir"])
             if found:
-                frame = {"draw": found[0]["draw_count"], "guest_ns": found[0].get("guest_time_ns"),
+                frame = {"draw": found[0]["draw_count"], "guest_ns": found[0].get("guest_time_ns"), "wall_ns": found[0].get("wall_ns"),
                          "surface": found[0].get("surface_index"), "all_zero": (found[0].get("analysis") or {}).get("all_zero")}
         return {"panel": "a6700", "interactive": True, "fps": self.fps,
                 "run": run, "epoch": epoch, "frame": frame, "last_rc": self.last_rc,
@@ -454,7 +484,8 @@ PUSH_LINES = 500                    # lines per channel and poll pushed to the b
 LINE_CAP = 2000                     # characters per line shown
 POLL_S = 0.25
 PRINTK_RE = re.compile(r"^\[\s*(\d+\.\d+)\]")
-SCHEDULE_RE = re.compile(r"^\d+ \S+ (press|release)$")
+# an ap-keys line: '<ms> <key> press|release', or a touch line '<ms> touch press|move|release <x> <y>'
+SCHEDULE_RE = re.compile(r"^\d+ (?:\S+ (?:press|release)|touch (?:press|move|release) \d{1,3} \d{1,3})$")
 SIDE_FILES = {
     "ap": (("uart", "uart0.log"), ("out", "run.out"), ("unimp", "unimp.log"),
            ("runctl", "runctl.jsonl"), ("pcgates", "pc_gates.log"),
@@ -463,17 +494,97 @@ SIDE_FILES = {
            ("unimp", "unimp.log"), ("runctl", "runctl.jsonl"), ("pcgates", "pc_gates.log"),
            ("loopwatch", "loop_watch.log")),
 }
+#: Power-on launcher layout (plan AT; tools.research.a6700): one flat run directory for all three machines,
+#: recognised by summary.json with this schema (or the explicit side "power-on").  Frames: scanout/ (ap only).
+POWER_ON_SCHEMA = "a6700-power-on/1"
+POWER_ON_FILES = {
+    "ap": (("uart", "ap-uart0.log"), ("out", "ap.log"), ("unimp", "ap-unimp.log"), ("klog", "ap-klog.txt"),
+           ("draws", "scanout/draws.jsonl"), ("keys", KEYS_LIVE)),
+    "cp": (("uart", "cp-uart0.log"), ("out", "cp.log")),
+    "dw": (("out", "dw.log"),),
+}
+POWER_ON_TOP = (("loader", "loader-log.txt"), ("harness", "start.txt"))
 TOP_FILES = (("harness", "harness.log"), ("runner", "runner.out"), ("cprunner", "cp-runner.out"))
 SIDE_JSON = ("gates.json", "summary.json")
 TOP_JSON = ("harness.json",)
-#: Camera controls without an ILCE-6700 hardware input model: shown disabled with this reason.
-NO_MODEL_CONTROLS = ("shutter half", "shutter full", "movie (REC)", "Fn", "AF-ON", "C1", "C2",
-                     "C3", "trash", "mode dial", "front dial", "rear dial", "control wheel turn",
-                     "touch screen")
-NO_MODEL_REASON = "no hardware model"
+NO_MODEL_REASON = "no hardware model yet"
 CONTROL_OFF = ("camera control is off for this run: start the runner with --webui-control "
                "(adds ap-keys-live, E6700008); without it the run has no live key input")
 MACHINE_SRC = HERE.parent / "hw" / "arm" / "sony-a6700.c"
+#: Static files the page loads (same origin only; served from this directory).
+STATIC_FILES = {"a6700_panel_camera.js": "text/javascript; charset=utf-8",
+                "a6700_panel_camera.css": "text/css; charset=utf-8"}
+
+#: Every control of the interactive camera model, by canonical live-key name.
+#:
+#: The canonical name is the `<key>` of an ap-keys / ap-keys-live request line.  The panel lights a
+#: control up as soon as that name appears in key_catalogue() (the key tables of sony-a6700.c) or in
+#: the QEMU hello; until then it is drawn disabled with NO_MODEL_REASON.  So a new C key model only
+#: has to use the name below; the panel needs no change.
+#:
+#: Request lines the panel sends for each kind (QEMU's ap-keys-live parser decides; anything it does
+#: not know is refused there):
+#:   button    short click: `<name> tap <hold_ms>`; press and hold: `<name> press`, `<name> release`
+#:   detent    one dial or wheel detent: `<name> tap <hold_ms>` (cw and ccw are separate names)
+#:   position  a switch position (mode dial, still/movie/S&Q switch, ON/OFF ring): the previous
+#:             position's `<old> release` (when the panel selected one), then `<new> press`; the
+#:             level stays until the next selection.  The still position of the still/movie/S&Q
+#:             switch has no name of its own: selecting it releases the movie or S&Q position.
+#:             The mode dial and that switch are separate groups (the dial keeps its position).
+#:   touch     rear LCD touch, x 0..639 and y 0..479 in screen pixels (the 640x480 tap surface):
+#:             `touch press <x> <y>`, `touch move <x> <y>` (at most one per 20 ms),
+#:             `touch release <x> <y>`, and `touch tap <x> <y> <hold_ms>` for a short click
+#:             (see touch_request()).
+#:
+#: Already modelled (2026-12): enter, up, down, left, right (ADC 0.0 bands), custom (GPIO 17.18),
+#: and the E9451 front keys power, play, menu (only with the cp-front-key stand-in, AP-only runs).
+#: The canonical names of the inputs without a model are: shutter-half, shutter-full, movie, fn,
+#: af-on, c1, c2, c3, trash, mode-dial-<auto|p|a|s|m|mr1|mr2|mr3|movie|sq>, dial-front-cw,
+#: dial-front-ccw, dial-rear-cw, dial-rear-ccw, wheel-cw, wheel-ccw, power-on, power-off, touch.
+CAMERA_CONTROLS = (
+    # name, label, kind
+    ("shutter-half", "Shutter half press (S1)", "button"),
+    ("shutter-full", "Shutter full press (S2)", "button"),
+    ("movie", "MOVIE (REC)", "button"),
+    ("fn", "Fn", "button"),
+    ("af-on", "AF-ON", "button"),
+    ("c1", "C1", "button"),
+    ("c2", "C2", "button"),
+    ("c3", "C3", "button"),
+    ("trash", "Trash / C4", "button"),
+    ("menu", "MENU", "button"),
+    ("play", "Playback", "button"),
+    ("enter", "Control wheel centre", "button"),
+    ("up", "Control wheel up (DISP)", "button"),
+    ("down", "Control wheel down", "button"),
+    ("left", "Control wheel left", "button"),
+    ("right", "Control wheel right", "button"),
+    ("custom", "CUSTOM (GPIO 17.18, body position not decoded)", "button"),
+    ("power", "POWER (cp-front-key bit 0)", "button"),
+    ("wheel-cw", "Control wheel turn cw", "detent"),
+    ("wheel-ccw", "Control wheel turn ccw", "detent"),
+    ("dial-front-cw", "Front dial cw", "detent"),
+    ("dial-front-ccw", "Front dial ccw", "detent"),
+    ("dial-rear-cw", "Rear dial cw", "detent"),
+    ("dial-rear-ccw", "Rear dial ccw", "detent"),
+    ("mode-dial-auto", "Mode dial AUTO", "position"),
+    ("mode-dial-p", "Mode dial P", "position"),
+    ("mode-dial-a", "Mode dial A", "position"),
+    ("mode-dial-s", "Mode dial S", "position"),
+    ("mode-dial-m", "Mode dial M", "position"),
+    ("mode-dial-mr1", "Mode dial MR 1", "position"),
+    ("mode-dial-mr2", "Mode dial MR 2", "position"),
+    ("mode-dial-mr3", "Mode dial MR 3", "position"),
+    ("mode-dial-movie", "Still/Movie/S&Q switch: Movie", "position"),
+    ("mode-dial-sq", "Still/Movie/S&Q switch: S&Q", "position"),
+    ("power-on", "ON/OFF switch: ON", "position"),
+    ("power-off", "ON/OFF switch: OFF", "position"),
+    ("touch", "Rear LCD touch", "touch"),
+)
+CONTROL_NAME_RE = re.compile(r"^[a-z0-9_-]{1,39}$")
+TOUCH_W, TOUCH_H = 640, 480                 # the scanout tap surface (x 0..639, y 0..479)
+TOUCH_ACTIONS = ("press", "move", "release", "tap")
+TOUCH_NO_MODEL = "touch: " + NO_MODEL_REASON
 
 
 def key_catalogue(src=MACHINE_SRC):
@@ -486,8 +597,47 @@ def key_catalogue(src=MACHINE_SRC):
     for table, kind in (("a6700_ap_key_names", "adc/gpio"), ("a6700_ap_front_names", "front")):
         m = re.search(table + r"\[\]\s*=\s*\{(.*?)\n\};", text, re.S)
         if m:
-            out += [{"name": n, "input": kind} for n in re.findall(r'\{\s*"([a-z0-9_]+)"', m.group(1))]
+            out += [{"name": n, "input": kind} for n in re.findall(r'\{\s*"([a-z0-9_-]+)"', m.group(1))]
     return out
+
+
+def camera_controls(catalogue=None):
+    """CAMERA_CONTROLS with each control's model state: `modelled` is true when its canonical
+    name is in the key catalogue (key_catalogue() by default)."""
+    catalogue = key_catalogue() if catalogue is None else catalogue
+    inputs = {k["name"]: k.get("input") for k in catalogue}
+    return [{"name": name, "label": label, "kind": kind, "modelled": name in inputs,
+             "input": inputs.get(name), "reason": None if name in inputs else NO_MODEL_REASON}
+            for name, label, kind in CAMERA_CONTROLS]
+
+
+def half_turn_touch(text):
+    """A touch request line with its position rotated by 180 degrees on the 640x480 surface."""
+    tok = text.split()
+    tok[2], tok[3] = str(TOUCH_W - 1 - int(tok[2])), str(TOUCH_H - 1 - int(tok[3]))
+    return " ".join(tok)
+
+
+def touch_request(action, x, y, hold_ms=None):
+    """One ap-keys-live touch request line: `touch press|move|release <x> <y>` or
+    `touch tap <x> <y> <hold_ms>`; x 0..639, y 0..479 (screen pixels of the 640x480 surface)."""
+    if action not in TOUCH_ACTIONS:
+        raise ValueError("touch action: press, move, release or tap")
+    pos = []
+    for v, top, axis in ((x, TOUCH_W, "x"), (y, TOUCH_H, "y")):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+            raise ValueError(f"touch {axis}: a number")
+        v = int(v)
+        if not 0 <= v < top:
+            raise ValueError(f"touch {axis}: 0..{top - 1}")
+        pos.append(v)
+    text = f"touch {action} {pos[0]} {pos[1]}"
+    if action == "tap":
+        hold = 100 if hold_ms is None else hold_ms
+        if isinstance(hold, bool) or not isinstance(hold, (int, float)) or not 1 <= hold <= 10000:
+            raise ValueError("touch hold_ms: 1..10000")
+        text += f" {int(hold)}"
+    return text
 
 
 def live_schedule(text):
@@ -514,6 +664,7 @@ def live_record(answer, wall=None):
             "action": answer["action"], "seq": answer["seq"], "guest_ns": answer["guest_ns"],
             "icount": answer["icount"], "late_ns": late, "replay_exact": late <= 0,
             "effect": answer.get("effect"), "source": "webui",
+            **{k: answer[k] for k in ("request_epoch", "epoch", "relay_epoch") if k in answer},
             "wall": round(time.time() if wall is None else wall, 3)}
 
 
@@ -614,6 +765,11 @@ def run_layout(run_dir, side=None):
     cp/ (they appear after the harness starts, so the hook names the side)."""
     run_dir = Path(run_dir)
     if side is None:
+        try:
+            if json.loads((run_dir / "summary.json").read_text()).get("schema") == POWER_ON_SCHEMA:
+                return run_layout(run_dir, "power-on")
+        except (OSError, ValueError, AttributeError):
+            pass
         if (run_dir / "ap").is_dir() or (run_dir / "cp").is_dir() or (run_dir / "harness.log").exists():
             side = "cosim"
         elif (run_dir / "cp-uart.log").exists() or (run_dir / "stderr.log").exists():
@@ -622,8 +778,10 @@ def run_layout(run_dir, side=None):
             side = "ap"
     if side == "cosim":
         return {"mode": "cosim", "sides": {"ap": run_dir / "ap", "cp": run_dir / "cp"}}
+    if side == "power-on":
+        return {"mode": "power-on", "sides": {s: run_dir for s in POWER_ON_FILES}}
     if side not in ("ap", "cp"):
-        raise ValueError(f"side {side!r}: ap, cp or cosim")
+        raise ValueError(f"side {side!r}: ap, cp, cosim or power-on")
     return {"mode": side, "sides": {side: run_dir}}
 
 
@@ -652,9 +810,13 @@ class RunWatcher:
         self.lock = threading.Lock()
         self.tails = {}
         for s, d in self.layout["sides"].items():
-            for ch, rel in SIDE_FILES[s]:
+            for ch, rel in (POWER_ON_FILES if self.layout["mode"] == "power-on" else SIDE_FILES)[s]:
                 self.tails[f"{s}.{ch}"] = FileTail(d / rel)
-        if self.layout["mode"] == "cosim":
+        if self.layout["mode"] == "power-on":
+            for ch, rel in POWER_ON_TOP:
+                self.tails[ch] = FileTail(self.run_dir / rel)
+            self.timebase = None
+        elif self.layout["mode"] == "cosim":
             for ch, rel in TOP_FILES:
                 self.tails[ch] = FileTail(self.run_dir / rel)
             self.timebase = FileTail(self.run_dir / "timebase-samples.jsonl")
@@ -672,6 +834,8 @@ class RunWatcher:
         self._last_state = None
 
     def json_files(self):
+        if self.layout["mode"] == "power-on":        # one summary.json for the whole run, shown as the ap side's
+            return [("ap/summary.json", self.run_dir / "summary.json")]
         out = []
         for s, d in self.layout["sides"].items():
             out += [(f"{s}/{name}", d / name) for name in SIDE_JSON]
@@ -739,7 +903,7 @@ class RunWatcher:
                     self._event(side, "gate", f"{r.get('gate')} ({r.get('source')})",
                                 int(t * 1e9) if isinstance(t, (int, float)) else None)
         elif name.endswith("summary.json") and isinstance(value, dict):
-            self.state["sides"][side]["verdict"] = value.get("verdict")
+            self.state["sides"][side]["verdict"] = value.get("verdict") or (value.get("stop") or {}).get("reason")
             self._event(side, "summary", f"summary.json: verdict {value.get('verdict')} "
                         f"({str(value.get('verdict_reason') or value.get('exit_status') or '')[:160]})")
         elif name == "harness.json" and isinstance(value, dict):
@@ -749,13 +913,15 @@ class RunWatcher:
 
     def _frames(self):
         for s, d in self.layout["sides"].items():
+            if self.layout["mode"] == "power-on" and s != "ap":
+                continue
             for surface, (meta, _raw) in newest_frames(d / "scanout").items():
                 key = (s, surface)
                 prev = self.frames.get(key)
                 if prev and prev["draw"] == meta.get("draw_count"):
                     continue
                 info = {"side": s, "surface": surface, "draw": meta.get("draw_count"),
-                        "guest_ns": meta.get("guest_time_ns"), "width": meta.get("width"),
+                        "guest_ns": meta.get("guest_time_ns"), "wall_ns": meta.get("wall_ns"), "width": meta.get("width"),
                         "height": meta.get("height"), "format": meta.get("format"),
                         "all_zero": (meta.get("analysis") or {}).get("all_zero")}
                 self.frames[key] = info
@@ -767,6 +933,8 @@ class RunWatcher:
     def _run_ended(self):
         if self.layout["mode"] == "cosim":
             return "harness.json" in self.json_value
+        if self.layout["mode"] == "power-on":
+            return "ap/summary.json" in self.json_value
         return all(f"{s}/summary.json" in self.json_value for s in self.layout["sides"])
 
     def poll_once(self):
@@ -881,7 +1049,11 @@ class KeysLink:
             self.hub.publish("keys", {"connected": True, "hello": obj})
             return
         if kind == "fired":
-            rec = live_record(obj)
+            try:
+                rec = live_record(obj)
+            except ValueError as e:            # keep the reader alive; show it on the page
+                self.hub.publish("keys", {"unrecorded": str(e)[:300]})
+                return
             with open(self.log_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
             self.hub.publish("keys", {"fired": rec})
@@ -1012,8 +1184,8 @@ class RunPanel:
     def key(self, action, name, hold_ms=None):
         if self.keys is None:
             raise PermissionError(CONTROL_OFF)
-        if not re.match(r"^[A-Za-z0-9_.=]{1,39}$", name):
-            raise ValueError("key: 1-39 characters from A-Z a-z 0-9 _ . =")
+        if not re.match(r"^[A-Za-z0-9_.=-]{1,39}$", name):
+            raise ValueError("key: 1-39 characters from A-Z a-z 0-9 _ . = -")
         if action == "down":
             text = f"{name} press"
         elif action == "up":
@@ -1023,11 +1195,38 @@ class RunPanel:
             text = f"{name} tap {hold}"
         else:
             raise ValueError("action: down, up or tap")
+        return self._request(text)
+
+    def _request(self, text):
         answers = self.keys.request(text)
         refused = [a for a in answers if a.get("ap_keys_live") == "refused"]
         if refused:
             raise LookupError(refused[0].get("error", "refused"))
         return {"request": text, "scheduled": answers}
+
+    def modelled_names(self):
+        """Key names with an input model: the QEMU hello when connected, else key_catalogue()."""
+        hello = self.keys.hello if self.keys is not None else None
+        if hello and isinstance(hello.get("keys"), list):
+            return {k.get("name") for k in hello["keys"] if isinstance(k, dict)}
+        return {k["name"] for k in key_catalogue()}
+
+    def touch(self, action, body):
+        """Rear LCD touch (touch_request() line); refused while no key model is named 'touch'."""
+        if self.keys is None:
+            raise PermissionError(CONTROL_OFF)
+        text = touch_request(action, body.get("x"), body.get("y"), body.get("hold_ms"))
+        if self.half_turned():          # the click is on the turned picture: back to glass coordinates
+            text = half_turn_touch(text)
+        if "touch" not in self.modelled_names():
+            raise PermissionError(TOUCH_NO_MODEL)
+        return self._request(text)
+
+    def half_turned(self):
+        """The viewer's picture of the rear screen is rotated (power-on runs: the AP side is the panel)."""
+        if self.watcher.layout["mode"] != "power-on":
+            return False
+        return screen_half_turned(self.watcher.layout["sides"]["ap"] / KEYS_LIVE)
 
     # observer
     def observer_allowed(self):
@@ -1065,14 +1264,15 @@ class RunPanel:
             return None, None
         meta, raw = found
         key = (side, int(surface))
+        turn = side == "ap" and self.half_turned()
         cached = self.frames.get(key)
-        if cached and cached[0] == (str(raw), meta["draw_count"]):
+        if cached and cached[0] == (str(raw), meta["draw_count"], turn):
             return cached[1], meta
         if meta["format"] != "rgba4444":
             raise ValueError(f"tap format {meta['format']} is not shown (rgba4444 only)")
         png = rgba4444_to_png(raw.read_bytes(), int(meta["width"]), int(meta["height"]),
-                              int(meta["stride_px"]))
-        self.frames[key] = ((str(raw), meta["draw_count"]), png)
+                              int(meta["stride_px"]), half_turn=turn)
+        self.frames[key] = ((str(raw), meta["draw_count"], turn), png)
         return png, meta
 
     def status(self):
@@ -1082,7 +1282,8 @@ class RunPanel:
         return {"panel": "a6700", "mode": "run", "interactive": True, "run_dir": str(self.run_dir),
                 "layout": snap_layout, "state": self.watcher.state, "info": self.info,
                 "control": self.control(), "keys_catalogue": key_catalogue(),
-                "no_model": {"controls": list(NO_MODEL_CONTROLS), "reason": NO_MODEL_REASON},
+                "camera": {"controls": camera_controls(), "no_model_reason": NO_MODEL_REASON,
+                           "touch": {"width": TOUCH_W, "height": TOUCH_H, "move_min_ms": 20}},
                 "observer": {"allowed": ok, "on": self.observer_on, "reason": why,
                              "last": self.observer_last}}
 
@@ -1180,6 +1381,9 @@ def make_run_handler(rp):
             try:
                 if url.path == "/":
                     self._send(200, page.read_bytes(), "text/html; charset=utf-8")
+                elif url.path.lstrip("/") in STATIC_FILES:
+                    name = url.path.lstrip("/")
+                    self._send(200, (HERE / name).read_bytes(), STATIC_FILES[name])
                 elif url.path == "/events":
                     self._events()
                 elif url.path == "/status":
@@ -1217,6 +1421,8 @@ def make_run_handler(rp):
                 body = json.loads(self.rfile.read(size) or b"{}")
                 if len(parts) == 3 and parts[0] == "key" and parts[1] in ("down", "up", "tap"):
                     return self._json(rp.key(parts[1], parts[2], body.get("hold_ms")))
+                if len(parts) == 2 and parts[0] == "touch" and parts[1] in TOUCH_ACTIONS:
+                    return self._json(rp.touch(parts[1], body))
                 if parts == ["observer"]:
                     return self._json(rp.set_observer(bool(body.get("on"))))
                 if parts == ["run", "stop"]:
@@ -1300,6 +1506,9 @@ def make_handler(panel):
             try:
                 if url.path == "/":
                     self._send(200, page.read_bytes(), "text/html; charset=utf-8")
+                elif url.path.lstrip("/") in STATIC_FILES:
+                    name = url.path.lstrip("/")
+                    self._send(200, (HERE / name).read_bytes(), STATIC_FILES[name])
                 elif url.path == "/frame.png":
                     png, meta = panel.frames.get(panel.active and panel.active["scan_dir"])
                     if png is None:
@@ -1338,7 +1547,8 @@ def make_handler(panel):
                     return self._json(panel.stop())
                 if parts == ["run", "attach"]:
                     return self._json(panel.attach(body.get("name", "")))
-                if len(parts) == 3 and parts[0] == "key" and parts[1] in ("down", "up", "tap"):
+                if (len(parts) == 3 and parts[0] == "key" and parts[1] in ("down", "up", "tap")) or \
+                        (len(parts) == 2 and parts[0] == "touch"):
                     return self._json({"error": KEY_REFUSAL}, 409)
                 if parts in (["emu", "pause"], ["emu", "resume"], ["emu", "restart"]):
                     return self._json({"error": QMP_REFUSAL}, 409)
@@ -1369,7 +1579,7 @@ def main(argv=None):
     ap.add_argument("--fps", type=float, default=3.0, help="browser frame poll rate (default 3)")
     run = ap.add_argument_group("per-run web UI (E6700008; started by the runners)")
     run.add_argument("--run", metavar="DIR", help="serve this one run directory (port 0 = any free port)")
-    run.add_argument("--side", choices=("ap", "cp", "cosim"), default=None,
+    run.add_argument("--side", choices=("ap", "cp", "cosim", "power-on"), default=None,
                      help="run kind (default: detected from the directory)")
     run.add_argument("--owner-pid", type=int, default=None,
                      help="runner pid: the UI ends --linger seconds after it is gone")
