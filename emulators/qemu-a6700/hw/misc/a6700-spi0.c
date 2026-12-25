@@ -925,8 +925,8 @@ static void spi0_mem_arm(A6700Spi0State *s);
 
 /*
  * Applies the queued records due by limit, in queue (stamp) order, then re-arms the timer.  The CP (slave)
- * applies its received forward records at their stamps; the AP (master) applies the CP's reverse records at
- * its boundary (spi0-apply), in stamp order, with no timer.
+ * applies its received forward records at their stamps; the AP (master) applies all of the CP's reverse records
+ * at its boundary (spi0-apply), in stamp order, with no timer.
  */
 static void spi0_mem_drain(A6700Spi0State *s, int64_t limit)
 {
@@ -1634,7 +1634,12 @@ const char *a6700_spi0_apply(DeviceState *dev)
         spi0_take(s, f, spi0_boundary);
     }
     if (s->role == A6700_SPI0_ROLE_MASTER) {
-        spi0_mem_drain(s, spi0_boundary);     /* plan AM: the CP's reverse stores and pulses, in stamp order */
+        /*
+         * plan AM: the CP's reverse stores and pulses, in stamp order.  All of them: each comes from the CP's run up
+         * to this boundary (the CP is paused), and the store of its last instruction can carry a stamp a few ns past
+         * the boundary (icount stop grain), which a limit at the boundary would never take.
+         */
+        spi0_mem_drain(s, INT64_MAX);
     }
     spi0_flush(s);
     return NULL;
