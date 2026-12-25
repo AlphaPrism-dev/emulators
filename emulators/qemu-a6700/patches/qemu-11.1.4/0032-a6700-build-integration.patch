@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 31/31] a6700 build integration
+
+---
+ hw/arm/Kconfig                      | 13 +++++++++++++
+ hw/arm/meson.build                  | 12 ++++++++++++
+ include/exec/address-spaces.h       |  2 ++
+ include/exec/memory.h               |  2 ++
+ include/hw/boards.h                 |  2 ++
+ include/hw/irq.h                    |  2 ++
+ include/hw/loader.h                 |  2 ++
+ include/hw/qdev-properties-system.h |  2 ++
+ include/hw/qdev-properties.h        |  2 ++
+ include/hw/sysbus.h                 |  2 ++
+ 10 files changed, 41 insertions(+)
+ create mode 100644 include/exec/address-spaces.h
+ create mode 100644 include/exec/memory.h
+ create mode 100644 include/hw/boards.h
+ create mode 100644 include/hw/irq.h
+ create mode 100644 include/hw/loader.h
+ create mode 100644 include/hw/qdev-properties-system.h
+ create mode 100644 include/hw/qdev-properties.h
+ create mode 100644 include/hw/sysbus.h
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6f5b2ad..db2b3f0 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -727,3 +727,16 @@ config ARMSSE
+     select UNIMP
+     select SSE_COUNTER
+     select SSE_TIMER
++
++config SONY_A6700
++    bool
++    default y
++    depends on TCG && AARCH64
++    select ARM_GIC
++    select PL011
++    select PL022
++    select PL330
++    select SDHCI
++    select SD
++    select ARM_V7M
++    select ARM_TIMER
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 4233a80..c900a22 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -1,5 +1,20 @@
+ arm_common_ss = ss.source_set()
+ arm_common_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('virt.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('a6700-ckpt.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-aspi.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-imola.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-spi0.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-pl080.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-lens.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpgpe.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-cpjpeg.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ldec.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../usb/cxd90045_dwc3.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-cp.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))
+ arm_common_ss.add(when: 'CONFIG_ACPI', if_true: files('virt-acpi-build.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic_boards.c'))
+ arm_common_ss.add(when: 'CONFIG_EMCRAFT_SF2', if_true: files('msf2-som.c'))
+diff --git a/include/exec/address-spaces.h b/include/exec/address-spaces.h
+new file mode 100644
+index 0000000..08cd6c5
+--- /dev/null
++++ b/include/exec/address-spaces.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to system/address-spaces.h in QEMU 11 */
++#include "system/address-spaces.h"
+diff --git a/include/exec/memory.h b/include/exec/memory.h
+new file mode 100644
+index 0000000..c2b5bc0
+--- /dev/null
++++ b/include/exec/memory.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to system/memory.h in QEMU 11 */
++#include "system/memory.h"
+diff --git a/include/hw/boards.h b/include/hw/boards.h
+new file mode 100644
+index 0000000..3dce409
+--- /dev/null
++++ b/include/hw/boards.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to hw/core/boards.h in QEMU 11 */
++#include "hw/core/boards.h"
+diff --git a/include/hw/irq.h b/include/hw/irq.h
+new file mode 100644
+index 0000000..7a2a4e8
+--- /dev/null
++++ b/include/hw/irq.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to hw/core/irq.h in QEMU 11 */
++#include "hw/core/irq.h"
+diff --git a/include/hw/loader.h b/include/hw/loader.h
+new file mode 100644
+index 0000000..af63c94
+--- /dev/null
++++ b/include/hw/loader.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to hw/core/loader.h in QEMU 11 */
++#include "hw/core/loader.h"
+diff --git a/include/hw/qdev-properties-system.h b/include/hw/qdev-properties-system.h
+new file mode 100644
+index 0000000..b034860
+--- /dev/null
++++ b/include/hw/qdev-properties-system.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to hw/core/qdev-properties-system.h in QEMU 11 */
++#include "hw/core/qdev-properties-system.h"
+diff --git a/include/hw/qdev-properties.h b/include/hw/qdev-properties.h
+new file mode 100644
+index 0000000..9a47d65
+--- /dev/null
++++ b/include/hw/qdev-properties.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to hw/core/qdev-properties.h in QEMU 11 */
++#include "hw/core/qdev-properties.h"
+diff --git a/include/hw/sysbus.h b/include/hw/sysbus.h
+new file mode 100644
+index 0000000..7d4f50c
+--- /dev/null
++++ b/include/hw/sysbus.h
+@@ -0,0 +1,2 @@
++/* a6700 compat (install_machine.sh): moved to hw/core/sysbus.h in QEMU 11 */
++#include "hw/core/sysbus.h"

@@ -1,0 +1,383 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * Frame layer and replies of the generic ILCE-6700 lens: pure C, also compiled by
+ * tests/test_a6700_lens.py.  The device (a6700-lens.c) holds the wiring.  CP (cpapp-b) addresses.
+ *
+ * Frame (parser 0x3F9700): F0, length u16, type (1 = per V, 2 = sync, 3 = async), sequence,
+ * items [id][payload of a length fixed per id and direction, table at 0x11D4E0E], 16-bit byte
+ * sum over bytes 1..length-4, 55.
+ * Per-V data: the CP sends a 16-byte request mask (item 0x0A, echoed).  The lens then sends a
+ * type-1 frame after each V on its own: items 0x05 (mask bits 0..63) and 0x06 (bits 64..127)
+ * are the requested blocks in bit order, lengths from the CP tables at [0x10D69A0] and
+ * [0x10D69A4] (parsers 0xA7678E, 0xA76810).  [O] its sequence byte must be the CP's V counter
+ * at the second per-V event (0xA75C22, about 10 ms after V): 239 wrong V in a row end the
+ * connection ("Error count over", 0x3FB31C; limit [0x11E1390]).  The counter runs 0..0xEF
+ * (0xA75C22).  [I] the lens takes it from the CP's last per-V frame, plus one.
+ * Aperture code [O]: 0x1000 + 256 * Av; the CP turns it into the F-number with the index
+ * (code * 3 - 0x2F7F) >> 8 into the table of 10 * F-number at 0xEAA63A (0x8AE72E).
+ * [A] the optical values (35 mm, F2.8..F22) and every field sent as zero.
+ */
+#ifndef A6700_LENS_PROTO_H
+#define A6700_LENS_PROTO_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#define LENS_FRAME_MAX    0x220     /* the CP's own limit */
+#define AV_F2_8           0x1300
+#define AV_F22            0x1900
+#define FOCAL_01MM        350
+#define FOCUS_MIN         0x1300
+#define FOCUS_MAX         0x1900
+#define FOCUS_MID         0x1600
+#define FOCUS_STEP        0x30      /* [A] drive per V */
+
+typedef struct A6700LensProto {
+    uint8_t mask[16];           /* per-V request (item 0x0A) */
+    bool mask_valid;
+    uint16_t av, focus;
+    uint16_t target[2];         /* of the running scan drive */
+    uint8_t drive;              /* target being approached + 1; 0: at rest */
+    uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
+    uint8_t owed, owed_id;      /* replies due when the drive ends, and their item */
+    uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
+    bool mf;                    /* the AF/MF switch at MF */
+    uint8_t seq;                /* of the CP's last per-V frame */
+    bool seq_valid;
+} A6700LensProto;
+
+static inline void lens_put16(uint8_t *p, uint16_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+}
+
+static inline uint16_t lens_sum(const uint8_t *f, unsigned len)
+{
+    uint16_t sum = 0;
+
+    for (unsigned i = 1; i < len - 3; i++) {
+        sum += f[i];
+    }
+    return sum;
+}
+
+/* Payload of one reply item (without the id); returns its length, -1 for an id the lens has not. */
+static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *out)
+{
+    switch (id) {
+    case 0x03: {                /* the body's per-V drive, no reply item */
+        /*
+         * [O] payload +3 (and +5, the same) is the aperture code the body wants now: in A mode it ramps to
+         * the F-number set, in live view as well.  [A] the lens follows at once.
+         */
+        uint16_t av = tx[3] | tx[4] << 8;
+
+        if (av >= AV_F2_8 && av <= AV_F22) {
+            p->av = av;
+        }
+        return -1;
+    }
+    case 0x01: {                /* capability bitmap: bit id-1 */
+        /* 0x0D and 0x10 are needed: the CP waits for their replies in start-up (sub-states
+         * 0x19, 0x1A) but sends them only to a lens that declares them. */
+        /*
+         * The CP also stops ("SendingLensNonCommand ID[%d]", 0x3FA950) when one of its modules
+         * wants to send a command the lens has not declared: aperture (0x2E, 0x2F) and focus
+         * (0x1C..0x1F, 0x3C) are commands of every E-mount lens with these functions.
+         */
+        static const uint8_t ids[] = { 1, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0D, 0x10, 0x16,
+                                       0x1C, 0x1D, 0x1E, 0x1F, 0x2E, 0x2F, 0x3C };
+        unsigned i;
+
+        memset(out, 0, 32);
+        for (i = 0; i < sizeof(ids); i++) {
+            out[(ids[i] - 1) / 8] |= 1 << ((ids[i] - 1) % 8);
+        }
+        return 32;
+    }
+    case 0x07:                  /* lens record: type 1 [O] (dy-lens 2.x); model id 1 and no baud bits [A] */
+        memset(out, 0, 34);
+        out[0] = 1;
+        out[9] = 1;
+        return 34;
+    case 0x08:                  /* lens data: aperture range, shortest and longest focal length */
+        memset(out, 0, 201);
+        /*
+         * [O] the CP's exposure side reads the aperture range from its copy of this item
+         * (0x1A639EC: id, then payload): 0x3EC218 the widest code at +1, 0x3EC3CC the other end
+         * at +3.  With zeros the panel shows F1.0 and the dial leaves the range.
+         */
+        lens_put16(out + 0, AV_F2_8);
+        lens_put16(out + 2, AV_F22);
+        /* BCD mm, big-endian at 0x10 and 0x12 [O]; the 35 mm value is [A] */
+        out[0x11] = 0x35;
+        out[0x13] = 0x35;
+        /* [O] bit 0: the lens has an AF/MF switch (0x40141C, struct +0x52) */
+        out[0x0D] = 1;
+        return 201;
+    case 0x09:
+        memset(out, 0, 11);
+        return 11;
+    case 0x0A:                  /* per-V request mask, echoed */
+        memcpy(p->mask, tx, 16);
+        p->mask_valid = true;
+        memcpy(out, tx, 16);
+        return 16;
+    case 0x0B:
+        memset(out, 0, 2);
+        return 2;
+    case 0x0D:                  /* baud selection, echoed [A] */
+        out[0] = tx[0];
+        return 1;
+    case 0x10:                  /* bit 0 = keep waiting (0xA7A162): ready at once */
+    case 0x16:
+        out[0] = 0;
+        return 1;
+    /*
+     * [O] reply item lengths from the CP's table (0x11D4E0E, third column, with the id byte).
+     * 0x1F, the scan drive (built at 0xA2ECF2): flags, sequence, two more flag bytes, then two focus
+     * positions (u16), then speed bytes [U].  [I] drive to the first and on to the second.  0x1C (no
+     * payload) stops it.  [I] 0x1D moves to the position in its first two bytes and is answered
+     * the same way ([O] sent after a scan).  0x1E is only acknowledged [U].
+     * [O] the CP takes the reply to 0x1F as the end of the scan (0x3DE7D0 sets 0x1A6201F), and
+     * expects one for every 0x1F it sent (0xA406D0): [I] the lens sends it when the drive ends.
+     */
+    case 0x1F:
+        if ((tx[0] & 3) == 2) {
+            p->target[0] = tx[4] | tx[5] << 8;
+            p->target[1] = tx[6] | tx[7] << 8;
+            p->drive = 1;
+            p->owed++;
+            p->owed_id = id;
+            return -1;
+        }
+        out[0] = 0;
+        return 1;
+    case 0x1C:
+        p->drive = 0;
+        out[0] = 0;
+        return 1;
+    case 0x1D: {                /* [I] move to a position (+0), answered like 0x1F when there */
+        uint16_t to = tx[0] | tx[1] << 8;
+
+        p->target[1] = to < FOCUS_MIN ? FOCUS_MIN : to > FOCUS_MAX ? FOCUS_MAX : to;
+        p->drive = 3;
+        p->owed++;
+        p->owed_id = id;
+        return -1;
+    }
+    case 0x1E:
+        out[0] = 0;
+        return 1;
+    case 0x3C:
+        memset(out, 0, 3);
+        return 3;
+    case 0x2E:                  /* [U] what it asks; answered with the aperture code [A] */
+        lens_put16(out, p->av);
+        return 2;
+    case 0x2F:                  /* [U] no reply; 0x1616 at every F-number, so not the aperture */
+        return -1;
+    default:
+        return -1;
+    }
+}
+
+/*
+ * One V of a running drive.  [I] The first leg goes to the scan's start, the second is the scan: the
+ * frames of the second are the ones the CP evaluates.
+ */
+static inline void a6700_lens_drive(A6700LensProto *p)
+{
+    uint16_t to;
+    int d, leg = p->drive;
+
+    if (!leg) {
+        p->phase = 0;
+        return;
+    }
+    to = p->target[leg != 1];
+    d = to - p->focus;
+    d = d > FOCUS_STEP ? FOCUS_STEP : d < -FOCUS_STEP ? -FOCUS_STEP : d;
+    p->focus += d;
+    if (p->focus == to) {
+        p->drive = leg == 1 ? 2 : 0;
+    }
+    p->phase = leg != 2 ? 0 : p->focus == to ? 3 : p->phase ? 2 : 1;
+}
+
+static int lens_tx_item_len(uint8_t id)
+{
+    switch (id) {
+    case 0x01: return 33;
+    case 0x03: return 21;
+    case 0x04: return 14;
+    case 0x07: return 2;
+    case 0x08: return 9;
+    case 0x09: return 5;
+    case 0x0A: return 17;
+    case 0x0B: return 3;
+    case 0x0D: return 2;
+    case 0x10: return 2;
+    case 0x16: return 2;
+    case 0x1C: return 1;
+    case 0x1D: return 5;
+    case 0x1E: return 5;
+    case 0x1F: return 14;
+    case 0x2E: return 3;
+    case 0x2F: return 3;
+    case 0x3C: return 8;
+    default:   return 0;
+    }
+}
+
+/* One block of the per-V items (bit = mask bit number); zero except the decoded optical fields. */
+static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
+{
+    switch (bit) {
+    case 0x43:                  /* [O] 0x3FA890: bits 4..6 of byte 3 mark the frames of a focus scan */
+        p[3] = s->phase << 4;
+        break;
+    case 0x07:                  /* switches: [O] byte 2 bit 1 = AF/MF switch at MF (0xA30F68) */
+        p[2] = s->mf ? 2 : 0;
+        break;
+    case 0x04:                  /* block 0x04 fields [O]; the focus, focal length and limit values [A] */
+        lens_put16(p + 0, s->focus);
+        lens_put16(p + 4, FOCAL_01MM);
+        lens_put16(p + 6, FOCAL_01MM);
+        lens_put16(p + 8, 0x3C00);
+        break;
+    case 0x41:
+        /*
+         * [I] +0 is the focus position: 0x135D18 compares it with +5 / +7 as the two ends of its range (limit flags,
+         * distance scale), steps drive targets from it and files it with the frame for the focus search.  +2: the
+         * aperture code [A].  No reader of this block takes part in the aperture drive (item 0x03).
+         */
+        lens_put16(p + 0, s->focus);
+        lens_put16(p + 2, s->av);
+        lens_put16(p + 5, FOCUS_MIN);
+        lens_put16(p + 7, FOCUS_MAX);
+        lens_put16(p + 9, s->focus);
+        break;
+    case 0x47:                  /* aperture limits */
+        lens_put16(p + 0, AV_F2_8);
+        lens_put16(p + 2, AV_F22);
+        break;
+    }
+}
+
+static unsigned lens_blocks(const A6700LensProto *s, unsigned first, const uint8_t *lens_of, unsigned n, uint8_t *out)
+{
+    unsigned i, used = 0;
+
+    for (i = 0; i < n; i++) {
+        unsigned bit = first + i;
+
+        if (s->mask[bit / 8] & (1 << (bit % 8))) {
+            memset(out + used, 0, lens_of[i]);
+            lens_block(s, bit, out + used);
+            used += lens_of[i];
+        }
+    }
+    return used;
+}
+
+/* Lay the frame around the used item bytes at out + 5. */
+static inline int lens_frame(uint8_t *out, uint8_t type, uint8_t seq, unsigned used)
+{
+    unsigned len = used + 8;
+
+    out[0] = 0xF0;
+    lens_put16(out + 1, len);
+    out[3] = type;
+    out[4] = seq;
+    lens_put16(out + len - 3, lens_sum(out, len));
+    out[len - 1] = 0x55;
+    return len;
+}
+
+/*
+ * One frame from the CP (n bytes read by the DMA).  Returns the length of the reply frame written
+ * to out (LENS_FRAME_MAX bytes), 0 for none, -1 for a frame the lens cannot take.  *unknown gets
+ * the id of an item the lens does not know (its frame is answered up to there), else 0.
+ */
+static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned n,
+                                   uint8_t *out, uint8_t *unknown)
+{
+    uint8_t *items = out + 5;
+    unsigned len, i, used = 0;
+
+    *unknown = 0;
+    len = n >= 3 ? f[1] | f[2] << 8 : 0;
+    if (len < 9 || len > n || f[0] != 0xF0 || f[len - 1] != 0x55 ||
+        lens_sum(f, len) != (f[len - 3] | f[len - 2] << 8)) {
+        return -1;
+    }
+    if ((f[3] & 7) == 1) {
+        p->seq = f[4];
+        p->seq_valid = true;
+    }
+    for (i = 5; i < len - 3 && f[i]; ) {
+        uint8_t id = f[i];
+        int tl = lens_tx_item_len(id), rl;
+
+        if (!tl || i + tl > len - 3) {
+            *unknown = id;
+            break;
+        }
+        if (id == 0x1F || id == 0x1D) {
+            p->cmd_type = f[3];
+            p->cmd_seq = f[4];
+        }
+        /* the longest reply item is 202 bytes; 8 bytes of frame around the items */
+        rl = used + 202 + 8 <= LENS_FRAME_MAX ? lens_item(p, id, f + i + 1, items + used + 1) : -1;
+        if (rl >= 0) {
+            items[used] = id;
+            used += 1 + rl;
+        }
+        i += tl;
+    }
+    if (!used) {
+        return 0;
+    }
+    return lens_frame(out, f[3], f[4], used);
+}
+
+/* The late reply to 0x1F, once the drive has ended or was stopped.  Returns the length or 0. */
+static inline int a6700_lens_scan_frame(A6700LensProto *p, uint8_t *out)
+{
+    if (!p->owed || p->drive || p->phase) {    /* after the V that reports the last frame */
+        return 0;
+    }
+    p->owed--;
+    out[5] = p->owed_id;
+    out[6] = 0;
+    return lens_frame(out, p->cmd_type, p->cmd_seq, 2);
+}
+
+/*
+ * The lens's own frames after a V: one with item 0x05, one with item 0x06.  [O] the CP's parsers
+ * (0xA7678E, 0xA76810) list the blocks of either item from the start of one table per received
+ * frame, so both items in one frame hide the blocks of 0x05.  Returns the length, 0 while there
+ * is nothing to send.
+ */
+static inline int a6700_lens_vd_frame(const A6700LensProto *p, uint8_t item, uint8_t *out)
+{
+    static const uint8_t len5[] = {
+        8, 1, 8, 3, 10, 28, 2, 6, 1, 2, 8, 6, 6, 6, 1, 6, 3, 3, 4, 4, 4, 8, 36, 40, 8, 4, 6, 3,
+    };
+    static const uint8_t len6[] = { 2, 11, 9, 4, 6, 7, 45, 4, 8, 8, 24 };
+    uint8_t *items = out + 5;
+    unsigned used = 0;
+
+    if (!p->mask_valid || !p->seq_valid) {
+        return 0;
+    }
+    items[used++] = item;
+    used += item == 0x05 ? lens_blocks(p, 0, len5, sizeof(len5), items + used)
+                         : lens_blocks(p, 64, len6, sizeof(len6), items + used);
+    return lens_frame(out, 1, p->seq < 0xEF ? p->seq + 1 : 0, used);
+}
+
+#endif

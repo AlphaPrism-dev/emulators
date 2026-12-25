@@ -15,8 +15,12 @@
  *   irq.bin    interrupt entries (discontinuity callback), GICv2 acknowledges (GICC_IAR reads),
  *              EOIs (GICC_EOIR writes) and GICD_ISENABLER/ICENABLER writes, one record per event
  *   watch.bin  every access to the watch= ranges: pc, value, size, store flag, icount
- *   insn.bin   optional bounded instruction trace (insn=): registers before and memory effects per
- *              instruction, for the backward slicer of tools/native/a6700-trace (`slice`)
+ *   insn.bin   optional bounded instruction trace (insn=) of AArch32/T32 instructions: registers before and
+ *              memory effects per instruction, for the backward slicer of tools/native/a6700-trace (`slice`)
+ *   insn64.bin insn= records of AArch64 instructions: x0..x30, sp, pstate (NZCV, EL), no memory effects
+ *   insnm.bin  insn= records of M-profile instructions: r0..r12, sp, lr, pc, xPSR, no memory effects
+ *              (the register set of each record follows the live CPU state, never side=; each record
+ *              carries icount, so a reader merges the three instruction streams)
  *   meta.json  arguments, totals, record counts, drops, device names
  *
  * Pure observation (E9211): the plugin never writes guest memory or registers, never calls run control,
@@ -26,11 +30,13 @@
  *
  * Plugin arguments (-plugin FILE,key=value,...):
  *   out=DIR            output directory (required; created if missing)
- *   side=cp|ap         decoding of indirect branches (cp: A32/T32, ap: A64) and the meta label (default cp)
+ *   side=cp|ap|darwin  decoding of indirect branches (cp: A32/T32, ap: A64, darwin: T32 only) and the meta
+ *                      label (default cp). side= never selects the register set of insn= records
  *   cov=on|off         coverage table (default on)
  *   edges=on|off       indirect edges (default on)
  *   mem=on|off         memory callbacks (lastw, rbw, mmio, gic, watch; default on)
- *   lastw=LO-HI|off    last-writer range, hex guest virtual addresses (default 0-10000000 for cp, off for ap)
+ *   lastw=LO-HI|off    last-writer range, hex guest virtual addresses (default 0-10000000 for cp, off for ap
+ *                      and darwin)
  *   lastw_phys=LO-HI   like lastw=, but the range is a PHYSICAL address range and the table is keyed by
  *                      the physical RAM address of each access (qemu_plugin_hwaddr_phys_addr). This is
  *                      the way to cover AP kernel and av-cam.bin stores (side=ap, F-204), whose virtual
@@ -49,9 +55,11 @@
  *   watch=[cp:|ap:]ADDR+LEN:r|w|rw   watch range (repeatable, at most 16)
  *   watch_cap=N        records per watch range (default 1000000; more are counted as dropped)
  *   irq_cap=N          IRQ event records (default 4000000)
- *   insn=LO-HI         instruction trace (Gap 7, side=cp only): every executed instruction with a pc in
- *                      [LO, HI) (hex) is written to insn.bin with r0..r15 and CPSR before it and up to
- *                      8 memory accesses (address, value, store/size/io) it made
+ *   insn=LO-HI         instruction trace (Gap 7, any side, needs mem=on): every executed instruction with
+ *                      a pc in [LO, HI) (hex) is written with the registers before it, to the stream of
+ *                      the live CPU state: insn.bin for AArch32/T32 (r0..r15 and CPSR, up to 8 memory
+ *                      accesses: address, value, store/size/io), insn64.bin for AArch64, insnm.bin for
+ *                      M-profile (the last two without memory accesses). Layouts: at the structs below
  *   insn_from_ns=N, insn_to_ns=N  guest-time window of the instruction trace (QEMU_CLOCK_VIRTUAL ns from
  *                      qemu_plugin_icount_slice, a6700 patch; one epoch = 1e6 ns); without the patch
  *                      the window is ignored and meta "insn_window" says so
@@ -60,8 +68,9 @@
  *                      1e6 ns, read through qemu_plugin_icount_slice; checked every 1024 executed blocks),
  *                      so a killed run keeps them. Each dump goes to dumps/eEPOCH.tmp/ and is renamed to
  *                      dumps/eEPOCH/ when complete: cov, edges, lastw, rbw, mmio, meta.json and
- *                      streams.txt (record counts of the irq/watch/insn streams at the dump; the streams
- *                      stay in the top directory). The newest dump_keep dumps are kept. Without the a6700
+ *                      streams.txt (record counts and record sizes of the irq/watch/insn/insn64/insnm/sends
+ *                      streams at the dump; the streams stay in the top directory). The newest dump_keep
+ *                      dumps are kept. Without the a6700
  *                      icount patch the dumps are off and meta "dump" says so. 0 = off (default)
  *   dump_keep=N        dumps kept (default 2)
  *   send=ADDR          log every execution of the instruction at ADDR (hex; a function entry such as
@@ -90,10 +99,12 @@
  * in the structs below and in tools/native/a6700-trace/src/main.rs). Tables are sorted by address
  * (then proc). Every table is written to NAME.tmp and renamed, so a reader never sees a torn table.
  * Version 2: cov 64 bytes (+proc, +code[16]), edges 48 (+proc), watch 48 (+proc); the readers also
- * read version 1 (proc 0).
+ * read version 1 (proc 0). insn64.bin (288) and insnm.bin (84) are version 2 streams as well; their
+ * fixed record layouts are at their structs below.
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <glib.h>
 #include <inttypes.h>
@@ -157,6 +168,59 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(InsnMem) == 24, "InsnMem");
 _Static_assert(sizeof(InsnRec) == 288, "InsnRec");
 
+/* insn64.bin: one AArch64 instruction, the registers before it (packed, little-endian):
+ *    0  u64 ic       icount of the block that holds the instruction (as in insn.bin)
+ *    8  u64 pc       instruction address
+ *   16  u64 x[31]    x0..x30 (x30 at 256)
+ *  264  u64 sp       SP
+ *  272  u32 pstate   gdb "cpsr" of AArch64 (pstate_read): NZCV bits 31:28, DAIF 9:6, EL bits 3:2,
+ *                    SP select bit 0, nRW bit 4 (0 in this stream)
+ *  276  u32 opcode   the 4-byte instruction word
+ *  280  u8  size     instruction size in bytes (4)
+ *  281  u8  el       exception level: pstate bits 3:2
+ *  282  u16 flags    bit 0: every register read succeeded
+ *  284  u32 pad      0
+ */
+typedef struct __attribute__((packed)) {
+    uint64_t ic, pc, x[31], sp;
+    uint32_t pstate, opcode;
+    uint8_t size, el; uint16_t flags;
+    uint32_t pad;
+} Insn64Rec;                                                    /* 288 */
+/* insnm.bin: one M-profile (Thumb-2) instruction, the registers before it (packed, little-endian):
+ *    0  u64 ic       icount (as insn.bin)
+ *    8  u32 r[13]    r0..r12
+ *   60  u32 sp       SP (as QEMU's gdb "sp" gives it for the current mode)
+ *   64  u32 lr       LR
+ *   68  u32 pc       instruction address (the instruction's pc, not the pc register)
+ *   72  u32 xpsr     xPSR: NZCV bits 31:28, IT bits 26:25 and 15:10, T bit 24, exception number 8:0
+ *   76  u32 opcode   instruction bytes in memory order: the first halfword in bits 15:0
+ *   80  u8  size     instruction size in bytes (2 or 4)
+ *   81  u8  pad      0
+ *   82  u16 flags    bit 0: every register read succeeded
+ */
+typedef struct __attribute__((packed)) {
+    uint64_t ic; uint32_t r[13], sp, lr, pc, xpsr, opcode;
+    uint8_t size, pad; uint16_t flags;
+} InsnMRec;                                                     /* 84 */
+_Static_assert(sizeof(Insn64Rec) == 288, "Insn64Rec");
+_Static_assert(offsetof(Insn64Rec, x) == 16 && offsetof(Insn64Rec, sp) == 264 &&
+               offsetof(Insn64Rec, pstate) == 272 && offsetof(Insn64Rec, opcode) == 276 &&
+               offsetof(Insn64Rec, size) == 280 && offsetof(Insn64Rec, el) == 281 &&
+               offsetof(Insn64Rec, flags) == 282 && offsetof(Insn64Rec, pad) == 284, "Insn64Rec layout");
+_Static_assert(sizeof(InsnMRec) == 84, "InsnMRec");
+_Static_assert(offsetof(InsnMRec, r) == 8 && offsetof(InsnMRec, sp) == 60 && offsetof(InsnMRec, lr) == 64 &&
+               offsetof(InsnMRec, pc) == 68 && offsetof(InsnMRec, xpsr) == 72 &&
+               offsetof(InsnMRec, opcode) == 76 && offsetof(InsnMRec, size) == 80 &&
+               offsetof(InsnMRec, flags) == 82, "InsnMRec layout");
+
+/* The stream files of a run (top directory) with their record sizes; streams.txt lists them per dump. */
+typedef struct { const char *name; uint32_t recsize; } StreamDef;
+static const StreamDef STREAMS[] = {
+    { "irq", sizeof(IrqRec) }, { "watch", sizeof(WatchRec) }, { "insn", sizeof(InsnRec) },
+    { "insn64", sizeof(Insn64Rec) }, { "insnm", sizeof(InsnMRec) }, { "sends", sizeof(SendRec) },
+};
+
 _Static_assert(sizeof(CovRec) == 64, "CovRec");
 _Static_assert(sizeof(EdgeRec) == 48, "EdgeRec");
 _Static_assert(sizeof(LastwRec) == 56, "LastwRec");
@@ -217,7 +281,8 @@ typedef struct Watch { uint64_t lo, hi; unsigned rw; uint64_t n, dropped; char s
 
 static GMutex lock;
 static char *out_dir;
-static bool side_ap;
+static bool side_ap, side_dw;      /* side=ap, side=darwin (neither: cp) */
+static const char *side_str = "cp";
 static bool want_cov = true, want_edges = true, want_mem = true, want_rbw = true;
 static uint64_t lw_lo, lw_hi;      /* hi == 0: off */
 static bool lw_given, lw_phys, want_writers;
@@ -244,12 +309,16 @@ static GHashTable *mmios;          /* addr -> Mmio */
 static GHashTable *dev_ids;        /* interned name -> index + 1 */
 static GPtrArray *dev_names;
 
-static FILE *f_irq, *f_watch, *f_insn;
-/* instruction trace (Gap 7) */
+static FILE *f_irq, *f_watch, *f_insn, *f_insn64, *f_insnm;
+/* instruction trace (Gap 7): the stream of an instruction is chosen by the live CPU state */
 static uint64_t in_lo, in_hi, in_from_ns, in_to_ns = UINT64_MAX, insn_cap = 200000, insn_n, insn_dropped;
+static uint64_t insn64_n, insnm_n, insn_state_unknown;
 static bool in_window_ok;            /* qemu_plugin_icount_slice found */
-static struct qemu_plugin_register *reg_h[16], *cpsr_h;
+static struct qemu_plugin_register *reg_h[16], *cpsr_h;   /* r0..r15 and aa32_cpsr (AArch32 view) */
+static struct qemu_plugin_register *pstate_h;             /* AArch64 "cpsr" (pstate_read) */
+static struct qemu_plugin_register *sp_h, *lr_h, *xpsr_h;  /* sp, lr, xpsr (M-profile) */
 static bool regs_resolved, insn_open;
+static bool view_aa32, view_a64, view_m;   /* register names present in this QEMU for this CPU */
 static InsnRec cur_insn;
 typedef bool (*icount_slice_fn)(uint64_t *, uint64_t *, int64_t *, bool *);
 static icount_slice_fn icount_slice;
@@ -412,6 +481,7 @@ static uint32_t decode_indirect(const uint8_t *b, size_t len)
     if ((h1 & 0xFFF0) == 0xF8D0 && (h2 & 0xF000) == 0xF000) return EDGE_LOADPC;  /* ldr.w pc,[rN,#i] */
     if ((h1 & 0xFFF0) == 0xF850 && (h2 & 0xF800) == 0xF800) return EDGE_LOADPC;  /* ldr pc,[rN,#-i] etc. */
     if (h1 == 0xF8DF && (h2 & 0xF000) == 0xF000) return EDGE_LOADPC;             /* ldr.w pc,[pc,#i] */
+    if (side_dw) return 0;                                                       /* M-profile: no A32 */
     uint32_t w = h1 | (uint32_t)h2 << 16;
     if ((w & 0xF0000000u) == 0xF0000000u) return 0;                     /* A32 unconditional space */
     if ((w & 0x0FFFFFF0u) == 0x012FFF30u) return EDGE_CALL;             /* A32 blx rM */
@@ -751,6 +821,10 @@ static void resolve_regs(void)
         if (!rd->name) continue;
         if (!strcmp(rd->name, "aa32_cpsr")) cpsr_h = rd->handle;
         else if (!strcmp(rd->name, "TTBR0_EL1")) ttbr0_h = rd->handle;
+        else if (!strcmp(rd->name, "cpsr")) pstate_h = rd->handle;      /* AArch64 pstate (aarch64-core) */
+        else if (!strcmp(rd->name, "sp")) sp_h = rd->handle;
+        else if (!strcmp(rd->name, "lr")) lr_h = rd->handle;            /* M-profile */
+        else if (!strcmp(rd->name, "xpsr")) xpsr_h = rd->handle;        /* M-profile */
         else if (rd->name[0] == 'r' || rd->name[0] == 'x') {
             char *end;
             long n = strtol(rd->name + 1, &end, 10);
@@ -760,6 +834,13 @@ static void resolve_regs(void)
         }
     }
     g_array_free(d, TRUE);
+    view_aa32 = cpsr_h != NULL;
+    view_a64 = xreg_h[0] != NULL;
+    view_m = xpsr_h != NULL;
+    if (in_hi && view_a64 && !view_aa32) {
+        fprintf(stderr, "window_trace: no AArch32 register view (patch_gdb_aa32_view.py): every "
+                "instruction of this run is taken as AArch64 (insn64.bin)\n");
+    }
 }
 
 /* Before an msr TTBR0_EL1 / TTBR1_EL1 / CONTEXTIDR_EL1, Xt: udata = kind << 8 | Rt. Read only. */
@@ -847,12 +928,51 @@ static void insn_flush(void)
     insn_open = false;
 }
 
+/* insn64.bin / insnm.bin record of one instruction (caller holds the lock). Read before it executes. */
+static void insn64_write(const InsnSite *s)
+{
+    Insn64Rec r;
+    bool ok = true;
+    memset(&r, 0, sizeof r);
+    r.ic = cur_ic;
+    r.pc = s->pc;
+    for (int i = 0; i < 31; i++) r.x[i] = read_reg64(xreg_h[i], &ok);
+    r.sp = read_reg64(sp_h, &ok);
+    r.pstate = read_reg32(pstate_h, &ok);
+    r.opcode = s->opcode;
+    r.size = (uint8_t)s->size;
+    r.el = (r.pstate >> 2) & 3;
+    r.flags = ok ? 1 : 0;
+    fwrite(&r, sizeof r, 1, f_insn64);
+    insn64_n++;
+}
+
+static void insnm_write(const InsnSite *s)
+{
+    InsnMRec r;
+    bool ok = true;
+    memset(&r, 0, sizeof r);
+    r.ic = cur_ic;
+    for (int i = 0; i < 13; i++) r.r[i] = read_reg32(reg_h[i], &ok);
+    r.sp = read_reg32(sp_h, &ok);
+    r.lr = read_reg32(lr_h, &ok);
+    r.pc = (uint32_t)s->pc;
+    r.xpsr = read_reg32(xpsr_h, &ok);
+    r.opcode = s->opcode;
+    r.size = (uint8_t)s->size;
+    r.flags = ok ? 1 : 0;
+    fwrite(&r, sizeof r, 1, f_insnm);
+    insnm_n++;
+}
+
+/* The stream of each instruction follows the live CPU state, never side=: M-profile (xpsr) -> insnm.bin;
+ * AArch32 (the aa32 view is readable only in AArch32 state) -> insn.bin; otherwise AArch64 -> insn64.bin. */
 static void insn_exec(unsigned int vcpu, void *udata)
 {
     const InsnSite *s = udata;
     g_mutex_lock(&lock);
     insn_flush();
-    if (!f_insn) { g_mutex_unlock(&lock); return; }
+    if (!f_insn && !f_insn64 && !f_insnm) { g_mutex_unlock(&lock); return; }
     if (icount_slice) {
         uint64_t ex, left;
         int64_t ns;
@@ -862,16 +982,29 @@ static void insn_exec(unsigned int vcpu, void *udata)
             return;
         }
     }
-    if (insn_n >= insn_cap) { insn_dropped++; g_mutex_unlock(&lock); return; }
+    if (insn_n + insn64_n + insnm_n >= insn_cap) { insn_dropped++; g_mutex_unlock(&lock); return; }
     if (!regs_resolved) resolve_regs();
+    if (view_m) {
+        if (f_insnm) insnm_write(s);
+        g_mutex_unlock(&lock);
+        return;
+    }
+    bool ok = true;
+    uint32_t cpsr = read_reg32(cpsr_h, &ok);
+    if (!ok) {
+        if (!view_a64) insn_state_unknown++;
+        else if (f_insn64) insn64_write(s);
+        g_mutex_unlock(&lock);
+        return;
+    }
+    if (!f_insn) { g_mutex_unlock(&lock); return; }
     memset(&cur_insn, 0, sizeof cur_insn);
     cur_insn.pc = s->pc;
     cur_insn.ic = cur_ic;
     cur_insn.opcode = s->opcode;
     cur_insn.size = s->size;
-    bool ok = true;
     for (int r = 0; r < 16; r++) cur_insn.regs[r] = read_reg32(reg_h[r], &ok);
-    cur_insn.cpsr = read_reg32(cpsr_h, &ok);
+    cur_insn.cpsr = cpsr;
     cur_insn.flags = (ok ? 2 : 0) | ((cur_insn.cpsr >> 5) & 1);
     insn_open = true;
     g_mutex_unlock(&lock);
@@ -940,7 +1073,7 @@ static void tb_trans A6700_TB_CB_PARAMS(tb)
             }
         }
     }
-    if (f_insn) {
+    if (f_insn || f_insn64 || f_insnm) {
         for (size_t i = 0; i < n; i++) {
             struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
             uint64_t pc = qemu_plugin_insn_vaddr(insn);
@@ -1052,7 +1185,7 @@ static void write_meta(const char *dir, bool complete, const Counts *c, uint64_t
     GString *s = g_string_new("{\n");
     g_string_append_printf(s, "  \"format\": \"a6700-trace\",\n  \"version\": %d,\n  \"complete\": %s,\n",
                            TR_VERSION, complete ? "true" : "false");
-    g_string_append_printf(s, "  \"side\": \"%s\",\n  \"args\": ", side_ap ? "ap" : "cp");
+    g_string_append_printf(s, "  \"side\": \"%s\",\n  \"args\": ", side_str);
     json_str(s, args_text);
     g_string_append_printf(s, ",\n  \"total_icount\": %" PRIu64 ",\n", icount);
     g_string_append_printf(s, "  \"translations\": %" PRIu64 ",\n", n_trans);
@@ -1073,10 +1206,15 @@ static void write_meta(const char *dir, bool complete, const Counts *c, uint64_t
                            n_cov, n_edges, n_lw, n_rbw, n_mmio, irq_n, irq_dropped, edges_unresolved,
                            n_mem_cb_ram, n_mem_cb_io);
     g_string_append_printf(s, "  \"insn\": {\"lo\": %" PRIu64 ", \"hi\": %" PRIu64 ", \"from_ns\": %" PRIu64
-                           ", \"to_ns\": %" PRIu64 ", \"records\": %" PRIu64 ", \"dropped\": %" PRIu64
+                           ", \"to_ns\": %" PRIu64 ", \"records\": %" PRIu64 ", \"records64\": %" PRIu64
+                           ", \"recordsm\": %" PRIu64 ", \"state_unknown\": %" PRIu64 ", \"dropped\": %" PRIu64
                            ", \"window\": \"%s\"},\n", in_lo, in_hi, in_from_ns,
-                           in_to_ns == UINT64_MAX ? 0 : in_to_ns, insn_n, insn_dropped,
+                           in_to_ns == UINT64_MAX ? 0 : in_to_ns, insn_n, insn64_n, insnm_n,
+                           insn_state_unknown, insn_dropped,
                            !in_hi ? "off" : icount_slice ? "guest-ns" : "ignored (no qemu_plugin_icount_slice)");
+    g_string_append_printf(s, "  \"reg_views\": {\"aa32\": %s, \"a64\": %s, \"m\": %s},\n",
+                           view_aa32 ? "true" : "false", view_a64 ? "true" : "false",
+                           view_m ? "true" : "false");
     g_string_append(s, "  \"watch\": [");
     for (int i = 0; i < n_watch; i++) {
         g_string_append_printf(s, "%s{\"id\": %d, \"spec\": ", i ? ", " : "", i);
@@ -1236,6 +1374,17 @@ static void remove_dir(const char *dir)
     rmdir(dir);
 }
 
+/* Records written so far to the stream NAME (a STREAMS entry). Caller holds the lock. */
+static uint64_t stream_records(const char *name)
+{
+    if (!strcmp(name, "irq")) return irq_n;
+    if (!strcmp(name, "watch")) return watch_records();
+    if (!strcmp(name, "insn")) return insn_n;
+    if (!strcmp(name, "insn64")) return insn64_n;
+    if (!strcmp(name, "insnm")) return insnm_n;
+    return send_n;
+}
+
 /* One periodic dump: dumps/eEPOCH.tmp/ written completely, then renamed to dumps/eEPOCH/; the oldest
  * dumps beyond dump_keep are removed. Called from tb_exec; writes host files only. */
 static void dump_now(uint64_t ns)
@@ -1251,13 +1400,19 @@ static void dump_now(uint64_t ns)
     if (f_irq) fflush(f_irq);
     if (f_watch) fflush(f_watch);
     if (f_insn) fflush(f_insn);
+    if (f_insn64) fflush(f_insn64);
+    if (f_insnm) fflush(f_insnm);
     if (f_sends) fflush(f_sends);
     Counts c = write_tables(tmp);
     char *sp = path_in(tmp, "streams.txt");
     FILE *sf = fopen(sp, "w");
-    if (sf) {
-        fprintf(sf, "irq %" PRIu64 "\nwatch %" PRIu64 "\ninsn %" PRIu64 "\nsends %" PRIu64 "\n", irq_n,
-                watch_records(), insn_n, send_n);
+    if (sf) {    /* "NAME RECORDS" per stream, then "size NAME RECORD_BYTES" */
+        for (unsigned i = 0; i < G_N_ELEMENTS(STREAMS); i++) {
+            fprintf(sf, "%s %" PRIu64 "\n", STREAMS[i].name, stream_records(STREAMS[i].name));
+        }
+        for (unsigned i = 0; i < G_N_ELEMENTS(STREAMS); i++) {
+            fprintf(sf, "size %s %u\n", STREAMS[i].name, STREAMS[i].recsize);
+        }
         fclose(sf);
     }
     g_free(sp);
@@ -1286,6 +1441,10 @@ static void plugin_exit A6700_EXIT_CB_PARAMS(p)
     insn_flush();
     close_stream(f_insn, insn_n);
     f_insn = NULL;
+    close_stream(f_insn64, insn64_n);
+    f_insn64 = NULL;
+    close_stream(f_insnm, insnm_n);
+    f_insnm = NULL;
     close_stream(f_irq, irq_n);
     f_irq = NULL;
     close_stream(f_watch, watch_records());
@@ -1362,11 +1521,14 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     /* side= first: watch= and the lastw default depend on it */
     for (int i = 0; i < argc; i++) {
         if (!strncmp(argv[i], "side=", 5)) {
-            if (strcmp(argv[i] + 5, "cp") && strcmp(argv[i] + 5, "ap")) {
-                fprintf(stderr, "window_trace: side must be cp or ap\n");
+            const char *sv = argv[i] + 5;
+            if (strcmp(sv, "cp") && strcmp(sv, "ap") && strcmp(sv, "darwin")) {
+                fprintf(stderr, "window_trace: side must be cp, ap or darwin\n");
                 return -1;
             }
-            side_ap = !strcmp(argv[i] + 5, "ap");
+            side_ap = !strcmp(sv, "ap");
+            side_dw = !strcmp(sv, "darwin");
+            side_str = side_ap ? "ap" : side_dw ? "darwin" : "cp";
         }
     }
     for (int i = 0; i < argc; i++) {
@@ -1440,7 +1602,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
             return -1;
         }
         lw_given = true;
-    } else if (!side_ap) {
+    } else if (!side_ap && !side_dw) {
         lw_lo = 0;
         lw_hi = 0x10000000;                 /* CP DRAM (sony-a6700-cp.c cp_ram[0]) */
     }
@@ -1477,9 +1639,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
                                         discon_cb, NULL);
 #endif
     if (in_hi) {
-        if (side_ap) { fprintf(stderr, "window_trace: insn= is side=cp only\n"); return -1; }
         if (!want_mem) { fprintf(stderr, "window_trace: insn= needs mem=on\n"); return -1; }
         f_insn = open_stream("insn.bin", "insn", sizeof(InsnRec));
+        f_insn64 = open_stream("insn64.bin", "insn64", sizeof(Insn64Rec));
+        f_insnm = open_stream("insnm.bin", "insnm", sizeof(InsnMRec));
         in_window_ok = icount_slice != NULL;
     }
     if (want_mem && n_watch) f_watch = open_stream("watch.bin", "watch", sizeof(WatchRec));
