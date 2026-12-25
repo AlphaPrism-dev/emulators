@@ -30,7 +30,7 @@
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "../arm/a6700-snap.h"
 
-#define LENS_BYTE_NS      13334     /* 10 bit times at 750 kbaud */
+#define LENS_BYTE_NS      13334     /* [A] 10 bit times at 750 kbaud; the lens record offers no other baud */
 #define LENS_EDGE_NS      100000    /* [A] handshake line response */
 #define LENS_REPLY_NS     200000    /* [A] from the end of the CP's frame to the lens's CS */
 #define LENS_QUEUE        4
@@ -54,7 +54,7 @@ typedef struct A6700Lens {
     uint16_t qlen[LENS_QUEUE];
     uint8_t qhead, qcount;
     bool sending;               /* P17.22 high for q[qhead] */
-    uint32_t nframes, nwarn;
+    uint32_t nwarn;
     /* host handles */
     MemoryRegion mr;
     qemu_irq cs_body;           /* P17.22 */
@@ -103,12 +103,7 @@ static void lens_receive(const uint8_t *f, unsigned n)
         lens_warn("item 0x%02x from the CP is not modelled\n", unknown);
     }
     if ((f[3] & 7) == 2 && f[5] == 1) {     /* the CP starts the lens up: rare, a retry shows here */
-        error_printf("a6700-lens: start-up at %" PRId64 " ms\n", lens_now() / 1000000);
-    }
-    if (lens.nframes < 12) {
-        lens.nframes++;
-        error_printf("a6700-lens: CP frame type %u first item 0x%02x; reply of %d bytes\n",
-                     f[3] & 7, f[5], len);
+        lens_warn("start-up at %" PRId64 " ms\n", lens_now() / 1000000);
     }
     if (!len) {
         return;
@@ -146,15 +141,20 @@ static void lens_tx_done(void *opaque)
     uint32_t cfg = lens.regs[DMAC_CH(CH_TX, CH_CFG)];
     unsigned n = (lens.regs[DMAC_CH(CH_TX, CH_CTRL)] & 0xFFF) * 4;
     uint8_t f[LENS_FRAME_MAX];
+    bool read_ok;
 
     n = MIN(n, sizeof(f));
-    address_space_read(lens.as, lens.regs[DMAC_CH(CH_TX, CH_SRC)], MEMTXATTRS_UNSPECIFIED, f, n);
+    read_ok = address_space_read(lens.as, lens.regs[DMAC_CH(CH_TX, CH_SRC)], MEMTXATTRS_UNSPECIFIED, f, n)
+              == MEMTX_OK;
+    if (!read_ok) {
+        lens_warn("TX source not readable, reply of %u bytes dropped\n", n);
+    }
     lens.regs[DMAC_CH(CH_TX, CH_CFG)] = cfg & ~1u;
     lens.regs[DMAC_CH(CH_TX, CH_CTRL)] &= ~0xFFFu;
     lens.regs[0] |= 1u << CH_TX;            /* IntStatus */
     lens.regs[1] |= 1u << CH_TX;            /* IntTCStatus */
     lens_dmac_irq_update();
-    if (lens.comm) {
+    if (lens.comm && read_ok) {
         lens_receive(f, n);
     }
 }
@@ -177,11 +177,18 @@ static void lens_rx_step(void *opaque)
     }
     ctrl = lens.regs[DMAC_CH(CH_RX, CH_CTRL)];
     room = ctrl & 0xFFF;
-    if ((lens.regs[DMAC_CH(CH_RX, CH_CFG)] & 1) && len < room) {
+    if ((lens.regs[DMAC_CH(CH_RX, CH_CFG)] & 1) && len <= room) {
         address_space_write(lens.as, lens.regs[DMAC_CH(CH_RX, CH_DST)], MEMTXATTRS_UNSPECIFIED,
                             lens.q[lens.qhead], len);
         lens.regs[DMAC_CH(CH_RX, CH_DST)] += len;
         lens.regs[DMAC_CH(CH_RX, CH_CTRL)] = ctrl - len;
+        if (len == room) {
+            /* terminal count: a PL080 channel stops and sets its TC status, as lens_tx_done does */
+            lens.regs[DMAC_CH(CH_RX, CH_CFG)] &= ~1u;
+            lens.regs[0] |= 1u << CH_RX;    /* IntStatus */
+            lens.regs[1] |= 1u << CH_RX;    /* IntTCStatus */
+            lens_dmac_irq_update();
+        }
     } else {
         lens_warn("RX DMA not armed for a reply of %u bytes\n", len);
     }

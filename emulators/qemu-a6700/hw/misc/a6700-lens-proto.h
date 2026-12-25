@@ -77,7 +77,7 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         }
         return 32;
     }
-    case 0x07:                  /* lens record: type 1, neutral model id */
+    case 0x07:                  /* lens record: type 1 [O] (dy-lens 2.x); model id 1 and no baud bits [A] */
         memset(out, 0, 34);
         out[0] = 1;
         out[9] = 1;
@@ -91,7 +91,7 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
          */
         lens_put16(out + 0, AV_F2_8);
         lens_put16(out + 2, AV_F22);
-        /* BCD mm */
+        /* BCD mm, big-endian at 0x10 and 0x12 [O]; the 35 mm value is [A] */
         out[0x11] = 0x35;
         out[0x13] = 0x35;
         /* [O] bit 0: the lens has an AF/MF switch (0x40141C, struct +0x52) */
@@ -176,7 +176,7 @@ static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
     case 0x07:                  /* switches: [O] byte 2 bit 1 = AF/MF switch at MF (0xA30F68) */
         p[2] = s->mf ? 2 : 0;
         break;
-    case 0x04:                  /* focus position, focal lengths (0.1 mm), focus limit */
+    case 0x04:                  /* block 0x04 fields [O]; the focus, focal length and limit values [A] */
         lens_put16(p + 0, s->focus);
         lens_put16(p + 4, FOCAL_01MM);
         lens_put16(p + 6, FOCAL_01MM);
