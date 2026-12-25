@@ -8198,8 +8198,9 @@ static uint32_t cp_scene_frame;
  * cp-dgain (default on): [O] the body's digital gain ("PQD_DigitalGain" 0xAB2744, per frame) is the linear word
  *     4096 = 1.0 that 0x78168C writes at +0x4410 of the unit: 0xF3C10000 per photo live view frame, 0xF3610000 per
  *     movie frame.  The live view and movie pictures are multiplied by it.  [I] which unit serves which picture,
- *     from the write counts of traced runs.  [A] OPD measures before it.  The still's gain is not applied ([U]: the
- *     one still write seen was 1.0, after the RAW's time).
+ *     from the write counts of traced runs.  [I] OPD measures after it (the live unit's): with statistics that did not
+ *     show the gain, the firmware raised it without end (A mode, F11).  [U] the movie unit's gain in OPD.  The still's
+ *     gain is not applied ([U]: the one still write seen was 1.0, after the RAW's time).
  */
 #define CP_P2S_V            920
 #define CP_P2S_STILL_UNITS  (2 * CP_P2S_V)
@@ -8210,7 +8211,7 @@ static uint32_t cp_scene_frame;
 static bool cp_dgain = true;
 static bool cp_opd = true;
 static bool cp_scene_exposed;           /* the three below follow the registers; derived, any value restores */
-static double cp_scene_f, cp_scene_picture_f;   /* sensor alone (OPD); with digital gain (pictures) */
+static double cp_scene_f;
 static uint8_t cp_scene_lut[256];
 
 /* still_v: the V total of a still frame's readout, 0 for live view; dgain: the picture's gain register, or 0. */
@@ -8235,11 +8236,11 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
 
         g = word ? word / 4096.0 : 1.0;         /* 0: not written yet */
     }
-    cp_scene_f = f;
-    if (!cp_scene_exposed || f * g != cp_scene_picture_f) {
-        cp_scene_picture_f = f * g;
+    f *= g;
+    if (!cp_scene_exposed || f != cp_scene_f) {
+        cp_scene_f = f;
         for (unsigned v = 0; v < 256; v++) {
-            cp_scene_lut[v] = MIN(v * cp_scene_picture_f + 0.5, 255.0);
+            cp_scene_lut[v] = MIN(v * f + 0.5, 255.0);
         }
         cp_scene_exposed = true;
     }
@@ -8328,7 +8329,7 @@ static void cp_opd_job(void)
             }
         }
     }
-    cp_scene_expose(0, 0);
+    cp_scene_expose(0, CP_DGAIN_LIVE);
     for (unsigned i = 0; i < sizeof(buf); i += 2) {
         stw_le_p(buf + i, 0x2000);
     }
@@ -8337,7 +8338,7 @@ static void cp_opd_job(void)
         uint32_t b;
 
         for (unsigned v = 0; v < 256; v++) {
-            sum += (uint64_t)hist[z][v] * (cp_scene_exposed ? (unsigned)MIN(v * cp_scene_f + 0.5, 255.0) : v);
+            sum += (uint64_t)hist[z][v] * (cp_scene_exposed ? cp_scene_lut[v] : v);
         }
         b = sum * 0x1FFFF / (255ULL * pixels[z]);
         stl_le_p(buf + z * 12, 64);
