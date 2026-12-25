@@ -65,6 +65,12 @@
  * (segment 0x8_xxxxxxxx), hi 1 = segment 0x5_xxxxxxxx = CP PA 0x80000000 + lo (below 0x7E000000),
  * hi 3 = the 0xFE000000/0xFE800000 windows (identity).
  *
+ * AP instance (sony-a6700 `apjpeg`, default on): av-cam runs the same driver on five units of the same
+ * block at 0xF3020000 / 30000 / 40000 and 0xF3120000 / 30000, INTID 0x3D + n [O av-cam tables], e.g. to
+ * decode the main picture of a still capture before it reports the still info.  The registers it writes are the
+ * ones above [O eh-33 AP trace].  The device is this one with `ap-bus` set: an AIF address is AP DRAM
+ * (0x4_00000000 + lo; [I] as the AP rc engines; other high bits refused), and the CP's enable page is not mapped.
+ *
  * Fail-closed: an access outside the decoded register windows, a write to the status, or a start
  * with an unmodelled configuration logs a REFUSED line with the guest PC and produces no status
  * (the CP driver's own watchdog then runs).
@@ -93,6 +99,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(A6700CpJpegState, A6700_CPJPEG)
 
 #define CPJ_UNITS        5
+#define CPJ_AP_DRAM      0x400000000ULL
 #define CPJ_UNIT_SIZE    0x10000            /* [A] */
 #define CPJ_STORE        0x2460             /* highest decoded register + 4 */
 #define CPJ_EN_SIZE      0x1000             /* [A] */
@@ -140,6 +147,7 @@ struct A6700CpJpegState {
     bool pending[CPJ_UNITS];
     uint32_t jobs[CPJ_UNITS];
     uint32_t log_count;
+    bool ap_bus;                              /* configuration, not state */
 };
 
 /* Register windows the CP driver was seen to use (E9470 section 3); anything else is refused. */
@@ -230,12 +238,19 @@ static void cpj_update_irq(A6700CpJpegState *s, unsigned n)
  * windows at 0xFE000000 / 0xFE800000 (0x500000 each).  Everything else, or a range that leaves its window,
  * is refused.
  */
-static bool cpj_aif_to_pa(uint32_t slot, uint32_t lo, uint64_t len, hwaddr *pa)
+static bool cpj_aif_to_pa(A6700CpJpegState *s, uint32_t slot, uint32_t lo, uint64_t len, hwaddr *pa)
 {
     uint32_t hi = slot >> 8;
 
     if (slot & 0xFF) {
         return false;
+    }
+    if (s->ap_bus) {
+        if (hi || (uint64_t)lo + len > 0x100000000ULL) {
+            return false;
+        }
+        *pa = CPJ_AP_DRAM + lo;
+        return true;
     }
     if (hi == 0) {
         if ((uint64_t)lo + len > 0x80000000ULL) {
@@ -315,7 +330,7 @@ static void cpj_encode(A6700CpJpegState *s, unsigned n)
         for (uint32_t row = 0; row < nrow; row++) {
             for (uint32_t b = 0; b < nblk; b++) {
                 for (uint32_t l = 0; l < nlines; l++) {
-                    if (a < 0 || !cpj_aif_to_pa(cpj_r32(s, n, 0x1218), a, unit, &spa) ||
+                    if (a < 0 || !cpj_aif_to_pa(s, cpj_r32(s, n, 0x1218), a, unit, &spa) ||
                         address_space_read(&s->dma_as, spa, MEMTXATTRS_UNSPECIFIED,
                                            canvas + (size_t)(row * nlines + l) * pitch + (size_t)b * unit,
                                            unit) != MEMTX_OK) {
@@ -335,7 +350,7 @@ static void cpj_encode(A6700CpJpegState *s, unsigned n)
         memcpy(out, sos, sizeof(sos));
         size += sizeof(sos);
     }
-    if (!size || !cpj_aif_to_pa(cpj_r32(s, n, 0x1298), dst, size, &dpa) ||
+    if (!size || !cpj_aif_to_pa(s, cpj_r32(s, n, 0x1298), dst, size, &dpa) ||
         address_space_write(&s->dma_as, dpa, MEMTXATTRS_UNSPECIFIED, out, size) != MEMTX_OK) {
         cpj_refuse(s, n, "encode stream does not fit or is not mappable", 0x12A0, dst);
         return;
@@ -480,7 +495,7 @@ static void cpj_run(void *opaque)
         return;
     }
     s->pending[n] = false;
-    if (!len || len > CPJ_MAX_STREAM || skip >= len || !cpj_aif_to_pa(slot0, lo, len, &spa)) {
+    if (!len || len > CPJ_MAX_STREAM || skip >= len || !cpj_aif_to_pa(s, slot0, lo, len, &spa)) {
         cpj_refuse(s, n, "stream address/length not mappable (AIF hi/lo/len, skip)",
                    0x800, ((uint64_t)slot0 << 32) | lo);
         return;
@@ -552,7 +567,7 @@ static void cpj_run(void *opaque)
                 a += step_row;
             }
         }
-        if (amin < 0 || !cpj_aif_to_pa(slot1, cpj_r32(s, n, 0x12A0), amax, &opa)) {
+        if (amin < 0 || !cpj_aif_to_pa(s, slot1, cpj_r32(s, n, 0x12A0), amax, &opa)) {
             cpj_refuse(s, n, "output generator span not mappable", 0x12A0,
                        ((uint64_t)slot1 << 32) | cpj_r32(s, n, 0x12A0));
             cpjpeg_free(&img);
@@ -801,6 +816,11 @@ static void cpj_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static void cpj_set_ap_bus(Object *obj, bool value, Error **errp)
+{
+    A6700_CPJPEG(obj)->ap_bus = value;
+}
+
 static void cpj_init(Object *obj)
 {
     A6700CpJpegState *s = A6700_CPJPEG(obj);
@@ -819,6 +839,7 @@ static void cpj_init(Object *obj)
     memory_region_init_io(&s->en_mr, obj, &cpj_en_ops, s, "a6700-cpjpeg-aif-enable",
                           CPJ_EN_SIZE);
     sysbus_init_mmio(sbd, &s->en_mr);
+    object_property_add_bool(obj, "ap-bus", NULL, cpj_set_ap_bus);
     object_property_add_link(obj, "dma", TYPE_MEMORY_REGION, (Object **)&s->dma_mr,
                              qdev_prop_allow_set_link_before_realize, OBJ_PROP_LINK_STRONG);
 }

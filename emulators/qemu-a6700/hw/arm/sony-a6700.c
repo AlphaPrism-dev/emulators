@@ -4474,6 +4474,26 @@ static void a6700_create_aprc(MemoryRegion *sysmem, DeviceState *gic)
 }
 
 /*
+ * apjpeg: the AP's JPEG units, the same block as the CP's (hw/misc/a6700-cpjpeg.c, "AP instance"): av-cam decodes
+ * the main picture of a still capture on unit 0 before it reports the still info.  Unit bases and INTIDs
+ * 0x3D + n [O av-cam tables].
+ */
+static void a6700_create_apjpeg(MemoryRegion *sysmem, DeviceState *gic)
+{
+    static const hwaddr base[5] = { 0xF3020000, 0xF3030000, 0xF3040000, 0xF3120000, 0xF3130000 };
+    DeviceState *dev = qdev_new("a6700-cpjpeg");
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    object_property_set_bool(OBJECT(dev), "ap-bus", true, &error_fatal);
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(sysmem), &error_fatal);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    for (unsigned n = 0; n < ARRAY_SIZE(base); n++) {
+        memory_region_add_subregion_overlap(sysmem, base[n], sysbus_mmio_get_region(sbd, n), 1);
+        sysbus_connect_irq(sbd, n, qdev_get_gpio_in(gic, 0x3D - 32 + n));
+    }
+}
+
+/*
  * display-scanout=on: the stage-1 diagnostic tap (see the block comment above the
  * A6700Scanout type). Everything below only reads guest DRAM and writes host files
  * under scanout-dir; it never touches guest-visible state, and a NULL tap is the
@@ -6993,6 +7013,7 @@ typedef struct SonyA6700MachineState {
     bool gpe_execute;
     bool apsabin;
     bool aprc;
+    bool apjpeg;
     bool sfifo_complete;
     bool gpe_draw;
     bool gpe_draw_spc;          /* E9444 opt-in: SPC sprites + CME PE[0xB00] start */
@@ -20184,6 +20205,16 @@ static void sony_a6700_set_aprc(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->aprc = value;
 }
 
+static bool sony_a6700_get_apjpeg(Object *obj, Error **errp)
+{
+    return ((SonyA6700MachineState *)obj)->apjpeg;
+}
+
+static void sony_a6700_set_apjpeg(Object *obj, bool value, Error **errp)
+{
+    ((SonyA6700MachineState *)obj)->apjpeg = value;
+}
+
 static bool sony_a6700_get_sfifo_complete(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -22528,6 +22559,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->gpe_execute = true;
     s->apsabin = true;
     s->aprc = true;
+    s->apjpeg = true;
     s->sfifo_complete = true;
     s->gpe_draw = true;
     s->gpe_draw_spc = true;    /* E9846; =off control, drops when gpe-draw=off */
@@ -24957,6 +24989,9 @@ static void sony_a6700_init(MachineState *machine)
     if (ms->aprc) {
         a6700_create_aprc(sysmem, gic);
     }
+    if (ms->apjpeg) {
+        a6700_create_apjpeg(sysmem, gic);
+    }
     /*
      * PCIe controller/PHY windows from the device tree: pcie_i ctrlreg at 0xF7000000
      * (pcie_m0 0xF6800000 and pcie_m1 0xF6000000 in the same 32 MiB window), PHY at
@@ -25781,6 +25816,12 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_set_aprc);
     object_class_property_set_description(oc, "aprc",
                                           "[model] The AP resize engines at 0xF30A0000.. (default: on, "
+                                          "=off for a control)");
+    object_class_property_add_bool(oc, "apjpeg",
+                                   sony_a6700_get_apjpeg,
+                                   sony_a6700_set_apjpeg);
+    object_class_property_set_description(oc, "apjpeg",
+                                          "[model] The AP JPEG units at 0xF3020000.. (default: on, "
                                           "=off for a control)");
     object_class_property_add_bool(oc, "sfifo-complete",
                                    sony_a6700_get_sfifo_complete,
