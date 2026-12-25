@@ -49,13 +49,14 @@ diff --git a/hw/arm/meson.build b/hw/arm/meson.build
 index 4233a80..c900a22 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
-@@ -1,5 +1,18 @@
+@@ -1,5 +1,19 @@
  arm_common_ss = ss.source_set()
  arm_common_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('virt.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('a6700-ckpt.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-aspi.c'))
++specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-imola.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-spi0.c'))
 +specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-lens.c'))

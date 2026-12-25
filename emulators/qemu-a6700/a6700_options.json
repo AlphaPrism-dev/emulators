@@ -652,6 +652,10 @@
     "group": "model",
     "type": "bool"
    },
+   "imola": {
+    "group": "model",
+    "type": "bool"
+   },
    "sysv-field-irq": {
     "group": "model",
     "type": "bool"

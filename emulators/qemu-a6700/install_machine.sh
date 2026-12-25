@@ -83,6 +83,9 @@ cp "$HERE/hw/misc/a6700-aspi.h" "$SRC/hw/misc/a6700-aspi.h"
 # sony-a6700-cp; default on, =off restores the catch-all).
 cp "$HERE/hw/misc/a6700-ddr.c" "$SRC/hw/misc/a6700-ddr.c"
 cp "$HERE/hw/misc/a6700-ddr.h" "$SRC/hw/misc/a6700-ddr.h"
+# AP video encoder core, command-level model (imola on sony-a6700; default on, =off restores the catch-all).
+cp "$HERE/hw/misc/a6700-imola.c" "$SRC/hw/misc/a6700-imola.c"
+cp "$HERE/hw/misc/a6700-imola.h" "$SRC/hw/misc/a6700-imola.h"
 cp "$HERE/hw/arm/sony-a6700-darwin.c" "$SRC/hw/arm/sony-a6700-darwin.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys
@@ -125,6 +128,7 @@ new = [ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files(
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-aspi.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-imola.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))"]
 for line in new:
   if line not in text:

@@ -70,6 +70,7 @@
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-sio.h"
 #include "../misc/a6700-ddr.h"
+#include "../misc/a6700-imola.h"
 
 /*
  * F-130: in a lockstep run every AP machine line written from this file carries the epoch, appended
@@ -7048,6 +7049,7 @@ typedef struct SonyA6700MachineState {
     bool sysv_clock;
     bool sysv_camv_irq;
     bool sysv_field_irq;
+    bool imola;                 /* video encoder core 0xF3800000/0xF3804000, INTID 41 */
     uint64_t sysv_tick_ns;
     uint16_t adc_released;
     bool gpio_model;
@@ -20339,6 +20341,20 @@ static void sony_a6700_set_sysv_field_irq(Object *obj, bool value, Error **errp)
     s->sysv_field_irq = value;
 }
 
+static bool sony_a6700_get_imola(Object *obj, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->imola;
+}
+
+static void sony_a6700_set_imola(Object *obj, bool value, Error **errp)
+{
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->imola = value;
+}
+
 static bool sony_a6700_get_sysv_camv_irq(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -22639,6 +22655,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->sysv_clock = true;
     s->sysv_camv_irq = true;    /* E9771; inert without sysv-clock */
     s->sysv_field_irq = true;   /* INTID 69 edge per field; inert without sysv-clock */
+    s->imola = true;            /* video encoder core, command level */
     s->gpio_model = true;
     s->gpio_key_idle_high = true;
     s->scu_decode = true;      /* E6700002 */
@@ -24665,6 +24682,9 @@ static void sony_a6700_init(MachineState *machine)
      * 0xF3400000 block). Same policy as a6700-soc: read as zero, every access logged.
      */
     create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
+    if (ms->imola) {
+        a6700_imola_create(sysmem, qdev_get_gpio_in(gic, 41 - 32));
+    }
     if (ms->sysv_clock) {
         uint64_t tick_ns = ms->sysv_tick_ns;
 
@@ -25951,6 +25971,10 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[model] Model the 0xF3402000 SYSV frame-clock block and its "
                                           "INTID 69 (SPI 37) level IRQ (default: on (E9605), =off for a control: the "
                                           "a6700-f2 catch-all keeps reading zero)");
+    object_class_property_add_bool(oc, "imola", sony_a6700_get_imola, sony_a6700_set_imola);
+    object_class_property_set_description(oc, "imola",
+                                          "AP video encoder core: boot and command replies, no encoded data "
+                                          "(off: the a6700-f2 catch-all reads zero)");
     object_class_property_add_bool(oc, "sysv-field-irq",
                                    sony_a6700_get_sysv_field_irq,
                                    sony_a6700_set_sysv_field_irq);
