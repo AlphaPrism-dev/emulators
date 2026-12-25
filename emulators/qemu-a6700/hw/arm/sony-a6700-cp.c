@@ -5666,6 +5666,7 @@ static void cp_camv_tick(void *opaque)
     cp_camv_update_lines(m);
     if (cp_lens_v && cp_vphs) {
         cp_vphs_set_status(cp_vphs, CP_LENS_V_INPUT, now);
+        a6700_lens_vd();
     }
     cp_cev_vsync(now, m->last_period_ns);   /* cp-camcore-events: no-op unless on and the sensor streams */
     if (m->ticks <= 8 || m->ticks % 100 == 0) {

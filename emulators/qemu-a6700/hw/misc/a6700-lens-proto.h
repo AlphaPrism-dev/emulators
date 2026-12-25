@@ -6,9 +6,13 @@
  * Frame (parser 0x3F9700): F0, length u16, type (1 = per V, 2 = sync, 3 = async), sequence,
  * items [id][payload of a length fixed per id and direction, table at 0x11D4E0E], 16-bit byte
  * sum over bytes 1..length-4, 55.
- * Per-V data: the CP sends a 16-byte request mask (item 0x0A, echoed); items 0x05 (mask bits
- * 0..63) and 0x06 (bits 64..127) are the requested blocks in bit order, lengths from the CP
- * tables at [0x10D69A0] and [0x10D69A4] (parsers 0xA7678E, 0xA76810).
+ * Per-V data: the CP sends a 16-byte request mask (item 0x0A, echoed).  The lens then sends a
+ * type-1 frame after each V on its own: items 0x05 (mask bits 0..63) and 0x06 (bits 64..127)
+ * are the requested blocks in bit order, lengths from the CP tables at [0x10D69A0] and
+ * [0x10D69A4] (parsers 0xA7678E, 0xA76810).  [O] its sequence byte must be the CP's V counter
+ * at the second per-V event (0xA75C22, about 10 ms after V): 239 wrong V in a row end the
+ * connection ("Error count over", 0x3FB31C; limit [0x11E1390]).  The counter runs 0..0xEF
+ * (0xA75C22).  [I] the lens takes it from the CP's last per-V frame, plus one.
  * Aperture code [O]: 0x1000 + 256 * Av; the CP turns it into the F-number with the index
  * (code * 3 - 0x2F7F) >> 8 into the table of 10 * F-number at 0xEAA63A (0x8AE72E).
  * [A] the optical values (35 mm, F2.8..F22) and every field sent as zero.
@@ -30,6 +34,8 @@ typedef struct A6700LensProto {
     uint8_t mask[16];           /* per-V request (item 0x0A) */
     bool mask_valid;
     uint16_t av, focus;
+    uint8_t seq;                /* of the CP's last per-V frame */
+    bool seq_valid;
 } A6700LensProto;
 
 static inline void lens_put16(uint8_t *p, uint16_t v)
@@ -200,6 +206,20 @@ static unsigned lens_blocks(const A6700LensProto *s, unsigned first, const uint8
     return used;
 }
 
+/* Lay the frame around the used item bytes at out + 5. */
+static inline int lens_frame(uint8_t *out, uint8_t type, uint8_t seq, unsigned used)
+{
+    unsigned len = used + 8;
+
+    out[0] = 0xF0;
+    lens_put16(out + 1, len);
+    out[3] = type;
+    out[4] = seq;
+    lens_put16(out + len - 3, lens_sum(out, len));
+    out[len - 1] = 0x55;
+    return len;
+}
+
 /*
  * One frame from the CP (n bytes read by the DMA).  Returns the length of the reply frame written
  * to out (LENS_FRAME_MAX bytes), 0 for none, -1 for a frame the lens cannot take.  *unknown gets
@@ -208,10 +228,6 @@ static unsigned lens_blocks(const A6700LensProto *s, unsigned first, const uint8
 static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned n,
                                    uint8_t *out, uint8_t *unknown)
 {
-    static const uint8_t len5[] = {
-        8, 1, 8, 3, 10, 28, 2, 6, 1, 2, 8, 6, 6, 6, 1, 6, 3, 3, 4, 4, 4, 8, 36, 40, 8, 4, 6, 3,
-    };
-    static const uint8_t len6[] = { 2, 11, 9, 4, 6, 7, 45, 4, 8, 8, 24 };
     uint8_t *items = out + 5;
     unsigned len, i, used = 0;
 
@@ -220,6 +236,10 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
     if (len < 9 || len > n || f[0] != 0xF0 || f[len - 1] != 0x55 ||
         lens_sum(f, len) != (f[len - 3] | f[len - 2] << 8)) {
         return -1;
+    }
+    if ((f[3] & 7) == 1) {
+        p->seq = f[4];
+        p->seq_valid = true;
     }
     for (i = 5; i < len - 3 && f[i]; ) {
         uint8_t id = f[i];
@@ -237,23 +257,30 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
         }
         i += tl;
     }
-    if ((f[3] & 7) == 1 && p->mask_valid && used <= 64) {
-        items[used++] = 0x05;
-        used += lens_blocks(p, 0, len5, sizeof(len5), items + used);
-        items[used++] = 0x06;
-        used += lens_blocks(p, 64, len6, sizeof(len6), items + used);
-    }
     if (!used) {
         return 0;
     }
-    len = used + 8;
-    out[0] = 0xF0;
-    lens_put16(out + 1, len);
-    out[3] = f[3];
-    out[4] = f[4];
-    lens_put16(out + len - 3, lens_sum(out, len));
-    out[len - 1] = 0x55;
-    return len;
+    return lens_frame(out, f[3], f[4], used);
+}
+
+/* The lens's own frame after a V.  Returns its length, 0 while there is nothing to send. */
+static inline int a6700_lens_vd_frame(const A6700LensProto *p, uint8_t *out)
+{
+    static const uint8_t len5[] = {
+        8, 1, 8, 3, 10, 28, 2, 6, 1, 2, 8, 6, 6, 6, 1, 6, 3, 3, 4, 4, 4, 8, 36, 40, 8, 4, 6, 3,
+    };
+    static const uint8_t len6[] = { 2, 11, 9, 4, 6, 7, 45, 4, 8, 8, 24 };
+    uint8_t *items = out + 5;
+    unsigned used = 0;
+
+    if (!p->mask_valid || !p->seq_valid) {
+        return 0;
+    }
+    items[used++] = 0x05;
+    used += lens_blocks(p, 0, len5, sizeof(len5), items + used);
+    items[used++] = 0x06;
+    used += lens_blocks(p, 64, len6, sizeof(len6), items + used);
+    return lens_frame(out, 1, p->seq < 0xEF ? p->seq + 1 : 0, used);
 }
 
 #endif

@@ -16,4 +16,7 @@
  */
 void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq);
 
+/* One V of the body: the lens sends its per-V frame. */
+void a6700_lens_vd(void);
+
 #endif

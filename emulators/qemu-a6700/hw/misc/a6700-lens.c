@@ -120,6 +120,26 @@ static void lens_receive(const uint8_t *f, unsigned n)
     }
 }
 
+/* The body's V (the lens V line): the lens sends its per-V frame. */
+void a6700_lens_vd(void)
+{
+    unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
+    int len;
+
+    if (!lens.comm || lens.qcount == LENS_QUEUE) {
+        return;
+    }
+    len = a6700_lens_vd_frame(&lens.proto, lens.q[slot]);
+    if (!len) {
+        return;
+    }
+    lens.qlen[slot] = len;
+    lens.qcount++;
+    if (!lens.sending && !timer_pending(lens.t_rx)) {
+        timer_mod(lens.t_rx, lens_now() + LENS_REPLY_NS);
+    }
+}
+
 /* TX DMA finished (the time of the bytes on the wire has passed). */
 static void lens_tx_done(void *opaque)
 {
@@ -190,7 +210,7 @@ static void lens_data_edge(void *opaque)
 
 static void lens_power_off(void)
 {
-    lens.comm = lens.sending = lens.proto.mask_valid = false;
+    lens.comm = lens.sending = lens.proto.mask_valid = lens.proto.seq_valid = false;
     lens.qcount = 0;
     timer_del(lens.t_rx);
     timer_del(lens.t_cs);
