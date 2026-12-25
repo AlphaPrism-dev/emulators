@@ -18629,7 +18629,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "with DMA (default: on; off = empty mount)");
     object_class_property_add_bool(oc, "cp-lens-mf", cp_get_lens_mf, cp_set_lens_mf);
     object_class_property_set_description(oc, "cp-lens-mf",
-                                          "[A] the AF/MF switch of the cp-lens lens at MF "
+                                          "[model] [A] the AF/MF switch of the cp-lens lens at MF "
                                           "(default: on; off = AF)");
     object_class_property_add_bool(oc, "cp-lens-detect-open", cp_get_lens_detect_open,
                                    cp_set_lens_detect_open);
