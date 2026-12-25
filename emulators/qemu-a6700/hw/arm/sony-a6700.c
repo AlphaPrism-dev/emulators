@@ -5930,7 +5930,7 @@ static qemu_irq a6700_sysv_camv_line;
  * the count stays 0 and av-cam returns no movie frame to the CP.  [I] one edge per field, independent of +0x08 bit 8,
  * which the camera V handler clears.
  */
-static bool a6700_sysv_field_irq = true;
+static bool a6700_sysv_field_irq;
 
 static void a6700_sysv_update_irq(A6700SysvState *s)
 {
@@ -6141,13 +6141,14 @@ static void a6700_sysv_register(void)
 
 type_init(a6700_sysv_register);
 
-static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns, bool camv_irq)
+static void a6700_create_sysv(DeviceState *gic, uint64_t tick_ns, bool camv_irq, bool field_irq)
 {
     DeviceState *dev = qdev_new(TYPE_A6700_SYSV);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
     qdev_prop_set_uint64(dev, "tick-ns", tick_ns);
-    /* Set before realize: reset and post_load already drive the line. Off leaves INTID 32 without a source. */
+    /* Set before realize: reset and post_load already drive the lines. Off leaves INTID 32 without a source. */
+    a6700_sysv_field_irq = field_irq;
     a6700_sysv_camv_line = camv_irq ? qdev_get_gpio_in(gic, A6700_SYSV_CAMV_GIC_INPUT) : NULL;
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map_overlap(sbd, 0, A6700_SYSV_BASE, 1);
@@ -7046,6 +7047,7 @@ typedef struct SonyA6700MachineState {
     bool adc_complete;
     bool sysv_clock;
     bool sysv_camv_irq;
+    bool sysv_field_irq;
     uint64_t sysv_tick_ns;
     uint16_t adc_released;
     bool gpio_model;
@@ -20325,12 +20327,16 @@ static void sony_a6700_set_sysv_clock(Object *obj, bool value, Error **errp)
 
 static bool sony_a6700_get_sysv_field_irq(Object *obj, Error **errp)
 {
-    return a6700_sysv_field_irq;
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    return s->sysv_field_irq;
 }
 
 static void sony_a6700_set_sysv_field_irq(Object *obj, bool value, Error **errp)
 {
-    a6700_sysv_field_irq = value;
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->sysv_field_irq = value;
 }
 
 static bool sony_a6700_get_sysv_camv_irq(Object *obj, Error **errp)
@@ -22602,6 +22608,7 @@ static void sony_a6700_instance_init(Object *obj)
     s->adc_complete = true;
     s->sysv_clock = true;
     s->sysv_camv_irq = true;    /* E9771; inert without sysv-clock */
+    s->sysv_field_irq = true;   /* INTID 69 edge per field; inert without sysv-clock */
     s->gpio_model = true;
     s->gpio_key_idle_high = true;
     s->scu_decode = true;      /* E6700002 */
@@ -24634,7 +24641,7 @@ static void sony_a6700_init(MachineState *machine)
         if (!tick_ns) {
             tick_ns = A6700_SYSV_TICK_NS_DEFAULT;
         }
-        a6700_create_sysv(gic, tick_ns, ms->sysv_camv_irq);
+        a6700_create_sysv(gic, tick_ns, ms->sysv_camv_irq, ms->sysv_field_irq);
     }
     a6700_timer_count_reset = ms->timer_count_reset;   /* E6700005 control, see a6700_timer_write */
     a6700_create_timer(gic, ms->hwtimer_irq);
