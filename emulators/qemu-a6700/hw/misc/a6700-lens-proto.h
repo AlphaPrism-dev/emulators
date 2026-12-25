@@ -139,7 +139,8 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
      * [O] reply item lengths from the CP's table (0x11D4E0E, third column, with the id byte).
      * 0x1F, the scan drive (built at 0xA2ECF2): flags, sequence, two more flag bytes, then two focus
      * positions (u16), then speed bytes [U].  [I] drive to the first and on to the second.  0x1C (no
-     * payload) stops it.  0x1D / 0x1E are only acknowledged [U].
+     * payload) stops it.  [I] 0x1D moves to the position in its first two bytes and is answered
+     * the same way ([O] sent after a scan).  0x1E is only acknowledged [U].
      * [O] the CP takes the reply to 0x1F as the end of the scan (0x3DE7D0 sets 0x1A6201F), and
      * expects one for every 0x1F it sent (0xA406D0): [I] the lens sends it when the drive ends.
      */
