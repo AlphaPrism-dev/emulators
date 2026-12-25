@@ -3258,7 +3258,8 @@ static bool cp_idt_write(CpRegs *s, hwaddr word, uint32_t v)
  * The DCVP job of a still (part of cp-camcore-events), the first stage of PREPAREDEV (Stage_PrepareDeconv): unit
  * page 0xF54C0000, AIC port page 0xF54C1000 (read port +0x200, write port +0x280).  [O] the job writes 1 to the
  * unit's +0x00C and waits 3 s; the handler 0x7945C0 (INTID 0x93) takes bit 0 of the write port's status nibble
- * (+0x1000, bits 7:4, write 1 to clear; enable +0x1010) as success.  The job ends 5 ms later [A].  [A] the output (a
+ * (+0x1000, bits 7:4, write 1 to clear; enable +0x1010) as success.  The job ends 5 ms later [A] and its ports drop
+ * GO, or the next picture's job finds the write port busy.  [A] the output (a
  * deconvolution table) is not written; the development here does not read it.
  */
 #define CP_DCVP_BASE        0xF54C0000ULL
@@ -3276,8 +3277,11 @@ static void cp_dcvp_lines(CpRegs *s)
     qemu_set_irq(cp_dcvp_irq, (s->r[CP_DCVP_PORT_STAT >> 2] & s->r[CP_DCVP_PORT_EN >> 2]) != 0);
 }
 
+static void cp_dev_ports_idle(hwaddr page);
+
 static void cp_dcvp_end(void *opaque)
 {
+    cp_dev_ports_idle(CP_DCVP_BASE + 0x1000);
     cp_dcvp_page->r[CP_DCVP_PORT_STAT >> 2] |= CP_DCVP_DONE;
     cp_dcvp_lines(cp_dcvp_page);
 }
