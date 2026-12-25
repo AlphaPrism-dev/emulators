@@ -11228,20 +11228,25 @@ static uint32_t *cp_still_port(hwaddr addr)
 }
 
 /* One raw write port's part of the frame; NULL when written, else why not. */
-static const char *cp_still_write(const uint32_t *regs, unsigned frame)
+static const char *cp_still_write(const uint32_t *regs, const uint32_t *left, unsigned frame)
 {
     g_autofree uint16_t *pix = NULL;
     g_autofree uint8_t *out = NULL;
     uint32_t width, x0, last_sy[2] = { UINT32_MAX, UINT32_MAX };
-    CpAicPort p;
+    CpAicPort p, l;
 
     cp_aic_port_get(regs, &p);
+    cp_aic_port_get(left, &l);
     if (((p.hi >> 8) & 3) != 1 || p.gap < 0 || p.gap > 0x4000 || !p.lb || p.lb > 0x4000 ||
         p.lb % A6700_ARW2_SPAN || p.lines > 0x2000) {
         return "raw port geometry is not the decoded one";
     }
     width = p.lb + p.gap;
-    x0 = p.lo % width;
+    /*
+     * The strip's column: its address relative to the left strip's (port 0), which is the frame buffer's start.  The
+     * buffer itself need not be a multiple of the pitch: the second of two quick shots gets one at 0xd80000 [O er-7].
+     */
+    x0 = (p.lo - l.lo) % width;
     if (x0 + p.lb > width || x0 % A6700_ARW2_SPAN) {
         return "strip does not fit its line pitch";
     }
@@ -11344,7 +11349,7 @@ static void cp_still_end(void)
         if (!w || !(w[0] & 1)) {
             continue;                   /* stopped within the frame */
         }
-        why = cp_still_write(w, cp_cev->frames);
+        why = cp_still_write(w, n ? cp_still_port(cp_still_w0[0]) : w, cp_cev->frames);
         if (why) {
             error_printf("a6700-cp-still: port 0x%" HWADDR_PRIx " keeps GO: %s\n", cp_still_w0[n], why);
             continue;
