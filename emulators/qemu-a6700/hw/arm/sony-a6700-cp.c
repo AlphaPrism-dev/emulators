@@ -718,69 +718,42 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
  * cp-sacore: the CP's five SA / ZIMA cores (base table 0x00E849F0, register block of
  * hw/misc/a6700-sabin.h) at command level.  [O] CP image: end of job is channel 0 of core n,
  * INTID 0x7F + 3 * n (handler records 0x00E8C96C), which the SA manager task turns into its
- * reply to the driver (98 A3).  A ZIMA core gets the program as 0xA0000000 | address bits 23:0
- * at +0x08, the others at +0x30.  [A] for ZIMA the segment is found by the image header in CP
- * RAM; [A] the job ends after one audio block with the event bits the firmware enabled.  [A] no
- * output is written and no result, level or detection is produced: the buffers stay as the CP
- * left them.  A program without one of the names below stays running and is logged once.
+ * reply to the driver (98 A3): the end of a start, not of an audio block.  A ZIMA core gets at
+ * +0x08 a start stub (0xA0000000 | address bits 23:0, its window on the loader eSRAM [I]) and at
+ * +0x154 the program's full address; the others get the program at +0x30.  [A] a start takes
+ * CP_SACORE_START_NS, the order of copying a program image of about 100 KB, and ends with the
+ * event bits the firmware enabled.  [A] no output is written and no result, level or detection
+ * is produced: the buffers stay as the CP left them.  A program without one of the names below
+ * stays running and is logged once.
  */
 #define CP_SACORE_BASE      0xF5440000ULL
 #define CP_SACORE_STRIDE    0x10000ULL
 #define CP_SACORE_INTID     0x7F
-#define CP_SACORE_BLOCK_NS  21333333    /* [A] 1024 samples at 48 kHz */
-
-/* 1: a known program at prog, 0: a header with another name, -1: no program header there */
-static int cp_sacore_header(uint32_t prog, char *tag)
-{
-    static const char *const known[] = { "MN_SAZNRSA07", "SA_Z_STA0x00", "SA_STPL_SA07" };
-    uint8_t hdr[0x20];
-    hwaddr xlat, len = sizeof(hdr);
-
-    if (prog < A6700_SABIN_HDR) {
-        return -1;
-    }
-    WITH_RCU_READ_LOCK_GUARD() {        /* RAM only: a search must not touch a device */
-        MemoryRegion *mr = address_space_translate(&address_space_memory,
-                                                   prog - A6700_SABIN_HDR, &xlat, &len,
-                                                   false, MEMTXATTRS_UNSPECIFIED);
-        if (!memory_region_is_ram(mr)) {
-            return -1;
-        }
-    }
-    if (address_space_read(&address_space_memory, prog - A6700_SABIN_HDR,
-                           MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) != MEMTX_OK ||
-        ldl_le_p(hdr) != A6700_SABIN_MAGIC) {
-        return -1;
-    }
-    memcpy(tag, hdr + 0x14, 12);
-    tag[12] = 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(known); i++) {
-        if (!strcmp(tag, known[i])) {
-            return 1;
-        }
-    }
-    return 0;
-}
+#define CP_SACORE_START_NS  100000      /* [A] */
 
 static int64_t cp_sacore_run(A6700Sabin *s)
 {
+    static const char *const known[] = { "MN_SAZNRSA07", "SA_Z_STA0x00", "SA_STPL_SA07" };
     bool zima = (s->r[0x08 / 4] >> 24) == 0xA0;
-    uint32_t low = s->r[0x08 / 4] & 0xFFFFFF;
+    uint32_t prog = s->r[(zima ? 0x154 : 0x30) / 4];
+    uint8_t hdr[0x20] = { 0 };
     char tag[13] = "?";
 
-    for (unsigned seg = 0; seg < (zima ? 256 : 1); seg++) {
-        int found = cp_sacore_header(zima ? seg << 24 | low : s->r[0x30 / 4], tag);
-
-        if (found == 1) {
-            return CP_SACORE_BLOCK_NS;
-        }
-        if (found == 0) {
-            break;
+    if (prog >= A6700_SABIN_HDR &&
+        address_space_read(&address_space_memory, prog - A6700_SABIN_HDR,
+                           MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) == MEMTX_OK &&
+        ldl_le_p(hdr) == A6700_SABIN_MAGIC) {
+        memcpy(tag, hdr + 0x14, 12);
+        tag[12] = 0;
+        for (unsigned i = 0; i < ARRAY_SIZE(known); i++) {
+            if (!strcmp(tag, known[i])) {
+                return CP_SACORE_START_NS;
+            }
         }
     }
     if (!s->refused++) {
-        error_report("a6700-cp-sacore: unknown program \"%s\" (+0x08 0x%08x, +0x30 0x%08x): "
-                     "not completed", tag, s->r[0x08 / 4], s->r[0x30 / 4]);
+        error_report("a6700-cp-sacore: unknown program \"%s\" (program 0x%08x, +0x08 0x%08x): "
+                     "not completed", tag, prog, s->r[0x08 / 4]);
     }
     return -1;
 }
@@ -19046,7 +19019,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add_bool(oc, "cp-sacore", cp_get_sacore, cp_set_sacore);
     object_class_property_set_description(oc, "cp-sacore",
                                           "[model] CP SA / ZIMA cores 0xF5440000..0xF5480000: a "
-                                          "known program ends after one audio block with its "
+                                          "known program ends a short load time after its start with its "
                                           "interrupt (INTID 0x7F + 3 * core); the microcode is "
                                           "not run and no output, level or detection is produced "
                                           "[A]; default: on, =off for a control");
