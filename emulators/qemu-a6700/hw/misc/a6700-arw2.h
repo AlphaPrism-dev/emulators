@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Sony compressed raw ("ARW2", 8 bit per pixel) encoder for the still frame the ILCE-6700 CP model writes into
- * the raw capture ports.  Header-only so that tests/test_a6700_arw2.py can compile it with the host C compiler.
+ * Sony compressed raw ("ARW2", 8 bit per pixel): encoder for the still frame the ILCE-6700 CP model writes into the
+ * raw capture ports, decoder for its still development.  Header-only so that tests/test_a6700_arw2.py can compile it with the host C compiler.
  * Written from the public description of the file format [W], not from any decoder's source.
  *
  * [W] A line is a run of 32-column spans.  Each span holds two 16-byte blocks: first its 16 even columns (one
@@ -19,12 +19,10 @@
 
 #define A6700_ARW2_SPAN     32          /* columns, and bytes, per pair of blocks */
 
-/* code_of[v]: the code whose sample is nearest to the 14-bit sample v [A: the hardware's rounding is unknown]. */
-static inline void a6700_arw2_table(uint16_t code_of[16384])
+/* The 14-bit sample curve, entries 0..4095. */
+static inline void a6700_arw2_curve(uint16_t curve[4096])
 {
     static const unsigned point[6] = { 0, 8000 >> 2, 10400 >> 2, 12900 >> 2, 14100 >> 2, 4095 };
-    uint16_t curve[4096];
-    unsigned c = 0;
 
     curve[0] = 0;
     for (unsigned s = 0; s < 5; s++) {
@@ -32,6 +30,15 @@ static inline void a6700_arw2_table(uint16_t code_of[16384])
             curve[j] = curve[j - 1] + (1u << s);
         }
     }
+}
+
+/* code_of[v]: the code whose sample is nearest to the 14-bit sample v [A: the hardware's rounding is unknown]. */
+static inline void a6700_arw2_table(uint16_t code_of[16384])
+{
+    uint16_t curve[4096];
+    unsigned c = 0;
+
+    a6700_arw2_curve(curve);
     for (unsigned v = 0; v < 16384; v++) {
         while (c < 2047 && 2 * v >= (unsigned)curve[2 * c] + curve[2 * c + 2]) {
             c++;
@@ -83,6 +90,42 @@ static inline void a6700_arw2_block(const uint16_t *pix, uint8_t *out, const uin
     }
     for (unsigned i = 0; i < 16; i++) {
         out[i] = w[i / 8] >> (8 * (i % 8));
+    }
+}
+
+/* One block back to its 16 samples pix[0], pix[2], ... pix[30] (14 bit). */
+static inline void a6700_arw2_unblock(const uint8_t *in, uint16_t *pix, const uint16_t *curve)
+{
+    uint64_t w[2] = { 0, 0 };
+    unsigned max, min, imax, imin, sh = 0, bit = 30;
+
+    for (unsigned i = 0; i < 16; i++) {
+        w[i / 8] |= (uint64_t)in[i] << (8 * (i % 8));
+    }
+    max = w[0] & 0x7FF;
+    min = (w[0] >> 11) & 0x7FF;
+    imax = (w[0] >> 22) & 0xF;
+    imin = (w[0] >> 26) & 0xF;
+    while (sh < 4 && max >= min && (0x80u << sh) <= max - min) {
+        sh++;
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        unsigned c;
+
+        if (i == imax) {
+            c = max;
+        } else if (i == imin) {
+            c = min;
+        } else {
+            uint64_t d = w[bit / 64] >> (bit % 64);
+
+            if (bit % 64 > 57 && bit < 64) {
+                d |= w[1] << (64 - bit % 64);
+            }
+            c = min + ((d & 0x7F) << sh);
+            bit += 7;
+        }
+        pix[2 * i] = curve[2 * (c > 2047 ? 2047 : c)];
     }
 }
 

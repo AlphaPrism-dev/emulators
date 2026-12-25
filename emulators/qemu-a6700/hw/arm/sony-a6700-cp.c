@@ -3308,6 +3308,10 @@ static bool cp_dcvp_write(CpRegs *s, hwaddr word, uint32_t v)
  */
 #define CP_DEV_BASE         0xF4000000ULL
 #define CP_DEV_END          0xF4400000ULL
+#define CP_DEV_MAIN_W   6192            /* the developed pictures, see cp_develop() */
+#define CP_DEV_MAIN_H   4128
+static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned ph);
+
 static const struct { uint32_t unit, start, stat, ack, done, intid; } cp_dev_unit[] = {
     { 0x10000, 0x020, 0x010, 0x014, BIT(4), 0x49 },     /* SPC */
     { 0x20000, 0x100, 0x20C, 0x210, BIT(11), 0x48 },    /* MBL */
@@ -3322,7 +3326,7 @@ static uint32_t cp_dev_running;                             /* bit kind * 4 + co
 /* The job of a unit is over: its DMA ports drop GO, or the next channel start is refused. */
 static void cp_dev_ports_idle(hwaddr page)
 {
-    for (unsigned off = 0x200; off <= 0x480; off += 0x80) {
+    for (unsigned off = 0x200; off <= 0x500; off += 0x80) {
         uint32_t v = address_space_ldl_le(&address_space_memory, page + off, MEMTXATTRS_UNSPECIFIED, NULL);
 
         if (v & 1) {
@@ -3336,7 +3340,17 @@ static void cp_dev_end(void *opaque)
     for (unsigned k = 0; k < ARRAY_SIZE(cp_dev_unit); k++) {
         for (unsigned n = 0; n < 4; n++) {
             if (cp_dev_running & (1u << (k * 4 + n))) {
-                cp_dev_ports_idle(CP_DEV_BASE + n * 0x100000ULL + cp_dev_unit[k].unit + 0x1000);
+                hwaddr unit = CP_DEV_BASE + n * 0x100000ULL + cp_dev_unit[k].unit;
+
+                if (cp_dev_unit[k].unit == 0) {
+                    const char *why = cp_develop(unit + 0x380, CP_DEV_BASE + 0x380, CP_DEV_MAIN_W, CP_DEV_MAIN_H);
+
+                    if (why) {
+                        error_printf("a6700-cp: core %u main picture not developed: %s\n", n, why);
+                    }
+                }
+                /* VFX has its ports in its own page, the others in the page behind it */
+                cp_dev_ports_idle(unit + (cp_dev_unit[k].unit ? 0x1000 : 0));
                 *cp_dev_stat[k][n] |= cp_dev_unit[k].done;
                 if (cp_dev_unit[k].stat != cp_dev_unit[k].ack) {
                     qemu_set_irq(cp_dev_irq[k][n], 1);
@@ -8199,6 +8213,125 @@ static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
 }
 
 /*
+ * Still development, a stand-in for Sony's image pipe [A]: one output port of one tile from the raw frame.
+ * [O] The raw frame is ARW2, 6272 x 4168, read by the CamCore develop read ports 0xF382E200 / 0xF382E280 (a half
+ *     of 3136 bytes per line each); the VFX write port of core n (+0x380) takes a strip of the 6192 x 4128 main
+ *     picture, the write port of its screennail resize (0xF4n71280) a strip of the 1616 x 1080 one; both are
+ *     2.5 bytes per pixel, i.e. 10-bit 4:2:2; a strip starts where its address lies behind core 0's.
+ * [A] Four 10-bit samples Cb Y Cr Y per 5 bytes, little-endian; the 6192 x 4128 crop sits at (40, 20); demosaic by
+ *     RGGB quad, black 512, white 16383, gains 1, linear tone (the test scene's values are display values, as in
+ *     cp_scene_isp), BT.601 full range.
+ */
+#define CP_RAW_W        6272
+#define CP_RAW_H        4168
+#define CP_DEV_SCN_W    1616
+#define CP_DEV_SCN_H    1080
+#define CP_DEV_RAW_PORT 0xF382E200ULL
+
+static uint32_t cp_port_word(hwaddr port, unsigned off)
+{
+    return address_space_ldl_le(&address_space_memory, port + off, MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void cp_port_read(hwaddr port, CpAicPort *p)
+{
+    uint32_t regs[12];
+
+    for (unsigned i = 0; i < 12; i++) {
+        regs[i] = cp_port_word(port, 4 * i);
+    }
+    cp_aic_port_get(regs, p);
+}
+
+/* The raw samples of line y, all CP_RAW_W columns. */
+static bool cp_develop_raw_line(const CpAicPort half[2], unsigned y, const uint16_t *curve, uint16_t *pix)
+{
+    uint8_t in[CP_RAW_W / 2];
+
+    for (unsigned h = 0; h < 2; h++) {
+        int64_t pa = cp_aic_line_pa(&half[h], y);
+
+        if (pa < 0 || address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, in,
+                                         sizeof(in)) != MEMTX_OK) {
+            return false;
+        }
+        for (unsigned x = 0; x < CP_RAW_W / 2; x += A6700_ARW2_SPAN) {
+            uint16_t *out = pix + h * (CP_RAW_W / 2) + x;
+
+            a6700_arw2_unblock(in + x, out, curve);
+            a6700_arw2_unblock(in + x + 16, out + 1, curve);
+        }
+    }
+    return true;
+}
+
+/* The strip behind write port `port` of a picture of pw x ph pixels whose core 0 strip is behind `first`. */
+static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned ph)
+{
+    static uint16_t curve[4096];
+    g_autofree uint16_t *raw = g_new(uint16_t, 2 * CP_RAW_W);
+    g_autofree uint8_t *line = NULL;
+    CpAicPort out, base, half[2];
+    unsigned w, x0, have = UINT_MAX;
+    uint8_t level[1024];
+
+    cp_port_read(port, &out);
+    cp_port_read(first, &base);
+    cp_port_read(CP_DEV_RAW_PORT, &half[0]);
+    cp_port_read(CP_DEV_RAW_PORT + 0x80, &half[1]);
+    w = out.lb / 5 * 2;
+    x0 = (out.lo - base.lo) / 5 * 2;
+    if (!w || out.lb % 5 || out.lines != ph || x0 + w > pw || half[0].lb != CP_RAW_W / 2 ||
+        half[1].lb != CP_RAW_W / 2) {
+        return "port geometry is not a strip of the picture";
+    }
+    if (!curve[4095]) {
+        a6700_arw2_curve(curve);
+    }
+    for (unsigned i = 0; i < 1024; i++) {           /* 14-bit sample / 16 to 8 bit */
+        int v = (int)(i * 16) - 512;
+
+        level[i] = v < 0 ? 0 : (v * 255 + (16383 - 512) / 2) / (16383 - 512);
+    }
+    line = g_malloc(out.lb);
+    for (unsigned y = 0; y < ph; y++) {
+        unsigned sy = (20 + (uint64_t)y * CP_DEV_MAIN_H / ph) & ~1u;
+        int64_t pa = cp_aic_line_pa(&out, y);
+
+        if (sy != have) {
+            if (!cp_develop_raw_line(half, sy, curve, raw) ||
+                !cp_develop_raw_line(half, sy + 1, curve, raw + CP_RAW_W)) {
+                return "raw frame is not backed by memory";
+            }
+            have = sy;
+            for (unsigned x = 0; x < w; x += 2) {
+                unsigned yy[2], cb = 0, cr = 0;
+                uint64_t v;
+
+                for (unsigned i = 0; i < 2; i++) {
+                    unsigned sx = (40 + (uint64_t)(x0 + x + i) * CP_DEV_MAIN_W / pw) & ~1u;
+                    int r = level[raw[sx] >> 4], b = level[raw[CP_RAW_W + sx + 1] >> 4];
+                    int g = level[(raw[sx + 1] + raw[CP_RAW_W + sx]) >> 5];
+
+                    yy[i] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+                    cb += MIN(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 255);
+                    cr += MIN(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 255);
+                }
+                v = (uint64_t)(cb * 2) | (uint64_t)(yy[0] << 2) << 10 | (uint64_t)(cr * 2) << 20 |
+                    (uint64_t)(yy[1] << 2) << 30;
+                stl_le_p(line + x / 2 * 5, v);
+                line[x / 2 * 5 + 4] = v >> 32;
+            }
+        }
+        if (pa < 0 || address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, line,
+                                          out.lb) != MEMTX_OK) {
+            return "address is not backed by memory";
+        }
+    }
+    return NULL;
+}
+
+/*
  * A DRAM port at the end of a frame.  A write port gets the picture its registers describe: [I] geometry from the AIC
  * port words (cp_aic_port_get); [I] when the line pitch (line bytes + gap) is wider than a line, the port writes one
  * vertical strip of a picture that is one pitch wide, starting at its address modulo the pitch (ch76 and ch80, 512
@@ -8726,12 +8859,22 @@ static const hwaddr cp_rc_page[] = {
     0xF4041000ULL, 0xF4141000ULL, 0xF4241000ULL, 0xF4341000ULL,
     0xF4061000ULL, 0xF4161000ULL, 0xF4261000ULL, 0xF4361000ULL,
     0xF4071000ULL, 0xF4171000ULL, 0xF4271000ULL, 0xF4371000ULL,
+    0xF40B1000ULL, 0xF41B1000ULL, 0xF40C1000ULL, 0xF41C1000ULL,     /* DST of cores 0..3 */
 };
 static const uint8_t cp_rc_intid[] = {
     0x4C, 0x54, 0x5C, 0x64,
     0x4E, 0x56, 0x5E, 0x66,
     0x4F, 0x57, 0x5F, 0x67,
+    0x38, 0x3A, 0x3C, 0x3E,
 };
+#define CP_RC_DST0      12              /* first DST engine: write port +0x380, the job is all on-chip links */
+#define CP_RC_SCN0      8               /* first screennail resize */
+#define CP_RC_LINK      0x800           /* port +0x00 [I]: the port is wired to another unit, not to memory */
+
+static unsigned cp_rc_wport(unsigned n)
+{
+    return n < CP_RC_DST0 ? CP_RC_W_PORT : 0x380;
+}
 static qemu_irq cp_rc_irq[ARRAY_SIZE(cp_rc_page)];  /* file scope: the snapshot blob layout stays */
 static uint32_t cp_rc_jobs;
 static bool cp_rc_refused;
@@ -8757,6 +8900,31 @@ static const char *cp_rc_fill(const uint32_t *regs)
     return cp_aic_lines_rw(&p, buf, true);
 }
 
+/* n lines of packed 10-bit 4:2:2 (four samples per 5 bytes, see cp_develop) to two bytes per pixel and back. */
+static void cp_rc_10to8(const uint8_t *in, uint8_t *out, uint32_t pixels)
+{
+    for (uint32_t x = 0; x + 2 <= pixels; x += 2, in += 5, out += 4) {
+        uint64_t v = ldl_le_p(in) | (uint64_t)in[4] << 32;
+
+        for (unsigned i = 0; i < 4; i++) {
+            out[i] = v >> (10 * i + 2);
+        }
+    }
+}
+
+static void cp_rc_8to10(const uint8_t *in, uint8_t *out, uint32_t pixels)
+{
+    for (uint32_t x = 0; x + 2 <= pixels; x += 2, in += 4, out += 5) {
+        uint64_t v = 0;
+
+        for (unsigned i = 0; i < 4; i++) {
+            v |= (uint64_t)(in[i] << 2) << (10 * i);
+        }
+        stl_le_p(out, v);
+        out[4] = v >> 32;
+    }
+}
+
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc)
 {
     g_autofree uint8_t *src = NULL, *dst = NULL;
@@ -8766,7 +8934,10 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
 
     cp_aic_port_get(rd, &in);
     cp_aic_port_get(wr, &out);
-    sw = in.lb / 2, sh = in.lines, dw = out.lb / 2, dh = out.lines;
+    /* [O] the scaler words give the pixel widths; a line of 2.5 bytes per pixel is 10-bit (still development) */
+    bool deep = in.lb == (sc[0x28 / 4] >> 16) / 2 * 5 && out.lb == (sc[0x2C / 4] >> 16) / 2 * 5;
+
+    sw = deep ? in.lb / 5 * 2 : in.lb / 2, sh = in.lines, dw = deep ? out.lb / 5 * 2 : out.lb / 2, dh = out.lines;
     if (!(sc[0] & 1) || !cp_rc_bounded(&in) || !cp_rc_bounded(&out) || !hstep || !vstep ||
         sc[0x28 / 4] != (sw << 16 | sh) || sc[0x2C / 4] != (dw << 16 | dh)) {
         return "scaler and port geometry do not describe a resize";
@@ -8777,7 +8948,22 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     if (why) {
         return why;
     }
-    a6700_rc_scale(src, in.lb, sw, sh, dst, out.lb, dw, dh, hstep, vstep);
+    if (deep) {
+        g_autofree uint8_t *a = g_malloc((size_t)sw * 2 * sh), *b = g_malloc((size_t)dw * 2 * dh);
+
+        if (wr[0] & CP_RC_REVERSE) {
+            return "a mirrored 10-bit resize is not decoded";
+        }
+        for (uint32_t y = 0; y < sh; y++) {
+            cp_rc_10to8(src + (size_t)y * in.lb, a + (size_t)y * sw * 2, sw);
+        }
+        a6700_rc_scale(a, sw * 2, sw, sh, b, dw * 2, dw, dh, hstep, vstep);
+        for (uint32_t y = 0; y < dh; y++) {
+            cp_rc_8to10(b + (size_t)y * dw * 2, dst + (size_t)y * out.lb, dw);
+        }
+    } else {
+        a6700_rc_scale(src, in.lb, sw, sh, dst, out.lb, dw, dh, hstep, vstep);
+    }
     if (wr[0] & CP_RC_REVERSE) {
         /*
          * [I] +0x00 bit 3: the port runs backwards from its start address, which is the line's last pixel
@@ -8813,7 +8999,7 @@ static void cp_rc_irq_update(unsigned n)
 static void cp_rc_run(void *opaque)
 {
     unsigned n = (uintptr_t)opaque;
-    uint32_t *regs = cp_rc_regs[n], *rd = &regs[CP_RC_R_PORT >> 2], *wr = &regs[CP_RC_W_PORT >> 2];
+    uint32_t *regs = cp_rc_regs[n], *rd = &regs[CP_RC_R_PORT >> 2], *wr = &regs[cp_rc_wport(n) >> 2];
     const uint32_t *sc = &regs[0x1000 >> 2];
     const char *why;
     bool fill;
@@ -8826,6 +9012,20 @@ static void cp_rc_run(void *opaque)
         why = cp_rc_fill(wr);
     } else if (!(rd[0] & 1)) {
         return;                     /* the read port is not started yet; its GO schedules the job again */
+    } else if (rd[0] & CP_RC_LINK) {
+        /* a unit of the development chain: nothing to read; only a memory destination gets a picture */
+        why = NULL;
+        if (!(wr[0] & CP_RC_LINK)) {
+            why = n >= CP_RC_SCN0 && n < CP_RC_SCN0 + 4 ?
+                  cp_develop(cp_rc_page[n] + CP_RC_W_PORT, cp_rc_page[CP_RC_SCN0] + CP_RC_W_PORT,
+                             CP_DEV_SCN_W, CP_DEV_SCN_H) :
+                  "link source into memory on an engine that is not decoded";
+        }
+        if (n == CP_RC_DST0) {
+            /* [A] the units in front of DST (TDL, the CamCore raw read ports) are done with their input */
+            cp_dev_ports_idle(0xF40A0000ULL);
+            cp_dev_ports_idle(CP_DEV_RAW_PORT - 0x200);
+        }
     } else if ((rd[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC || (wr[0] & CP_RC_FORMAT) != CP_RC_FORMAT_YC) {
         why = "port format is not decoded";
     } else if ((rd[0] & (CP_RC_REVERSE | 0x10)) || (wr[0] & 0x10)) {
@@ -8843,7 +9043,7 @@ static void cp_rc_run(void *opaque)
         return;
     }
     wr[0] &= ~1u;
-    regs[0] |= 1u << 4;             /* the write port's nibble */
+    regs[0] |= 1u << (cp_rc_wport(n) - CP_RC_R_PORT) / 0x80 * 4;    /* the write port's nibble */
     if (!fill) {
         rd[0] &= ~1u;
         regs[0] |= 1u;
@@ -8864,7 +9064,7 @@ static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
     while (n < ARRAY_SIZE(cp_rc_page) && cp_rc_page[n] != page) {
         n++;
     }
-    if (n == ARRAY_SIZE(cp_rc_page) || (off != 0 && off != 8 && off != CP_RC_R_PORT && off != CP_RC_W_PORT)) {
+    if (n == ARRAY_SIZE(cp_rc_page) || (off != 0 && off != 8 && off != CP_RC_R_PORT && off != cp_rc_wport(n))) {
         return false;
     }
     regs = &r->r[(page - r->base) >> 2];
@@ -8874,7 +9074,7 @@ static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
     } else {
         r->r[word >> 2] = v;
     }
-    if ((off == CP_RC_R_PORT || off == CP_RC_W_PORT) && (v & 1)) {
+    if ((off == CP_RC_R_PORT || off == cp_rc_wport(n)) && (v & 1)) {
         timer_mod(cp_rc_timer[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_RC_NS);
     }
     cp_rc_irq_update(n);
