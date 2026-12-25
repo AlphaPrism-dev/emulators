@@ -9225,11 +9225,14 @@ static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned
     if (out.gap > 0 && out.gap <= CP_RC_MAX) {     /* a strip of a picture one pitch wide, at its address */
         pitch = out.lb + out.gap;
         width = pitch / 5 * 4;
-        x0 = core * dw % width;         /* [I] core n writes strip n; a buffer need not be pitch aligned */
     }
-    if (!(sc[0] & 1) || !cp_rc_bounded(&out) || (dw & 3) || dh != out.lines || out.lb != dw / 4 * 5) {
+    if (!width || !(sc[0] & 1) || !cp_rc_bounded(&out) || (dw & 3) || dh != out.lines || out.lb != dw / 4 * 5) {
         return "link source: the write port is not a 10-bit plane of the scaler's size";
     }
+    if (width != dw) {
+        x0 = core * dw % width;         /* [I] core n writes strip n; a buffer need not be pitch aligned */
+    }
+    cp_scene_expose(0);
     dst = g_malloc0((size_t)out.lb * dh);
     for (uint32_t y = 0, was = 0; y < dh; y++) {
         uint8_t *line = dst + (size_t)y * out.lb;
@@ -9330,6 +9333,7 @@ static void cp_rc_irq_update(unsigned n)
  * A resize fed by the sensor stream (movie mode) ends with the frame it processes: it takes the next frame that starts
  * after its GO [I].  The display path arms its count of the two halves only after it has set the job up
  * (DispImageProtector, 0x4B1BAC), so an end shortly after the GO leaves that count wrong for good.
+ * The three words are in the boot checkpoint only, not in savevm rungs (nor is cp_dev_still).
  */
 static uint32_t cp_rc_wait, cp_rc_taken, cp_rc_passed;     /* bit per engine */
 
@@ -9358,7 +9362,10 @@ static void cp_rc_run(void *opaque)
     bool fill;
 
     if (!(wr[0] & 1)) {
-        return;                     /* stopped before it ran */
+        cp_rc_wait &= ~(1u << n);   /* stopped before it ran: the next job waits for its own frame */
+        cp_rc_taken &= ~(1u << n);
+        cp_rc_passed &= ~(1u << n);
+        return;
     }
     fill = wr[0] & CP_RC_FILL;
     if (fill) {
@@ -11609,10 +11616,12 @@ static const char *cp_still_write(const uint32_t *regs, const uint32_t *left, un
      * frame buffer's start.  The buffer itself need not be a multiple of the pitch: the second of two quick shots gets
      * one at 0xd80000 [O er-7].
      */
-    if (p.lo < l.lo) {
+    uint64_t pa = p.lo + ((uint64_t)(p.hi & 0xFF) << 24), la = l.lo + ((uint64_t)(l.hi & 0xFF) << 24);
+
+    if (pa < la) {
         return "strip lies left of port 0's strip";
     }
-    x0 = (p.lo - l.lo) % width;
+    x0 = (pa - la) % width;
     if (x0 + p.lb > width || x0 % A6700_ARW2_SPAN) {
         return "strip does not fit its line pitch";
     }
