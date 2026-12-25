@@ -90,6 +90,7 @@ cp "$HERE/hw/misc/a6700-ddr.h" "$SRC/hw/misc/a6700-ddr.h"
 cp "$HERE/hw/misc/a6700-imola.c" "$SRC/hw/misc/a6700-imola.c"
 cp "$HERE/hw/misc/a6700-imola.h" "$SRC/hw/misc/a6700-imola.h"
 cp "$HERE/hw/misc/a6700-sabin.h" "$SRC/hw/misc/a6700-sabin.h"
+cp "$HERE/hw/misc/a6700-cpaudio.h" "$SRC/hw/misc/a6700-cpaudio.h"
 cp "$HERE/hw/arm/sony-a6700-darwin.c" "$SRC/hw/arm/sony-a6700-darwin.c"
 python3 - "$SRC/hw/arm/Kconfig" <<'PY'
 import re, sys

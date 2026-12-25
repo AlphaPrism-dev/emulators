@@ -71,6 +71,7 @@
 #include "a6700-sha.h"
 #include "a6700-snap.h"
 #include "hw/misc/a6700-sabin.h"
+#include "hw/misc/a6700-cpaudio.h"
 #include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-aspi.h"
@@ -1014,6 +1015,7 @@ typedef struct SonyA6700CpState {
     uint32_t defon_explicit; /* E9605: CP_DEFON_* bits the command line set explicitly */
     uint64_t defon2_explicit; /* 2026-12-13 owner decision: CP_DEFON2_* bits set explicitly */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
+    bool cp_audio;           /* audio DMA 0xF48A1000: silence, 48 kHz */
     bool cp_sacore;          /* SA / ZIMA cores: end of job at command level */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
@@ -15834,6 +15836,10 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                      "[A], +0xD0 commands complete at once [A], lane RX valid stays 0 [I]) and link controller "
                      "0xF3490000 (plain storage, lock status stays 0 [I])\n");
     }
+    if (s->cp_audio) {
+        a6700_cpaudio_create(sysmem, 2);    /* above cp-store-f48a1 */
+        error_printf("sony-a6700-cp: cp-audio=on: audio DMA 0xF48A1000, 48 kHz, silence [A]\n");
+    }
     if (s->cp_sacore) {
         for (unsigned n = 0; n < 5; n++) {
             /* above cp-isp's plain storage at the same pages */
@@ -17941,6 +17947,16 @@ static void cp_set_sio_window(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->defon2_explicit |= CP_DEFON2_SIO_WINDOW;
 }
 
+static bool cp_get_audio(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_audio;
+}
+
+static void cp_set_audio(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_audio = value;
+}
+
 static bool cp_get_sacore(Object *obj, Error **errp)
 {
     return SONY_A6700_CP_MACHINE(obj)->cp_sacore;
@@ -18386,6 +18402,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     SONY_A6700_CP_MACHINE(obj)->dma330 = true;
     SONY_A6700_CP_MACHINE(obj)->cp_jpeg = true;
     SONY_A6700_CP_MACHINE(obj)->cp_sacore = true;
+    SONY_A6700_CP_MACHINE(obj)->cp_audio = true;
     SONY_A6700_CP_MACHINE(obj)->cp_gpe = g_strdup("sync");
     SONY_A6700_CP_MACHINE(obj)->mtg_recv_tick = true;
     SONY_A6700_CP_MACHINE(obj)->mtg_status = true;
@@ -19016,6 +19033,12 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "never started' reading is superseded by E9862); "
                                           "per-register semantics stay [U], no protocol traffic "
                                           "fabricated; default: on");
+    object_class_property_add_bool(oc, "cp-audio", cp_get_audio, cp_set_audio);
+    object_class_property_set_description(oc, "cp-audio",
+                                          "[model] CP audio DMA 0xF48A1000 (three ports): the "
+                                          "address advances at 48 kHz while a port runs, capture "
+                                          "is silence [A], no interrupt, no events; default: on, "
+                                          "=off for a control");
     object_class_property_add_bool(oc, "cp-sacore", cp_get_sacore, cp_set_sacore);
     object_class_property_set_description(oc, "cp-sacore",
                                           "[model] CP SA / ZIMA cores 0xF5440000..0xF5480000: a "

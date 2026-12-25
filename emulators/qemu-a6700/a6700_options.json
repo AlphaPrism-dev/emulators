@@ -738,6 +738,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-audio": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-bootmode": {
     "group": "param",
     "type": "uint32"
