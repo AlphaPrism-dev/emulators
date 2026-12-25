@@ -6,16 +6,11 @@
 #ifndef A6700_LENS_H
 #define A6700_LENS_H
 
-/* The DMAC 0 register page whose channels 0 and 1 the CP uses for the lens UART. */
-#define A6700_LENS_DMAC_BASE  0xF1058000ULL
-#define A6700_LENS_DMAC_SIZE  0x140
-
 /*
- * gpio: the CP a6700-gpio (lens pins); dmac_irq: the GIC input of INTID 0x17B; sysmem: the CP
- * address space the DMA channels move bytes in; mf: the lens's AF/MF switch stands at MF.
+ * gpio: the CP a6700-gpio (lens pins); mf: the lens's AF/MF switch stands at MF.  Its UART DMA runs
+ * through the PL080 (a6700-pl080.c), which must exist before this.
  */
-void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq,
-                       bool mf);
+void a6700_lens_create(DeviceState *gpio, bool mf);
 
 /* The aperture the lens stands at: 0x1000 + 256 * Av (N^2 = 2^Av); F2.8 before the lens exists. */
 uint16_t a6700_lens_aperture(void);

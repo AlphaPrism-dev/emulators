@@ -73,6 +73,7 @@
 #include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-aspi.h"
+#include "../misc/a6700-pl080.h"
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-arw2.h"
 #include "../misc/a6700-develop.h"
@@ -10220,8 +10221,7 @@ static MemoryRegion *cp_create_regs(MemoryRegion *sysmem, const char *name,
  * 0x159 + n (ctrl 1); the manager ISR reads FSRC, so the abort line -> INTID 0x158 / 0x179.
  * [A] PNS/INS all non-secure and manager non-secure at reset (as on the AP: the DMAGO ns bit is
  * set). The DMA master is the CP system address space (CP VA = PA for the code and data seen so
- * far [A]). The per-channel config page 0xF1058000 + ctrl*0x1000 + ch*0x20 + 0x100..0x110
- * (0xBDA084..0xBDA3BA write-then-read-back) is plain storage [A]: no meaning is attached.
+ * far [A]). The pages at 0xF1058000 / 0xF1059000 are two PL080 (hw/misc/a6700-pl080.c).
  */
 static void cp_create_dma330(MemoryRegion *sysmem, DeviceState *gic)
 {
@@ -10249,12 +10249,8 @@ static void cp_create_dma330(MemoryRegion *sysmem, DeviceState *gic)
             sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, c[k].chan_intid + i - 32));
         }
     }
-    if (!cp_aspi) {
-        cp_create_regs(sysmem, "cp-dma330-chcfg", 0xF1058000, 0x2000, false);
-    }
     error_printf("sony-a6700-cp: cp-dma330=on (E9428): pl330 x2 at 0x%llx/0x%llx, events -> "
-                 "INTID 312..319 / 345..352, abort -> 344 / 377; 0xF1058000 config pages as "
-                 "storage [A]\n", (unsigned long long)CP_DMA0_BASE,
+                 "INTID 312..319 / 345..352, abort -> 344 / 377\n", (unsigned long long)CP_DMA0_BASE,
                  (unsigned long long)CP_DMA1_BASE);
 }
 
@@ -15843,6 +15839,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             error_printf("sony-a6700-cp: cp-dma330=on replaces cp-dma-window\n");
         }
         cp_create_dma330(sysmem, gic);
+        a6700_pl080_create(sysmem, gic);
         if (cp_aspi) {
             a6700_aspi_create_cp(sysmem, gic);
         }
@@ -16250,7 +16247,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (cp_lens) {
         if (s->cp_gpioint && s->dma330) {
             cp_lens_v = true;
-            a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32), cp_lens_mf);
+            a6700_lens_create(gpio, cp_lens_mf);
             /*
              * With a lens mounted the CP's Camera::ZPD sequencer (phase-detect AF) strobes
              * 0xF13B1F00 (0xB41132).  [U] unit: plain storage, so its completion poll (0xB40E3C,
@@ -19067,7 +19064,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(with cp-camcore-events) (default: on)");
     object_class_property_add_bool(oc, "cp-aspi", cp_get_aspi, cp_set_aspi);
     object_class_property_set_description(oc, "cp-aspi",
-        "[model] the CP's SPI master 0xF101C000 with PL080 DMA 0xF1058000 and Adam's slave PL022; data and "
+        "[model] the CP's SPI master 0xF101C000 (DMA by the PL080) and Adam's slave PL022; data and "
         "status phases [U]; default on");
     object_class_property_add_bool(oc, "cp-lens-mf", cp_get_lens_mf, cp_set_lens_mf);
     object_class_property_set_description(oc, "cp-lens-mf",

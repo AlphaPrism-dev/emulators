@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * ILCE-6700 "ASPI": the CP's SPI master at 0xF101C000, its PL080 DMA controllers and the Adam PL022 slave on the
- * other end of the wires.  See a6700-aspi.c.
+ * ILCE-6700 "ASPI": the CP's SPI master at 0xF101C000 and the Adam PL022 slave on the other end of the
+ * wires.  See a6700-aspi.c.
  */
 #ifndef A6700_ASPI_H
 #define A6700_ASPI_H
 
 /* DeviceState and MemoryRegion come from qemu/typedefs.h (qemu/osdep.h); include this after osdep. */
 
-/* CP side: SSI units at 0xF101C000 (unit 0 interrupt = CP INTID 410) and PL080 x2 at 0xF1058000 (INTIDs 378 + n). */
+/* CP side: SSI units at 0xF101C000 (unit 0 interrupt = CP INTID 410), clients of the PL080 (create that first). */
 void a6700_aspi_create_cp(MemoryRegion *sysmem, DeviceState *gic);
 /*
  * Adam side: the slave PL022 at 0x01009000 in Adam's space (Adam INTID 65), with its DMA unit at 0x0100B000, whose

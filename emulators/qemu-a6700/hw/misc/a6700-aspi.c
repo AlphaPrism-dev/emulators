@@ -9,11 +9,8 @@
  * 0x62D868, live RAM descriptor).  Register meanings are the public DW_apb_ssi ones [I].  Unit 1 has no slave and no
  * interrupt [U].
  *
- * CP DMA, two ARM PL080 at 0xF1058000 / 0xF1059000 (driver 0xBDA0xx..0xBDA9xx [O]: SrcAddr/DestAddr/LLI/Control/
- * Configuration at 0x100 + ch * 0x20, IntStatus +0x00, IntTCClear +0x08, IntErrClr +0x10): ISR of logical channel n
- * (controller 0: 0..7, 1: 8..15) is CP INTID 378 + n [O live RAM descriptors, handlers 0xBDA8D0..].  Only channels
- * whose source or destination is an SSI data register run (request lines 4 TX, 5 RX [O table 0xFC0950]); every
- * other channel keeps the written words and does nothing [U]: its peripheral is not modelled.
+ * CP DMA: the PL080 of a6700-pl080.c, request lines 4 (transmit) and 5 (receive) [O table 0xFC0950], wired to unit 0
+ * [I].
  *
  * Adam side, PL022 SSP0 at 0x01009000 in slave mode (QEMU's pl022 is master only).  Adam's own driver (0xFE3Cxxx..
  * 0xFE3Exxx) runs on it, by polling or by interrupt; the four lines INTID 65..68 share one handler [O], so the
@@ -45,13 +42,14 @@
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
 #include "a6700-aspi.h"
+#include "a6700-pl080.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define ASPI_BASE       0xF101C000u
 #define ASPI_UNITS      2
 #define ASPI_INTID      410
-#define PL080_BASE      0xF1058000u
-#define PL080_INTID0    378
+#define LINE_TX         4           /* PL080 request lines of unit 0 */
+#define LINE_RX         5
 #define ADAM_SSP0_BASE  0x01009000u
 #define ADAM_SSP0_INTID 65
 #define ADAM_DMA_INTID  73
@@ -111,16 +109,11 @@ static struct {
 } ssp;
 
 static struct {
-    uint32_t word[0x1000 / 4];      /* every register as written; the status words below override */
-    uint32_t tc;                    /* raw terminal count, one bit per channel */
-} dmac[2];
-
-static struct {
     bool armed;
     uint32_t done;                  /* bytes moved */
 } sdma[2];
 
-static qemu_irq ssi_irq, ssp_irq, dmac_irq[16], sdma_irq[2];
+static qemu_irq ssi_irq, ssp_irq, sdma_irq[2];
 static uint32_t *sdma_reg;          /* the machine's words and space, set at creation */
 static AddressSpace *sdma_as;
 static unsigned aspi_logs;
@@ -167,61 +160,20 @@ static void ssi_update(unsigned u)
     }
 }
 
-/* The PL080 channel (0..15) that is enabled with register +off equal to the data register of unit u, or -1. */
-static int dma_channel(unsigned u, unsigned off)
+/* The channel that unit u's DMA request reaches in one direction (to_mem: receive), or -1; only unit 0 is wired [I]. */
+static int dma_channel(unsigned u, bool to_mem)
 {
-    uint32_t dr = ASPI_BASE + u * 0x100 + SSI_DR;
-
-    for (unsigned n = 0; n < 16; n++) {
-        const uint32_t *c = &dmac[n / 8].word[(0x100 + (n % 8) * 0x20) / 4];
-
-        if ((c[4] & 1) && c[off / 4] == dr) {
-            return n;
-        }
-    }
-    return -1;
+    return u ? -1 : a6700_pl080_channel(to_mem ? LINE_RX : LINE_TX, to_mem);
 }
 
-static void dma_update(unsigned n)
+/* One 16-bit frame through channel n. */
+static uint16_t dma_word(int n, uint16_t v)
 {
-    const uint32_t *c = &dmac[n / 8].word[(0x100 + (n % 8) * 0x20) / 4];
-
-    qemu_set_irq(dmac_irq[n], (dmac[n / 8].tc >> (n % 8) & 1) && (c[4] & (1u << 15)));
-}
-
-/* One 16-bit word from (to_ram false) or to memory through channel n; ends the channel at count 0. */
-static uint16_t dma_word(unsigned n, bool to_ram, uint16_t v)
-{
-    uint32_t *c = &dmac[n / 8].word[(0x100 + (n % 8) * 0x20) / 4];
-    uint32_t ctrl = c[3];
-    unsigned swidth = 1u << MIN((ctrl >> 18) & 7, 2);
-    uint32_t left = (ctrl & 0xFFF) * swidth;       /* bytes, in source units */
-    uint32_t *addr = &c[to_ram ? 1 : 0];
     uint8_t b[2];
 
-    if (left >= 2) {
-        if (to_ram) {
-            stw_le_p(b, v);
-            address_space_write(&address_space_memory, *addr, MEMTXATTRS_UNSPECIFIED, b, 2);
-        } else {
-            address_space_read(&address_space_memory, *addr, MEMTXATTRS_UNSPECIFIED, b, 2);
-            v = lduw_le_p(b);
-        }
-        if (ctrl & (1u << (to_ram ? 27 : 26))) {
-            *addr += 2;
-        }
-        left -= 2;
-        /* TransferSize counts whole source units; a half-done 32-bit unit keeps its count */
-        c[3] = (ctrl & ~0xFFFu) | DIV_ROUND_UP(left, swidth);
-    }
-    if (!left) {
-        c[4] &= ~1u;
-        if (ctrl & (1u << 31)) {
-            dmac[n / 8].tc |= 1u << (n % 8);
-        }
-        dma_update(n);
-    }
-    return v;
+    stw_le_p(b, v);
+    a6700_pl080_move(n, b, 2);
+    return lduw_le_p(b);
 }
 
 /* Adam's DMA: what the PL022's requests move now. */
@@ -310,7 +262,7 @@ static void aspi_pump(void)
             int ch = -1;
 
             if (tmod == 2) {
-                int rxch = (dmacr & 1) ? dma_channel(u, 0x00) : -1;
+                int rxch = (dmacr & 1) ? dma_channel(u, true) : -1;
 
                 if (!ssi[u].rx_left || !linked || !ssp.tx.n || (rxch < 0 && ssi[u].rx.n >= M_FIFO)) {
                     break;
@@ -325,14 +277,14 @@ static void aspi_pump(void)
                 ssi[u].got++;
                 sdma_run();
                 if (rxch >= 0) {
-                    dma_word(rxch, true, in);
+                    dma_word(rxch, in);
                 } else {
                     fifo_push(&ssi[u].rx, in);
                 }
                 continue;
             }
             if (!ssi[u].tx.n) {
-                ch = (dmacr & 2) ? dma_channel(u, 0x04) : -1;
+                ch = (dmacr & 2) ? dma_channel(u, false) : -1;
                 if (ch < 0) {
                     break;
                 }
@@ -340,7 +292,7 @@ static void aspi_pump(void)
             if ((linked && ssp.rx.n >= S_FIFO) || (tmod == 0 && ssi[u].rx.n >= M_FIFO)) {
                 break;
             }
-            out = ch < 0 ? fifo_pop(&ssi[u].tx) : dma_word(ch, false, 0);
+            out = ch < 0 ? fifo_pop(&ssi[u].tx) : dma_word(ch, 0);
             if (linked) {
                 if (ssp.tx.n) {
                     in = fifo_pop(&ssp.tx);
@@ -465,62 +417,6 @@ static const MemoryRegionOps ssi_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-/* ---------------------------------------------------------------- CP: PL080 */
-
-static uint64_t dmac_read(void *opaque, hwaddr off, unsigned size)
-{
-    unsigned k = off >> 12, r = off & 0xFFC;
-    uint32_t masked = 0;
-
-    for (unsigned i = 0; i < 8; i++) {
-        if (dmac[k].word[(0x110 + i * 0x20) / 4] & (1u << 15)) {
-            masked |= dmac[k].tc & (1u << i);
-        }
-    }
-    switch (r) {
-    case 0x00: return masked;                       /* IntStatus */
-    case 0x04: return masked;                       /* IntTCStatus */
-    case 0x0C: return 0;                            /* IntErrorStatus */
-    case 0x14: return dmac[k].tc;                   /* RawIntTCStatus */
-    case 0x18: return 0;
-    default:   return dmac[k].word[r / 4];
-    }
-}
-
-static void dmac_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
-{
-    unsigned k = off >> 12, r = off & 0xFFC;
-
-    if (r == 0x08) {
-        dmac[k].tc &= ~val;
-        for (unsigned i = 0; i < 8; i++) {
-            dma_update(k * 8 + i);
-        }
-        return;
-    }
-    dmac[k].word[r / 4] = val;
-    if (r >= 0x100 && r < 0x200 && (r & 0x1F) == 0x10) {
-        unsigned n = k * 8 + (r - 0x100) / 0x20;
-
-        if ((val & 1) && aspi_logs < 40 && (dmac[k].word[(r - 0x10) / 4] == ASPI_BASE + SSI_DR
-                                            || dmac[k].word[(r - 0xC) / 4] == ASPI_BASE + SSI_DR)) {
-            aspi_logs++;
-            error_printf("a6700-aspi: DMA channel %u start: src 0x%x dst 0x%x control 0x%x config 0x%x\n", n,
-                         dmac[k].word[(r - 0x10) / 4], dmac[k].word[(r - 0xC) / 4],
-                         dmac[k].word[(r - 0x4) / 4], (unsigned)val);
-        }
-        dma_update(n);
-        aspi_pump();
-    }
-}
-
-static const MemoryRegionOps dmac_ops = {
-    .read = dmac_read,
-    .write = dmac_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
-
 /* ---------------------------------------------------------------- Adam: PL022 slave */
 
 static uint64_t ssp_read(void *opaque, hwaddr off, unsigned size)
@@ -586,6 +482,12 @@ static const MemoryRegionOps ssp_ops = {
 
 /* ---------------------------------------------------------------- creation */
 
+/* A DMA channel of the SPI's request lines was switched. */
+static void aspi_request(void *opaque)
+{
+    aspi_pump();
+}
+
 static void aspi_map(MemoryRegion *space, const MemoryRegionOps *ops, const char *name, hwaddr base, hwaddr size)
 {
     MemoryRegion *mr = g_new0(MemoryRegion, 1);
@@ -597,13 +499,11 @@ static void aspi_map(MemoryRegion *space, const MemoryRegionOps *ops, const char
 void a6700_aspi_create_cp(MemoryRegion *sysmem, DeviceState *gic)
 {
     ssi_irq = qdev_get_gpio_in(gic, ASPI_INTID - 32);
-    for (unsigned n = 0; n < 16; n++) {
-        dmac_irq[n] = qdev_get_gpio_in(gic, PL080_INTID0 + n - 32);
-    }
     aspi_map(sysmem, &ssi_ops, "cp-aspi", ASPI_BASE, ASPI_UNITS * 0x100);
-    aspi_map(sysmem, &dmac_ops, "cp-pl080", PL080_BASE, 0x2000);
-    error_printf("sony-a6700-cp: cp-aspi: SPI master 0x%x (INTID %u), PL080 x2 0x%x (INTIDs %u..%u)\n",
-                 ASPI_BASE, ASPI_INTID, PL080_BASE, PL080_INTID0, PL080_INTID0 + 15);
+    a6700_pl080_client(LINE_TX, aspi_request, NULL);
+    a6700_pl080_client(LINE_RX, aspi_request, NULL);
+    error_printf("sony-a6700-cp: cp-aspi: SPI master 0x%x (INTID %u), DMA request lines %u/%u\n",
+                 ASPI_BASE, ASPI_INTID, LINE_TX, LINE_RX);
 }
 
 void a6700_aspi_create_adam(MemoryRegion *space, DeviceState *gic, uint32_t *dma_regs, AddressSpace *as)

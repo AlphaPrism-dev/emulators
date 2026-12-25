@@ -10,9 +10,8 @@
  *     when it goes off (power-off 0x400600 then waits for P3.2 = 0) the lens releases its lines.
  *   - After the handshake P17.22 frames the lens's transmissions; its fall is the CS interrupt
  *     (INTID 0x136) on which the CP reads how far the RX DMA got and arms the next one.
- *   - UART PL011 0xF1001000 moved by the DMAC at 0xF1058000 (PL080 register layout): channel 0
- *     receives (source request 9), channel 1 transmits (destination request 8, words), TC
- *     interrupt INTID 0x17B.  The UART itself stays QEMU's pl011 (its FIFOs stay empty).
+ *   - UART PL011 0xF1001000 moved by the PL080 (a6700-pl080.c): receive on request line 9, transmit
+ *     on request line 8 (words).  The UART itself stays QEMU's pl011 (its FIFOs stay empty).
  * Frames and replies: a6700-lens-proto.h.
  * [A] reply times and edge delays.
  */
@@ -27,6 +26,7 @@
 #include "system/reset.h"
 #include "a6700-lens.h"
 #include "a6700-lens-proto.h"
+#include "a6700-pl080.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "../arm/a6700-snap.h"
 
@@ -35,16 +35,10 @@
 #define LENS_REPLY_NS     200000    /* [A] from the end of the CP's frame to the lens's CS */
 #define LENS_QUEUE        4
 
-#define DMAC_CH(ch, r)    ((0x100 + (ch) * 0x20 + (r)) / 4)
-#define CH_SRC            0x00
-#define CH_DST            0x04
-#define CH_CTRL           0x0C
-#define CH_CFG            0x10
-#define CH_RX             0
-#define CH_TX             1
+#define LINE_TX           8         /* PL080 request lines of the lens UART */
+#define LINE_RX           9
 
 typedef struct A6700Lens {
-    uint32_t regs[A6700_LENS_DMAC_SIZE / 4];
     /* pins as the CP drives them */
     bool p5_7, p3_3, p11_22;
     bool comm;                  /* handshake done: P17.22 frames lens transmissions */
@@ -56,12 +50,9 @@ typedef struct A6700Lens {
     bool sending;               /* P17.22 high for q[qhead] */
     uint32_t nwarn;
     /* host handles */
-    MemoryRegion mr;
     qemu_irq cs_body;           /* P17.22 */
     qemu_irq data_in;           /* P3.2 */
-    qemu_irq dmac_irq;
     QEMUTimer *t_cs, *t_data, *t_tx, *t_rx;
-    AddressSpace *as;
 } A6700Lens;
 
 static A6700Lens lens;
@@ -76,11 +67,6 @@ static A6700Lens lens;
 static int64_t lens_now(void)
 {
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-}
-
-static void lens_dmac_irq_update(void)
-{
-    qemu_set_irq(lens.dmac_irq, lens.regs[0] != 0);
 }
 
 /* A complete frame from the CP: queue the lens's answer for the wire. */
@@ -153,24 +139,36 @@ void a6700_lens_vd(void)
 /* TX DMA finished (the time of the bytes on the wire has passed). */
 static void lens_tx_done(void *opaque)
 {
-    uint32_t cfg = lens.regs[DMAC_CH(CH_TX, CH_CFG)];
-    unsigned n = (lens.regs[DMAC_CH(CH_TX, CH_CTRL)] & 0xFFF) * 4;
-    uint8_t f[LENS_FRAME_MAX];
+    int ch = a6700_pl080_channel(LINE_TX, false);
+    uint8_t f[LENS_FRAME_MAX], rest[64];
+    unsigned n;
     bool read_ok;
 
-    n = MIN(n, sizeof(f));
-    read_ok = address_space_read(lens.as, lens.regs[DMAC_CH(CH_TX, CH_SRC)], MEMTXATTRS_UNSPECIFIED, f, n)
-              == MEMTX_OK;
+    if (ch < 0) {
+        return;
+    }
+    n = MIN(a6700_pl080_left(ch), sizeof(f));
+    read_ok = a6700_pl080_move(ch, f, n);
     if (!read_ok) {
         lens_warn("TX source not readable, reply of %u bytes dropped\n", n);
     }
-    lens.regs[DMAC_CH(CH_TX, CH_CFG)] = cfg & ~1u;
-    lens.regs[DMAC_CH(CH_TX, CH_CTRL)] &= ~0xFFFu;
-    lens.regs[0] |= 1u << CH_TX;            /* IntStatus */
-    lens.regs[1] |= 1u << CH_TX;            /* IntTCStatus */
-    lens_dmac_irq_update();
+    while (a6700_pl080_left(ch) && a6700_pl080_move(ch, rest, sizeof(rest))) {
+        /* more than a frame: the wire takes it, the lens does not read it */
+    }
     if (lens.comm && read_ok) {
         lens_receive(f, n);
+    }
+}
+
+/* A transmit channel was switched on or off. */
+static void lens_tx_request(void *opaque)
+{
+    int ch = a6700_pl080_channel(LINE_TX, false);
+
+    if (ch < 0) {
+        timer_del(lens.t_tx);
+    } else if (!timer_pending(lens.t_tx)) {
+        timer_mod(lens.t_tx, lens_now() + (int64_t)a6700_pl080_left(ch) * LENS_BYTE_NS);
     }
 }
 
@@ -178,7 +176,7 @@ static void lens_tx_done(void *opaque)
 static void lens_rx_step(void *opaque)
 {
     unsigned len;
-    uint32_t ctrl, room;
+    int ch;
 
     if (!lens.comm || !lens.qcount) {
         return;
@@ -190,20 +188,9 @@ static void lens_rx_step(void *opaque)
         timer_mod(lens.t_rx, lens_now() + (int64_t)len * LENS_BYTE_NS);
         return;
     }
-    ctrl = lens.regs[DMAC_CH(CH_RX, CH_CTRL)];
-    room = ctrl & 0xFFF;
-    if ((lens.regs[DMAC_CH(CH_RX, CH_CFG)] & 1) && len <= room) {
-        address_space_write(lens.as, lens.regs[DMAC_CH(CH_RX, CH_DST)], MEMTXATTRS_UNSPECIFIED,
-                            lens.q[lens.qhead], len);
-        lens.regs[DMAC_CH(CH_RX, CH_DST)] += len;
-        lens.regs[DMAC_CH(CH_RX, CH_CTRL)] = ctrl - len;
-        if (len == room) {
-            /* terminal count: a PL080 channel stops and sets its TC status, as lens_tx_done does */
-            lens.regs[DMAC_CH(CH_RX, CH_CFG)] &= ~1u;
-            lens.regs[0] |= 1u << CH_RX;    /* IntStatus */
-            lens.regs[1] |= 1u << CH_RX;    /* IntTCStatus */
-            lens_dmac_irq_update();
-        }
+    ch = a6700_pl080_channel(LINE_RX, true);
+    if (ch >= 0 && len <= a6700_pl080_left(ch)) {
+        a6700_pl080_move(ch, lens.q[lens.qhead], len);
     } else {
         lens_warn("RX DMA not armed for a reply of %u bytes\n", len);
     }
@@ -266,45 +253,8 @@ static void lens_pin(void *opaque, int n, int level)
     }
 }
 
-static uint64_t lens_dmac_read(void *opaque, hwaddr off, unsigned size)
-{
-    return lens.regs[off / 4];
-}
-
-static void lens_dmac_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
-{
-    unsigned i = off / 4;
-    uint32_t old = lens.regs[i];
-
-    if (off == 0x08) {                      /* IntTCClear */
-        lens.regs[0] &= ~val;
-        lens.regs[1] &= ~val;
-        lens_dmac_irq_update();
-        return;
-    }
-    lens.regs[i] = val;
-    if (i == DMAC_CH(CH_TX, CH_CFG)) {
-        /* memory to peripheral (flow type 1), destination request 8 = the lens UART */
-        if ((val & 1) && !(old & 1) && ((val >> 11) & 7) == 1 && ((val >> 6) & 0xF) == 8) {
-            unsigned n = (lens.regs[DMAC_CH(CH_TX, CH_CTRL)] & 0xFFF) * 4;
-
-            timer_mod(lens.t_tx, lens_now() + (int64_t)n * LENS_BYTE_NS);
-        } else if (!(val & 1)) {
-            timer_del(lens.t_tx);
-        }
-    }
-}
-
-static const MemoryRegionOps lens_dmac_ops = {
-    .read = lens_dmac_read,
-    .write = lens_dmac_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
-
 static void lens_reset(void *opaque)
 {
-    memset(lens.regs, 0, sizeof(lens.regs));
     lens.p5_7 = lens.p3_3 = lens.p11_22 = false;
     lens.proto.av = AV_F2_8;
     lens.proto.focus = FOCUS_MID;
@@ -313,7 +263,7 @@ static void lens_reset(void *opaque)
     lens_power_off();
 }
 
-void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq, bool mf)
+void a6700_lens_create(DeviceState *gpio, bool mf)
 {
     static const int outs[] = { 5 * 32 + 7, 3 * 32 + 3, 11 * 32 + 22 };
     A6700SnapBlob *b;
@@ -321,25 +271,18 @@ void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_ir
 
     lens.cs_body = qdev_get_gpio_in(gpio, 17 * 32 + 22);
     lens.data_in = qdev_get_gpio_in(gpio, 3 * 32 + 2);
-    lens.dmac_irq = dmac_irq;
     lens.proto.mf = mf;
     for (i = 0; i < ARRAY_SIZE(outs); i++) {
         qdev_connect_gpio_out_named(gpio, "out", outs[i], qemu_allocate_irq(lens_pin, NULL, i));
     }
-    lens.as = &address_space_memory;        /* the CP system memory */
     lens.t_cs = timer_new_ns(QEMU_CLOCK_VIRTUAL, lens_cs_edge, NULL);
     lens.t_data = timer_new_ns(QEMU_CLOCK_VIRTUAL, lens_data_edge, NULL);
     lens.t_tx = timer_new_ns(QEMU_CLOCK_VIRTUAL, lens_tx_done, NULL);
     lens.t_rx = timer_new_ns(QEMU_CLOCK_VIRTUAL, lens_rx_step, NULL);
-    memory_region_init_io(&lens.mr, NULL, &lens_dmac_ops, NULL, "a6700-lens.dmac",
-                          A6700_LENS_DMAC_SIZE);
-    memory_region_add_subregion_overlap(sysmem, A6700_LENS_DMAC_BASE, &lens.mr, 2);
+    a6700_pl080_client(LINE_TX, lens_tx_request, NULL);
     b = a6700_snap_register("cp-lens", 0, &lens, sizeof(lens));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, mr));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, cs_body));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, data_in));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, dmac_irq));
-    a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, as));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, t_cs));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, t_data));
     a6700_snap_keep(b, A6700_SNAP_FIELD(A6700Lens, t_tx));
@@ -350,7 +293,6 @@ void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_ir
     a6700_snap_timer(b, lens.t_rx);
     qemu_register_reset(lens_reset, NULL);
     lens_reset(NULL);
-    error_printf("sony-a6700-cp: cp-lens=on: generic lens on the mount (P17.21 low), DMAC channels "
-                 "0/1 at 0x%llx, CS P17.22, TC INTID 0x17B\n",
-                 (unsigned long long)A6700_LENS_DMAC_BASE);
+    error_printf("sony-a6700-cp: cp-lens=on: generic lens on the mount (P17.21 low), DMA request lines %u/%u, "
+                 "CS P17.22\n", LINE_TX, LINE_RX);
 }
