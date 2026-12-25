@@ -29,15 +29,20 @@
  * in its transmit FIFO (on the camera Adam arms first and then toggles the ready pin, so it never clocks an empty
  * one).  Full duplex: a slave word is consumed by every frame, and the master's dummy words that find the slave's
  * receive FIFO full are lost with the overrun flag, as on a PL022.
+ * When both ends are on DMA, a block moves in one copy.
  * The ready and request pins are board wires in sony-a6700-cp.c.
  *
- * [U] The data and status phases of a transfer are not proven: in the runs so far the CP's transmit DMA channel
- * started for the first data phase and the machine then stopped.  A quick later shot can reach this.
+ * [O] Quick later shots make the CP's AdamSequencer load a network into Adam over this link.
+ * [U] The data and status phases of a transfer are not proven.
+ *
+ * No savevm / pair-rung state: such a rung loses a transfer in flight and the DMA / PL022 setup (the boot
+ * checkpoint keeps them).
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "system/reset.h"
 #include "qemu/error-report.h"
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
@@ -176,6 +181,71 @@ static uint16_t dma_word(int n, uint16_t v)
     return lduw_le_p(b);
 }
 
+static void sdma_done(unsigned c)
+{
+    if (sdma[c].done >= sdma_reg[SDMA_CH(c)] + 1) {
+        sdma[c].armed = false;
+        sdma_reg[SDMA_CH(c) + 8] = 8;
+        qemu_set_irq(sdma_irq[c], 1);
+    }
+}
+
+/* Bytes (whole words) Adam's channel c can take or give now; 0 when it is not armed or not on the PL022. */
+static uint32_t sdma_left(unsigned c)
+{
+    if (!sdma[c].armed || !(ssp.dmacr & (1u << c))) {
+        return 0;
+    }
+    return (sdma_reg[SDMA_CH(c)] + 1 - sdma[c].done) & ~1u;
+}
+
+/*
+ * Both ends on DMA: one copy from memory to memory.  Returns false when that is not the case (the frames then go
+ * through the FIFOs).
+ */
+static bool aspi_block(unsigned u, int ch, bool master_reads)
+{
+    static uint8_t blk[0x4000];                 /* one DMA item: at most 4095 words */
+    uint32_t len = MIN(a6700_pl080_left(ch) & ~1u, sizeof(blk)), n = 0;
+
+    if (!master_reads) {
+        len = MIN(len, sdma_left(0));
+        /* what the slave would send or still holds goes the FIFO way */
+        if (!len || ssp.rx.n || ssp.tx.n) {
+            return false;
+        }
+        a6700_pl080_move(ch, blk, len);
+        address_space_write(sdma_as, sdma_reg[SDMA_CH(0) + 2] + sdma[0].done, MEMTXATTRS_UNSPECIFIED, blk, len);
+        sdma[0].done += len;
+        sdma_done(0);
+        ssi[u].sent += len / 2;
+        if (!(ssi[u].reg[SSI_CTRLR0 / 4] >> 8 & 3)) {   /* full duplex: the slave sends nothing here */
+            for (uint32_t i = 0; i < len && ssi[u].rx.n < M_FIFO; i += 2) {
+                fifo_push(&ssi[u].rx, 0);
+            }
+        }
+        return true;
+    }
+    len = MIN(len, 2 * ssi[u].rx_left);
+    if (!sdma_left(1) || len <= 2 * ssp.tx.n) {
+        return false;
+    }
+    /* first the words already in the slave's FIFO, the rest straight from Adam's memory */
+    while (ssp.tx.n) {
+        stw_le_p(blk + n, fifo_pop(&ssp.tx));
+        n += 2;
+    }
+    len = MIN(len, n + sdma_left(1));
+    address_space_read(sdma_as, sdma_reg[SDMA_CH(1) + 1] + sdma[1].done, MEMTXATTRS_UNSPECIFIED, blk + n, len - n);
+    sdma[1].done += len - n;
+    a6700_pl080_move(ch, blk, len);
+    ssi[u].rx_left -= len / 2;
+    ssi[u].got += len / 2;
+    ssp.ris |= 1;                               /* the master's dummy words overrun the slave's receive FIFO */
+    sdma_done(1);
+    return true;
+}
+
 /* Adam's DMA: what the PL022's requests move now. */
 static void sdma_run(void)
 {
@@ -208,11 +278,7 @@ static void sdma_run(void)
             }
         }
         sdma[c].done += n;
-        if (sdma[c].done >= len) {
-            sdma[c].armed = false;
-            r[8] = 8;
-            qemu_set_irq(sdma_irq[c], 1);
-        }
+        sdma_done(c);
     }
 }
 
@@ -225,6 +291,7 @@ void a6700_aspi_adam_dma_write(unsigned off)
             && r[c ? 2 : 1] == ADAM_SSP0_DR) {
             sdma[c].armed = true;
             sdma[c].done = 0;
+            r[8] = 0;
             aspi_pump();
         }
     }
@@ -257,13 +324,24 @@ static void aspi_pump(void)
         if (!(ssi[u].reg[SSI_SSIENR / 4] & 1)) {
             continue;
         }
+        int txch = (dmacr & 2) ? dma_channel(u, false) : -1;
+        int rxch = (dmacr & 1) ? dma_channel(u, true) : -1;
+
         for (;;) {
             uint16_t out = 0, in = 0;
             int ch = -1;
 
+            /* a channel that ended is looked up once more */
+            if (txch >= 0 && !a6700_pl080_enabled(txch)) {
+                txch = dma_channel(u, false);
+            }
+            if (rxch >= 0 && !a6700_pl080_enabled(rxch)) {
+                rxch = dma_channel(u, true);
+            }
             if (tmod == 2) {
-                int rxch = (dmacr & 1) ? dma_channel(u, true) : -1;
-
+                if (rxch >= 0 && linked && ssi[u].rx_left && aspi_block(u, rxch, true)) {
+                    continue;
+                }
                 if (!ssi[u].rx_left || !linked || !ssp.tx.n || (rxch < 0 && ssi[u].rx.n >= M_FIFO)) {
                     break;
                 }
@@ -284,12 +362,15 @@ static void aspi_pump(void)
                 continue;
             }
             if (!ssi[u].tx.n) {
-                ch = (dmacr & 2) ? dma_channel(u, false) : -1;
+                ch = txch;
                 if (ch < 0) {
                     break;
                 }
+                if (linked && rxch < 0 && aspi_block(u, ch, false)) {
+                    continue;
+                }
             }
-            if ((linked && ssp.rx.n >= S_FIFO) || (tmod == 0 && ssi[u].rx.n >= M_FIFO)) {
+            if (linked && ssp.rx.n >= S_FIFO) {
                 break;
             }
             out = ch < 0 ? fifo_pop(&ssi[u].tx) : dma_word(ch, 0);
@@ -300,7 +381,12 @@ static void aspi_pump(void)
                 fifo_push(&ssp.rx, out);
             }
             if (tmod == 0) {
-                fifo_push(&ssi[u].rx, in);
+                /* [I] DW_apb_ssi full duplex: a word that finds the receive FIFO full is lost, the transfer goes on */
+                if (rxch >= 0) {
+                    dma_word(rxch, in);
+                } else if (ssi[u].rx.n < M_FIFO) {
+                    fifo_push(&ssi[u].rx, in);
+                }
             }
             ssi[u].sent++;
             sdma_run();
@@ -395,8 +481,8 @@ static void ssi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (r == SSI_SSIENR && !(val & 1) && (ssi[u].reg[r / 4] & 1)) {
             if ((ssi[u].sent || ssi[u].got) && aspi_logs < 40) {
                 aspi_logs++;
-                error_printf("a6700-aspi: unit %u transfer: %u words sent, %u received\n", u, ssi[u].sent,
-                             ssi[u].got);
+                error_printf("a6700-aspi: unit %u transfer (TMOD %u): %u words sent, %u received\n", u,
+                             ssi[u].reg[SSI_CTRLR0 / 4] >> 8 & 3, ssi[u].sent, ssi[u].got);
             }
             memset(&ssi[u].tx, 0, sizeof(Fifo));    /* disabling flushes the FIFOs */
             memset(&ssi[u].rx, 0, sizeof(Fifo));
@@ -480,7 +566,26 @@ static const MemoryRegionOps ssp_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-/* ---------------------------------------------------------------- creation */
+/* ---------------------------------------------------------------- reset and creation */
+
+/* Adam's side: the PL022 and its DMA go back with Adam's reset, so that an armed channel cannot write later. */
+void a6700_aspi_adam_reset(void)
+{
+    if (!sdma_reg) {
+        return;
+    }
+    memset(&ssp, 0, sizeof(ssp));
+    memset(sdma, 0, sizeof(sdma));
+    qemu_set_irq(ssp_irq, 0);
+    qemu_set_irq(sdma_irq[0], 0);
+    qemu_set_irq(sdma_irq[1], 0);
+}
+
+static void aspi_cp_reset(void *opaque)
+{
+    memset(ssi, 0, sizeof(ssi));
+    a6700_aspi_adam_reset();
+}
 
 /* A DMA channel of the SPI's request lines was switched. */
 static void aspi_request(void *opaque)
@@ -502,6 +607,7 @@ void a6700_aspi_create_cp(MemoryRegion *sysmem, DeviceState *gic)
     aspi_map(sysmem, &ssi_ops, "cp-aspi", ASPI_BASE, ASPI_UNITS * 0x100);
     a6700_pl080_client(LINE_TX, aspi_request, NULL);
     a6700_pl080_client(LINE_RX, aspi_request, NULL);
+    qemu_register_reset(aspi_cp_reset, NULL);
     error_printf("sony-a6700-cp: cp-aspi: SPI master 0x%x (INTID %u), DMA request lines %u/%u\n",
                  ASPI_BASE, ASPI_INTID, LINE_TX, LINE_RX);
 }

@@ -17,6 +17,7 @@ void a6700_aspi_create_cp(MemoryRegion *sysmem, DeviceState *gic);
  * load from it.
  */
 void a6700_aspi_create_adam(MemoryRegion *space, DeviceState *gic, uint32_t *dma_regs, AddressSpace *as);
+void a6700_aspi_adam_reset(void);
 void a6700_aspi_adam_dma_write(unsigned off);
 void a6700_aspi_adam_dma_read(unsigned off);
 

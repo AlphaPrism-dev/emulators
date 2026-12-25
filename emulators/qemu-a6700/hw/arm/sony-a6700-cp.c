@@ -10339,6 +10339,7 @@ static void cp_adam_npu_irq_update(void);
 
 static void cp_adam_real_reset(void *opaque)
 {
+    a6700_aspi_adam_reset();
     /* a machine reset starts the Adam boot again: the next first request releases CPU0 */
     timer_del(cp_adam_rdy_timer);
     cp_adam.boots = 0;
