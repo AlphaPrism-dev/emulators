@@ -3347,7 +3347,14 @@ static void cp_dev_end(void *opaque)
                     const char *why = cp_develop(unit + 0x380, CP_DEV_BASE + 0x380, CP_DEV_MAIN_W, CP_DEV_MAIN_H);
 
                     if (why) {
-                        error_printf("a6700-cp: core %u main picture not developed: %s\n", n, why);
+                        /* no picture, no end: the job stays unfinished and the waiter shows it */
+                        static unsigned failed;
+
+                        if (failed++ < 4) {
+                            error_printf("a6700-cp: core %u main picture not developed, job left running: %s\n",
+                                         n, why);
+                        }
+                        continue;
                     }
                 }
                 /* VFX has its ports in its own page, the others in the page behind it */
@@ -8255,8 +8262,8 @@ static bool cp_develop_raw_line(const CpAicPort half[2], unsigned y, const uint1
     for (unsigned h = 0; h < 2; h++) {
         int64_t pa = cp_aic_line_pa(&half[h], y);
 
-        if (pa < 0 || address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, in,
-                                         sizeof(in)) != MEMTX_OK) {
+        if (pa < 0 || !cp_aic_is_ram(pa, sizeof(in), false) ||
+            address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, in, sizeof(in)) != MEMTX_OK) {
             return false;
         }
         for (unsigned x = 0; x < CP_RAW_W / 2; x += A6700_ARW2_SPAN) {
@@ -8290,6 +8297,20 @@ static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned p
     if (!w || (w & 1) || out.lines != ph || x0 + w > pw || half[0].lb != CP_RAW_W / 2 ||
         half[1].lb != CP_RAW_W / 2) {
         return "port geometry is not a strip of the picture";
+    }
+    if (!(cp_port_word(port, 0) & 1)) {
+        return "write port is not started";
+    }
+    if (((out.hi >> 8) & 3) == 2 || ((half[0].hi >> 8) & 3) == 2 || ((half[1].hi >> 8) & 3) == 2) {
+        return "AIC address space 2 is not modelled";
+    }
+    /* every output line is checked before the first write */
+    for (unsigned y = 0; y < ph; y++) {
+        int64_t pa = cp_aic_line_pa(&out, y);
+
+        if (pa < 0 || !cp_aic_is_ram(pa, out.lb, true)) {
+            return "address is not backed by memory";
+        }
     }
     if (!curve[4095]) {
         a6700_arw2_curve(curve);
@@ -18323,8 +18344,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "[I/A], so the resize engine ends its job and starts the next; the focus detection ports AIF167/168/170 end with the "
         "frame too (GO cleared, no data written: the frame content is [U]); frame timing [A]. Also the units "
         "of a still development: IDT detection (banks 0x200/0x300), DCVP, CDET, SPC and MBL end their jobs after a "
-        "fixed time and write NO output [A] (nothing detected, no table); DST ends, only clearing GO [A]; VFX and the "
-        "screennail resize write the developed picture from the raw frame by a simple demosaic stand-in [A]. =off "
+        "fixed time and write NO output [A] (nothing detected, no table); a cp-rc job from link to link ends on every "
+        "engine, DST among them, only clearing GO [A]; VFX and the screennail resize write the developed picture from "
+        "the raw frame by a simple demosaic stand-in [A]; a job whose picture cannot be written stays unfinished. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
