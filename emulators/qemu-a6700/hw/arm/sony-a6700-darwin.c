@@ -1973,6 +1973,8 @@ static void mfs_char_end(DwMfs *m, unsigned ch, uint8_t sin)
  */
 #define DW_BT_CH        14
 #define DW_BT_NS        100             /* ns per 10 MHz count [I] */
+static bool dw_shutter_on = true;   /* darwin-shutter */
+#define DW_BT_EXT13_NS  1000000         /* [A] ns per edge on ch13's external input, see dw_bt_write */
 #define BT_STRG         0x0001
 #define BT_CTEN         0x0002
 #define BT_MDSE         0x0004
@@ -2611,6 +2613,14 @@ static bool dw_bt_write(uint32_t off, uint32_t o, unsigned size, uint32_t val)
 
         dw_refuse("base-timer ch%d %s <- 0x%x (+0x%x size %u): %s", ch, bt_reg_name[reg], val, o, size, bt_why(r));
         return true;
+    }
+    /*
+     * ch13's external input [O: CKS 5, one-shot over 89 edges with the underflow interrupt, started when the shutter's
+     * cam motor stops; that interrupt (0x1B176) alone runs the sequence the capture waits for at 0x1E100, and without it
+     * the capture never ends].  What drives the pin is [U]; an edge per millisecond is [A].  Part of darwin-shutter.
+     */
+    if (ch == 13 && dw_shutter_on && dw_bt[ch].run && !dw_bt[ch].tick_ns) {
+        dw_bt[ch].tick_ns = DW_BT_EXT13_NS;
     }
     if (dw_bt[ch].run && !dw_bt[ch].tick_ns && !ext_logged) {
         ext_logged = true;
@@ -3623,7 +3633,6 @@ static void dw_curtain_step(unsigned k, int32_t *adc, bool *pulse)
     *pulse = !(k & 1);
 }
 /* test-block-end: darwin-curtain */
-static bool dw_shutter_on = true;   /* darwin-shutter */
 static bool dw_curtain_drive;       /* P4C */
 static unsigned dw_curtain_k;
 static int32_t dw_curtain_rest = -1;    /* the sensor's value before the release; -1: at rest */
