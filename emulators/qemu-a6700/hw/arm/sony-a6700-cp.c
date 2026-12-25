@@ -8189,12 +8189,16 @@ static uint32_t cp_scene_frame;
  *     times (1/60 = 341 units, and E = 475 x ISO x seconds for 1/250..1/30, ISO 80 and 400).
  * [I] a still frame's readout has its own V total (register read at its start), and SHR counts its lines; that
  *     whole frame lasts what 2 x CP_P2S_V units of live view do (at the half press both show 1/60).
+ * [I] 0x2D bit 0 (SetRead 0x3901FC, request byte) switches the conversion gain: set = high.  Low gain collects
+ *     CP_P2S_CG_RATIO times less per code, read off a half press at F2.8, where live view goes from high to low
+ *     gain under the same scene and exposure target.
  * [A] the scene: 200 cd/m2 at a pattern value of 255, lens transmission 0.65, saturation-based ISO 100 at gain 1,
  *     which gives CP_OPD_SCENE = 475 x 78 / (0.65 x 200).  The pattern's values are linear light.
  * [A] OPD measures before any digital gain.  Gain the image processor applies later is not modelled.
  */
 #define CP_P2S_V            920
 #define CP_P2S_STILL_UNITS  (2 * CP_P2S_V)
+#define CP_P2S_CG_RATIO     3.0
 #define CP_OPD_SCENE        285.0
 static bool cp_opd = true;
 static bool cp_scene_exposed;           /* the three below follow the registers; derived, any value restores */
@@ -8217,7 +8221,7 @@ static void cp_scene_expose(unsigned still_v)
     units = still_v ? (still_v - (double)shr) * CP_P2S_STILL_UNITS / still_v
                     : ((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V - shr;
     units = MAX(units, 1.0);
-    f = units * 4095.0 / (4095 - code) / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
+    f = units * 4095.0 / (4095 - code) / (r[0x2D] & 1 ? 1.0 : CP_P2S_CG_RATIO) / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
     if (!cp_scene_exposed || f != cp_scene_f) {
         cp_scene_f = f;
         for (unsigned v = 0; v < 256; v++) {
