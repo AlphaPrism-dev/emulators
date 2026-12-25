@@ -8525,7 +8525,7 @@ static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
  * write: a W port (+0x280 / +0x380 of the DSTLV groups), else a read port.
  * [O] AIF167, AIF168 and AIF170 (FOPD unit, started by 0x262740 through 0xB45370; channel table 0x10E391C entries
  * 0xF3580380, 0xF3582200, 0xF3582300) refuse the next start while GO is still set.  [I] They end with the frame like
- * the others while the unit runs (+0x400 bit 0).  [I] The table's second word marks the direction (top byte 0xFF:
+ * the others while the unit runs (+0x400 bit 0); its events are cp-fopd-events.  [I] The table's second word marks the direction (top byte 0xFF:
  * write port, 0: read port), as for the ports of known direction.  [U] what a focus detection frame holds: no data is
  * written and nothing is detected, so the firmware cannot read picture bytes as detection statistics.  [U] a
  * completion interrupt: none is raised.
@@ -8606,6 +8606,16 @@ static qemu_irq cp_cev_irq_l0[2];
 #define CP_FOPD0_INTID      0x68
 static qemu_irq cp_cev_irq_fopd0;
 static uint32_t cp_cev_dst_ends;
+
+/*
+ * cp-fopd-events (default on, part of cp-camcore-events): the focus detection events of the live view frames.
+ * [O] handler 0x77271C (INTID 0x68): status 0xF3580764, bits 0..5 start and bits 6..26 end subscribers; SyncResMgr::Get
+ * (0x4AED18) subscribes 0x2EACE9/0x2EADA9 and 0x84CDA3/0x84CDE9, which enables 0x249 at +4: unit 0 bits 0/6, unit 1
+ * bits 3/9.  The end callback 0x84CDE8 runs "LatchDetectFOPD_Async" (0x3BCB9C): without it the CP never computes the
+ * autofocus search and takes no still in AF.  [I] while the FOPD unit runs (+0x400 bit 0), one start and one end per
+ * frame, with its input (CLV start and end).  [U] the detection data (AIF168 to 0xFE82F000, AIF170): not written.
+ */
+static bool cp_fopd_events = true;
 
 static CpRegs *cp_cev_at(hwaddr abs)
 {
@@ -8735,6 +8745,16 @@ static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
     }
 }
 
+static void cp_cev_fopd_frame(bool end)
+{
+    CpRegs *f = cp_cev_regs[CEV_PIG];
+
+    if (cp_fopd_events && f && (f->r[CP_CEV_FOPD_GO >> 2] & 1)) {
+        cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(end ? 6 : 0));
+        cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(end ? 9 : 3));
+    }
+}
+
 static int64_t cp_cev_time(const CpCev *m, unsigned step)
 {
     int64_t p = m->period_ns;
@@ -8809,6 +8829,7 @@ static void cp_cev_fire(void *opaque)
             }
         }
         cp_zpd_frame(m->step == 2);
+        cp_cev_fopd_frame(m->step == 2);
         if (m->step == 2) {
             for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
                 cp_cev_port_end(m, i);
@@ -17642,8 +17663,8 @@ static bool cp_lens = true;
 
 /*
  * cp-lens-mf (default on): the AF/MF switch of that lens stands at MF [A]; =off: at AF.  [O] the CP
- * reads it from its per-V block 7 (0x40141C).  MF until the lens focuses: in AF the CP waits for a
- * focus confirmation and takes no shot.
+ * reads it from its per-V block 7 (0x40141C).  MF until the lens focuses: in AF the CP confirms focus and
+ * takes a still (cp-fopd-events), but the lens does not move and no detection data exists.
  */
 static bool cp_lens_mf = true;
 
@@ -17655,6 +17676,16 @@ static bool cp_get_lens_mf(Object *obj, Error **errp)
 static void cp_set_lens_mf(Object *obj, bool value, Error **errp)
 {
     cp_lens_mf = value;
+}
+
+static bool cp_get_fopd_events(Object *obj, Error **errp)
+{
+    return cp_fopd_events;
+}
+
+static void cp_set_fopd_events(Object *obj, bool value, Error **errp)
+{
+    cp_fopd_events = value;
 }
 
 static bool cp_get_lens(Object *obj, Error **errp)
@@ -18636,6 +18667,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[model] a generic 35 mm F2.8 lens mounted from power-on: "
                                           "P17.21, handshake, LIF protocol on the CP UART 0xF1001000 "
                                           "with DMA (default: on; off = empty mount)");
+    object_class_property_add_bool(oc, "cp-fopd-events", cp_get_fopd_events, cp_set_fopd_events);
+    object_class_property_set_description(oc, "cp-fopd-events",
+                                          "[model] focus detection start and end events per live view frame "
+                                          "(with cp-camcore-events) (default: on)");
     object_class_property_add_bool(oc, "cp-lens-mf", cp_get_lens_mf, cp_set_lens_mf);
     object_class_property_set_description(oc, "cp-lens-mf",
                                           "[model] [A] the AF/MF switch of the cp-lens lens at MF "

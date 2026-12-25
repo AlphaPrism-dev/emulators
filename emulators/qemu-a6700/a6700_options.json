@@ -874,6 +874,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-fopd-events": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-lens-mf": {
     "group": "model",
     "type": "bool"
