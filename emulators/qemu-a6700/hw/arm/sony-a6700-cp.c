@@ -8346,7 +8346,7 @@ static unsigned cp_scene_raw(unsigned x, unsigned y)
     uint8_t c[3];
 
     cp_scene_rgb(x, y, c);
-    return CP_SCENE_BLACK + c[(y & 1) + (x & 1)] * (CP_SCENE_WHITE - CP_SCENE_BLACK) / 255;
+    return a6700_sensor_raw(c[(y & 1) + (x & 1)], (y & 1) + (x & 1));
 }
 
 /*
@@ -8358,13 +8358,14 @@ static unsigned cp_scene_still_raw(unsigned x, unsigned y, unsigned w, unsigned 
     uint8_t c[3];
 
     cp_scene_rgb((uint64_t)x * CP_SCENE_W / w, (uint64_t)y * CP_SCENE_H / h, c);
-    return CP_SCENE_BLACK + c[(y & 1) + (x & 1)] * (CP_SCENE_WHITE - CP_SCENE_BLACK) / 255;
+    return a6700_sensor_raw(c[(y & 1) + (x & 1)], (y & 1) + (x & 1));
 }
 
 /*
  * The processed picture at one point of a w x h reduction of the scene: 8-bit R, G, B from the RGGB quad there.  A
  * stand-in for the image pipe [A], not Sony's processing: demosaic by quad (the two greens averaged), black level
- * subtracted, white balance gains 1, and a linear tone curve (the scene's values are already display values).
+ * subtracted, the white balance gains of the sensor's colour response (a6700-develop.h), and a linear tone curve (the
+ * scene's values are already display values).
  */
 static unsigned cp_scene_isp_y(unsigned py, unsigned h)
 {
@@ -8380,8 +8381,7 @@ static void cp_scene_isp(unsigned px, unsigned py, unsigned w, unsigned h, uint8
     };
 
     for (unsigned i = 0; i < 3; i++) {
-        rgb[i] = ((v[i] - CP_SCENE_BLACK) * 255 + (CP_SCENE_WHITE - CP_SCENE_BLACK) / 2) /
-                 (CP_SCENE_WHITE - CP_SCENE_BLACK);
+        rgb[i] = a6700_sensor_level(v[i], i);
     }
 }
 
@@ -8403,7 +8403,7 @@ static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
  *     the port pitch gives the depth: 2 bytes per pixel with JPEG set (8-bit 4:2:2, C then Y), 2.5 with HEIF
  *     (10-bit).
  * [A] 10-bit: four samples Cb Y Cr Y per 5 bytes, little-endian.  [A] the 6192 x 4128 crop sits at (40, 20); demosaic by
- *     RGGB quad, black 512, white 16383, gains 1, linear tone (the test scene's values are display values, as in
+ *     RGGB quad, black 512, white 16383, the sensor's white balance gains, linear tone (the test scene's values are display values, as in
  *     cp_scene_isp), BT.601 full range.
  */
 #define CP_RAW_W        6272
@@ -8458,7 +8458,7 @@ static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned p
     g_autofree uint8_t *line = NULL;
     CpAicPort out, base, half[2];
     unsigned w, x0, have = UINT_MAX;
-    uint8_t level[1024];
+    uint8_t level[3][1024];
     bool deep;
 
     cp_port_read(port, &out);

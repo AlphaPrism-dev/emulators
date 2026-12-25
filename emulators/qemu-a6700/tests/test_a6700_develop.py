@@ -19,8 +19,9 @@ HARNESS = r"""
 int main(int argc, char **argv)
 {
     static uint16_t raw[2 * 128];
-    static uint8_t level[1024], line[256];
-    unsigned r = atoi(argv[1]), g = atoi(argv[2]), b = atoi(argv[3]), deep = atoi(argv[4]);
+    static uint8_t level[3][1024], line[256];
+    unsigned r = a6700_sensor_raw(atoi(argv[1]), 0), g = a6700_sensor_raw(atoi(argv[2]), 1),
+             b = a6700_sensor_raw(atoi(argv[3]), 2), deep = atoi(argv[4]);
 
     for (unsigned x = 0; x < 128; x += 2) {
         raw[x] = r; raw[x + 1] = g; raw[128 + x] = g; raw[128 + x + 1] = b;
@@ -52,19 +53,19 @@ class DevelopLine(unittest.TestCase):
         return subprocess.run([str(self.exe), *args], check=True, capture_output=True).stdout
 
     def test_colours_8_and_10_bit(self):
-        hi, lo = 16383, 512
-        cases = {  # raw RGB: (Y, Cb, Cr) of BT.601 full range
+        hi, lo = 255, 0
+        cases = {  # scene RGB through the sensor's colour response: (Y, Cb, Cr) of BT.601 full range
             (hi, lo, lo): (77, 85, 255),
             (lo, lo, hi): (29, 255, 107),
             (hi, hi, hi): (255, 128, 128),
             (lo, lo, lo): (0, 128, 128),
         }
-        for raw, (y, cb, cr) in cases.items():
-            with self.subTest(raw=raw):
-                out = self.run_line(raw, False)
+        for rgb, (y, cb, cr) in cases.items():
+            with self.subTest(rgb=rgb):
+                out = self.run_line(rgb, False)
                 for got, want in zip(out[:4], (cb, y, cr, y)):
                     self.assertAlmostEqual(got, want, delta=2)
-                v = int.from_bytes(self.run_line(raw, True)[:5], "little")
+                v = int.from_bytes(self.run_line(rgb, True)[:5], "little")
                 for i, want in enumerate((cb, y, cr, y)):
                     self.assertAlmostEqual(((v >> (10 * i)) & 1023) / 4, want, delta=2)
 

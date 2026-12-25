@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * ILCE-6700 still development, the pixel math of the stand-in [A] (not Sony's image pipe): demosaic by RGGB quad,
- * black 512, white 16383 (14-bit), gains 1, linear tone, BT.601 full range.  Output is packed 4:2:2, either 8-bit
+ * black 512, white 16383 (14-bit), the white balance gains below, linear tone, BT.601 full range.  Output is packed 4:2:2, either 8-bit
  * (C Y C Y, Cb first) or 10-bit (Cb Y Cr Y per 5 bytes, little-endian) [A].  Plain C: also built by the host test.
  */
 #ifndef A6700_DEVELOP_H
@@ -10,13 +10,37 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* 14-bit sample / 16 to 8 bit */
-static inline void a6700_develop_levels(uint8_t level[1024])
-{
-    for (unsigned i = 0; i < 1024; i++) {
-        int v = (int)(i * 16) - 512;
+/*
+ * The simulated sensor's colour response [A]: red and blue are weaker than green by the white balance gains the
+ * camera writes into its raw files [O] (2730 / 1024 / 1024 / 1623, unit 1024), so that those gains give neutral grey.
+ * Channels: 0 red, 1 green, 2 blue.
+ */
+static const unsigned a6700_wb_gain[3] = { 2730, 1024, 1623 };
 
-        level[i] = v < 0 ? 0 : (v * 255 + (16383 - 512) / 2) / (16383 - 512);
+/* The 14-bit sample of an 8-bit scene value in channel ch (black 512, white 16383). */
+static inline unsigned a6700_sensor_raw(unsigned v8, unsigned ch)
+{
+    uint64_t den = 255u * (uint64_t)a6700_wb_gain[ch];
+
+    return 512 + (v8 * (uint64_t)(16383 - 512) * 1024 + den / 2) / den;
+}
+
+/* Channel ch's 14-bit sample back to 8 bit, its gain applied. */
+static inline uint8_t a6700_sensor_level(unsigned raw, unsigned ch)
+{
+    uint64_t den = (uint64_t)(16383 - 512) * 1024;
+    uint64_t v = raw < 512 ? 0 : ((raw - 512) * (uint64_t)a6700_wb_gain[ch] * 255 + den / 2) / den;
+
+    return v > 255 ? 255 : v;
+}
+
+/* a6700_sensor_level for sample / 16 */
+static inline void a6700_develop_levels(uint8_t level[3][1024])
+{
+    for (unsigned c = 0; c < 3; c++) {
+        for (unsigned i = 0; i < 1024; i++) {
+            level[c][i] = a6700_sensor_level(i * 16, c);
+        }
     }
 }
 
@@ -24,7 +48,7 @@ static inline void a6700_develop_levels(uint8_t level[1024])
  * One output line of the strip [x0, x0 + w) of a picture pw wide, whose pixel x comes from the raw column
  * 40 + x * main_w / pw.  raw holds two raw lines (an RG and a GB one) of raw_w samples.  w is even.
  */
-static inline void a6700_develop_line(const uint16_t *raw, unsigned raw_w, const uint8_t level[1024], unsigned x0,
+static inline void a6700_develop_line(const uint16_t *raw, unsigned raw_w, const uint8_t level[3][1024], unsigned x0,
                                       unsigned w, unsigned pw, unsigned main_w, bool deep, uint8_t *line)
 {
     for (unsigned x = 0; x < w; x += 2) {
@@ -32,8 +56,8 @@ static inline void a6700_develop_line(const uint16_t *raw, unsigned raw_w, const
 
         for (unsigned i = 0; i < 2; i++) {
             unsigned sx = (40 + (uint64_t)(x0 + x + i) * main_w / pw) & ~1u;
-            int r = level[raw[sx] >> 4], b = level[raw[raw_w + sx + 1] >> 4];
-            int g = level[(raw[sx + 1] + raw[raw_w + sx]) >> 5];
+            int r = level[0][raw[sx] >> 4], b = level[2][raw[raw_w + sx + 1] >> 4];
+            int g = level[1][(raw[sx + 1] + raw[raw_w + sx]) >> 5];
             int u = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
             int v = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
 
