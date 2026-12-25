@@ -102,6 +102,9 @@ static void lens_receive(const uint8_t *f, unsigned n)
     if (unknown) {
         lens_warn("item 0x%02x from the CP is not modelled\n", unknown);
     }
+    if ((f[3] & 7) == 2 && f[5] == 1) {     /* the CP starts the lens up: rare, a retry shows here */
+        error_printf("a6700-lens: start-up at %" PRId64 " ms\n", lens_now() / 1000000);
+    }
     if (lens.nframes < 12) {
         lens.nframes++;
         error_printf("a6700-lens: CP frame type %u first item 0x%02x; reply of %d bytes\n",
