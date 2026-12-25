@@ -648,6 +648,10 @@
     "group": "model",
     "type": "bool"
    },
+   "sysv-field-irq": {
+    "group": "model",
+    "type": "bool"
+   },
    "sysv-tick-ns": {
     "group": "param",
     "type": "uint64"
@@ -814,6 +818,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-fopd-events": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-frc-2mhz": {
     "group": "model",
     "type": "bool"
@@ -871,10 +879,6 @@
     "type": "bool"
    },
    "cp-lens-detect-open": {
-    "group": "model",
-    "type": "bool"
-   },
-   "cp-fopd-events": {
     "group": "model",
     "type": "bool"
    },

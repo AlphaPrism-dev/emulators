@@ -5857,11 +5857,10 @@ static DeviceState *a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic,
  * [I] The counter free-runs once the generator is started; the exact start
  *     condition (+0x84 strobe, +0x70 bit 31, +0x110) is not proven.
  * [A] This model free-runs while sysv-clock=on (it is not gated by +0x70 bit 31,
- *     +0x84, or +0x110), advances the counter by 1 and the phase by 1 per tick,
- *     wraps the phase at 0xA9 (the handler logs INT_SYSV_DELAY above 0xA8), and
- *     toggles +0x028 bit 0 on every tick. The 16,666,667 ns default tick is a
- *     placeholder, not a verified a6700 rate and not a claim that the camera runs
- *     at 60 Hz; override it with sysv-tick-ns=<u64>.
+ *     +0x84, or +0x110), advances the counter and the phase by 1 per tick (the
+ *     counter by A6700_SYSV_COUNTS_PER_TICK, see there), wraps the phase at 0xA9
+ *     (the handler logs INT_SYSV_DELAY above 0xA8), and toggles +0x028 bit 0 on
+ *     every tick. Override the tick with sysv-tick-ns=<u64>.
  * Not modelled: the 0xF3400000 clock/reset block, 0xF3410000 (no occurrence in
  * av-cam, vmlinux or the DTB), GPIO port 17, FUSB gpioint, USB, display scanout,
  * and INTID 70 (+0x34 is plain storage).
@@ -5886,7 +5885,14 @@ static DeviceState *a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic,
 #define A6700_SYSV_GIC_INPUT   (A6700_SYSV_INTID - 32)
 #define A6700_SYSV_CAMV_INTID  32                /* [I] camera V line, opt-in */
 #define A6700_SYSV_CAMV_GIC_INPUT (A6700_SYSV_CAMV_INTID - 32)
-#define A6700_SYSV_TICK_NS_DEFAULT 16666667ULL   /* [A] placeholder, not a6700 rate */
+/*
+ * One tick is one camera V, 59.94 Hz, as the CP's camera V (33366 counts of its 2 MHz FRC).  The counter at +0x108
+ * runs at twice that rate.  [O] av-cam's lib_vfc advances the count by 1, 2 or 4 per frame by frame rate code
+ * (table 0xffffffc00132c7d0), and the CP's movie frames at 60 p carry due counts 2 apart, so the unit is 1/119.88 s.
+ * [A] the model adds 2 per tick; the count starts with the block's reset.
+ */
+#define A6700_SYSV_TICK_NS_DEFAULT 16683333ULL
+#define A6700_SYSV_COUNTS_PER_TICK 2
 #define A6700_SYSV_STATUS_BIT  (1u << 8)         /* +0x00, W1C */
 #define A6700_SYSV_ENABLE_BIT  (1u << 8)         /* +0x08 */
 #define A6700_SYSV_FIELD_BIT   (1u << 0)         /* +0x28 */
@@ -5916,13 +5922,24 @@ struct A6700SysvState {
  * has one SYSV block; NULL means sysv-camv-irq=off.
  */
 static qemu_irq a6700_sysv_camv_line;
+/*
+ * sysv-field-irq (default on, `=off` is the control): INTID 69 is one edge per field tick.
+ * [O] av-cam configures INTID 69 edge triggered (GICD_ICFGR4 0xa800), its task 0xffffffc0011b5b60 clears the pending
+ * state before it enables the line, and its handler 0xffffffc0011b6280 acknowledges nothing after its first call: it
+ * reads the counter into the sys-V count 0x1BA3C64.  As a level the one pending state is cleared and never comes back,
+ * the count stays 0 and av-cam returns no movie frame to the CP.  [I] one edge per field, independent of +0x08 bit 8,
+ * which the camera V handler clears.
+ */
+static bool a6700_sysv_field_irq = true;
 
 static void a6700_sysv_update_irq(A6700SysvState *s)
 {
     int level = (s->status & A6700_SYSV_STATUS_BIT) &&
                 (s->enable & A6700_SYSV_ENABLE_BIT);
 
-    qemu_set_irq(s->irq, level);
+    if (!a6700_sysv_field_irq) {
+        qemu_set_irq(s->irq, level);
+    }
     if (a6700_sysv_camv_line) {
         qemu_set_irq(a6700_sysv_camv_line, level);
     }
@@ -5940,7 +5957,7 @@ static void a6700_sysv_tick(void *opaque)
 {
     A6700SysvState *s = opaque;
 
-    s->counter++;
+    s->counter += A6700_SYSV_COUNTS_PER_TICK;
     s->phase++;
     if (s->phase > A6700_SYSV_PHASE_LAST) {
         s->phase = 0;
@@ -5948,6 +5965,9 @@ static void a6700_sysv_tick(void *opaque)
     s->regs[0x028 / 4] ^= A6700_SYSV_FIELD_BIT;
     s->status |= A6700_SYSV_STATUS_BIT;
     a6700_sysv_update_irq(s);
+    if (a6700_sysv_field_irq) {
+        qemu_irq_pulse(s->irq);
+    }
     a6700_sysv_arm(s);
 }
 
@@ -20303,6 +20323,16 @@ static void sony_a6700_set_sysv_clock(Object *obj, bool value, Error **errp)
     s->sysv_clock = value;
 }
 
+static bool sony_a6700_get_sysv_field_irq(Object *obj, Error **errp)
+{
+    return a6700_sysv_field_irq;
+}
+
+static void sony_a6700_set_sysv_field_irq(Object *obj, bool value, Error **errp)
+{
+    a6700_sysv_field_irq = value;
+}
+
 static bool sony_a6700_get_sysv_camv_irq(Object *obj, Error **errp)
 {
     SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
@@ -25872,6 +25902,14 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[model] Model the 0xF3402000 SYSV frame-clock block and its "
                                           "INTID 69 (SPI 37) level IRQ (default: on (E9605), =off for a control: the "
                                           "a6700-f2 catch-all keeps reading zero)");
+    object_class_property_add_bool(oc, "sysv-field-irq",
+                                   sony_a6700_get_sysv_field_irq,
+                                   sony_a6700_set_sysv_field_irq);
+    object_class_property_set_description(oc, "sysv-field-irq",
+                                          "[model] INTID 69 of the SYSV block is one edge per field, as av-cam "
+                                          "configures it; inert without sysv-clock (default: on, =off for a held "
+                                          "level; the tick period and the count step of 2 stay, so =off is not "
+                                          "the older model)");
     object_class_property_add_bool(oc, "sysv-camv-irq",
                                    sony_a6700_get_sysv_camv_irq,
                                    sony_a6700_set_sysv_camv_irq);
@@ -25883,9 +25921,8 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                               sony_a6700_get_sysv_tick_ns,
                               sony_a6700_set_sysv_tick_ns, NULL, NULL);
     object_class_property_set_description(oc, "sysv-tick-ns",
-                                          "[param] SYSV virtual tick period in ns; the 16666667 ns "
-                                          "default is [A] a placeholder, not a verified a6700 "
-                                          "rate and not a 60 Hz camera claim");
+                                          "[param] SYSV tick (camera V) period in ns, default "
+                                          "16683333 (59.94 Hz); the count advances by 2 per tick");
     object_class_property_add(oc, "adc-released", "uint16",
                               sony_a6700_get_adc_released,
                               sony_a6700_set_adc_released, NULL, NULL);
