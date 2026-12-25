@@ -72,6 +72,7 @@
 #include "../misc/a6700-spi0.h"
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-arw2.h"
+#include "../misc/a6700-develop.h"
 #include "../misc/a6700-ddr.h"
 
 #define CP_ENTRY        0x00108000ULL
@@ -8216,9 +8217,11 @@ static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
  * Still development, a stand-in for Sony's image pipe [A]: one output port of one tile from the raw frame.
  * [O] The raw frame is ARW2, 6272 x 4168, read by the CamCore develop read ports 0xF382E200 / 0xF382E280 (a half
  *     of 3136 bytes per line each); the VFX write port of core n (+0x380) takes a strip of the 6192 x 4128 main
- *     picture, the write port of its screennail resize (0xF4n71280) a strip of the 1616 x 1080 one; both are
- *     2.5 bytes per pixel, i.e. 10-bit 4:2:2; a strip starts where its address lies behind core 0's.
- * [A] Four 10-bit samples Cb Y Cr Y per 5 bytes, little-endian; the 6192 x 4128 crop sits at (40, 20); demosaic by
+ *     picture, the write port of its screennail resize (0xF4n71280) a strip of the 1616 x 1080 one; a strip
+ *     starts where its address lies behind core 0's.  The buffers are 6272 (main) / 1664 (screennail) pixels wide;
+ *     the port pitch gives the depth: 2 bytes per pixel with JPEG set (8-bit 4:2:2, C then Y), 2.5 with HEIF
+ *     (10-bit).
+ * [A] 10-bit: four samples Cb Y Cr Y per 5 bytes, little-endian.  [A] the 6192 x 4128 crop sits at (40, 20); demosaic by
  *     RGGB quad, black 512, white 16383, gains 1, linear tone (the test scene's values are display values, as in
  *     cp_scene_isp), BT.601 full range.
  */
@@ -8226,6 +8229,7 @@ static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h)
 #define CP_RAW_H        4168
 #define CP_DEV_SCN_W    1616
 #define CP_DEV_SCN_H    1080
+#define CP_DEV_SCN_PITCH 1664
 #define CP_DEV_RAW_PORT 0xF382E200ULL
 
 static uint32_t cp_port_word(hwaddr port, unsigned off)
@@ -8274,25 +8278,23 @@ static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned p
     CpAicPort out, base, half[2];
     unsigned w, x0, have = UINT_MAX;
     uint8_t level[1024];
+    bool deep;
 
     cp_port_read(port, &out);
     cp_port_read(first, &base);
     cp_port_read(CP_DEV_RAW_PORT, &half[0]);
     cp_port_read(CP_DEV_RAW_PORT + 0x80, &half[1]);
-    w = out.lb / 5 * 2;
-    x0 = (out.lo - base.lo) / 5 * 2;
-    if (!w || out.lb % 5 || out.lines != ph || x0 + w > pw || half[0].lb != CP_RAW_W / 2 ||
+    deep = out.lb + out.gap == (pw == CP_DEV_MAIN_W ? CP_RAW_W : CP_DEV_SCN_PITCH) * 5 / 2;
+    w = deep ? out.lb / 5 * 2 : out.lb / 2;
+    x0 = deep ? (out.lo - base.lo) / 5 * 2 : (out.lo - base.lo) / 2;
+    if (!w || (w & 1) || out.lines != ph || x0 + w > pw || half[0].lb != CP_RAW_W / 2 ||
         half[1].lb != CP_RAW_W / 2) {
         return "port geometry is not a strip of the picture";
     }
     if (!curve[4095]) {
         a6700_arw2_curve(curve);
     }
-    for (unsigned i = 0; i < 1024; i++) {           /* 14-bit sample / 16 to 8 bit */
-        int v = (int)(i * 16) - 512;
-
-        level[i] = v < 0 ? 0 : (v * 255 + (16383 - 512) / 2) / (16383 - 512);
-    }
+    a6700_develop_levels(level);
     line = g_malloc(out.lb);
     for (unsigned y = 0; y < ph; y++) {
         unsigned sy = (20 + (uint64_t)y * CP_DEV_MAIN_H / ph) & ~1u;
@@ -8304,24 +8306,7 @@ static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned p
                 return "raw frame is not backed by memory";
             }
             have = sy;
-            for (unsigned x = 0; x < w; x += 2) {
-                unsigned yy[2], cb = 0, cr = 0;
-                uint64_t v;
-
-                for (unsigned i = 0; i < 2; i++) {
-                    unsigned sx = (40 + (uint64_t)(x0 + x + i) * CP_DEV_MAIN_W / pw) & ~1u;
-                    int r = level[raw[sx] >> 4], b = level[raw[CP_RAW_W + sx + 1] >> 4];
-                    int g = level[(raw[sx + 1] + raw[CP_RAW_W + sx]) >> 5];
-
-                    yy[i] = (77 * r + 150 * g + 29 * b + 128) >> 8;
-                    cb += MIN(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 255);
-                    cr += MIN(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 255);
-                }
-                v = (uint64_t)(cb * 2) | (uint64_t)(yy[0] << 2) << 10 | (uint64_t)(cr * 2) << 20 |
-                    (uint64_t)(yy[1] << 2) << 30;
-                stl_le_p(line + x / 2 * 5, v);
-                line[x / 2 * 5 + 4] = v >> 32;
-            }
+            a6700_develop_line(raw, CP_RAW_W, level, x0, w, pw, CP_DEV_MAIN_W, deep, line);
         }
         if (pa < 0 || address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, line,
                                           out.lb) != MEMTX_OK) {
@@ -8938,6 +8923,10 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     bool deep = in.lb == (sc[0x28 / 4] >> 16) / 2 * 5 && out.lb == (sc[0x2C / 4] >> 16) / 2 * 5;
 
     sw = deep ? in.lb / 5 * 2 : in.lb / 2, sh = in.lines, dw = deep ? out.lb / 5 * 2 : out.lb / 2, dh = out.lines;
+    /* [O] the still thumbnail: 160 x 106 into a 160 x 120 buffer; [A] the engine writes the scaler's lines only */
+    if (sc[0x2C / 4] >> 16 == dw && (sc[0x2C / 4] & 0xFFFF) < dh) {
+        out.lines = dh = sc[0x2C / 4] & 0xFFFF;
+    }
     if (!(sc[0] & 1) || !cp_rc_bounded(&in) || !cp_rc_bounded(&out) || !hstep || !vstep ||
         sc[0x28 / 4] != (sw << 16 | sh) || sc[0x2C / 4] != (dw << 16 | dh)) {
         return "scaler and port geometry do not describe a resize";
@@ -9725,7 +9714,8 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             v &= ~1u;
         }
     }
-    if (cp_dcvp_write(s, word, v) || cp_idt_write(s, word, v) || cp_dev_write(s, word, v) || cp_cdet_write(s, word, v)) {         /* cp-camcore-events: no-op unless on */
+    if (cp_dcvp_write(s, word, v) || cp_idt_write(s, word, v) || cp_dev_write(s, word, v) ||
+        cp_cdet_write(s, word, v)) {       /* cp-camcore-events: no-op unless on */
         return;
     }
     if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the PRC unit */
@@ -18331,7 +18321,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
         "per pixel, any other port as luminance [A]; then GO is cleared; a DSTLV R0/W0 port end sets "
         "its status bit in the port group page 0xF3C91000/0xF3D91000 (W1C, enable +8) and raises INTID 0x42/0x44 "
         "[I/A], so the resize engine ends its job and starts the next; the focus detection ports AIF167/168/170 end with the "
-        "frame too (GO cleared, no data written: the frame content is [U]); frame timing [A]. =off "
+        "frame too (GO cleared, no data written: the frame content is [U]); frame timing [A]. Also the units "
+        "of a still development: IDT detection (banks 0x200/0x300), DCVP, CDET, SPC and MBL end their jobs after a "
+        "fixed time and write NO output [A] (nothing detected, no table); DST ends, only clearing GO [A]; VFX and the "
+        "screennail resize write the developed picture from the raw frame by a simple demosaic stand-in [A]. =off "
         "leaves these words plain storage with no interrupt and writes nothing. Default on");
     object_class_property_add_bool(oc, "cp-stp", cp_get_cp_stp, cp_set_cp_stp);
     object_class_property_set_description(oc, "cp-stp",
@@ -18429,7 +18422,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "fabricated; default: on");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
     object_class_property_set_description(oc, "cp-jpeg",
-                                          "[model] E9470: CP hardware JPEG codec, decode path (units "
+                                          "[model] E9470: CP hardware JPEG codec, decode path and baseline 4:2:2 "
+                                          "encode of still captures (entropy coder a host one with the firmware's "
+                                          "tables, not the unit's bit-exact output [A]; units "
                                           "0xF55A0000 + n*0x10000, INTID 0x8E + n, enable page "
                                           "0xF300B000); fail-closed; default: on (E9605), =off for a control");
     object_class_property_add_str(oc, "cp-gpe", cp_get_gpe, cp_set_gpe);

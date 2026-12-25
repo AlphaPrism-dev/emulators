@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * ILCE-6700 CP (sony-a6700-cp) hardware JPEG codec, decode path only (E9470).
+ * ILCE-6700 CP (sony-a6700-cp) hardware JPEG codec (decode: E9470; baseline encode of still captures).
  *
- * Opt-in device of the sony-a6700-cp machine (property `cp-jpeg=on`, default off; with it off the
+ * Device of the sony-a6700-cp machine (property `cp-jpeg`, default on; with =off the
  * windows stay in the cp.unmapped catch-all and nothing here exists).  The register contract is
  * decoded from the CP driver in cpapp-b.bin (Ghidra base 0x108000 = runtime VA); E9470 section 3
  * lists every claim with its address.  Labels: [O] observed in code, [I] inference, [A] assumption,
@@ -11,7 +11,8 @@
  *   units   0xF55A0000 + n * 0x10000, n = 0..4 [O table 0x00522234]; 64 KiB each [A]
  *   IRQ     unit n -> INTID 0x8E + n (GIC input INTID - 32) [O INTNO table entries
  *           0x00E8BD04 + n * 0x1C: +0x0C INTID, +0x14 handler 0x00B5B523/61/67/6D/73]; level [A]
- *   enable  0xF300B000 + port * 0x10 bit 0 (AIF port enable; port = unit +0x1200 bits 19:16)
+ *   enable  0xF300B000 + port * 0x10 bit 0 (AIF port enable; port = unit +0x1200 bits 19:16; 0x00496740 also
+ *           reads the words between, so the first 64 words are storage [A])
  *           [O 0x00B594B8, 0x00B59A3C]; plain storage here, page 4 KiB [A], words 0..15 only
  *
  * Decode programming (dgi_jpeg_decode 0x00527134 -> 0x00B5BA44, start 0x00B5B8D4):
@@ -66,7 +67,7 @@
  *
  * Fail-closed: an access outside the decoded register windows, a write to the status, or a start
  * with an unmodelled configuration logs a REFUSED line with the guest PC and produces no status
- * (the CP driver's own watchdog then runs).  Encode (other modes) is not modelled and is refused.
+ * (the CP driver's own watchdog then runs).
  */
 
 #include "qemu/osdep.h"
@@ -86,6 +87,7 @@
 #include "target/arm/cpu.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-cpjpeg-dec.h"
+#include "a6700-cpjpeg-enc.h"
 
 #define TYPE_A6700_CPJPEG "a6700-cpjpeg"
 OBJECT_DECLARE_SIMPLE_TYPE(A6700CpJpegState, A6700_CPJPEG)
@@ -94,7 +96,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700CpJpegState, A6700_CPJPEG)
 #define CPJ_UNIT_SIZE    0x10000            /* [A] */
 #define CPJ_STORE        0x2460             /* highest decoded register + 4 */
 #define CPJ_EN_SIZE      0x1000             /* [A] */
-#define CPJ_EN_WORDS     16
+#define CPJ_EN_WORDS     64
 #define CPJ_DONE_NS      100000             /* [A] decode latency, virtual time */
 #define CPJ_MAX_STREAM   (32u << 20)
 #define CPJ_MAX_LOGS     64
@@ -112,6 +114,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700CpJpegState, A6700_CPJPEG)
 #define ST_DEC_ERR    0x1u                  /* code 1, an error for decode [O 0x0052747C] */
 #define AIF_OUT_DONE  0x10u                 /* bit 4 tested at 0x005274F0 [O] */
 #define CFG_DECODE    0x011FF000u           /* the only value written by 0x00B5BA44 [O] */
+#define CFG_ENCODE    0x01100005u           /* 0x00B5BB30 [O] */
+#define ST_ENC_DONE   0x1u                  /* code 1: the encode waiter's done (0x00B5A920) [O] */
 
 typedef struct CpJpegUnit {
     struct A6700CpJpegState *s;
@@ -138,7 +142,8 @@ struct A6700CpJpegState {
 /* Register windows the CP driver was seen to use (E9470 section 3); anything else is refused. */
 static const struct { uint32_t lo, hi; } cpj_windows[] = {
     { 0x0000, 0x0100 },   /* control, status, per-channel block (2 x 0x40 from +0x7C) */
-    { 0x0400, 0x04A0 },   /* per-channel byte offset, trim */
+    { 0x0200, 0x0300 },   /* encode: quantiser tables (0x00B58F20) */
+    { 0x0400, 0x0800 },   /* per-channel byte offset, trim; encode: table enables, Huffman tables (0x00B59070) */
     { 0x0800, 0x0874 },   /* stream descriptors (ch 0 0x800, ch 1 0x840), +0x870 */
     { 0x1000, 0x1020 },   /* AIF interrupt status/enable groups */
     { 0x1200, 0x1300 },   /* AIF slots 0 and 1 */
@@ -253,13 +258,106 @@ static bool cpj_aif_to_pa(uint32_t slot, uint32_t lo, uint64_t len, hwaddr *pa)
     return true;
 }
 
+static bool cpj_is_encode(A6700CpJpegState *s, unsigned n)
+{
+    return cpj_r32(s, n, R_MODE) == 0 && cpj_r32(s, n, R_CFG) == CFG_ENCODE;
+}
+
+/*
+ * Encode (0x00B5BB30): source 4:2:2 C,Y read through a generator at +0x800 (address, unit bytes, line step,
+ * lines - 1, block step, blocks - 1, row step, rows - 1: the layout of the decode output at +0x12A0) [O values,
+ * I fields]; picture +0x84 x +0x80; quantisers +0x200 / +0x280, DC tables +0x600 / +0x700, AC +0x620 / +0x720;
+ * stream at +0x12A0 + the offset +0x400, at most +0x12A4 bytes.  [O] the CP reads the size from +0x4C when
+ * +0x44 is non-zero (0x00B59430), takes its header (0x23D bytes, DQT DHT SOF0, written afterwards by 0x00B5A4F8)
+ * + that size as the file and fails the job unless the stream begins with FF DA: the unit writes SOS, the scan
+ * and EOI.
+ * [A] the tables are in DQT (zigzag) order; no restart markers (+0xA4 = 0).
+ */
+static void cpj_encode(A6700CpJpegState *s, unsigned n)
+{
+    /* components 1, 2, 3 of the CP's frame header; luma tables 0, chroma tables 1 */
+    static const uint8_t sos[14] = { 0xFF, 0xDA, 0, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0 };
+    uint32_t w = cpj_r32(s, n, 0x84) & 0xFFFF, h = cpj_r32(s, n, 0x80) & 0xFFFF;
+    uint32_t src = cpj_r32(s, n, 0x800), unit = cpj_r32(s, n, 0x804);
+    int32_t step_line = (int32_t)cpj_r32(s, n, 0x808), step_blk = (int32_t)cpj_r32(s, n, 0x810);
+    int32_t step_row = (int32_t)cpj_r32(s, n, 0x818);
+    uint32_t nlines = (cpj_r32(s, n, 0x80C) & 0xFFFF) + 1, nblk = (cpj_r32(s, n, 0x814) & 0xFFFF) + 1;
+    uint32_t nrow = (cpj_r32(s, n, 0x81C) & 0xFFFF) + 1;
+    uint32_t dst = cpj_r32(s, n, 0x12A0) + (cpj_r32(s, n, 0x400) & 0xFFFF), limit = cpj_r32(s, n, 0x12A4);
+    size_t pitch = (size_t)unit * nblk, size;
+    g_autofree uint8_t *canvas = NULL, *out = NULL;
+    g_autofree CpjEncTables *t = g_new0(CpjEncTables, 1);
+    const uint8_t *r = s->regs[n];
+    hwaddr spa, dpa;
+
+    s->pending[n] = false;
+    if (!w || !h || (w & 1) || !unit || unit > 0x1000 || pitch > 0x10000 || 2 * w > pitch ||
+        (uint64_t)nrow * nlines < h || (uint64_t)nrow * nlines > 0x4000 || !limit || limit > CPJ_MAX_STREAM) {
+        cpj_refuse(s, n, "encode geometry", 0x800, (uint64_t)w << 32 | h);
+        return;
+    }
+    memcpy(t->q[0], r + 0x200, 64);
+    memcpy(t->q[1], r + 0x280, 64);
+    if (cpj_enc_huff(&t->dc[0], r + 0x600, r + 0x610, 12) || cpj_enc_huff(&t->dc[1], r + 0x700, r + 0x710, 12) ||
+        cpj_enc_huff(&t->ac[0], r + 0x620, r + 0x630, 162) || cpj_enc_huff(&t->ac[1], r + 0x720, r + 0x730, 162)) {
+        cpj_refuse(s, n, "encode Huffman tables", 0x600, cpj_r32(s, n, 0x600));
+        return;
+    }
+    canvas = g_malloc0(pitch * nrow * nlines);
+    {
+        int64_t a = src;
+
+        for (uint32_t row = 0; row < nrow; row++) {
+            for (uint32_t b = 0; b < nblk; b++) {
+                for (uint32_t l = 0; l < nlines; l++) {
+                    if (a < 0 || !cpj_aif_to_pa(cpj_r32(s, n, 0x1218), a, unit, &spa) ||
+                        address_space_read(&s->dma_as, spa, MEMTXATTRS_UNSPECIFIED,
+                                           canvas + (size_t)(row * nlines + l) * pitch + (size_t)b * unit,
+                                           unit) != MEMTX_OK) {
+                        cpj_refuse(s, n, "encode source not mappable", 0x800, a);
+                        return;
+                    }
+                    a += unit + (l + 1 < nlines ? step_line : 0);
+                }
+                a += b + 1 < nblk ? step_blk : 0;
+            }
+            a += row + 1 < nrow ? step_row : 0;
+        }
+    }
+    out = g_malloc(limit);
+    size = limit > sizeof(sos) ? cpj_encode_422(canvas, pitch, w, h, t, out + sizeof(sos), limit - sizeof(sos)) : 0;
+    if (size) {
+        memcpy(out, sos, sizeof(sos));
+        size += sizeof(sos);
+    }
+    if (!size || !cpj_aif_to_pa(cpj_r32(s, n, 0x1298), dst, size, &dpa) ||
+        address_space_write(&s->dma_as, dpa, MEMTXATTRS_UNSPECIFIED, out, size) != MEMTX_OK) {
+        cpj_refuse(s, n, "encode stream does not fit or is not mappable", 0x12A0, dst);
+        return;
+    }
+    cpj_log("unit %u job %u encoded %ux%u from 0x%x to 0x%x: %zu bytes\n", n, s->jobs[n], w, h, src, dst, size);
+    cpj_w32(s, n, 0x4C, size);
+    cpj_w32(s, n, 0x44, 1);
+    cpj_w32(s, n, R_STATUS, cpj_r32(s, n, R_STATUS) | ST_ENC_DONE);
+    s->regs[n][R_AIF_ST] |= AIF_OUT_DONE;
+    s->regs[n][0x1280] &= ~1;
+    cpj_update_irq(s, n);
+}
+
 /* Static checks at the start write; a failure refuses the job before anything is armed. */
 static const char *cpj_check_start(A6700CpJpegState *s, unsigned n)
 {
     uint32_t mode = cpj_r32(s, n, R_MODE);
 
+    if (cpj_is_encode(s, n)) {
+        if (!(cpj_r32(s, n, 0x1200) & 0x2000) || (cpj_r32(s, n, 0x1280) & 3) != 3 ||
+            !(s->regs[n][R_AIF_EN] & AIF_OUT_DONE)) {
+            return "AIF slots not started as 0x00B59B10 does";
+        }
+        return NULL;
+    }
     if (mode != 2 && mode != 3) {
-        return "mode is not a decode mode (2/3); encode is not modelled";
+        return "mode is neither decode (2/3) nor encode (0 with +0x18 0x01100005)";
     }
     if (cpj_r32(s, n, R_CFG) != CFG_DECODE) {
         return "+0x18 is not 0x011FF000 (the only decode value decoded)";
@@ -365,6 +463,10 @@ static void cpj_run(void *opaque)
     uint64_t addr, skipped = 0, written = 0;
     bool ident;
 
+    if (cpj_is_encode(s, n)) {
+        cpj_encode(s, n);
+        return;
+    }
     s->pending[n] = false;
     if (!len || len > CPJ_MAX_STREAM || skip >= len || !cpj_aif_to_pa(slot0, lo, len, &spa)) {
         cpj_refuse(s, n, "stream address/length not mappable (AIF hi/lo/len, skip)",
@@ -596,12 +698,12 @@ static MemTxResult cpj_en_read(void *opaque, hwaddr off, uint64_t *data, unsigne
 {
     A6700CpJpegState *s = opaque;
 
-    if ((off & 0xF) || size != 4 || off / 0x10 >= CPJ_EN_WORDS) {
-        cpj_refuse(s, 0, "enable page read outside word n*0x10 (n < 16)", 0xF300B000 + off, size);
+    if ((off & 3) || size != 4 || off / 4 >= CPJ_EN_WORDS) {
+        cpj_refuse(s, 0, "enable page read outside the first 64 words", 0xF300B000 + off, size);
         *data = 0;
         return MEMTX_ERROR;
     }
-    *data = s->en[off / 0x10];
+    *data = s->en[off / 4];
     return MEMTX_OK;
 }
 
@@ -610,12 +712,12 @@ static MemTxResult cpj_en_write(void *opaque, hwaddr off, uint64_t val, unsigned
 {
     A6700CpJpegState *s = opaque;
 
-    if ((off & 0xF) || size != 4 || off / 0x10 >= CPJ_EN_WORDS) {
-        cpj_refuse(s, 0, "enable page write outside word n*0x10 (n < 16)", 0xF300B000 + off,
+    if ((off & 3) || size != 4 || off / 4 >= CPJ_EN_WORDS) {
+        cpj_refuse(s, 0, "enable page write outside the first 64 words", 0xF300B000 + off,
                    val);
         return MEMTX_ERROR;
     }
-    s->en[off / 0x10] = val;
+    s->en[off / 4] = val;
     return MEMTX_OK;
 }
 

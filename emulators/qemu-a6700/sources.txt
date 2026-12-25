@@ -17,7 +17,9 @@ hw/misc/a6700-ldec.c hw/misc/a6700-ldec.c
 hw/misc/a6700-ldec-lz77.h hw/misc/a6700-ldec-lz77.h
 hw/misc/a6700-cpjpeg.c hw/misc/a6700-cpjpeg.c
 hw/misc/a6700-cpjpeg-dec.h hw/misc/a6700-cpjpeg-dec.h
+hw/misc/a6700-cpjpeg-enc.h hw/misc/a6700-cpjpeg-enc.h
 hw/misc/a6700-arw2.h hw/misc/a6700-arw2.h
+hw/misc/a6700-develop.h hw/misc/a6700-develop.h
 hw/misc/a6700-cpgpe.c hw/misc/a6700-cpgpe.c
 hw/misc/a6700-spi0.c hw/misc/a6700-spi0.c
 hw/misc/a6700-spi0.h hw/misc/a6700-spi0.h
