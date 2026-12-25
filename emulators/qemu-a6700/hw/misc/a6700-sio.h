@@ -77,6 +77,11 @@ void a6700_sio_poff_line(void *opaque, int n, int level);
  * the CP comes first and Darwin's last character event (at stamp + T) has fired when Darwin stops.
  */
 #define A6700_SIO_SETTLE_NS 64
+/*
+ * Darwin's icount grain (shift=5): when it is running code at a boundary it stops up to 31 ns past it [O, runs en-78 and
+ * fc/r37: 10 and 12 ns].  Only a stop of its own that lies at least this much past the boundary is surely still ahead.
+ */
+#define A6700_SIO_DW_GRAIN_NS 32
 typedef bool (*A6700SioCutFn)(int64_t ns);     /* true: the stop at ns will be made inside this epoch */
 /* plan U.1 (file scope, set before the device is realized, like spi0-boundary-apply): stamped link and cut hook */
 void a6700_sio_set_boundary_apply(bool on);

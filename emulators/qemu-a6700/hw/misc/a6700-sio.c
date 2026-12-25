@@ -573,8 +573,11 @@ static void sio_cp_ask(int64_t ns)
 
 /*
  * A resume with a CP frame in flight.  Before end: ask for the stop again (a boundary came first).  At or past end: the
- * stop was made, unless it was a full boundary at which Darwin has run only up to the frame's end; then one more stop
- * SETTLE later.  Returns the time of the end-of-T timer, 0 while no stop has been made.
+ * stop was made, unless a full boundary came less than SETTLE - DW_GRAIN after end: Darwin's own stop (end + SETTLE)
+ * then lies past anything its boundary stop can have reached, and one more stop SETTLE later runs it there.  Nearer to
+ * that stop Darwin may stand at or past it already; a request would then run it a whole epoch ahead (stop "skew").
+ * It has run through the frame either way, and arms what is left of its own stop at its next resume.
+ * Returns the time of the end-of-T timer, 0 while no stop has been made.
  */
 static int64_t sio_cp_resume(int64_t now, int64_t end)
 {
@@ -582,7 +585,7 @@ static int64_t sio_cp_resume(int64_t now, int64_t end)
         sio_cp_ask(end);
         return 0;
     }
-    if (!sio_cp_inside && now < end + A6700_SIO_SETTLE_NS) {
+    if (!sio_cp_inside && now < end + A6700_SIO_SETTLE_NS - A6700_SIO_DW_GRAIN_NS) {
         sio_cp_ask(now + A6700_SIO_SETTLE_NS);
         return 0;
     }

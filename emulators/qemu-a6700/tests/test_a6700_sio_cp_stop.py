@@ -20,6 +20,7 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #define A6700_SIO_SETTLE_NS 64
+#define A6700_SIO_DW_GRAIN_NS 32
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 static int64_t next_ns, now_ns, asked;
 static bool cut(int64_t ns)
@@ -82,6 +83,13 @@ class SioCpStop(unittest.TestCase):
     def test_a_boundary_at_the_end_needs_one_more_stop(self):
         """Darwin has run only to the boundary: its event at the end has not fired."""
         self.assertEqual(self.resumes(5000, 5000, 5000, 5064), [(0, 5064, 0), (5064, 0, 1)])
+
+    def test_a_boundary_a_grain_or_more_after_the_end_asks_for_no_stop(self):
+        """en-78, fc/r37: Darwin stops up to 31 ns late at the boundary and may stand past end + SETTLE already."""
+        for gap in (32, 54, 63):
+            self.assertEqual(self.resumes(5000 - gap, 5000, 5000), [(5064 - gap, 0, 1)], gap)
+        for gap in (1, 31):
+            self.assertEqual(self.resumes(5000 - gap, 5000, 5000), [(0, 5064, 0)], gap)
 
 
 if __name__ == "__main__":
