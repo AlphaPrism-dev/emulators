@@ -726,6 +726,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-aspi": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-bootmode": {
     "group": "param",
     "type": "uint32"

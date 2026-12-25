@@ -72,6 +72,7 @@
 #include "a6700-snap.h"
 #include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
+#include "../misc/a6700-aspi.h"
 #include "../misc/a6700-busform.h"
 #include "../misc/a6700-arw2.h"
 #include "../misc/a6700-develop.h"
@@ -2105,10 +2106,14 @@ typedef struct CpAdamPage {
 #define CP_ADAM_PAGE_AIF  10
 
 static DeviceState *cp_adam_gic_dev;    /* plan AX: Adam's GIC, input INTID - 32 */
+static bool cp_aspi = true;       /* cp-aspi, contract at cp_get_aspi */
 static qemu_irq cp_adam_pin7_irq;       /* CP input line 17 * 32 + 0 (port 0x11 pin 0) */
 static uint32_t cp_adam_hif_level;      /* CP wire levels at port 3 pin 5, bit n */
 static uint32_t cp_adam_hif_irq_out;    /* the GIC lines driven so far, bit n */
 static bool cp_adam_pin7_level;         /* the level driven on line 544 so far */
+static qemu_irq cp_adam_pin6_irq;       /* cp-aspi: CP input line 17 * 32 + 4 (port 0x11 pin 4) */
+static bool cp_adam_pin6_level;         /* idles high before Adam drives it [A: pull-up] */
+static bool cp_adam_pin6_driven;
 
 static CpAdamPage cp_adam_pages[CP_ADAM_NSTORE] = {
     { "adam.pinmux", 0x01005000, 0x1000, false, NULL },    /* CP patch list 0x01005120..0x01005660 (census 4); GPIO ports (plan AO) */
@@ -5908,6 +5913,7 @@ static void cp_camv_create(CpRegs *pipe, CpRegs *u0, DeviceState *gic, bool dmy)
  */
 #define CP_CTL_IDLE_HIGH "17.6,17.9,17.10,17.12,17.13,17.14,17.18,17.23,7.18,7.20"
 #define CP_TOUCH_INT_IDLE "17.20,"      /* the touch controller's INT, only with cp-input */
+#define CP_ASPI_READY_IDLE "17.4,"      /* Adam's SPI ready line, only with cp-aspi [A: pulled up before Adam drives it] */
 static DeviceState *cp_ctl_gpio;        /* the CP a6700-gpio, for the cp-gpio-pin setter */
 static bool cp_lens_detect_open;
 static bool cp_lens;          /* cp-lens: a generic lens on the mount (hw/misc/a6700-lens.c) */
@@ -10232,7 +10238,9 @@ static void cp_create_dma330(MemoryRegion *sysmem, DeviceState *gic)
             sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, c[k].chan_intid + i - 32));
         }
     }
-    cp_create_regs(sysmem, "cp-dma330-chcfg", 0xF1058000, 0x2000, false);
+    if (!cp_aspi) {
+        cp_create_regs(sysmem, "cp-dma330-chcfg", 0xF1058000, 0x2000, false);
+    }
     error_printf("sony-a6700-cp: cp-dma330=on (E9428): pl330 x2 at 0x%llx/0x%llx, events -> "
                  "INTID 312..319 / 345..352, abort -> 344 / 377; 0xF1058000 config pages as "
                  "storage [A]\n", (unsigned long long)CP_DMA0_BASE,
@@ -10354,6 +10362,7 @@ static void cp_adam_real_reset(void *opaque)
         cp_adam_pin7_level = false;
         qemu_set_irq(cp_adam_pin7_irq, 0);
     }
+    cp_adam_pin6_driven = false;
 }
 
 /*
@@ -10376,12 +10385,12 @@ static void cp_adam_real_reset(void *opaque)
  * (read only), +0x10 CLEAR (write 1 clears status bit n, reads 0), +0x14 type bit 0, +0x18 type bit 1, +0x1C unused. Reset
  * 0 [A]. Type (+0x18, +0x14) = (0,1) high and (0,0) low [I: mode 1 is high level or rising edge, equivalent for a latched
  * pulse]. Status bit n latches whenever the condition holds, evaluated on every write to the block and on every
- * pin change, only for the wired pin (CP P0.6 -> pin 5 [I, high]); an unwired input never meets a
+ * pin change, only for the wired pin (CP P0.6 -> pin 5 [I, high]; with cp-aspi CP P0.7 -> pin 4 [I]); an unwired input never meets a
  * condition [A], so pin 1 (mode 0) does not fire at attach. The GIC line n = status & !MASK, level, INTID 0x20 + n.
  * A wired pin with +0x04 set or type 2 or 3 is not configured on this image [O attach accepts mode 0 or 1]: logged, stop.
  */
 /* test-block-begin: adam-hif */
-#define CP_ADAM_HIF_WIRED   0x20u
+static uint32_t cp_adam_hif_wired = 0x20u;    /* pin 5: HIF request; cp-aspi adds pin 4, the SPI request */
 #define CP_ADAM_HIF_MASK    0
 #define CP_ADAM_HIF_BOTH    1
 #define CP_ADAM_HIF_RAW     2
@@ -10399,7 +10408,7 @@ static bool cp_adam_hif_eval(uint32_t *w, uint32_t level)
         uint32_t bit = 1u << n;
         unsigned type = ((w[CP_ADAM_HIF_TYPE0] >> n) & 1) | (((w[CP_ADAM_HIF_TYPE1] >> n) & 1) << 1);
 
-        if (!(CP_ADAM_HIF_WIRED & bit)) {
+        if (!(cp_adam_hif_wired & bit)) {
             continue;
         }
         if ((w[CP_ADAM_HIF_BOTH] & bit) || type > 1) {
@@ -10442,7 +10451,7 @@ static bool cp_adam_hif_write(uint32_t *w, uint32_t level, unsigned i, uint32_t 
 /* port 3 RDATA: the CP wire level for pin 5, the latch for the rest */
 static uint32_t cp_adam_hif_rdata(uint32_t latch, uint32_t level)
 {
-    return (latch & ~CP_ADAM_HIF_WIRED) | (level & CP_ADAM_HIF_WIRED);
+    return (latch & ~cp_adam_hif_wired) | (level & cp_adam_hif_wired);
 }
 /* test-block-end: adam-hif */
 
@@ -10543,6 +10552,14 @@ static void cp_adam_hif_page_write(hwaddr off, uint64_t val, unsigned size)
 static void cp_adam_p3_sync(const uint8_t *buf)
 {
     bool v = (ldl_le_p(buf + CP_ADAM_P3_OFF) >> 7) & 1;
+    bool ready = (ldl_le_p(buf + CP_ADAM_P3_OFF) >> 6) & 1;
+
+    /* cp-aspi: the SPI ready toggle. Adam's pin setup drives it high: no edge; from then on every change is one. */
+    cp_adam_pin6_driven |= ready;
+    if (cp_adam_pin6_irq && cp_adam_pin6_driven && ready != cp_adam_pin6_level) {
+        cp_adam_pin6_level = ready;
+        qemu_set_irq(cp_adam_pin6_irq, ready);
+    }
 
     if (v != cp_adam_pin7_level) {
         cp_adam_pin7_level = v;
@@ -10885,6 +10902,9 @@ static uint64_t cp_adam_dma_read(void *opaque, hwaddr off, unsigned size)
         return 0;
     }
     v = cp_adam_dev.dma[off / 4];
+    if (cp_aspi) {
+        a6700_aspi_adam_dma_read(off);
+    }
     if (off == 0x30) {
         v &= ~(1u << 16);   /* copy done at once: busy bit clear */
     }
@@ -10901,6 +10921,9 @@ static void cp_adam_dma_write(void *opaque, hwaddr off, uint64_t val, unsigned s
     cp_adam_dev.dma[off / 4] = val;
     if (off == 0x28 && (uint32_t)val == 0x11100000u && !(old & 0x10000000u)) {
         cp_adam_dma_start();
+    }
+    if (cp_aspi) {
+        a6700_aspi_adam_dma_write(off);
     }
 }
 
@@ -11243,7 +11266,11 @@ static void cp_adam_devices_create(MemoryRegion *space, MemoryRegion *sysmem)
     /* plan AO: the app's DMA controllers and SSP controllers (cp_adam_pl330, cp_adam_pl022) */
     cp_adam_pl330(space, gic, CP_ADAM_PL330A, 91);
     cp_adam_pl330(space, gic, CP_ADAM_PL330B, 142);
-    cp_adam_pl022(space, gic, CP_ADAM_SSP0, 65);
+    if (cp_aspi) {
+        a6700_aspi_create_adam(space, gic, cp_adam_dev.dma, &cp_adam_as);
+    } else {
+        cp_adam_pl022(space, gic, CP_ADAM_SSP0, 65);
+    }
     cp_adam_pl022(space, gic, CP_ADAM_SSP1, 71);
 
     for (unsigned i = 0; i < CP_ADAM_NSTORE; i++) {
@@ -11329,6 +11356,12 @@ static void cp_adam_real_create(MemoryRegion *sysmem, DeviceState *gpio)
      */
     cp_adam_pin7_irq = qdev_get_gpio_in(gpio, 17 * 32 + 0);
     qdev_connect_gpio_out_named(gpio, "out", 0 * 32 + 6, qemu_allocate_irq(cp_adam_hif_pin, NULL, 5));
+    if (cp_aspi) {
+        cp_adam_hif_wired |= 1u << 4;
+        cp_adam_pin6_irq = qdev_get_gpio_in(gpio, 17 * 32 + 4);
+        cp_adam_pin6_level = true;              /* its reset level, CP_ASPI_READY_IDLE */
+        qdev_connect_gpio_out_named(gpio, "out", 0 * 32 + 7, qemu_allocate_irq(cp_adam_hif_pin, NULL, 4));
+    }
 
     memory_region_init(space, NULL, "adam-sysmem", 4 * GiB);
     memory_region_init_io(catchall, NULL, &cp_adam_unmapped_ops, NULL, "adam.unmapped",
@@ -15797,6 +15830,9 @@ static void sony_a6700_cp_init_body(MachineState *machine)
             error_printf("sony-a6700-cp: cp-dma330=on replaces cp-dma-window\n");
         }
         cp_create_dma330(sysmem, gic);
+        if (cp_aspi) {
+            a6700_aspi_create_cp(sysmem, gic);
+        }
     } else if (s->dma_window) {
         /*
          * [A] cp-dma-window: the two PL330/DMA330 controller pages the entry-0x96
@@ -16149,12 +16185,13 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         /* a mounted lens holds P17.21 low; it needs the pin interrupts and the DMAC page */
         bool lens_on = cp_lens && s->cp_gpioint && s->dma330;
         bool detect_open = cp_lens_detect_open && !lens_on;
-        g_autofree char *high = g_strdup_printf("%s%s%s%s%s%s", adam_boot ? "9.4" : "",
+        g_autofree char *high = g_strdup_printf("%s%s%s%s%s%s%s", adam_boot ? "9.4" : "",
                                                 adam_boot && detect_open ? "," : "",
                                                 detect_open ?
                                                 CP_LENS_DETECT_RESET_HIGH : "",
                                                 adam_boot || detect_open ? "," : "",
                                                 cp_input ? CP_TOUCH_INT_IDLE : "",
+                                                cp_aspi ? CP_ASPI_READY_IDLE : "",
                                                 CP_CTL_IDLE_HIGH);
         if (s->cp_sio_peer_bonobo) {    /* the Bonobo MCU's ready line, see cp_siop_status */
             char *with_bnb = g_strdup_printf("%s%s%s", high, *high ? "," : "", CP_SIOP_READY_PIN);
@@ -17980,6 +18017,23 @@ static bool cp_lens = true;
  */
 static bool cp_lens_mf = true;
 
+/*
+ * cp-aspi (default on; =off: no SPI master, the CP stops at its first access): the CP's serial link to Adam's
+ * PL022 with its DMA, hw/misc/a6700-aspi.c.  Board wires [I]: CP P0.7 (request pulse, pin ids 0x00F90B1E/1F, live
+ * RAM) -> Adam port 3 pin 4 (the pin that starts its SPI service [O]); Adam port 3 pin 6 (ready toggle 0xFE1FF28 [O])
+ * -> CP port 0x11 pin 4 (GPIOINT input 4, INTID 0x124, handler 0x62D977 [O]).
+ */
+
+static bool cp_get_aspi(Object *obj, Error **errp)
+{
+    return cp_aspi;
+}
+
+static void cp_set_aspi(Object *obj, bool value, Error **errp)
+{
+    cp_aspi = value;
+}
+
 static bool cp_get_lens_mf(Object *obj, Error **errp)
 {
     return cp_lens_mf;
@@ -18998,6 +19052,9 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-fopd-events",
                                           "[model] focus detection start and end events per live view frame "
                                           "(with cp-camcore-events) (default: on)");
+    object_class_property_add_bool(oc, "cp-aspi", cp_get_aspi, cp_set_aspi);
+    object_class_property_set_description(oc, "cp-aspi",
+        "[model] the CP's SPI master 0xF101C000 with PL080 DMA 0xF1058000 and Adam's slave PL022; default on");
     object_class_property_add_bool(oc, "cp-lens-mf", cp_get_lens_mf, cp_set_lens_mf);
     object_class_property_set_description(oc, "cp-lens-mf",
                                           "[model] [A] the AF/MF switch of the cp-lens lens at MF "

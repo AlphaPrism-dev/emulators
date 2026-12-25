@@ -77,6 +77,8 @@ cp "$HERE/hw/misc/a6700-rcpix.h" "$SRC/hw/misc/a6700-rcpix.h"
 # device exists only with darwin-link on sony-a6700, the machine only with -M sony-a6700-darwin.
 cp "$HERE/hw/misc/a6700-sio.c" "$SRC/hw/misc/a6700-sio.c"
 cp "$HERE/hw/misc/a6700-sio.h" "$SRC/hw/misc/a6700-sio.h"
+cp "$HERE/hw/misc/a6700-aspi.c" "$SRC/hw/misc/a6700-aspi.c"
+cp "$HERE/hw/misc/a6700-aspi.h" "$SRC/hw/misc/a6700-aspi.h"
 # DDR controller latches, DDR PHY (4 channels) and eFuse (ddr-phy on sony-a6700, cp-ddr-phy on
 # sony-a6700-cp; default on, =off restores the catch-all).
 cp "$HERE/hw/misc/a6700-ddr.c" "$SRC/hw/misc/a6700-ddr.c"
@@ -122,6 +124,7 @@ new = [ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files(
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-lens.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-sio.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-ddr.c'))",
+       ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a6700-aspi.c'))",
        ss + ".add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700-darwin.c'))"]
 for line in new:
   if line not in text:
