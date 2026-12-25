@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH 30/31] a6700 patch host_speed
+
+Host time only; the guest sees the same instructions, accesses and times.
+
+- pl330: a DMA program runs through host views of the RAM pages it touches instead of one
+  flat view walk per opcode, operand and beat; the written range is reported once per page.
+- sd: 64 KiB read-ahead instead of one blk_pread() per 512-byte block, and a block is copied
+  in one piece instead of byte by byte.
+- timers: with -icount a due deadline no longer writes to the event pipe of AioContexts that
+  hold no virtual timer, and an all-idle pass no longer wakes the main loop when the vCPU
+  thread does the warp itself. Each wake-up also made the main loop contend for the BQL.
+- tcg: a jump cache of 2^14 entries; the last tcg_tb_lookup() results by code address.
+- meson: no -fzero-call-used-regs.
+---
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e..be2ac87 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,7 +12,7 @@
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++#define TB_JMP_CACHE_BITS 14    /* a6700: 12 upstream; half of the lookups missed */
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /*
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 7c3c283..9289729 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -699,8 +699,11 @@ static void *rr_cpu_thread_fn(void *arg)
+             /*
+              * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
+              * in the main_loop, wake it up in order to start the warp timer.
++             * a6700: not when this thread warps itself (icount_det_warp).
+              */
+-            qemu_notify_event();
++            if (!icount_det_active()) {
++                qemu_notify_event();
++            }
+         }
+ 
+         rr_wait_io_event();
+diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
+index ed02bc6..6716cdf 100644
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -227,6 +227,23 @@ static const VMStateDescription vmstate_pl330_queue = {
+     }
+ };
+ 
++/*
++ * a6700: host view of one guest RAM page while pl330_exec() runs; a transfer is thousands of 4 to 16 byte accesses to
++ * the same few pages, and each one went through the flat view. Pages that are not plain RAM keep the normal path.
++ * Written bytes are reported (dirty log, translated code) once per page, when the window moves or pl330_exec() ends;
++ * no guest code runs in between. Empty (all zero) outside of pl330_exec().
++ */
++#define A6700_WIN_SIZE 4096u
++
++typedef struct A6700Pl330Win {
++    FlatView *fv;
++    uint8_t *ptr;               /* NULL: not plain RAM */
++    uint32_t page;
++    uint32_t lo, hi;            /* written part of the page */
++} A6700Pl330Win;
++
++enum { A6700_WIN_CODE, A6700_WIN_READ, A6700_WIN_WRITE, A6700_WINS };
++
+ struct PL330State {
+     SysBusDevice parent_obj;
+ 
+@@ -275,6 +292,8 @@ struct PL330State {
+     /* Memory region that DMA operation access */
+     MemoryRegion *mem_mr;
+     AddressSpace *mem_as;
++
++    A6700Pl330Win win[A6700_WINS];
+ };
+ 
+ static const VMStateDescription vmstate_pl330 = {
+@@ -372,10 +391,13 @@ static int pl330_fifo_push(PL330Fifo *s, uint8_t *buf, int len, uint8_t tag)
+     if (s->buf_size - s->num < len) {
+         return PL330_FIFO_STALL;
+     }
+-    for (i = 0; i < len; i++) {
+-        int push_idx = (s->head + s->num + i) % s->buf_size;
+-        s->buf[push_idx] = buf[i];
+-        s->tag[push_idx] = tag;
++    for (i = 0; i < len; ) {
++        uint32_t push_idx = (s->head + s->num + i) % s->buf_size;
++        int part = MIN(len - i, s->buf_size - push_idx);
++
++        memcpy(s->buf + push_idx, buf + i, part);
++        memset(s->tag + push_idx, tag, part);
++        i += part;
+     }
+     s->num += len;
+     return PL330_FIFO_OK;
+@@ -394,13 +416,15 @@ static int pl330_fifo_get(PL330Fifo *s, uint8_t *buf, int len, uint8_t tag)
+     if (s->num < len) {
+         return PL330_FIFO_STALL;
+     }
+-    for (i = 0; i < len; i++) {
+-        if (s->tag[s->head] == tag) {
+-            int get_idx = (s->head + i) % s->buf_size;
+-            buf[i] = s->buf[get_idx];
+-        } else { /* Tag mismatch - Rollback transaction */
+-            return PL330_FIFO_ERR;
+-        }
++    if (len && s->tag[s->head] != tag) {
++        return PL330_FIFO_ERR; /* Tag mismatch - Rollback transaction */
++    }
++    for (i = 0; i < len; ) {
++        uint32_t get_idx = (s->head + i) % s->buf_size;
++        int part = MIN(len - i, s->buf_size - get_idx);
++
++        memcpy(buf + i, s->buf + get_idx, part);
++        i += part;
+     }
+     s->head = (s->head + len) % s->buf_size;
+     s->num -= len;
+@@ -1121,13 +1145,81 @@ static const PL330InsnDesc debug_insn_desc[] = {
+     { .opcode = 0x00, .opmask = 0x00, .size = 0, .exec = NULL, }
+ };
+ 
++static void a6700_win_drop(PL330State *s, A6700Pl330Win *w)
++{
++    if (w->hi > w->lo) {
++        /* the unmap is what reports a direct write */
++        ram_addr_t offset;
++        MemoryRegion *mr = memory_region_from_host(w->ptr, &offset);
++
++        memory_region_ref(mr);
++        address_space_unmap(s->mem_as, w->ptr + w->lo, w->hi - w->lo, true, w->hi - w->lo);
++    }
++    memset(w, 0, sizeof(*w));
++}
++
++/* The host address of LEN guest bytes at ADDR, or NULL for the normal path. The caller holds the RCU read lock. */
++static inline uint8_t *a6700_win(PL330State *s, int kind, uint32_t addr, uint32_t len)
++{
++    A6700Pl330Win *w = &s->win[kind];
++    FlatView *fv = address_space_to_flatview(s->mem_as);
++    uint32_t off = addr % A6700_WIN_SIZE;
++    bool is_write = kind == A6700_WIN_WRITE;
++
++    if (off + len > A6700_WIN_SIZE) {
++        return NULL;
++    }
++    if (w->fv != fv || w->page != addr - off) {
++        hwaddr xlat, l = A6700_WIN_SIZE;
++        MemoryRegion *mr;
++
++        a6700_win_drop(s, w);
++        w->fv = fv;
++        w->page = addr - off;
++        w->lo = A6700_WIN_SIZE;
++        mr = flatview_translate(fv, w->page, &xlat, &l, is_write, MEMTXATTRS_UNSPECIFIED);
++        if (l == A6700_WIN_SIZE && memory_access_is_direct(mr, is_write, MEMTXATTRS_UNSPECIFIED)) {
++            w->ptr = qemu_map_ram_ptr(mr->ram_block, xlat);
++        }
++    }
++    if (!w->ptr) {
++        return NULL;
++    }
++    if (is_write) {
++        w->lo = MIN(w->lo, off);
++        w->hi = MAX(w->hi, off + len);
++    }
++    return w->ptr + off;
++}
++
++static inline void a6700_dma_read(PL330State *s, int kind, uint32_t addr, void *buf, uint32_t len)
++{
++    uint8_t *p = a6700_win(s, kind, addr, len);
++
++    if (p) {
++        memcpy(buf, p, len);
++    } else {
++        dma_memory_read(s->mem_as, addr, buf, len, MEMTXATTRS_UNSPECIFIED);
++    }
++}
++
++static inline void a6700_dma_write(PL330State *s, uint32_t addr, const void *buf, uint32_t len)
++{
++    uint8_t *p = a6700_win(s, A6700_WIN_WRITE, addr, len);
++
++    if (p) {
++        memcpy(p, buf, len);
++    } else {
++        dma_memory_write(s->mem_as, addr, buf, len, MEMTXATTRS_UNSPECIFIED);
++    }
++}
++
+ static inline const PL330InsnDesc *pl330_fetch_insn(PL330Chan *ch)
+ {
+     uint8_t opcode;
+     int i;
+ 
+-    dma_memory_read(ch->parent->mem_as, ch->pc, &opcode, 1,
+-                    MEMTXATTRS_UNSPECIFIED);
++    a6700_dma_read(ch->parent, A6700_WIN_CODE, ch->pc, &opcode, 1);
+     for (i = 0; insn_desc[i].size; i++) {
+         if ((opcode & insn_desc[i].opmask) == insn_desc[i].opcode) {
+             return &insn_desc[i];
+@@ -1206,8 +1298,7 @@ static inline void pl330_exec_insn(PL330Chan *ch, const PL330InsnDesc *insn)
+     uint8_t buf[PL330_INSN_MAXSIZE];
+ 
+     assert(insn->size <= PL330_INSN_MAXSIZE);
+-    dma_memory_read(ch->parent->mem_as, ch->pc, buf, insn->size,
+-                    MEMTXATTRS_UNSPECIFIED);
++    a6700_dma_read(ch->parent, A6700_WIN_CODE, ch->pc, buf, insn->size);
+     /* patch_pl330_exec_limit.py: the first 64 per (pc, op) unless log-level=full */
+     if (qemu_loglevel_mask(LOG_UNIMP) && a6700_pl330_exec_allow(ch->pc, buf[0])) {
+         qemu_log_mask(LOG_UNIMP, "pl330-reg: exec pc 0x%x op 0x%02x\n", (unsigned)ch->pc,
+@@ -1281,8 +1372,7 @@ static int pl330_exec_cycle(PL330Chan *channel)
+     if (q != NULL && q->len <= pl330_fifo_num_free(&s->fifo)) {
+         int len = q->len - (q->addr & (q->len - 1));
+ 
+-        dma_memory_read(s->mem_as, q->addr, buf, len,
+-                        MEMTXATTRS_UNSPECIFIED);
++        a6700_dma_read(s, A6700_WIN_READ, q->addr, buf, len);
+         trace_pl330_exec_cycle(q->addr, len);
+         if (trace_event_get_state_backends(TRACE_PL330_HEXDUMP)) {
+             pl330_hexdump(buf, len);
+@@ -1313,8 +1403,7 @@ static int pl330_exec_cycle(PL330Chan *channel)
+             fifo_res = pl330_fifo_get(&s->fifo, buf, len, q->tag);
+         }
+         if (fifo_res == PL330_FIFO_OK || q->z) {
+-            dma_memory_write(s->mem_as, q->addr, buf, len,
+-                             MEMTXATTRS_UNSPECIFIED);
++            a6700_dma_write(s, q->addr, buf, len);
+             trace_pl330_exec_cycle(q->addr, len);
+             if (trace_event_get_state_backends(TRACE_PL330_HEXDUMP)) {
+                 pl330_hexdump(buf, len);
+@@ -1360,6 +1449,8 @@ static int pl330_exec_channel(PL330Chan *channel)
+ static inline void pl330_exec(PL330State *s)
+ {
+     int i, insr_exec;
++
++    RCU_READ_LOCK_GUARD();
+     trace_pl330_exec();
+     do {
+         insr_exec = pl330_exec_channel(&s->manager);
+@@ -1368,6 +1459,9 @@ static inline void pl330_exec(PL330State *s)
+             insr_exec += pl330_exec_channel(&s->chan[i]);
+         }
+     } while (insr_exec);
++    for (i = 0; i < A6700_WINS; i++) {
++        a6700_win_drop(s, &s->win[i]);
++    }
+ }
+ 
+ static void pl330_exec_cycle_timer(void *opaque)
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 46f2d24..85bf549 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1184,11 +1184,46 @@ static const VMStateDescription sd_vmstate = {
+     },
+ };
+ 
++/*
++ * a6700: read-ahead of the last host read. A guest reads a file as thousands of 512-byte blocks, and each block was
++ * one synchronous blk_pread() (coroutine, thread pool, poll). The buffer holds what the drive holds: every write of
++ * this file drops it. It is host state only, so no vmstate has it.
++ */
++#define A6700_SD_AHEAD (64 * KiB)
++
++static struct {
++    BlockBackend *blk;
++    uint64_t start;
++    uint32_t len;
++    uint8_t data[A6700_SD_AHEAD];
++} a6700_sd_ahead;
++
++static int a6700_sd_pread(BlockBackend *blk, uint64_t addr, uint32_t len, void *buf)
++{
++    uint64_t start = QEMU_ALIGN_DOWN(addr, A6700_SD_AHEAD);
++    int64_t size;
++
++    if (a6700_sd_ahead.blk != blk || addr < a6700_sd_ahead.start ||
++        addr + len > a6700_sd_ahead.start + a6700_sd_ahead.len) {
++        size = blk_getlength(blk);
++        a6700_sd_ahead.blk = NULL;
++        if (size < 0 || addr + len > size || addr + len > start + A6700_SD_AHEAD ||
++            blk_pread(blk, start, MIN(size - start, A6700_SD_AHEAD), a6700_sd_ahead.data, 0) < 0) {
++            return blk_pread(blk, addr, len, buf, 0);
++        }
++        a6700_sd_ahead.blk = blk;
++        a6700_sd_ahead.start = start;
++        a6700_sd_ahead.len = MIN(size - start, A6700_SD_AHEAD);
++    }
++    memcpy(buf, a6700_sd_ahead.data + (addr - a6700_sd_ahead.start), len);
++    return 0;
++}
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+     addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
++    if (!sd->blk || a6700_sd_pread(sd->blk, addr, len, sd->data) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+ }
+@@ -1197,6 +1232,7 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
++    a6700_sd_ahead.blk = NULL;
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
+@@ -1363,6 +1399,7 @@ static void emmc_rpmb_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+         }
+         sd->rpmb.result.address = frame->address;
+         addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
++        a6700_sd_ahead.blk = NULL;
+         if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
+             error_report("sd_blk_write: write error on host side");
+             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_WRITE_FAILURE);
+@@ -2988,7 +3025,7 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+     }
+ 
+     if (sd->a6700_boot_active) {
+-        /* a6700 (patch_sd_boot_op.py): boot operation stream, one byte per call */
++        /* a6700 (patch_sd_boot_op.py): boot operation stream, at most the rest of a block per call */
+         if (sd->a6700_boot_pos >= sd->a6700_boot_end) {
+             qemu_log_mask(LOG_GUEST_ERROR, "SD: boot operation read past the boot area\n");
+             *value = dummy_byte;
+@@ -2996,16 +3033,18 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+         }
+         if (sd->data_offset == 0) {
+             trace_sdcard_read_block(sd->a6700_boot_pos, 512);
+-            if (blk_pread(sd->blk, sd->a6700_boot_pos, 512, sd->data, 0) < 0) {
++            if (a6700_sd_pread(sd->blk, sd->a6700_boot_pos, 512, sd->data) < 0) {
+                 fprintf(stderr, "sd_read_data: boot operation read error on host side\n");
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        length = MIN(length, 512 - sd->data_offset);
++        memcpy(buf, sd->data + sd->data_offset, length);
++        sd->data_offset += length;
+         if (sd->data_offset >= 512) {
+             sd->a6700_boot_pos += 512;
+             sd->data_offset = 0;
+         }
+-        return 1;
++        return length;
+     }
+ 
+     blk_len = sd_blk_len(sd);
+@@ -3035,16 +3074,14 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+ 
+     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
+         /*
+-         * We will only read one byte at a time. We will be called again with
+-         * the remaining buffer.
++         * a6700: at most the rest of the block per call. We will be called
++         * again with the remaining buffer.
+          */
+-        length = 1;
+-
+         if (sd->data_offset == 0) {
+             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
+                                   sd->data_start, blk_len)) {
+                 *value = dummy_byte;
+-                return length;
++                return 1;
+             }
+             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
+                     & EXT_CSD_PART_CONFIG_ACC_MASK;
+@@ -3054,7 +3091,9 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+                 sd_blk_read(sd, sd->data_start, blk_len);
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        length = MIN(length, blk_len - sd->data_offset);
++        memcpy(buf, sd->data + sd->data_offset, length);
++        sd->data_offset += length;
+ 
+         if (sd->data_offset >= blk_len) {
+             sd->data_start += blk_len;
+diff --git a/meson.build b/meson.build
+index 38bb8b4..0cb2564 100644
+--- a/meson.build
++++ b/meson.build
+@@ -703,7 +703,9 @@ hardening_flags = [
+ #
+ # NB: Clang 17 is broken and SEGVs
+ # https://github.com/llvm/llvm-project/issues/75168
+-if cc.compiles('extern struct { void (*cb)(void); } s; void f(void) { s.cb(); }',
++# a6700: off; it clears up to 18 registers at the return of every helper the
++# translated code calls, and this build runs no untrusted guest.
++if false and cc.compiles('extern struct { void (*cb)(void); } s; void f(void) { s.cb(); }',
+                name: '-fzero-call-used-regs=used-gpr',
+                args: ['-O2', '-fzero-call-used-regs=used-gpr'])
+     hardening_flags += '-fzero-call-used-regs=used-gpr'
+diff --git a/tcg/region.c b/tcg/region.c
+index 1145f35..aef7f87 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -46,9 +46,19 @@
+ #define PROT_EXEC   4
+ #endif
+ 
++#define TB_FOUND_SIZE 1024
++
+ struct tcg_region_tree {
+     QemuMutex lock;
+     QTree *tree;
++    /*
++     * a6700: the last results of tcg_tb_lookup(), by code address. A guest access to a device in the middle of a TB
++     * ends the TB with -icount (cpu_io_recompile), each time from the same few places.
++     */
++    struct {
++        uintptr_t tc_ptr;
++        TranslationBlock *tb;
++    } found[TB_FOUND_SIZE];
+     /* padding to avoid false sharing is computed at run-time */
+ };
+ 
+@@ -186,6 +196,7 @@ static void tcg_region_trees_init(void)
+     for (i = 0; i < region.n; i++) {
+         struct tcg_region_tree *rt = region_trees + i * tree_size;
+ 
++        memset(rt->found, 0, sizeof(rt->found));
+         qemu_mutex_init(&rt->lock);
+         rt->tree = q_tree_new_full(tb_tc_cmp, NULL, NULL, tb_destroy);
+     }
+@@ -237,6 +248,7 @@ void tcg_tb_remove(TranslationBlock *tb)
+     g_assert(rt != NULL);
+     qemu_mutex_lock(&rt->lock);
+     q_tree_remove(rt->tree, &tb->tc);
++    memset(rt->found, 0, sizeof(rt->found));
+     qemu_mutex_unlock(&rt->lock);
+ }
+ 
+@@ -250,13 +262,22 @@ TranslationBlock *tcg_tb_lookup(uintptr_t tc_ptr)
+     struct tcg_region_tree *rt = tc_ptr_to_region_tree((void *)tc_ptr);
+     TranslationBlock *tb;
+     struct tb_tc s = { .ptr = (void *)tc_ptr };
++    unsigned i = (tc_ptr >> 2) % TB_FOUND_SIZE;
+ 
+     if (rt == NULL) {
+         return NULL;
+     }
+ 
+     qemu_mutex_lock(&rt->lock);
+-    tb = q_tree_lookup(rt->tree, &s);
++    if (rt->found[i].tc_ptr == tc_ptr) {
++        tb = rt->found[i].tb;
++    } else {
++        tb = q_tree_lookup(rt->tree, &s);
++        if (tb) {
++            rt->found[i].tc_ptr = tc_ptr;
++            rt->found[i].tb = tb;
++        }
++    }
+     qemu_mutex_unlock(&rt->lock);
+     return tb;
+ }
+@@ -322,6 +343,7 @@ static void tcg_region_tree_reset_all(void)
+         /* Increment the refcount first so that destroy acts as a reset */
+         q_tree_ref(rt->tree);
+         q_tree_destroy(rt->tree);
++        memset(rt->found, 0, sizeof(rt->found));
+     }
+     tcg_region_tree_unlock_all();
+ }
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index c8794ae..c42f5a6 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -146,6 +146,13 @@ void qemu_clock_notify(QEMUClockType type)
+     QEMUTimerList *timer_list;
+     QEMUClock *clock = qemu_clock_ptr(type);
+     QLIST_FOREACH(timer_list, &clock->timerlists, list) {
++        /*
++         * a6700: with -icount the vCPU thread notifies at every due deadline. A list without a timer has nothing
++         * to wake for; each wake-up cost a write to its event pipe and a pass of the main loop that takes the BQL.
++         */
++        if (type == QEMU_CLOCK_VIRTUAL && icount_enabled() && !timerlist_has_timers(timer_list)) {
++            continue;
++        }
+         timerlist_notify(timer_list);
+     }
+ }
