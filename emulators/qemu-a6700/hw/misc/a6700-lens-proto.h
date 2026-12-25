@@ -40,7 +40,7 @@ typedef struct A6700LensProto {
     uint16_t target[2];         /* of the running scan drive */
     uint8_t drive;              /* target being approached + 1; 0: at rest */
     uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
-    uint8_t owed;               /* 0x1F replies due when the drive ends */
+    uint8_t owed, owed_id;      /* replies due when the drive ends, and their item */
     uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
     bool mf;                    /* the AF/MF switch at MF */
     uint8_t seq;                /* of the CP's last per-V frame */
@@ -149,6 +149,7 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
             p->target[1] = tx[6] | tx[7] << 8;
             p->drive = 1;
             p->owed++;
+            p->owed_id = id;
             return -1;
         }
         out[0] = 0;
@@ -157,7 +158,15 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         p->drive = 0;
         out[0] = 0;
         return 1;
-    case 0x1D:
+    case 0x1D: {                /* [I] move to a position (+0), answered like 0x1F when there */
+        uint16_t to = tx[0] | tx[1] << 8;
+
+        p->target[1] = to < FOCUS_MIN ? FOCUS_MIN : to > FOCUS_MAX ? FOCUS_MAX : to;
+        p->drive = 3;
+        p->owed++;
+        p->owed_id = id;
+        return -1;
+    }
     case 0x1E:
         out[0] = 0;
         return 1;
@@ -187,7 +196,7 @@ static inline void a6700_lens_drive(A6700LensProto *p)
         p->phase = 0;
         return;
     }
-    to = p->target[leg - 1];
+    to = p->target[leg != 1];
     d = to - p->focus;
     d = d > FOCUS_STEP ? FOCUS_STEP : d < -FOCUS_STEP ? -FOCUS_STEP : d;
     p->focus += d;
@@ -316,7 +325,7 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
             *unknown = id;
             break;
         }
-        if (id == 0x1F) {
+        if (id == 0x1F || id == 0x1D) {
             p->cmd_type = f[3];
             p->cmd_seq = f[4];
         }
@@ -341,7 +350,7 @@ static inline int a6700_lens_scan_frame(A6700LensProto *p, uint8_t *out)
         return 0;
     }
     p->owed--;
-    out[5] = 0x1F;
+    out[5] = p->owed_id;
     out[6] = 0;
     return lens_frame(out, p->cmd_type, p->cmd_seq, 2);
 }
