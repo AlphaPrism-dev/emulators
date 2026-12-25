@@ -946,6 +946,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-opd": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-ospi-flash": {
     "group": "stand-in",
     "type": "bool"

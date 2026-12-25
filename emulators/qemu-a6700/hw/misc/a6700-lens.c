@@ -116,6 +116,11 @@ static void lens_receive(const uint8_t *f, unsigned n)
 }
 
 /* The body's V (the lens V line): the lens sends its two per-V frames. */
+uint16_t a6700_lens_aperture(void)
+{
+    return lens.proto.av ? lens.proto.av : AV_F2_8;
+}
+
 void a6700_lens_vd(void)
 {
     uint8_t item;

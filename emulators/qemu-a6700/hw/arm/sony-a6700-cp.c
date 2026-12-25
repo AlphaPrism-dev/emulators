@@ -28,6 +28,7 @@
 #include "qemu/osdep.h"
 #include "a6700-qemu-compat.h"
 #include <errno.h>
+#include <math.h>
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "chardev/char-fe.h"
@@ -3232,10 +3233,17 @@ static void cp_idt_end(void *opaque)
     cp_idt_running = 0;
 }
 
+#define CP_OPD_START        0x310
+
+static void cp_opd_job(void);           /* cp-opd: with the sensor scene, below */
+
 static bool cp_idt_write(CpRegs *s, hwaddr word, uint32_t v)
 {
     if (!cp_idt_timer || s->base != CP_IDT_BASE) {
         return false;
+    }
+    if (word == CP_OPD_START && (v & 1)) {
+        cp_opd_job();
     }
     for (unsigned n = 0; n < 2; n++) {
         hwaddr bank = CP_IDT_BANK(n);
@@ -8165,6 +8173,54 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 /* The sensor frame being delivered (CpCev.frames; file scope, not saved). */
 static uint32_t cp_scene_frame;
 
+/*
+ * cp-opd (default on): the sensor collects light, and the OPD engine measures it.  Light per pixel, relative to
+ * saturation = scene x E / (CP_OPD_SCENE x N^2), clipped at 1; E = integration units x sensor gain, N the lens's
+ * aperture.  Both pictures (live view and RAW still) and the OPD statistics use it.
+ * [O] registers (SetExposure 0x38FCF0, SetRead 0x3901FC): 0x12/13 SVR, 0x16/17 SHR, 0x2E/2F analogue gain code;
+ *     gain = 4095 / (4095 - code) (0x972284).
+ * [I] units = (SVR + 1) x CP_P2S_V - SHR, CP_P2S_V = 920 fitted to the registers of live view at set shutter times
+ *     (1/60 = 341 units, and E = 475 x ISO x seconds for 1/250..1/30, ISO 80 and 400).
+ * [I] a still frame's readout has its own V total (register read at its start), and SHR counts its lines; that
+ *     whole frame lasts what 2 x CP_P2S_V units of live view do (at the half press both show 1/60).
+ * [A] the scene: 200 cd/m2 at a pattern value of 255, lens transmission 0.65, saturation-based ISO 100 at gain 1,
+ *     which gives CP_OPD_SCENE = 475 x 78 / (0.65 x 200).  The pattern's values are linear light.
+ * [A] OPD measures before any digital gain.  Gain the image processor applies later is not modelled.
+ */
+#define CP_P2S_V            920
+#define CP_P2S_STILL_UNITS  (2 * CP_P2S_V)
+#define CP_OPD_SCENE        285.0
+static bool cp_opd = true;
+static bool cp_scene_exposed;           /* the three below follow the registers; derived, any value restores */
+static double cp_scene_f;
+static uint8_t cp_scene_lut[256];
+
+/* still_v: the V total of a still frame's readout, 0 for live view. */
+static void cp_scene_expose(unsigned still_v)
+{
+    const uint8_t *r = cp_p2s ? cp_p2s->sreg : NULL;
+    unsigned shr, code;
+    double units, f;
+
+    if (!cp_opd || !r || !cp_p2s->svalid[0x16] || !cp_p2s->svalid[0x2E]) {
+        cp_scene_exposed = false;
+        return;
+    }
+    shr = r[0x16] | r[0x17] << 8;
+    code = MIN(r[0x2E] | (r[0x2F] & 0xF) << 8, 4094);
+    units = still_v ? (still_v - (double)shr) * CP_P2S_STILL_UNITS / still_v
+                    : ((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V - shr;
+    units = MAX(units, 1.0);
+    f = units * 4095.0 / (4095 - code) / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
+    if (!cp_scene_exposed || f != cp_scene_f) {
+        cp_scene_f = f;
+        for (unsigned v = 0; v < 256; v++) {
+            cp_scene_lut[v] = MIN(v * f + 0.5, 255.0);
+        }
+        cp_scene_exposed = true;
+    }
+}
+
 /* 8-bit R, G, B of the pattern at one sensor position. */
 static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
 {
@@ -8191,6 +8247,11 @@ static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
     } else {
         c[0] = c[1] = c[2] = x * 255 / (CP_SCENE_W - 1);
     }
+    if (cp_scene_exposed) {
+        c[0] = cp_scene_lut[c[0]];
+        c[1] = cp_scene_lut[c[1]];
+        c[2] = cp_scene_lut[c[2]];
+    }
 }
 
 /* Everything cp_scene_rgb() takes from y: rows with the same value are the same picture row. */
@@ -8201,6 +8262,71 @@ static unsigned cp_scene_row(unsigned y)
     return (y < CP_SCENE_FRAME || y >= CP_SCENE_H - CP_SCENE_FRAME) | (y >= 32 && y < 224) << 1 |
            (y >= 192 && y < 224) << 2 | (by < CP_SCENE_BOX) << 3 |
            (by - CP_SCENE_BOX / 4 < CP_SCENE_BOX / 2) << 4 | (y < CP_SCENE_H * 2 / 3) << 5;
+}
+
+/*
+ * One OPD job (start: 1 to 0xF3590310): [O] 9 x 11 zones of 12 bytes (+0 count, +4 sum A, +8 B = zone brightness;
+ * 0x334880) in the output area named by 0xF35917DC, slots +0x6000 and +0x10000, status 0x1000 for both.  [I] B is a
+ * mean, 0x1FFFF at saturation.  [I] the 16-byte colour records at +0x78C are neutral, the other words their
+ * mid value 0x2000; [A] A = 14-bit sum of the zone's mean over 64 pixels.
+ */
+#define CP_OPD_ROWS         9
+#define CP_OPD_COLS         11
+#define CP_OPD_ZONES        (CP_OPD_ROWS * CP_OPD_COLS)
+#define CP_OPD_BYTES        0xDBC
+#define CP_OPD_STEP         8           /* [A] sub-sampling of the sensor picture */
+
+static void cp_opd_job(void)
+{
+    static const uint32_t slot[2] = { 0x6000, 0x10000 };
+    static const uint32_t stat[2] = { 0xF35910B8, 0xF3591578 };
+    /* derived from the constant pattern (the moving square stands where it stood at the first job) */
+    static uint16_t hist[CP_OPD_ZONES][256];
+    static uint32_t pixels[CP_OPD_ZONES];
+    uint8_t buf[CP_OPD_BYTES];
+    uint32_t base = 0, ok = cpu_to_le32(0x1000);
+
+    if (!cp_opd || address_space_read(&address_space_memory, 0xF35917DC, MEMTXATTRS_UNSPECIFIED, &base, 4) !=
+        MEMTX_OK || !base) {
+        return;
+    }
+    base = le32_to_cpu(base);
+    if (!pixels[0]) {
+        cp_scene_exposed = false;
+        for (unsigned y = 0; y < CP_SCENE_H; y += CP_OPD_STEP) {
+            for (unsigned x = 0; x < CP_SCENE_W; x += CP_OPD_STEP) {
+                unsigned z = y * CP_OPD_ROWS / CP_SCENE_H * CP_OPD_COLS + x * CP_OPD_COLS / CP_SCENE_W;
+                uint8_t c[3];
+
+                cp_scene_rgb(x, y, c);
+                hist[z][(77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8]++;
+                pixels[z]++;
+            }
+        }
+    }
+    cp_scene_expose(0);
+    for (unsigned i = 0; i < sizeof(buf); i += 2) {
+        stw_le_p(buf + i, 0x2000);
+    }
+    for (unsigned z = 0; z < CP_OPD_ZONES; z++) {
+        uint64_t sum = 0;
+        uint32_t b;
+
+        for (unsigned v = 0; v < 256; v++) {
+            sum += (uint64_t)hist[z][v] * (cp_scene_exposed ? cp_scene_lut[v] : v);
+        }
+        b = sum * 0x1FFFF / (255ULL * pixels[z]);
+        stl_le_p(buf + z * 12, 64);
+        stl_le_p(buf + z * 12 + 4, 64 * (b >> 3));
+        stl_le_p(buf + z * 12 + 8, b);
+        for (unsigned k = 0; k < 4; k++) {
+            stl_le_p(buf + 0x78C + z * 16 + k * 4, b);
+        }
+    }
+    for (unsigned n = 0; n < 2; n++) {
+        address_space_write(&address_space_memory, base + slot[n], MEMTXATTRS_UNSPECIFIED, buf, sizeof(buf));
+        address_space_write(&address_space_memory, stat[n], MEMTXATTRS_UNSPECIFIED, &ok, 4);
+    }
 }
 
 /* The RAW sample the sensor delivers at (x, y). */
@@ -8423,6 +8549,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
         return "strip is not a whole number of pixel pairs";
     }
     buf = g_malloc(p.lb);
+    cp_scene_expose(0);
     for (uint32_t y = 0; y < p.lines; y++) {
         unsigned sy = cp_scene_isp_y(y, p.lines);
         unsigned kind = cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
@@ -11467,6 +11594,8 @@ static const char *cp_still_write(const uint32_t *regs, const uint32_t *left, un
         a6700_arw2_table(cp_still_code);
     }
     cp_scene_frame = frame;
+    cp_scene_expose(address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED, NULL) &
+                    0x3FFF);
     pix = g_new(uint16_t, p.lb);
     out = g_malloc(2 * (size_t)p.lb);       /* the last encoded line of each Bayer row parity */
     for (uint32_t y = 0; y < p.lines; y++) {
@@ -17861,6 +17990,16 @@ static void cp_set_lens_mf(Object *obj, bool value, Error **errp)
     cp_lens_mf = value;
 }
 
+static bool cp_get_opd(Object *obj, Error **errp)
+{
+    return cp_opd;
+}
+
+static void cp_set_opd(Object *obj, bool value, Error **errp)
+{
+    cp_opd = value;
+}
+
 static bool cp_get_fopd_events(Object *obj, Error **errp)
 {
     return cp_fopd_events;
@@ -18850,6 +18989,11 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[model] a generic 35 mm F2.8 lens mounted from power-on: "
                                           "P17.21, handshake, LIF protocol on the CP UART 0xF1001000 "
                                           "with DMA (default: on; off = empty mount)");
+    object_class_property_add_bool(oc, "cp-opd", cp_get_opd, cp_set_opd);
+    object_class_property_set_description(oc, "cp-opd",
+                                          "[model] the OPD engine's 99 exposure zones, and picture brightness from "
+                                          "the sensor's SHR and gain registers and the lens aperture (with "
+                                          "cp-camcore-events) (default: on)");
     object_class_property_add_bool(oc, "cp-fopd-events", cp_get_fopd_events, cp_set_fopd_events);
     object_class_property_set_description(oc, "cp-fopd-events",
                                           "[model] focus detection start and end events per live view frame "
