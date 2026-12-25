@@ -117,7 +117,8 @@ static inline void a6700_arw2_unblock(const uint8_t *in, uint16_t *pix, const ui
         } else if (i == imin) {
             c = min;
         } else {
-            uint64_t d = w[bit / 64] >> (bit % 64);
+            /* with imax == imin 15 positions are left for the block's 14 deltas: the last one has no bits */
+            uint64_t d = bit < 128 ? w[bit / 64] >> (bit % 64) : 0;
 
             if (bit % 64 > 57 && bit < 64) {
                 d |= w[1] << (64 - bit % 64);

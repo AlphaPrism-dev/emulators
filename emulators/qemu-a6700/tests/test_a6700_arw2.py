@@ -17,11 +17,23 @@ HEADER = Path(__file__).resolve().parents[1] / "hw" / "misc" / "a6700-arw2.h"
 MAIN = r"""
 #include <stdio.h>
 #include "a6700-arw2.h"
-int main(void)
+int main(int argc, char **argv)
 {
-    static uint16_t code_of[16384], pix[6272];
+    static uint16_t code_of[16384], pix[6272], curve[4096];
     static uint8_t out[6272];
 
+    if (argc > 1) {             /* decode 16-byte blocks */
+        uint8_t in[16];
+
+        a6700_arw2_curve(curve);
+        while (fread(in, 1, 16, stdin) == 16) {
+            uint16_t two[32] = { 0 };
+
+            a6700_arw2_unblock(in, two, curve);
+            fwrite(two, 2, 32, stdout);
+        }
+        return 0;
+    }
     a6700_arw2_table(code_of);
     while (fread(pix, 2, 6272, stdin) == 6272) {
         a6700_arw2_line(pix, 6272, out, code_of);
@@ -76,7 +88,12 @@ class Arw2(unittest.TestCase):
                            check=True)
             raw = b"".join(struct.pack("<6272H", *line) for line in lines)
             out = subprocess.run([str(exe)], input=raw, stdout=subprocess.PIPE, check=True).stdout
+            # an all-zero block and one of equal codes, both with imax == imin: only 14 deltas fit
+            word = 700 | 700 << 11 | 3 << 22 | 3 << 26
+            flat = subprocess.run([str(exe), "-d"], input=bytes(16) + word.to_bytes(16, "little"),
+                                  stdout=subprocess.PIPE, check=True).stdout
         table = curve()
+        self.assertEqual(struct.unpack("<64H", flat)[0::2], (0,) * 16 + (table[1400],) * 16)
         self.assertEqual(len(out), 6272 * len(lines))
         for n, line in enumerate(lines):
             got = decode_line(out[n * 6272:(n + 1) * 6272], table)
