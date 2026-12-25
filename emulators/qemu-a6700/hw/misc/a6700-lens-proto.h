@@ -37,6 +37,7 @@ typedef struct A6700LensProto {
     uint16_t av, focus;
     uint16_t target[2];         /* of the running scan drive */
     uint8_t drive;              /* target being approached + 1; 0: at rest */
+    uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
     uint8_t owed;               /* 0x1F replies due when the drive ends */
     uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
     bool mf;                    /* the AF/MF switch at MF */
@@ -171,22 +172,27 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     }
 }
 
-/* One V of a running drive. */
+/*
+ * One V of a running drive.  [I] The first leg goes to the scan's start, the second is the scan: the
+ * frames of the second are the ones the CP evaluates.
+ */
 static inline void a6700_lens_drive(A6700LensProto *p)
 {
     uint16_t to;
-    int d;
+    int d, leg = p->drive;
 
-    if (!p->drive) {
+    if (!leg) {
+        p->phase = 0;
         return;
     }
-    to = p->target[p->drive - 1];
+    to = p->target[leg - 1];
     d = to - p->focus;
     d = d > FOCUS_STEP ? FOCUS_STEP : d < -FOCUS_STEP ? -FOCUS_STEP : d;
     p->focus += d;
     if (p->focus == to) {
-        p->drive = p->drive == 1 ? 2 : 0;
+        p->drive = leg == 1 ? 2 : 0;
     }
+    p->phase = leg != 2 ? 0 : p->focus == to ? 3 : p->phase ? 2 : 1;
 }
 
 static int lens_tx_item_len(uint8_t id)
@@ -218,6 +224,9 @@ static int lens_tx_item_len(uint8_t id)
 static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
 {
     switch (bit) {
+    case 0x43:                  /* [O] 0x3FA890: bits 4..6 of byte 3 mark the frames of a focus scan */
+        p[3] = s->phase << 4;
+        break;
     case 0x07:                  /* switches: [O] byte 2 bit 1 = AF/MF switch at MF (0xA30F68) */
         p[2] = s->mf ? 2 : 0;
         break;
@@ -321,7 +330,7 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
 /* The late reply to 0x1F, once the drive has ended or was stopped.  Returns the length or 0. */
 static inline int a6700_lens_scan_frame(A6700LensProto *p, uint8_t *out)
 {
-    if (!p->owed || p->drive) {
+    if (!p->owed || p->drive || p->phase) {    /* after the V that reports the last frame */
         return 0;
     }
     p->owed--;

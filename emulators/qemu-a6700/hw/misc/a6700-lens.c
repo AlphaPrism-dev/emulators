@@ -234,7 +234,7 @@ static void lens_power_off(void)
 {
     lens.comm = lens.sending = lens.proto.mask_valid = lens.proto.seq_valid = false;
     lens.qcount = 0;
-    lens.proto.drive = lens.proto.owed = 0;
+    lens.proto.drive = lens.proto.owed = lens.proto.phase = 0;
     timer_del(lens.t_rx);
     timer_del(lens.t_cs);
     timer_del(lens.t_data);
