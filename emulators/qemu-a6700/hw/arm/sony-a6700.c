@@ -25973,7 +25973,7 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "a6700-f2 catch-all keeps reading zero)");
     object_class_property_add_bool(oc, "imola", sony_a6700_get_imola, sony_a6700_set_imola);
     object_class_property_set_description(oc, "imola",
-                                          "AP video encoder core: boot and command replies, no encoded data "
+                                          "[model] AP video encoder core: boot and command replies, no encoded data "
                                           "(off: the a6700-f2 catch-all reads zero)");
     object_class_property_add_bool(oc, "sysv-field-irq",
                                    sony_a6700_get_sysv_field_irq,
