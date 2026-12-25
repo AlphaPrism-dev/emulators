@@ -684,7 +684,8 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_defect[] = {
  *     handler 0x772690 only, and no job without sensor data completes.
  *   - AIF / TDL port pages F300C000, F3021000, F30C0000, F3115000, F35A0000; motion estimation (APL/HME)
  *     units F3850000, F3950000, F3A50000; image ports F43A2000, F43A9000; display monitor ports F4C30000,
- *     F4C48000; image converter DCVP F54C0000. Names [I]; extents are the pages the literals reach [I].
+ *     F4C48000; image converter DCVP F54C0000 with its AIC port page
+ *     F54C1000 (channel table 0x10E4360: ports +0x200, +0x280) [O]. Names [I]; extents are the pages reached [I].
  *   - F5440000..F5480000: parameter words of five units (0xC03A90..0xC03B2A write +0x110..+0x314) [O addresses,
  *     I names]. [U] what they start; no completion is raised.
  * Plain storage; no status, interrupt or transfer.
@@ -702,7 +703,7 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
     { 0xF30C0000ULL, 0x1000 }, { 0xF3115000ULL, 0x1000 }, { 0xF35A0000ULL, 0x1000 },
     { 0xF3850000ULL, 0x2000 }, { 0xF3950000ULL, 0x2000 }, { 0xF3A50000ULL, 0x2000 },
     { 0xF43A2000ULL, 0x1000 }, { 0xF43A9000ULL, 0x2000 }, { 0xF4C30000ULL, 0x4000 },
-    { 0xF4C48000ULL, 0x2000 }, { 0xF54C0000ULL, 0x1000 },
+    { 0xF4C48000ULL, 0x2000 }, { 0xF54C0000ULL, 0x2000 },
     /* the five SaStartUp / ZmaStartUp parameter units (base table 0xE849F0), written from movie mode on */
     { 0xF5440000ULL, 0x1000 }, { 0xF5450000ULL, 0x1000 }, { 0xF5460000ULL, 0x1000 },
     { 0xF5470000ULL, 0x1000 }, { 0xF5480000ULL, 0x1000 },
@@ -3193,50 +3194,192 @@ static qemu_irq cp_prc_irq;
 static CpRegs *cp_prc_page;             /* the page while a started job has not ended or been stopped */
 
 /*
- * The IDT's still object detection job (part of cp-camcore-events), page 0xF3590000: [O] unit 3 has status +0x304
- * (write 1 to clear), enable +0x308 (the job sets 0xFF) and INTID 0x6F (handler 0x79898C); status value 1 runs the
- * job's callback (0x855200).  [I] a write of 1 to +0x310 starts a job; it ends 5 ms later [A].  [O] the still job
- * enables unit 3 after the start; [I] the status latches only for an enabled unit (the live view jobs never enable
- * or clear it, they poll the busy words).  [U] the result format: nothing is written (no object detected).
+ * The IDT's detection jobs of a still (part of cp-camcore-events), page 0xF3590000.  [O] banks 0x200 and 0x300 have
+ * status +4 (write 1 to clear), enable +8 (the job writes 0xFF) and INTIDs 0x6E and 0x6F (stubs 0x798974 and
+ * 0x79898C).  [O] the still job enables both banks, then writes 2 (0x85012A) and 4 (0x8502FC) to +0x00C, and waits
+ * for the two done bits together (0x2F66A4, 10 s in the capture sequence); the live view writes the same commands
+ * with the banks disabled and polls.  [I] command bit 1 starts bank 0x200, bit 2 bank 0x300.  A job ends 5 ms
+ * later [A]; [I] the status latches only for an enabled bank.  [U] the result format: nothing is written (no object
+ * detected).
  */
 #define CP_IDT_BASE         0xF3590000ULL
-#define CP_IDT_STAT         0x304
-#define CP_IDT_ENABLE       0x308
-#define CP_IDT_START        0x310
-#define CP_IDT_INTID        0x6F
-static qemu_irq cp_idt_irq;
+#define CP_IDT_CMD          0x00C
+#define CP_IDT_BANK(n)      (0x200 + (n) * 0x100)   /* n = 0, 1 */
+#define CP_IDT_STAT         4
+#define CP_IDT_ENABLE       8
+#define CP_IDT_INTID        0x6E
+static qemu_irq cp_idt_irq[2];
 static QEMUTimer *cp_idt_timer;
 static CpRegs *cp_idt_page;
+static uint32_t cp_idt_running;         /* bit n: bank CP_IDT_BANK(n) */
 
-static void cp_idt_lines(CpRegs *s)
+static void cp_idt_lines(CpRegs *s, unsigned n)
 {
-    qemu_set_irq(cp_idt_irq, (s->r[CP_IDT_STAT >> 2] & s->r[CP_IDT_ENABLE >> 2]) != 0);
+    qemu_set_irq(cp_idt_irq[n], (s->r[(CP_IDT_BANK(n) + CP_IDT_STAT) >> 2] &
+                                 s->r[(CP_IDT_BANK(n) + CP_IDT_ENABLE) >> 2]) != 0);
 }
 
 static void cp_idt_end(void *opaque)
 {
-    if (cp_idt_page->r[CP_IDT_ENABLE >> 2]) {
-        cp_idt_page->r[CP_IDT_STAT >> 2] |= 1;
-        cp_idt_lines(cp_idt_page);
+    for (unsigned n = 0; n < 2; n++) {
+        if (cp_idt_running & (1u << n)) {
+            cp_idt_page->r[(CP_IDT_BANK(n) + CP_IDT_STAT) >> 2] |= 1;
+            cp_idt_lines(cp_idt_page, n);
+        }
     }
+    cp_idt_running = 0;
 }
 
 static bool cp_idt_write(CpRegs *s, hwaddr word, uint32_t v)
 {
-    if (!cp_idt_irq || s->base != CP_IDT_BASE) {
+    if (!cp_idt_timer || s->base != CP_IDT_BASE) {
         return false;
     }
-    if (word == CP_IDT_STAT || word == CP_IDT_ENABLE) {
-        s->r[word >> 2] = word == CP_IDT_STAT ? s->r[word >> 2] & ~v : v;
-        cp_idt_lines(s);
-        return true;
-    }
-    if (word == CP_IDT_START && (v & 1)) {
-        cp_idt_page = s;
-        timer_mod(cp_idt_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
+    for (unsigned n = 0; n < 2; n++) {
+        hwaddr bank = CP_IDT_BANK(n);
+
+        if (word == bank + CP_IDT_STAT || word == bank + CP_IDT_ENABLE) {
+            s->r[word >> 2] = word == bank + CP_IDT_STAT ? s->r[word >> 2] & ~v : v;
+            cp_idt_lines(s, n);
+            return true;
+        }
+        if (word == CP_IDT_CMD && (v & (2u << n)) && s->r[(bank + CP_IDT_ENABLE) >> 2]) {
+            cp_idt_page = s;
+            cp_idt_running |= 1u << n;
+            timer_mod(cp_idt_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
+        }
     }
     return false;
 }
+
+/*
+ * The DCVP job of a still (part of cp-camcore-events), the first stage of PREPAREDEV (Stage_PrepareDeconv): unit
+ * page 0xF54C0000, AIC port page 0xF54C1000 (read port +0x200, write port +0x280).  [O] the job writes 1 to the
+ * unit's +0x00C and waits 3 s; the handler 0x7945C0 (INTID 0x93) takes bit 0 of the write port's status nibble
+ * (+0x1000, bits 7:4, write 1 to clear; enable +0x1010) as success.  The job ends 5 ms later [A].  [A] the output (a
+ * deconvolution table) is not written; the development here does not read it.
+ */
+#define CP_DCVP_BASE        0xF54C0000ULL
+#define CP_DCVP_START       0x000C
+#define CP_DCVP_PORT_STAT   0x1000
+#define CP_DCVP_PORT_EN     0x1010
+#define CP_DCVP_DONE        0x10
+#define CP_DCVP_INTID       0x93
+static qemu_irq cp_dcvp_irq;
+static QEMUTimer *cp_dcvp_timer;
+static CpRegs *cp_dcvp_page;
+
+static void cp_dcvp_lines(CpRegs *s)
+{
+    qemu_set_irq(cp_dcvp_irq, (s->r[CP_DCVP_PORT_STAT >> 2] & s->r[CP_DCVP_PORT_EN >> 2]) != 0);
+}
+
+static void cp_dcvp_end(void *opaque)
+{
+    cp_dcvp_page->r[CP_DCVP_PORT_STAT >> 2] |= CP_DCVP_DONE;
+    cp_dcvp_lines(cp_dcvp_page);
+}
+
+static bool cp_dcvp_write(CpRegs *s, hwaddr word, uint32_t v)
+{
+    if (!cp_dcvp_timer || s->base != CP_DCVP_BASE) {
+        return false;
+    }
+    if (word == CP_DCVP_PORT_STAT || word == CP_DCVP_PORT_EN) {
+        s->r[word >> 2] = word == CP_DCVP_PORT_STAT ? s->r[word >> 2] & ~v : v;
+        cp_dcvp_lines(s);
+        return true;
+    }
+    if (word == CP_DCVP_START && (v & 1) && (s->r[CP_DCVP_PORT_EN >> 2] & CP_DCVP_DONE)) {
+        cp_dcvp_page = s;
+        timer_mod(cp_dcvp_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
+    }
+    return false;
+}
+
+/*
+ * The ends of the development units of a still (part of cp-camcore-events): core n at 0xF4n00000.  SPC (+0x10000):
+ * [O] +0x20 := 1 starts, the handler 0xAC88D2 reads status +0x10 and writes it back to +0x14, INTID 0x49 + 8n; bits
+ * 0x00110010 call the job's callback, bit 20 as an error.  [I] bit 4 is the good end.  MBL (+0x20000): [O] +0x100 :=
+ * 1 starts, status +0x20C, cleared through +0x210, bit 11 calls the callback, INTID 0x48 + 8n.  A job ends 5 ms
+ * later [A].  VFX (+0x0000): [O] INTID 0x4A + 8n (handler 0xB9716C) reads no interrupt status; it wants bit 0 of the
+ * done ports' nibbles in the write-1-to-clear port status +0x000 (nibbles 3..6, b448ac).  [I] the last stage enable +0x6100 := 1
+ * starts it.  [A] no output is written by these ends.
+ */
+#define CP_DEV_BASE         0xF4000000ULL
+#define CP_DEV_END          0xF4400000ULL
+static const struct { uint32_t unit, start, stat, ack, done, intid; } cp_dev_unit[] = {
+    { 0x10000, 0x020, 0x010, 0x014, BIT(4), 0x49 },     /* SPC */
+    { 0x20000, 0x100, 0x20C, 0x210, BIT(11), 0x48 },    /* MBL */
+    { 0x00000, 0x6100, 0x000, 0x000, 0x01111000, 0x4a },/* VFX: [I] the last stage starts it; port status */
+};
+static qemu_irq cp_dev_irq[ARRAY_SIZE(cp_dev_unit)][4];
+static uint32_t *cp_dev_stat[ARRAY_SIZE(cp_dev_unit)][4];  /* the status word of a unit that has started */
+static QEMUTimer *cp_dev_timer;
+static GICState *cp_dev_gic;
+static uint32_t cp_dev_running;                             /* bit kind * 4 + core */
+
+/* The job of a unit is over: its DMA ports drop GO, or the next channel start is refused. */
+static void cp_dev_ports_idle(hwaddr page)
+{
+    for (unsigned off = 0x200; off <= 0x480; off += 0x80) {
+        uint32_t v = address_space_ldl_le(&address_space_memory, page + off, MEMTXATTRS_UNSPECIFIED, NULL);
+
+        if (v & 1) {
+            address_space_stl_le(&address_space_memory, page + off, v & ~1u, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+}
+
+static void cp_dev_end(void *opaque)
+{
+    for (unsigned k = 0; k < ARRAY_SIZE(cp_dev_unit); k++) {
+        for (unsigned n = 0; n < 4; n++) {
+            if (cp_dev_running & (1u << (k * 4 + n))) {
+                cp_dev_ports_idle(CP_DEV_BASE + n * 0x100000ULL + cp_dev_unit[k].unit + 0x1000);
+                *cp_dev_stat[k][n] |= cp_dev_unit[k].done;
+                if (cp_dev_unit[k].stat != cp_dev_unit[k].ack) {
+                    qemu_set_irq(cp_dev_irq[k][n], 1);
+                } else {
+                    /* [A] edge: never programmed in ICFGR, the handler acknowledges no interrupt */
+                    cp_dev_gic->irq_state[cp_dev_unit[k].intid + 8 * n].edge_trigger = true;
+                    qemu_irq_pulse(cp_dev_irq[k][n]);
+                }
+            }
+        }
+    }
+    cp_dev_running = 0;
+}
+
+static bool cp_dev_write(CpRegs *s, hwaddr word, uint32_t v)
+{
+    hwaddr a = s->base + word;
+
+    if (!cp_dev_timer || a < CP_DEV_BASE || a >= CP_DEV_END) {
+        return false;
+    }
+    for (unsigned k = 0; k < ARRAY_SIZE(cp_dev_unit); k++) {
+        unsigned n = (a >> 20) & 3;
+        uint32_t reg = a & 0xFFFFF;
+
+        if (reg == cp_dev_unit[k].unit + cp_dev_unit[k].ack) {
+            uint32_t *stat = &s->r[(word - cp_dev_unit[k].ack + cp_dev_unit[k].stat) >> 2];
+
+            *stat &= ~v;
+            if (cp_dev_unit[k].stat == cp_dev_unit[k].ack) {
+                return true;        /* one write-1-to-clear word: the pulsed unit */
+            }
+            qemu_set_irq(cp_dev_irq[k][n], *stat != 0);
+        } else if (reg == cp_dev_unit[k].unit + cp_dev_unit[k].start && (v & 1)) {
+            cp_dev_stat[k][n] = &s->r[(word - cp_dev_unit[k].start + cp_dev_unit[k].stat) >> 2];
+            cp_dev_running |= 1u << (k * 4 + n);
+            timer_mod(cp_dev_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
+        }
+    }
+    return false;
+}
+
+static bool cp_cdet_write(CpRegs *s, hwaddr word, uint32_t v);
 
 static void cp_prc_lines(CpRegs *s)
 {
@@ -8839,8 +8982,19 @@ static void cp_cev_create(DeviceState *gic)
         cp_cev_irq_l0[n] = qdev_get_gpio_in(gic, CP_CEV_L0_INTID + n - 32);
     }
     cp_cev_irq_fopd0 = qdev_get_gpio_in(gic, CP_FOPD0_INTID - 32);
-    cp_idt_irq = qdev_get_gpio_in(gic, CP_IDT_INTID - 32);
+    for (unsigned n = 0; n < 2; n++) {
+        cp_idt_irq[n] = qdev_get_gpio_in(gic, CP_IDT_INTID + n - 32);
+    }
     cp_idt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_idt_end, NULL);
+    cp_dcvp_irq = qdev_get_gpio_in(gic, CP_DCVP_INTID - 32);
+    cp_dcvp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_dcvp_end, NULL);
+    for (unsigned k = 0; k < ARRAY_SIZE(cp_dev_unit); k++) {
+        for (unsigned n = 0; n < 4; n++) {
+            cp_dev_irq[k][n] = qdev_get_gpio_in(gic, cp_dev_unit[k].intid + 8 * n - 32);
+        }
+    }
+    cp_dev_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_dev_end, NULL);
+    cp_dev_gic = ARM_GIC_COMMON(gic);
     if (cp_isp) {
         cp_prc_irq = qdev_get_gpio_in(gic, CP_PRC_INTID - 32);
     }
@@ -9371,7 +9525,7 @@ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             v &= ~1u;
         }
     }
-    if (cp_idt_write(s, word, v)) {         /* cp-camcore-events: no-op unless on */
+    if (cp_dcvp_write(s, word, v) || cp_idt_write(s, word, v) || cp_dev_write(s, word, v) || cp_cdet_write(s, word, v)) {         /* cp-camcore-events: no-op unless on */
         return;
     }
     if (cp_isp && s->base == CP_ISP_PORT_BASE) {    /* cp-isp: the PRC unit */
@@ -10985,9 +11139,57 @@ static void cp_still_end(void)
     cp_cev_lines(cp_cev);
 }
 
+/*
+ * The CDET job of a still development (part of cp-camcore-events), split over two CamCore devices (0xF3820000,
+ * 0xF3920000).  [O] its end is an IIF event in SGC status A (+0x48, INTID 48): handler table entries with mask
+ * device bit (30 or 29) | bit 26 or 27 | bit 22 (lane 2) call the CdetController, bit 26 the start callback, bit 27
+ * the end callback; the capture waits for both.  [O] the start writes are followed by +0x0A4 := 1 of each device
+ * (written by no other job seen).  [I] that write starts the job; [I] bit 30 is device 0xF3820000.  [A] the events
+ * come 1 ms and 5 ms later and need no enable in +0x50; no result is written (nothing detected).
+ */
+#define CP_CDET_GO          0x0A4
+#define CP_CDET_EVENTS      (BIT(30) | BIT(29) | BIT(27) | BIT(26) | BIT(22))
+static const hwaddr cp_cdet_dev[2] = { 0xF3820000ULL, 0xF3920000ULL };
+static const hwaddr cp_cdet_port[2][7] = {      /* [O] the ports the job of each device starts */
+    { 0xF382E200ULL, 0xF382E280ULL, 0xF382E300ULL, 0xF382E380ULL, 0xF3822200ULL, 0xF3822400ULL, 0xF3832200ULL },
+    { 0xF3922200ULL, 0xF3922400ULL, 0xF3932200ULL },
+};
+static QEMUTimer *cp_cdet_timer[2];
+static uint8_t cp_cdet_ending[2];
+
 static void cp_sgc_update(CpSgc *m)
 {
-    qemu_set_irq(m->irq, ((m->status[0] & m->enable[0]) | (m->status[1] & m->enable[1])) != 0);
+    qemu_set_irq(m->irq, ((m->status[0] & (m->enable[0] | CP_CDET_EVENTS)) | (m->status[1] & m->enable[1])) != 0);
+}
+
+static void cp_cdet_event(void *opaque)
+{
+    unsigned n = (uintptr_t)opaque;
+    bool end = cp_cdet_ending[n];
+
+    /* [I] the job's transfers are over: its ports drop GO (the next job's channel start refuses otherwise) */
+    for (unsigned i = 0; end && i < ARRAY_SIZE(cp_cdet_port[n]) && cp_cdet_port[n][i]; i++) {
+        uint32_t v = address_space_ldl_le(&address_space_memory, cp_cdet_port[n][i], MEMTXATTRS_UNSPECIFIED, NULL);
+
+        address_space_stl_le(&address_space_memory, cp_cdet_port[n][i], v & ~1u, MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+    cp_sgc->status[0] |= BIT(30 - n) | BIT(22) | (end ? BIT(27) : BIT(26));
+    cp_sgc_update(cp_sgc);
+    if (!end) {
+        cp_cdet_ending[n] = 1;
+        timer_mod(cp_cdet_timer[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 4 * SCALE_MS);
+    }
+}
+
+static bool cp_cdet_write(CpRegs *s, hwaddr word, uint32_t v)
+{
+    for (unsigned n = 0; n < 2; n++) {
+        if (cp_cdet_timer[n] && s->base + word == cp_cdet_dev[n] + CP_CDET_GO && (v & 1)) {
+            cp_cdet_ending[n] = 0;
+            timer_mod(cp_cdet_timer[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+        }
+    }
+    return false;
 }
 
 /* Hardware-owned bits of +0x1010: 0 start request (cleared when taken), 16 running. */
@@ -11136,6 +11338,9 @@ static void cp_create_sgc(MemoryRegion *sysmem, DeviceState *gic)
         cp_sgc_blank_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sgc_blank, NULL);
     }
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_sgc_tick, m);
+    for (unsigned n = 0; n < 2 && cp_camcore_events; n++) {
+        cp_cdet_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_cdet_event, (void *)(uintptr_t)n);
+    }
     memory_region_init_io(&m->status_mr, NULL, &cp_sgc_status_ops, m, "cp-sgc-status", 16);
     memory_region_add_subregion_overlap(sysmem, CP_SGC_STATUS, &m->status_mr, 1);
     memory_region_init_io(&m->run_mr, NULL, &cp_sgc_run_ops, m, "cp-sgc-run", 4);
