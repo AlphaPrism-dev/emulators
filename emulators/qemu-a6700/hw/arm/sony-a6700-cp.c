@@ -11268,9 +11268,13 @@ static const char *cp_still_write(const uint32_t *regs, const uint32_t *left, un
     }
     width = p.lb + p.gap;
     /*
-     * The strip's column: its address relative to the left strip's (port 0), which is the frame buffer's start.  The
-     * buffer itself need not be a multiple of the pitch: the second of two quick shots gets one at 0xd80000 [O er-7].
+     * The strip's column: its address relative to the left strip's (port 0 is the left strip [O er-11]), which is the
+     * frame buffer's start.  The buffer itself need not be a multiple of the pitch: the second of two quick shots gets
+     * one at 0xd80000 [O er-7].
      */
+    if (p.lo < l.lo) {
+        return "strip lies left of port 0's strip";
+    }
     x0 = (p.lo - l.lo) % width;
     if (x0 + p.lb > width || x0 % A6700_ARW2_SPAN) {
         return "strip does not fit its line pitch";
@@ -15878,7 +15882,8 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         /*
          * [O] the CP LIF driver keeps its DMA buffers at 0xF6000000: transmit at +0 and three
          * receive buffers of 0x240 from +0x440 (pointers at 0x1939B4C / 0x1939C40); [I] on-chip
-         * RAM, the size is [U] (one page covers the driver).
+         * RAM, the size is [U] (one page covers the driver).  No =off control: it is plain RAM at the address the
+         * driver uses (generic hardware, not a model); cp-lens=off keeps it too.
          */
         MemoryRegion *sram = g_new(MemoryRegion, 1);
 

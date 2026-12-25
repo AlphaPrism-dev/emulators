@@ -5202,6 +5202,11 @@ static void a6700_timer_match(void *opaque)
 
     ch->pending = true;
     ch->armed = false;
+    /*
+     * A one-shot stops and freezes at its match: channel behaviour, not an option, so no =off control.  It also acts
+     * on the AP, so cp-lens=off does not restore the old boot.  Only a channel with its IRQ bit set reaches this
+     * point: a polled one-shot (IRQ bit clear, or compare-irq off) never matches and keeps START.
+     */
     if ((ch->ctrl & A6700_TIMER_CTRL_MODE) == A6700_TIMER_CTRL_ONESHOT) {
         ch->base_count = a6700_timer_counter(ch);
         ch->running = false;
