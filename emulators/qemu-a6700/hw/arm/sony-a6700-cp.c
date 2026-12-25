@@ -8671,10 +8671,10 @@ static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
  * write: a W port (+0x280 / +0x380 of the DSTLV groups), else a read port.
  * [O] AIF167, AIF168 and AIF170 (FOPD unit, started by 0x262740 through 0xB45370; channel table 0x10E391C entries
  * 0xF3580380, 0xF3582200, 0xF3582300) refuse the next start while GO is still set.  [I] They end with the frame like
- * the others while the unit runs (+0x400 bit 0); its events are cp-fopd-events.  [I] The table's second word marks the direction (top byte 0xFF:
+ * the others while the unit runs (+0x400 bit 0); its completion interrupt is the unit's (cp-fopd-events), the
+ * ports raise none [U].  [I] The table's second word marks the direction (top byte 0xFF:
  * write port, 0: read port), as for the ports of known direction.  [U] what a focus detection frame holds: no data is
- * written and nothing is detected, so the firmware cannot read picture bytes as detection statistics.  [U] a
- * completion interrupt: none is raised.
+ * written and nothing is detected, so the firmware cannot read picture bytes as detection statistics.
  */
 static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C11400ULL, true },  { 0xF3C11480ULL, true },  { 0xF3C22200ULL, false }, { 0xF3C22400ULL, true },

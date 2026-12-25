@@ -29,11 +29,16 @@
 #define AV_F22            0x1900
 #define FOCAL_01MM        350
 #define FOCUS_MID         0x2000
+#define FOCUS_STEP        0x30      /* [A] drive per V */
 
 typedef struct A6700LensProto {
     uint8_t mask[16];           /* per-V request (item 0x0A) */
     bool mask_valid;
     uint16_t av, focus;
+    uint16_t target[2];         /* of the running scan drive */
+    uint8_t drive;              /* target being approached + 1; 0: at rest */
+    uint8_t owed;               /* 0x1F replies due when the drive ends */
+    uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
     bool mf;                    /* the AF/MF switch at MF */
     uint8_t seq;                /* of the CP's last per-V frame */
     bool seq_valid;
@@ -117,12 +122,28 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         return 1;
     /*
      * [O] reply item lengths from the CP's table (0x11D4E0E, third column, with the id byte).
-     * The focus commands are only acknowledged [A]: nothing moves and the reported position stays.
+     * 0x1F, the scan drive (built at 0xA2ECF2): flags, sequence, two more flag bytes, then two focus
+     * positions (u16), then speed bytes [U].  [I] drive to the first and on to the second.  0x1C (no
+     * payload) stops it.  0x1D / 0x1E are only acknowledged [U].
+     * [O] the CP takes the reply to 0x1F as the end of the scan (0x3DE7D0 sets 0x1A6201F), and
+     * expects one for every 0x1F it sent (0xA406D0): [I] the lens sends it when the drive ends.
      */
+    case 0x1F:
+        if ((tx[0] & 3) == 2) {
+            p->target[0] = tx[4] | tx[5] << 8;
+            p->target[1] = tx[6] | tx[7] << 8;
+            p->drive = 1;
+            p->owed++;
+            return -1;
+        }
+        out[0] = 0;
+        return 1;
     case 0x1C:
+        p->drive = 0;
+        out[0] = 0;
+        return 1;
     case 0x1D:
     case 0x1E:
-    case 0x1F:
         out[0] = 0;
         return 1;
     case 0x3C:
@@ -141,6 +162,24 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     }
     default:
         return -1;
+    }
+}
+
+/* One V of a running drive. */
+static inline void a6700_lens_drive(A6700LensProto *p)
+{
+    uint16_t to;
+    int d;
+
+    if (!p->drive) {
+        return;
+    }
+    to = p->target[p->drive - 1];
+    d = to - p->focus;
+    d = d > FOCUS_STEP ? FOCUS_STEP : d < -FOCUS_STEP ? -FOCUS_STEP : d;
+    p->focus += d;
+    if (p->focus == to) {
+        p->drive = p->drive == 1 ? 2 : 0;
     }
 }
 
@@ -255,6 +294,10 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
             *unknown = id;
             break;
         }
+        if (id == 0x1F) {
+            p->cmd_type = f[3];
+            p->cmd_seq = f[4];
+        }
         /* the longest reply item is 202 bytes; 8 bytes of frame around the items */
         rl = used + 202 + 8 <= LENS_FRAME_MAX ? lens_item(p, id, f + i + 1, items + used + 1) : -1;
         if (rl >= 0) {
@@ -267,6 +310,18 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
         return 0;
     }
     return lens_frame(out, f[3], f[4], used);
+}
+
+/* The late reply to 0x1F, once the drive has ended or was stopped.  Returns the length or 0. */
+static inline int a6700_lens_scan_frame(A6700LensProto *p, uint8_t *out)
+{
+    if (!p->owed || p->drive) {
+        return 0;
+    }
+    p->owed--;
+    out[5] = 0x1F;
+    out[6] = 0;
+    return lens_frame(out, p->cmd_type, p->cmd_seq, 2);
 }
 
 /*

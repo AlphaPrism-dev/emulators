@@ -125,6 +125,16 @@ void a6700_lens_vd(void)
 {
     uint8_t item;
 
+    a6700_lens_drive(&lens.proto);
+    if (lens.comm && lens.qcount < LENS_QUEUE) {
+        unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
+        int len = a6700_lens_scan_frame(&lens.proto, lens.q[slot]);
+
+        if (len) {
+            lens.qlen[slot] = len;
+            lens.qcount++;
+        }
+    }
     for (item = 0x05; lens.comm && item <= 0x06 && lens.qcount < LENS_QUEUE; item++) {
         unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
         int len = a6700_lens_vd_frame(&lens.proto, item, lens.q[slot]);
@@ -224,6 +234,7 @@ static void lens_power_off(void)
 {
     lens.comm = lens.sending = lens.proto.mask_valid = lens.proto.seq_valid = false;
     lens.qcount = 0;
+    lens.proto.drive = lens.proto.owed = 0;
     timer_del(lens.t_rx);
     timer_del(lens.t_cs);
     timer_del(lens.t_data);
