@@ -100,6 +100,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(A6700CpJpegState, A6700_CPJPEG)
 #define CPJ_DONE_NS      100000             /* [A] decode latency, virtual time */
 #define CPJ_MAX_STREAM   (32u << 20)
 #define CPJ_MAX_LOGS     64
+/* [A] encode bounds against bad registers: the largest still (6192 x 4128) has a 52 MB source in 202 k reads [O] */
+#define CPJ_MAX_CANVAS   (64u << 20)
+#define CPJ_MAX_READS    (1u << 20)
 
 #define R_MODE    0x000
 #define R_RESET   0x004
@@ -271,7 +274,7 @@ static bool cpj_is_encode(A6700CpJpegState *s, unsigned n)
  * +0x44 is non-zero (0x00B59430), takes its header (0x23D bytes, DQT DHT SOF0, written afterwards by 0x00B5A4F8)
  * + that size as the file and fails the job unless the stream begins with FF DA: the unit writes SOS, the scan
  * and EOI.
- * [A] the tables are in DQT (zigzag) order; no restart markers (+0xA4 = 0).
+ * [A] the tables are in DQT (zigzag) order.  Restart markers (+0xA4 != 0) are refused at the start.
  */
 static void cpj_encode(A6700CpJpegState *s, unsigned n)
 {
@@ -292,7 +295,9 @@ static void cpj_encode(A6700CpJpegState *s, unsigned n)
 
     s->pending[n] = false;
     if (!w || !h || (w & 1) || !unit || unit > 0x1000 || pitch > 0x10000 || 2 * w > pitch ||
-        (uint64_t)nrow * nlines < h || (uint64_t)nrow * nlines > 0x4000 || !limit || limit > CPJ_MAX_STREAM) {
+        (uint64_t)nrow * nlines < h || (uint64_t)nrow * nlines >= (uint64_t)h + nlines ||
+        (uint64_t)pitch * nrow * nlines > CPJ_MAX_CANVAS || (uint64_t)nrow * nblk * nlines > CPJ_MAX_READS ||
+        !limit || limit > CPJ_MAX_STREAM) {
         cpj_refuse(s, n, "encode geometry", 0x800, (uint64_t)w << 32 | h);
         return;
     }
@@ -353,6 +358,13 @@ static const char *cpj_check_start(A6700CpJpegState *s, unsigned n)
         if (!(cpj_r32(s, n, 0x1200) & 0x2000) || (cpj_r32(s, n, 0x1280) & 3) != 3 ||
             !(s->regs[n][R_AIF_EN] & AIF_OUT_DONE)) {
             return "AIF slots not started as 0x00B59B10 does";
+        }
+        if (cpj_r32(s, n, 0xA4) & 0xFFFF) {
+            return "encode with restart markers (+0xA4) is not modelled";
+        }
+        /* [I] a source block is one MCU row, as the decode output is: 8 lines for 4:2:2, the only sampling here */
+        if ((cpj_r32(s, n, 0x80C) & 0xFFFF) != 7) {
+            return "encode source blocks are not 8 lines (only 4:2:2 is modelled)";
         }
         return NULL;
     }
