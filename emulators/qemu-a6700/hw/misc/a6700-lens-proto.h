@@ -28,7 +28,9 @@
 #define AV_F2_8           0x1300
 #define AV_F22            0x1900
 #define FOCAL_01MM        350
-#define FOCUS_MID         0x2000
+#define FOCUS_MIN         0x1300
+#define FOCUS_MAX         0x1900
+#define FOCUS_MID         0x1600
 #define FOCUS_STEP        0x30      /* [A] drive per V */
 
 typedef struct A6700LensProto {
@@ -236,11 +238,15 @@ static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
         lens_put16(p + 6, FOCAL_01MM);
         lens_put16(p + 8, 0x3C00);
         break;
-    case 0x41:                  /* aperture: now, now, wide open, closed; focus distance */
-        lens_put16(p + 0, s->av);
-        lens_put16(p + 2, s->av);
-        lens_put16(p + 5, AV_F2_8);
-        lens_put16(p + 7, AV_F22);
+    case 0x41:
+        /*
+         * [O] the CP's focus position and range: 0x135D18 takes +0 as the position of a frame (0x1A620.. record,
+         * then the lens history the focus search reads) and +5 / +7 as the ends of the range it drives in (0x1F).
+         */
+        lens_put16(p + 0, s->focus);
+        lens_put16(p + 2, s->focus);
+        lens_put16(p + 5, FOCUS_MIN);
+        lens_put16(p + 7, FOCUS_MAX);
         lens_put16(p + 9, s->focus);
         break;
     case 0x47:                  /* aperture limits */
