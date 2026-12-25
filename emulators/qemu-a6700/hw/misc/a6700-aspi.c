@@ -33,6 +33,9 @@
  * one).  Full duplex: a slave word is consumed by every frame, and the master's dummy words that find the slave's
  * receive FIFO full are lost with the overrun flag, as on a PL022.
  * The ready and request pins are board wires in sony-a6700-cp.c.
+ *
+ * [U] The data and status phases of a transfer are not proven: in the runs so far the CP's transmit DMA channel
+ * started for the first data phase and the machine then stopped.  A quick later shot can reach this.
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
