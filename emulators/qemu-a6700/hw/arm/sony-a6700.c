@@ -21672,6 +21672,36 @@ static void sony_a6700_set_sd_slot(Object *obj, bool value, Error **errp)
     ((SonyA6700MachineState *)obj)->sd_slot = value;
 }
 
+/*
+ * sd-card-uhs=auto|on|off: what kind of card is in the slot. A UHS-I, U3 / V30 card (patches sd_uhs) answers
+ * S18R with S18A, switches to 1.8 V (CMD11), offers the UHS-I bus speeds (CMD6) and reports its speed classes
+ * in the SD Status; the host then has the UHS-I registers and capabilities. auto (default): a card image above
+ * 32 GiB (SDXC) is such a card, a smaller one is the high-speed card without speed classes, as before [A].
+ * mmc_drv.ko asks for 1.8 V (ACMD41 S18R) and checks the lines around CMD11 (mmc_mmcp_detect_uhs 0x244f4) [O].
+ * The camera's slot also takes UHS-II, which is not modelled: the card here is UHS-I. Transfers take no
+ * modelled time, whatever the bus speed [A]. File-scope: not machine state, set once before init.
+ */
+static OnOffAuto a6700_sd_card_uhs = ON_OFF_AUTO_AUTO;
+
+static char *sony_a6700_get_sd_card_uhs(Object *obj, Error **errp)
+{
+    return g_strdup(a6700_sd_card_uhs == ON_OFF_AUTO_ON ? "on" :
+                    a6700_sd_card_uhs == ON_OFF_AUTO_OFF ? "off" : "auto");
+}
+
+static void sony_a6700_set_sd_card_uhs(Object *obj, const char *value, Error **errp)
+{
+    if (!strcmp(value, "on")) {
+        a6700_sd_card_uhs = ON_OFF_AUTO_ON;
+    } else if (!strcmp(value, "off")) {
+        a6700_sd_card_uhs = ON_OFF_AUTO_OFF;
+    } else if (!strcmp(value, "auto")) {
+        a6700_sd_card_uhs = ON_OFF_AUTO_AUTO;
+    } else {
+        error_setg(errp, "sd-card-uhs takes auto, on or off");
+    }
+}
+
 static bool sony_a6700_get_sd_card_detect(Object *obj, Error **errp)
 {
     return ((SonyA6700MachineState *)obj)->sd_card_detect;
@@ -25741,9 +25771,19 @@ static void sony_a6700_init(MachineState *machine)
         DeviceState *card2;
         DriveInfo *di2 = drive_get(IF_SD, 0, 1);
 
+        bool uhs = a6700_sd_card_uhs == ON_OFF_AUTO_ON ||
+                   (a6700_sd_card_uhs == ON_OFF_AUTO_AUTO && di2 &&
+                    blk_getlength(blk_by_legacy_dinfo(di2)) > 32 * GiB);
+
         object_property_set_link(OBJECT(sd2), "dma", OBJECT(dma), &error_fatal);
         qdev_prop_set_uint8(sd2, "sd-spec-version", 3);
-        qdev_prop_set_uint64(sd2, "capareg", 0x156CC8B0);
+        /* UHS-I: SDR50, SDR104, DDR50 (capabilities bits 32..34) and a writable Host Control 2 [A] */
+        qdev_prop_set_uint64(sd2, "capareg", 0x156CC8B0 | (uhs ? 7ULL << 32 : 0));
+        if (uhs) {
+            qdev_prop_set_uint8(sd2, "uhs", UHS_I);
+            /* SDR104 / SDR50 tuning, CMD19: the same Execute Tuning path as the eMMC's CMD21 (patch_sdhci_tuning.py) */
+            qdev_prop_set_bit(sd2, "a6700-tuning-read", true);
+        }
         qdev_prop_set_bit(sd2, "adma64-16byte", true);
         /*
          * mmc_drv.ko runs the IP in SD Host Controller v4 mode and writes the block count
@@ -25757,14 +25797,16 @@ static void sony_a6700_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(sd2), 0,
                            qemu_allocate_irq(a6700_sd_irq_set, NULL, 0));
         card2 = qdev_new("sd-card");
+        qdev_prop_set_bit(card2, "a6700-uhs", uhs);
         qdev_prop_set_drive_err(card2, "drive",
                                 di2 ? blk_by_legacy_dinfo(di2) : NULL, &error_fatal);
         qdev_realize_and_unref(card2, qdev_get_child_bus(sd2, "sd-bus"),
                                &error_fatal);
         a6700_sd_detect = ms->sd_card_detect;
         a6700_sd_bus = SD_BUS(qdev_get_child_bus(sd2, "sd-bus"));
-        error_printf("a6700-sd: removable SD slot 0xF10D2000 SPI 180 (E9453), card %s, "
+        error_printf("a6700-sd: removable SD slot 0xF10D2000 SPI 180 (E9453), card %s%s, "
                      "card detect %s\n", di2 ? "present (IF_SD index 1)" : "absent",
+                     uhs ? ", UHS-I U3 / V30" : "",
                      a6700_sd_detect ? "follows the slot (0xF1388F44 bit 24, active low)" :
                      "SCU RAM value");
     }
@@ -26871,6 +26913,11 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                           "[model] E9453: removable SD SDHCI at 0xF10D2000, SPI 180 "
                                           "(udif mmc0); the slot is empty unless a QEMU SD card "
                                           "drive is given on IF_SD index 1 (default: on)");
+    object_class_property_add_str(oc, "sd-card-uhs", sony_a6700_get_sd_card_uhs,
+                                  sony_a6700_set_sd_card_uhs);
+    object_class_property_set_description(oc, "sd-card-uhs",
+        "[model] The card in the SD slot is a UHS-I, U3 / V30 card, as 4K movie recording requires: on, off, "
+        "or auto (default: on for a card image above 32 GiB, SDXC; off for a smaller one)");
     object_class_property_add_bool(oc, "sd-card-detect", sony_a6700_get_sd_card_detect,
                                    sony_a6700_set_sd_card_detect);
     object_class_property_set_description(oc, "sd-card-detect",

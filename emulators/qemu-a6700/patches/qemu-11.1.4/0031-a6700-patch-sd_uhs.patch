@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] a6700 patch sd_uhs
+
+A UHS-I, U3 / V30 SD card (property a6700-uhs, default off = unchanged QEMU behaviour):
+S18A, the CMD11 voltage switch, the UHS-I bus speed functions of CMD6 and the speed
+classes of the SD Status; Auto CMD23 on the v4 SDHCI.
+---
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 7d61a5a..c565cd5 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -151,6 +151,7 @@ struct SDState {
+     uint16_t rca;
+     uint32_t card_status;
+     uint8_t sd_status[64];
++    bool a6700_uhs;                 /* a6700: the card is a UHS-I, U3 / V30 card */
+     union {
+         uint8_t ext_csd[512];
+         struct {
+@@ -349,6 +350,13 @@ static void sd_set_voltage(SDState *sd, uint16_t millivolts)
+     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
+     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
+         break;
++    case 1700 ... 1950: /* a6700: SD_VOLTAGE_1_8V, end of the CMD11 switch: the card releases the lines */
++        if (sd->a6700_uhs) {
++            sd->dat_lines = 0xf;
++            sd->cmd_line = true;
++            break;
++        }
++        /* fall through */
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "SD card voltage not supported: %.3fV",
+                       millivolts / 1000.f);
+@@ -463,6 +471,10 @@ static void sd_set_scr(SDState *sd)
+         sd->scr[2] |= 1 << 7;   /* Spec Version 3.0X */
+     }
+     sd->scr[3] = 0x00;
++    if (sd->a6700_uhs) {
++        /* a6700: CMD23 support, mandatory for an SDR104 card; mmc_drv.ko refuses one without it */
++        sd->scr[3] = 0x02;
++    }
+     /* reserved for manufacturer usage */
+     sd->scr[4] = 0x00;
+     sd->scr[5] = 0x00;
+@@ -764,6 +776,16 @@ static void sd_set_cardstatus(SDState *sd)
+ static void sd_set_sdstatus(SDState *sd)
+ {
+     memset(sd->sd_status, 0, 64);
++    if (sd->a6700_uhs) {
++        /*
++         * a6700: the speed fields of the SD Status (Physical Layer 6.00, table 4-44) of a U3 / V30 card:
++         * SPEED_CLASS 10, AU_SIZE 4 MiB, UHS_SPEED_GRADE 3 with UHS_AU_SIZE 4 MiB, VIDEO_SPEED_CLASS 30 [A].
++         */
++        sd->sd_status[8] = 0x04;
++        sd->sd_status[10] = 0x90;
++        sd->sd_status[14] = 0x39;
++        sd->sd_status[15] = 30;
++    }
+ }
+ 
+ static const uint8_t sd_tuning_block_pattern4[64] = {
+@@ -1572,7 +1594,8 @@ static void sd_function_switch(SDState *sd, uint32_t arg)
+     sd->data[10] = 0x80;    /* Supported group 2 functions */
+     sd->data[11] = 0x43;
+     sd->data[12] = 0x80;    /* Supported group 1 functions */
+-    sd->data[13] = 0x03;
++    /* a6700 UHS-I: SDR12, SDR25, SDR50, SDR104, DDR50 */
++    sd->data[13] = sd->a6700_uhs ? 0x1f : 0x03;
+ 
+     memset(&sd->data[14], 0, 3);
+     for (i = 0; i < 6; i ++) {
+@@ -2173,6 +2196,20 @@ static sd_rsp_type_t emmc_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
+     }
+ }
+ 
++/* CMD11 (a6700): the card drives CMD and DAT[3:0] low until the host has switched to 1.8 V */
++static sd_rsp_type_t sd_cmd_VOLTAGE_SWITCH(SDState *sd, SDRequest req)
++{
++    if (!sd->a6700_uhs) {
++        return sd_cmd_optional(sd, req);
++    }
++    if (sd->state != sd_ready_state) {
++        return sd_invalid_state_for_cmd(sd, req);
++    }
++    sd->dat_lines = 0;
++    sd->cmd_line = false;
++    return sd_r1;
++}
++
+ /* CMD23 */
+ static sd_rsp_type_t sd_cmd_SET_BLOCK_COUNT(SDState *sd, SDRequest req)
+ {
+@@ -2488,6 +2525,10 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+              */
+             sd->state = sd_ready_state;
+         }
++        /* a6700: S18A answers S18R */
++        if (sd->a6700_uhs && FIELD_EX32(req.arg, OCR, ACCEPT_SWITCH_1V8)) {
++            sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8, 1);
++        }
+         return sd_r3;
+     }
+ }
+@@ -3187,7 +3228,7 @@ static const SDProto sd_proto_sd = {
+         [8]  = {0,  sd_bcr,  "SEND_IF_COND", sd_cmd_SEND_IF_COND},
+         [9]  = {0,  sd_ac,   "SEND_CSD", sd_cmd_SEND_CSD},
+         [10] = {0,  sd_ac,   "SEND_CID", sd_cmd_SEND_CID},
+-        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_optional},
++        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_VOLTAGE_SWITCH},
+         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
+         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
+         [15] = {0,  sd_ac,   "GO_INACTIVE_STATE", sd_cmd_GO_INACTIVE_STATE},
+@@ -3436,6 +3477,7 @@ static const Property sdmmc_common_properties[] = {
+ };
+ 
+ static const Property sd_properties[] = {
++    DEFINE_PROP_BOOL("a6700-uhs", SDState, a6700_uhs, false),
+     DEFINE_PROP_UINT8("spec_version", SDState,
+                       spec_version, SD_PHY_SPECv3_01_VERS),
+ };
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 536bfc6..628348f 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -358,6 +358,20 @@ static void sdhci_send_command(SDHCIState *s)
+     request.arg = s->argument;
+ 
+     trace_sdhci_send_command(request.cmd, request.arg);
++    /*
++     * a6700: Auto CMD23 (Transfer Mode bits 3:2 = 10) on the v4 host of the SD slot, argument = the 32-bit
++     * block count. mmc_drv.ko uses it for a card whose SCR reports CMD23, and then sends no CMD12.
++     */
++    if (s->v4_blkcnt32 && (s->cmdreg & SDHC_CMD_DATA_PRESENT) &&
++        (s->trnmod & (SDHC_TRNS_ACMD12 | SDHC_TRNS_ACMD23)) == SDHC_TRNS_ACMD23) {
++        SDRequest count = {
++            .cmd = 23,
++            .arg = (s->hostctl2 & (1 << 12)) ? s->blkcnt : s->sdmasysad,
++        };
++        uint8_t discard[16];
++
++        sdbus_do_command(&s->sdbus, &count, discard, sizeof(discard));
++    }
+     rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
+ 
+     if (s->cmdreg & SDHC_CMD_RESPONSE) {
+@@ -1422,7 +1436,8 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+             mask |= 0xffff;
+         }
+ 
+-        MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
++        /* a6700: the v4 host keeps Auto CMD23 Enable, bit 3 (see sdhci_send_command) */
++        MASKED_WRITE(s->trnmod, mask, value & (SDHC_TRNMOD_MASK | (s->v4_blkcnt32 ? SDHC_TRNS_ACMD23 : 0)));
+         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
+ 
+         /* Writing to the upper byte of CMDREG triggers SD command generation */

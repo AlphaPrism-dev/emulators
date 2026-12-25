@@ -596,6 +596,10 @@
     "group": "model",
     "type": "bool"
    },
+   "sd-card-uhs": {
+    "group": "model",
+    "type": "str"
+   },
    "sd-slot": {
     "group": "model",
     "type": "bool"
