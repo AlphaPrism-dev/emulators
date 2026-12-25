@@ -8944,7 +8944,7 @@ static const char cp_fopd_kind[] =
     "vvcvvcvcssvcvcssvcvcssvcvcsscvvcvvcvcsscvvcvvcvcsscvvcvvcvcssvcvcssvcvcssvcvcssc"
     "vvcvvcvcsscvvcvvcvcsscvvvvvcvcssvcvcssvcvcssvcvcsscvvcvvcvcsscvvcvvcvcsscvvcvvcv"
     "csscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscv.cc";
-static uint32_t cp_lens_scene = 0x1600;     /* cp-lens-scene: the scene's distance as a lens focus position [A] */
+static uint32_t cp_lens_scene = 0x1700;     /* cp-lens-scene: the scene's distance as a lens focus position [A] */
 
 static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h);
 
@@ -19129,7 +19129,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_add(oc, "cp-lens-scene", "uint32", cp_get_lens_scene, cp_set_lens_scene, NULL, NULL);
     object_class_property_set_description(oc, "cp-lens-scene",
                                           "[param] [A] distance of the scene as a lens focus position "
-                                          "(default: 0x1600)");
+                                          "(default: 0x1700)");
     object_class_property_add_bool(oc, "cp-fopd-events", cp_get_fopd_events, cp_set_fopd_events);
     object_class_property_set_description(oc, "cp-fopd-events",
                                           "[model] focus detection start and end events per live view frame "
