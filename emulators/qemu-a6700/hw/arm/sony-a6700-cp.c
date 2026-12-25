@@ -8185,8 +8185,8 @@ static uint32_t cp_scene_frame;
  * aperture.  Both pictures (live view and RAW still) and the OPD statistics use it.
  * [O] registers (SetExposure 0x38FCF0, SetRead 0x3901FC): 0x12/13 SVR, 0x16/17 SHR, 0x2E/2F analogue gain code;
  *     gain = 4095 / (4095 - code) (0x972284).
- * [I] units = (SVR + 1) x CP_P2S_V - SHR, CP_P2S_V = 920 fitted to the registers of live view at set shutter times
- *     (1/60 = 341 units, and E = 475 x ISO x seconds for 1/250..1/30, ISO 80 and 400).
+ * [I] units = (SVR + 1) x CP_P2S_V - SHR.  [A] CP_P2S_V = 920, fitted to the registers of live view at set shutter
+ *     times (1/60 = 341 units, and E = 475 x ISO x seconds for 1/250..1/30, ISO 80 and 400).
  * [I] a still frame's readout has its own V total (register read at its start), and SHR counts its lines; that
  *     whole frame lasts what 2 x CP_P2S_V units of live view do (at the half press both show 1/60).
  * [A] the scene: 200 cd/m2 at a pattern value of 255, lens transmission 0.65, saturation-based ISO 100 at gain 1,

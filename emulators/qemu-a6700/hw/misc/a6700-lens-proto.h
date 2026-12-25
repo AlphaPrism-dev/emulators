@@ -64,6 +64,18 @@ static inline uint16_t lens_sum(const uint8_t *f, unsigned len)
 static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *out)
 {
     switch (id) {
+    case 0x03: {                /* the body's per-V drive, no reply item */
+        /*
+         * [O] payload +3 (and +5, the same) is the aperture code the body wants now: in A mode it ramps to
+         * the F-number set, in live view as well.  [A] the lens follows at once.
+         */
+        uint16_t av = tx[3] | tx[4] << 8;
+
+        if (av >= AV_F2_8 && av <= AV_F22) {
+            p->av = av;
+        }
+        return -1;
+    }
     case 0x01: {                /* capability bitmap: bit id-1 */
         /* 0x0D and 0x10 are needed: the CP waits for their replies in start-up (sub-states
          * 0x19, 0x1A) but sends them only to a lens that declares them. */
@@ -149,17 +161,11 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     case 0x3C:
         memset(out, 0, 3);
         return 3;
-    case 0x2E:                  /* aperture, answered with the current code [A] */
+    case 0x2E:                  /* [U] what it asks; answered with the aperture code [A] */
         lens_put16(out, p->av);
         return 2;
-    case 0x2F: {                /* aperture command [I]: the code to go to, no reply */
-        uint16_t av = tx[0] | tx[1] << 8;
-
-        if (av >= AV_F2_8 && av <= AV_F22) {
-            p->av = av;
-        }
+    case 0x2F:                  /* [U] no reply; 0x1616 at every F-number, so not the aperture */
         return -1;
-    }
     default:
         return -1;
     }
