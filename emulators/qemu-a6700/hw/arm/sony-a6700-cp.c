@@ -3310,7 +3310,8 @@ static bool cp_dcvp_write(CpRegs *s, hwaddr word, uint32_t v)
  * 1 starts, status +0x20C, cleared through +0x210, bit 11 calls the callback, INTID 0x48 + 8n.  A job ends 5 ms
  * later [A].  VFX (+0x0000): [O] INTID 0x4A + 8n (handler 0xB9716C) reads no interrupt status; it wants bit 0 of the
  * done ports' nibbles in the write-1-to-clear port status +0x000 (nibbles 3..6, b448ac).  [I] the last stage enable +0x6100 := 1
- * starts it.  [A] no output is written by these ends.
+ * starts a still; the movie transfer (ddl_VfxSimpleTransferStartMulti, 0xB95E16) writes +0x6104 := 1 instead, and its
+ * next start is refused while a port keeps GO.  [A] only the still writes an output here.
  */
 #define CP_DEV_BASE         0xF4000000ULL
 #define CP_DEV_END          0xF4400000ULL
@@ -3328,6 +3329,7 @@ static uint32_t *cp_dev_stat[ARRAY_SIZE(cp_dev_unit)][4];  /* the status word of
 static QEMUTimer *cp_dev_timer;
 static GICState *cp_dev_gic;
 static uint32_t cp_dev_running;                             /* bit kind * 4 + core */
+static uint32_t cp_dev_still;                               /* cores whose VFX job is a still */
 
 /* The job of a unit is over: its DMA ports drop GO, or the next channel start is refused. */
 static void cp_dev_ports_idle(hwaddr page)
@@ -3348,7 +3350,7 @@ static void cp_dev_end(void *opaque)
             if (cp_dev_running & (1u << (k * 4 + n))) {
                 hwaddr unit = CP_DEV_BASE + n * 0x100000ULL + cp_dev_unit[k].unit;
 
-                if (cp_dev_unit[k].unit == 0) {
+                if (cp_dev_unit[k].unit == 0 && (cp_dev_still & (1u << n))) {
                     const char *why = cp_develop(unit + 0x380, CP_DEV_BASE + 0x380, CP_DEV_MAIN_W, CP_DEV_MAIN_H);
 
                     if (why) {
@@ -3397,7 +3399,14 @@ static bool cp_dev_write(CpRegs *s, hwaddr word, uint32_t v)
                 return true;        /* one write-1-to-clear word: the pulsed unit */
             }
             qemu_set_irq(cp_dev_irq[k][n], *stat != 0);
-        } else if (reg == cp_dev_unit[k].unit + cp_dev_unit[k].start && (v & 1)) {
+        } else if ((reg == cp_dev_unit[k].unit + cp_dev_unit[k].start ||
+                    (!cp_dev_unit[k].unit && reg == 0x6104)) && (v & 1)) {
+            hwaddr start = cp_dev_unit[k].unit + cp_dev_unit[k].start;
+
+            if (!cp_dev_unit[k].unit) {
+                cp_dev_still = (cp_dev_still & ~(1u << n)) | (reg == start) << n;
+                word -= reg - start;
+            }
             cp_dev_stat[k][n] = &s->r[(word - cp_dev_unit[k].start + cp_dev_unit[k].stat) >> 2];
             cp_dev_running |= 1u << (k * 4 + n);
             timer_mod(cp_dev_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS);
@@ -4066,7 +4075,8 @@ static void cp_vphs_arm(CpVphSync *m, int64_t now)
 /*
  * AIC DMA port, as the generic port driver programs it (0xB44680 / 0xB4499A, called from 0xB45370 / 0xB4557A;
  * the same code serves the VFXMIX ports and the VPH read ports) [O static]:
- *   +0x00 bit 0 GO/busy, +0x18 bits 9:8 = bits 33:32 of the bus address, +0x20 = start address (bits 31:0),
+ *   +0x00 bit 0 GO/busy, +0x18 bits 9:8 = bits 33:32 of the bus address and bits 7:0 = a 16 MiB segment added to
+ *   +0x20 = the start address,
  *   +0x24 = bytes per line, +0x28 = gap in bytes added after each line (negative = bottom-up, 0xB94156 flip),
  *   +0x2c bits 15:0 = lines - 1.
  * The driver builds start and space from the 64-bit layer address through the four window entries at
@@ -4106,7 +4116,8 @@ static const char *cp_aic_check(const CpAicPort *p)
 /* CP physical address of line i of a port, or -1 when the line is outside the port's address space. */
 static int64_t cp_aic_line_pa(const CpAicPort *p, uint32_t i)
 {
-    int64_t pa = (int64_t)p->lo + (int64_t)i * ((int64_t)p->lb + p->gap);
+    /* +0x18 bits 7:0 are address bits 31:24, added to +0x20 (0xB453D8: start + (segment << 24)) */
+    int64_t pa = (int64_t)p->lo + ((int64_t)(p->hi & 0xFF) << 24) + (int64_t)i * ((int64_t)p->lb + p->gap);
 
     if (((p->hi >> 8) & 3) == 1) {
         return (pa < 0 || pa + p->lb > 0x7E000000LL) ? -1 : 0x80000000LL + pa;
@@ -4268,6 +4279,7 @@ static void cp_yc4_rgb(const uint8_t pair[2], unsigned i, uint8_t rgb[3])
  */
 #define CP_PNL_DCD_GEO      0xF42AC028ULL       /* the plane width */
 #define CP_PNL_DCD_PLAIN    0xF42AC104ULL
+static bool cp_pnl_vid_ten;     /* file scope: the snapshot blob layout stays */
 static bool cp_pnl_r4_plain, cp_pnl_vid_plain;
 
 static struct {
@@ -4476,6 +4488,7 @@ static void cp_panel_port_get(const uint32_t *regs, CpAicPort *p)
 {
     cp_aic_port_get(regs, p);
     p->lo = (p->lo & 0x00FFFFFF) | ((p->hi & 0xFF) << 24);
+    p->hi &= ~0xFFu;            /* folded into lo */
 }
 
 /*
@@ -4497,6 +4510,8 @@ static void cp_panel_video_frame(void)
     ww = win & 0xFFFF;
     wh = win >> 16;
     why = cp_aic_check(&p);
+    /* [O] +0xF42AE220 holds the source size; 5 bytes per 4 pixels of it is the 10-bit plane of movie mode */
+    cp_pnl_vid_ten = p.lb * 4 == (r->r[CP_PNL_WIN_WORD - 4] & 0xFFFF) * 5;
     /* a plain pair is four bytes (C Y C Y), a compressed stand-in pair two */
     if (!why && (p.lb & (cp_pnl_r4_plain ? 3 : 1))) {
         why = "line size is not a whole number of pixel pairs";
@@ -4628,6 +4643,9 @@ static void cp_panel_frame(int64_t now)
                     unsigned px = x * (cp_pnl.vid_w / 2) / w;
 
                     cp_yc_rgb(vid[2 * px + 1], vid[2 * (px & ~1u)] - 128, vid[2 * (px | 1u)] - 128, v8);
+                } else if (video && cp_pnl_vid_ten) {
+                    unsigned px = x * (cp_pnl.vid_w / 5 * 4) / w;
+                    cp_yc4_rgb(vid + px / 4 * 5 + (px & 2), px & 1, v8);   /* see cp_rc_link10() */
                 } else if (video) {
                     unsigned px = x * cp_pnl.vid_w / w;     /* one buffer byte per pixel, in pairs */
 
@@ -8382,7 +8400,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
         return "AIC address space 2 is not modelled";
     }
     /* lo 0 is a real address in space 1 (the left strip of a two-CamCore picture) */
-    if ((!p.lo && !((p.hi >> 8) & 3)) || !p.lb || p.lb > 0x4000 || p.lines > 0x4000) {
+    if ((!p.lo && !(p.hi & 0x3FF)) || !p.lb || p.lb > 0x4000 || p.lines > 0x4000) {
         return "address, line size or line count not decodable";
     }
     for (uint32_t i = 0; i < p.lines; i++) {
@@ -8398,10 +8416,8 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
     width = p.lb;
     if (p.gap > 0 && p.gap <= 0x4000) {
         width = p.lb + p.gap;
-        x0 = p.lo % width;
-        if (x0 + p.lb > width) {
-            return "strip does not fit its line pitch";
-        }
+        /* [A] a buffer need not start on a multiple of its pitch: the strip then lies at the right edge */
+        x0 = MIN(p.lo % width, width - p.lb);
     }
     if (yc && ((x0 | p.lb) & 1)) {
         return "strip is not a whole number of pixel pairs";
@@ -8515,6 +8531,9 @@ static const hwaddr cp_cev_page[] = {
     0xF3410000ULL, 0xF3510000ULL,                       /* CamCore0/1 L0 containers (still raw stage) */
     0xF3411000ULL, 0xF3511000ULL,                       /* their port pages */
     0xF3822000ULL, 0xF3922000ULL, 0xF382F000ULL,        /* port pages of the CamCore0/1 development units */
+    0xF382E000ULL, 0xF3832000ULL, 0xF3858000ULL, 0xF3932000ULL,
+    0xF40A0000ULL,                                      /* port page of TDL group 3 */
+    0xF3A2E000ULL, 0xF3A2F000ULL, 0xF3A58000ULL,       /* the storage behind the aliased TDL group 0..2 pages */
 };
 enum { CEV_PIG = 3, CEV_LINK, CEV_PORT0 };
 #define CP_CEV_L0_PAGE  12                              /* cp_cev_page index of CamCore0's L0 */
@@ -8541,15 +8560,24 @@ static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3582300ULL, true },        /* AIF170, FOPD focus detection output */
     /* [O trace, channel table] the live view in movie mode goes through the L0 stage of CamCore0/1 */
     { 0xF3411400ULL, true },  { 0xF3411480ULL, true },  { 0xF3511400ULL, true },  { 0xF3511480ULL, true },
-    { 0xF3822200ULL, false }, { 0xF3822300ULL, false }, { 0xF3822380ULL, true },
-    { 0xF3922200ULL, false }, { 0xF3922300ULL, false }, { 0xF3922380ULL, true },
-    { 0xF382F200ULL, false }, { 0xF382F280ULL, false }, { 0xF382F300ULL, true },  { 0xF382F380ULL, true },
+    /* [O] the development units of CamCore0 (F38) and CamCore1 (F39): every port of the channel table */
+    { 0xF3822200ULL, false }, { 0xF3822300ULL, false }, { 0xF3822280ULL, false }, { 0xF3822400ULL, true },
+    { 0xF3822380ULL, true }, { 0xF382E200ULL, false }, { 0xF382E280ULL, false }, { 0xF382E300ULL, true },
+    { 0xF382E380ULL, true }, { 0xF382F200ULL, false }, { 0xF382F280ULL, false }, { 0xF382F300ULL, true },
+    { 0xF382F380ULL, true }, { 0xF3832200ULL, false }, { 0xF3832280ULL, false }, { 0xF3832300ULL, false },
+    { 0xF3832380ULL, true }, { 0xF3832480ULL, true }, { 0xF3858200ULL, false }, { 0xF3858280ULL, false },
+    { 0xF3858300ULL, true }, { 0xF3858380ULL, true }, { 0xF3922200ULL, false }, { 0xF3922300ULL, false },
+    { 0xF3922280ULL, false }, { 0xF3922400ULL, true }, { 0xF3922380ULL, true }, { 0xF3932200ULL, false },
+    { 0xF3932280ULL, false }, { 0xF3932300ULL, false }, { 0xF3932380ULL, true }, { 0xF3932480ULL, true },
     { 0xF3580200ULL, false }, { 0xF3580280ULL, false }, { 0xF3582400ULL, true },
+    /* [O] TDL group 3 (ch67..72) */
+    { 0xF40A0200ULL, false }, { 0xF40A0280ULL, false }, { 0xF40A0300ULL, true },  { 0xF40A0380ULL, true },
+    { 0xF40A0400ULL, true },  { 0xF40A0480ULL, true },
 };
 /* file scope, not CpCev: the snapshot blob layout stays (section 10) */
 static uint32_t cp_cev_dma_frames;
-static uint32_t cp_cev_dma_logged;              /* bit per port: first frame written */
-static uint32_t cp_cev_dma_refused;             /* bit per port: refusal logged */
+static bool cp_cev_dma_logged[ARRAY_SIZE(cp_cev_port)];     /* first frame written */
+static bool cp_cev_dma_refused[ARRAY_SIZE(cp_cev_port)];    /* refusal logged */
 
 typedef struct CpCev {
     qemu_irq irq_clv;           /* GIC input INTID - 32 (keep) */
@@ -8617,6 +8645,17 @@ static uint32_t cp_cev_dst_ends;
  */
 static bool cp_fopd_events = true;
 
+static CpRegs *cp_cev_at(hwaddr abs);
+
+/* The stored word of a port, or NULL when its page is not mapped. */
+static uint32_t *cp_cev_word(hwaddr abs)
+{
+    CpRegs *r = cp_cev_at(abs);
+
+    /* an aliased view lies 0x200000 below its storage */
+    return r ? &r->r[(abs - r->base + (abs < r->base ? 0x200000 : 0)) >> 2] : NULL;
+}
+
 static CpRegs *cp_cev_at(hwaddr abs)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_page); i++) {
@@ -8625,6 +8664,12 @@ static CpRegs *cp_cev_at(hwaddr abs)
         if (r && abs >= r->base && abs - r->base < memory_region_size(&r->mr)) {
             return r;
         }
+    }
+    /* E9272: F382E / F382F / F3858 are views of the storage at F3A2E / F3A2F / F3A58 */
+    hwaddr page = abs & ~(hwaddr)0xFFF;
+
+    if (page == 0xF382E000ULL || page == 0xF382F000ULL || page == 0xF3858000ULL) {
+        return cp_cev_at(abs + 0x200000);
     }
     return NULL;
 }
@@ -8650,10 +8695,10 @@ static bool cp_cev_l0_live(unsigned n)
 {
     CpRegs *l0 = cp_cev_regs[CP_CEV_L0_PAGE + n];
     hwaddr raw = n ? 0xF3511380ULL : 0xF3411380ULL;
-    CpRegs *p = cp_cev_at(raw);
+    uint32_t *p = cp_cev_word(raw);
 
     return l0 && (l0->r[CP_CEV_ENABLE >> 2] & CP_CEV_CLV_BITS) && (l0->r[CP_CEV_HEAD_RUN >> 2] & 1) &&
-           !(p && (p->r[(raw - p->base) >> 2] & 1));
+           !(p && (*p & 1));
 }
 
 /* Is the CLV stage of this port page started (see [I] above)? */
@@ -8662,7 +8707,7 @@ static bool cp_cev_stage_started(hwaddr port)
     if (cp_cev_is_fopd(port)) {                                     /* FOPD: its own GO block */
         return cp_cev_regs[CEV_PIG]->r[CP_CEV_FOPD_GO >> 2] & 1;
     }
-    if (port < 0xF3C00000ULL) {                 /* F34x/F38x CamCore0, F35x/F39x CamCore1 */
+    if (port < 0xF3C00000ULL || port >= 0xF4000000ULL) {                 /* F34x/F38x CamCore0, F35x/F39x CamCore1 */
         return cp_cev_l0_live(((port >> 20) & 0xF) == 5 || ((port >> 20) & 0xF) == 9);
     }
     /* F3C1 / F3C2 / F3C3 -> CLV L0..L2; the TDLLV and DSTLV ports follow L2 */
@@ -8763,17 +8808,48 @@ static int64_t cp_cev_time(const CpCev *m, unsigned step)
     return m->vsync_ns + at[step];
 }
 
+/*
+ * The DSTLV ports are fed over on-chip links: like the movie resize (cp_rc_frame), a job takes the next frame that
+ * starts after its GO [I]; an end right after a late GO comes before the display event that counts it.
+ */
+static uint32_t cp_cev_dst_taken;      /* bit per port: +0x200 .. +0x380 of DSTLV0, then of DSTLV1 */
+
+static int cp_cev_dst_bit(hwaddr port)
+{
+    hwaddr page = port & ~(hwaddr)0xFFF;
+
+    if (page != 0xF3C91000ULL && page != 0xF3D91000ULL) {
+        return -1;
+    }
+    return (page == 0xF3D91000ULL) * 4 + (port - page - 0x200) / 0x80;
+}
+
+static void cp_cev_dst_frame_start(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
+        int bit = cp_cev_dst_bit(cp_cev_port[i].addr);
+        uint32_t *w = bit < 0 ? NULL : cp_cev_word(cp_cev_port[i].addr);
+
+        if (w && (*w & 1)) {
+            cp_cev_dst_taken |= 1u << bit;
+        }
+    }
+}
+
 /* The end of the frame for one capture port: a port with GO of a started stage ends, after its data. */
 static void cp_cev_port_end(CpCev *m, unsigned i)
 {
     hwaddr addr = cp_cev_port[i].addr;
-    CpRegs *p = cp_cev_at(addr);
-    uint32_t *w = p ? &p->r[(addr - p->base) >> 2] : NULL;
+    uint32_t *w = cp_cev_word(addr);
     const char *why;
     bool yc;
 
-    if (!w || !(*w & 1) || !cp_cev_stage_started(addr)) {
+    if (!w || !(*w & 1) || !cp_cev_stage_started(addr) ||
+        (cp_cev_dst_bit(addr) >= 0 && !(cp_cev_dst_taken & (1u << cp_cev_dst_bit(addr))))) {
         return;
+    }
+    if (cp_cev_dst_bit(addr) >= 0) {
+        cp_cev_dst_taken &= ~(1u << cp_cev_dst_bit(addr));
     }
     if (*w & CP_CEV_PORT_LINK || cp_cev_is_fopd(addr)) {
         *w &= ~1u;                  /* no data: an on-chip link, or a focus detection frame of unknown content */
@@ -8786,8 +8862,8 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     cp_scene_frame = m->frames;
     why = cp_cev_dma(w, cp_cev_port[i].write, yc);
     if (why) {
-        if (!(cp_cev_dma_refused & (1u << i))) {
-            cp_cev_dma_refused |= 1u << i;
+        if (!cp_cev_dma_refused[i]) {
+            cp_cev_dma_refused[i] = true;
             error_printf("a6700-cp-camcore-events: port 0x%" HWADDR_PRIx " keeps GO: %s\n", addr, why);
         }
         return;
@@ -8798,13 +8874,36 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
         return;
     }
     cp_cev_dma_frames++;
-    if (!(cp_cev_dma_logged & (1u << i))) {
-        cp_cev_dma_logged |= 1u << i;
+    if (!cp_cev_dma_logged[i]) {
+        cp_cev_dma_logged[i] = true;
         error_printf("a6700-cp-camcore-events: port 0x%" HWADDR_PRIx " wrote scene %s, space %u address "
                      "0x%08x, %u bytes x %u lines [A]\n", addr, yc ? "colour (YC 4:2:2)" : "luminance",
                      (w[6] >> 8) & 3, w[8], w[9], (w[11] & 0xFFFF) + 1);
     }
 }
+
+/*
+ * The STP (statistics) units 0xF4n30000, movie mode.  [O] pbl_stp_set_func writes +0x24..+0x2C, +0x80.. and the words
+ * +0x1400.. ; it wants bit 0 of +0x1400 (0xB8DAD2) before it writes them, and pbl_stp_get_merge_result wants bit 0 of
+ * +0x1404 (0xB8DAFA), "complete", which the written words leave clear.  The movie path never calls pbl_stp_start: no
+ * write of +0x10, no interrupt enable.  [I] a configured unit runs on the sensor frames by itself.  [A] +0x1400 bit 0
+ * is set from reset; a configured unit is complete at the end of each frame.  [U] what it computes: the result words
+ * +0x1440.. stay as they are (zero, neutral statistics [A]).
+ */
+static void cp_stp_frame_end(void)
+{
+    for (unsigned n = 0; n < 4; n++) {
+        hwaddr unit = 0xF4030000ULL + n * 0x100000ULL;
+
+        if (address_space_ldl_le(&address_space_memory, unit + 0x24, MEMTXATTRS_UNSPECIFIED, NULL)) {
+            uint32_t v = address_space_ldl_le(&address_space_memory, unit + 0x1404, MEMTXATTRS_UNSPECIFIED, NULL);
+
+            address_space_stl_le(&address_space_memory, unit + 0x1404, v | 1, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+}
+
+static void cp_rc_frame(bool end);
 
 static void cp_cev_fire(void *opaque)
 {
@@ -8815,6 +8914,7 @@ static void cp_cev_fire(void *opaque)
     }
     switch (m->step) {
     case 0:
+        cp_cev_dst_frame_start();
         cp_cev_set(cp_cev_regs[CEV_PIG], CP_CEV_PIG_STAT, CP_CEV_PIG_ENABLE, BIT(28));
         break;
     case 1:
@@ -8829,11 +8929,13 @@ static void cp_cev_fire(void *opaque)
             }
         }
         cp_zpd_frame(m->step == 2);
+        cp_rc_frame(m->step == 2);
         cp_cev_fopd_frame(m->step == 2);
         if (m->step == 2) {
             for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_port); i++) {
                 cp_cev_port_end(m, i);
             }
+            cp_stp_frame_end();
         }
         break;
     case 3:
@@ -8971,6 +9073,52 @@ static void cp_rc_8to10(const uint8_t *in, uint8_t *out, uint32_t pixels)
     }
 }
 
+/*
+ * A resize whose read port is an on-chip link (+0x00 bits 11 / 12): no memory holds its source, so the destination is
+ * the scene at the scaler's destination size [A].  [O] movie mode: engines 8 and 9 each write 960 x 1080 in 1200-byte
+ * lines 2400 bytes apart, 1200 bytes from each other: the two halves of a 1920 x 1080 plane of 10 bits per pixel,
+ * the one plane VPH R4 reads; no other port writes a chroma plane.  [O] the display path sets the DCD decompressor up
+ * for it, so [I] it is compressed YC, 4:2:2, with chroma inside.  [U] the codec.  [A] Our layout, five bytes per four
+ * pixels: the two 4-bit YC pairs of cp_yc4_pack(), then one zero byte.
+ */
+static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned core)
+{
+    g_autofree uint8_t *dst = NULL;
+    uint32_t dw = sc[0x2C / 4] >> 16, dh = sc[0x2C / 4] & 0xFFFF;
+    uint32_t pitch, x0 = 0, width = dw;
+    CpAicPort out;
+
+    cp_aic_port_get(wr, &out);
+    if (out.gap > 0 && out.gap <= CP_RC_MAX) {     /* a strip of a picture one pitch wide, at its address */
+        pitch = out.lb + out.gap;
+        width = pitch / 5 * 4;
+        x0 = core * dw % width;         /* [I] core n writes strip n; a buffer need not be pitch aligned */
+    }
+    if (!(sc[0] & 1) || !cp_rc_bounded(&out) || (dw & 3) || dh != out.lines || out.lb != dw / 4 * 5) {
+        return "link source: the write port is not a 10-bit plane of the scaler's size";
+    }
+    dst = g_malloc0((size_t)out.lb * dh);
+    for (uint32_t y = 0, was = 0; y < dh; y++) {
+        uint8_t *line = dst + (size_t)y * out.lb;
+        unsigned sy = cp_scene_isp_y(y, dh);
+        unsigned kind = cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
+
+        if (y && kind == was) {
+            memcpy(line, line - out.lb, out.lb);
+            continue;
+        }
+        was = kind;
+        for (uint32_t x = 0; x < dw; x += 2) {
+            uint8_t rgb[2][3];
+
+            cp_scene_isp(x0 + x, y, width, dh, rgb[0]);
+            cp_scene_isp(x0 + x + 1, y, width, dh, rgb[1]);
+            cp_yc4_pack(rgb, line + x / 4 * 5 + (x & 2));
+        }
+    }
+    return cp_aic_lines_rw(&out, dst, true);
+}
+
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc)
 {
     g_autofree uint8_t *src = NULL, *dst = NULL;
@@ -9045,6 +9193,28 @@ static void cp_rc_irq_update(unsigned n)
     qemu_set_irq(cp_rc_irq[n], (cp_rc_regs[n][0] & cp_rc_regs[n][8 / 4]) != 0);
 }
 
+/*
+ * A resize fed by the sensor stream (movie mode) ends with the frame it processes: it takes the next frame that starts
+ * after its GO [I].  The display path arms its count of the two halves only after it has set the job up
+ * (DispImageProtector, 0x4B1BAC), so an end shortly after the GO leaves that count wrong for good.
+ */
+static uint32_t cp_rc_wait, cp_rc_taken, cp_rc_passed;     /* bit per engine */
+
+static void cp_rc_frame(bool end)
+{
+    if (!end) {
+        cp_rc_taken = cp_rc_wait;
+        cp_rc_wait = 0;
+        return;
+    }
+    for (unsigned n = 0; cp_rc_taken; n++, cp_rc_taken >>= 1) {
+        if (cp_rc_taken & 1) {
+            cp_rc_passed |= 1u << n;
+            timer_mod(cp_rc_timer[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
+    }
+}
+
 /* The job of one engine, from its registers as they stand CP_RC_NS after the GO. */
 static void cp_rc_run(void *opaque)
 {
@@ -9065,7 +9235,14 @@ static void cp_rc_run(void *opaque)
     } else if (rd[0] & CP_RC_LINK) {
         /* a unit of the development chain: nothing to read; only a memory destination gets a picture */
         why = NULL;
-        if (!(wr[0] & CP_RC_LINK)) {
+        if (!(wr[0] & CP_RC_LINK) && wr[9] * 4 == (sc[0x2C / 4] >> 16) * 5) {
+            if (!(cp_rc_passed & (1u << n))) {
+                cp_rc_wait |= 1u << n;
+                return;
+            }
+            cp_rc_passed &= ~(1u << n);
+            why = cp_rc_link10(wr, sc, (cp_rc_page[n] >> 20) & 3);   /* movie mode: the video layer */
+        } else if (!(wr[0] & CP_RC_LINK)) {
             why = n >= CP_RC_SCN0 && n < CP_RC_SCN0 + 4 ?
                   cp_develop(cp_rc_page[n] + CP_RC_W_PORT, cp_rc_page[CP_RC_SCN0] + CP_RC_W_PORT,
                              CP_DEV_SCN_W, CP_DEV_SCN_H) :
@@ -9865,7 +10042,7 @@ static MemoryRegion *cp_create_regs_at(MemoryRegion *sysmem, const char *name, h
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, priority);
     for (unsigned i = 0; i < ARRAY_SIZE(cp_cev_page); i++) {
         /* the CPU reaches the region of the higher priority; cp-isp maps a lower one at some of these bases */
-        if (cp_cev_page[i] == base && priority > 0) {
+        if (cp_cev_page[i] == base && (priority > 0 || !cp_cev_regs[i])) {
             cp_cev_regs[i] = s;
         }
     }
@@ -15749,6 +15926,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
                                               CP_STP_SIZE, false);
 
             container_of(mr, CpRegs, mr)->r[CP_STP_READY_OFF / 4] = 1;
+            container_of(mr, CpRegs, mr)->r[0x1400 / 4] = 1;     /* [A] see cp_stp_frame_end() */
         }
     }
     if (cp_isp) {
