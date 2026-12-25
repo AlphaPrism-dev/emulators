@@ -894,13 +894,13 @@
     "group": "model",
     "type": "bool"
    },
-   "cp-lens-scene": {
-    "group": "param",
-    "type": "uint32"
-   },
    "cp-lens-mf": {
     "group": "model",
     "type": "bool"
+   },
+   "cp-lens-scene": {
+    "group": "param",
+    "type": "uint32"
    },
    "cp-link": {
     "group": "harness",
