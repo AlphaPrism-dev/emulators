@@ -120,22 +120,22 @@ static void lens_receive(const uint8_t *f, unsigned n)
     }
 }
 
-/* The body's V (the lens V line): the lens sends its per-V frame. */
+/* The body's V (the lens V line): the lens sends its two per-V frames. */
 void a6700_lens_vd(void)
 {
-    unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
-    int len;
+    uint8_t item;
 
-    if (!lens.comm || lens.qcount == LENS_QUEUE) {
-        return;
+    for (item = 0x05; lens.comm && item <= 0x06 && lens.qcount < LENS_QUEUE; item++) {
+        unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
+        int len = a6700_lens_vd_frame(&lens.proto, item, lens.q[slot]);
+
+        if (!len) {
+            return;
+        }
+        lens.qlen[slot] = len;
+        lens.qcount++;
     }
-    len = a6700_lens_vd_frame(&lens.proto, lens.q[slot]);
-    if (!len) {
-        return;
-    }
-    lens.qlen[slot] = len;
-    lens.qcount++;
-    if (!lens.sending && !timer_pending(lens.t_rx)) {
+    if (lens.qcount && !lens.sending && !timer_pending(lens.t_rx)) {
         timer_mod(lens.t_rx, lens_now() + LENS_REPLY_NS);
     }
 }

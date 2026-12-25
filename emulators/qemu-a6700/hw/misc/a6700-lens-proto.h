@@ -269,8 +269,13 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
     return lens_frame(out, f[3], f[4], used);
 }
 
-/* The lens's own frame after a V.  Returns its length, 0 while there is nothing to send. */
-static inline int a6700_lens_vd_frame(const A6700LensProto *p, uint8_t *out)
+/*
+ * The lens's own frames after a V: one with item 0x05, one with item 0x06.  [O] the CP's parsers
+ * (0xA7678E, 0xA76810) list the blocks of either item from the start of one table per received
+ * frame, so both items in one frame hide the blocks of 0x05.  Returns the length, 0 while there
+ * is nothing to send.
+ */
+static inline int a6700_lens_vd_frame(const A6700LensProto *p, uint8_t item, uint8_t *out)
 {
     static const uint8_t len5[] = {
         8, 1, 8, 3, 10, 28, 2, 6, 1, 2, 8, 6, 6, 6, 1, 6, 3, 3, 4, 4, 4, 8, 36, 40, 8, 4, 6, 3,
@@ -282,10 +287,9 @@ static inline int a6700_lens_vd_frame(const A6700LensProto *p, uint8_t *out)
     if (!p->mask_valid || !p->seq_valid) {
         return 0;
     }
-    items[used++] = 0x05;
-    used += lens_blocks(p, 0, len5, sizeof(len5), items + used);
-    items[used++] = 0x06;
-    used += lens_blocks(p, 64, len6, sizeof(len6), items + used);
+    items[used++] = item;
+    used += item == 0x05 ? lens_blocks(p, 0, len5, sizeof(len5), items + used)
+                         : lens_blocks(p, 64, len6, sizeof(len6), items + used);
     return lens_frame(out, 1, p->seq < 0xEF ? p->seq + 1 : 0, used);
 }
 
