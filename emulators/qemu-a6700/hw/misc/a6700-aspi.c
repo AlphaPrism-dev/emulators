@@ -32,8 +32,9 @@
  * When both ends are on DMA, a block moves in one copy.
  * The ready and request pins are board wires in sony-a6700-cp.c.
  *
- * [O] Quick later shots make the CP's AdamSequencer load a network into Adam over this link.
- * [U] The data and status phases of a transfer are not proven.
+ * [O] Quick later shots make the CP's AdamSequencer use this link: frame, data in both directions (16, 16 and
+ * 1860 bytes seen) and status phase ran to the end and the shots went on.  [U] What the bytes mean, data above one
+ * 0x2000 chunk, unit 1.
  *
  * No savevm / pair-rung state: such a rung loses a transfer in flight and the DMA / PL022 setup (the boot
  * checkpoint keeps them).

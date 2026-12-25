@@ -19065,8 +19065,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "(with cp-camcore-events) (default: on)");
     object_class_property_add_bool(oc, "cp-aspi", cp_get_aspi, cp_set_aspi);
     object_class_property_set_description(oc, "cp-aspi",
-        "[model] the CP's SPI master 0xF101C000 (DMA by the PL080) and Adam's slave PL022; data and "
-        "status phases [U]; default on");
+        "[model] the CP's SPI master 0xF101C000 (DMA by the PL080) and Adam's slave PL022; default on");
     object_class_property_add_bool(oc, "cp-lens-mf", cp_get_lens_mf, cp_set_lens_mf);
     object_class_property_set_description(oc, "cp-lens-mf",
                                           "[model] [A] the AF/MF switch of the cp-lens lens at MF "
