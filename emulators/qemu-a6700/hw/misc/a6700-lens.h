@@ -12,9 +12,10 @@
 
 /*
  * gpio: the CP a6700-gpio (lens pins); dmac_irq: the GIC input of INTID 0x17B; sysmem: the CP
- * address space the DMA channels move bytes in.
+ * address space the DMA channels move bytes in; mf: the lens's AF/MF switch stands at MF.
  */
-void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq);
+void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq,
+                       bool mf);
 
 /* One V of the body: the lens sends its per-V frame. */
 void a6700_lens_vd(void);

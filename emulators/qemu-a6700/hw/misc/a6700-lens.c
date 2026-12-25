@@ -290,7 +290,7 @@ static void lens_reset(void *opaque)
     lens_power_off();
 }
 
-void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq)
+void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_irq, bool mf)
 {
     static const int outs[] = { 5 * 32 + 7, 3 * 32 + 3, 11 * 32 + 22 };
     A6700SnapBlob *b;
@@ -299,6 +299,7 @@ void a6700_lens_create(MemoryRegion *sysmem, DeviceState *gpio, qemu_irq dmac_ir
     lens.cs_body = qdev_get_gpio_in(gpio, 17 * 32 + 22);
     lens.data_in = qdev_get_gpio_in(gpio, 3 * 32 + 2);
     lens.dmac_irq = dmac_irq;
+    lens.proto.mf = mf;
     for (i = 0; i < ARRAY_SIZE(outs); i++) {
         qdev_connect_gpio_out_named(gpio, "out", outs[i], qemu_allocate_irq(lens_pin, NULL, i));
     }

@@ -34,6 +34,7 @@ typedef struct A6700LensProto {
     uint8_t mask[16];           /* per-V request (item 0x0A) */
     bool mask_valid;
     uint16_t av, focus;
+    bool mf;                    /* the AF/MF switch at MF */
     uint8_t seq;                /* of the CP's last per-V frame */
     bool seq_valid;
 } A6700LensProto;
@@ -93,6 +94,8 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         /* BCD mm */
         out[0x11] = 0x35;
         out[0x13] = 0x35;
+        /* [O] bit 0: the lens has an AF/MF switch (0x40141C, struct +0x52) */
+        out[0x0D] = 1;
         return 201;
     case 0x09:
         memset(out, 0, 11);
@@ -170,6 +173,9 @@ static int lens_tx_item_len(uint8_t id)
 static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
 {
     switch (bit) {
+    case 0x07:                  /* switches: [O] byte 2 bit 1 = AF/MF switch at MF (0xA30F68) */
+        p[2] = s->mf ? 2 : 0;
+        break;
     case 0x04:                  /* focus position, focal lengths (0.1 mm), focus limit */
         lens_put16(p + 0, s->focus);
         lens_put16(p + 4, FOCAL_01MM);

@@ -15857,8 +15857,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (cp_lens) {
         if (s->cp_gpioint && s->dma330) {
             cp_lens_v = true;
-            cp_lens_v = true;
-            a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32));
+            a6700_lens_create(sysmem, gpio, qdev_get_gpio_in(gic, 0x17B - 32), cp_lens_mf);
             /*
              * With a lens mounted the CP's Camera::ZPD sequencer (phase-detect AF) strobes
              * 0xF13B1F00 (0xB41132).  [U] unit: plain storage, so its completion poll (0xB40E3C,
@@ -17631,6 +17630,23 @@ static bool cp_lens_detect_open = true;
 /* cp-lens (default on; =off: empty mount): contract in hw/misc/a6700-lens.c */
 static bool cp_lens = true;
 
+/*
+ * cp-lens-mf (default on): the AF/MF switch of that lens stands at MF [A]; =off: at AF.  [O] the CP
+ * reads it from its per-V block 7 (0x40141C).  MF until the lens focuses: in AF the CP waits for a
+ * focus confirmation and takes no shot.
+ */
+static bool cp_lens_mf = true;
+
+static bool cp_get_lens_mf(Object *obj, Error **errp)
+{
+    return cp_lens_mf;
+}
+
+static void cp_set_lens_mf(Object *obj, bool value, Error **errp)
+{
+    cp_lens_mf = value;
+}
+
 static bool cp_get_lens(Object *obj, Error **errp)
 {
     return cp_lens;
@@ -18610,6 +18626,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[model] a generic 35 mm F2.8 lens mounted from power-on: "
                                           "P17.21, handshake, LIF protocol on the CP UART 0xF1001000 "
                                           "with DMA (default: on; off = empty mount)");
+    object_class_property_add_bool(oc, "cp-lens-mf", cp_get_lens_mf, cp_set_lens_mf);
+    object_class_property_set_description(oc, "cp-lens-mf",
+                                          "[A] the AF/MF switch of the cp-lens lens at MF "
+                                          "(default: on; off = AF)");
     object_class_property_add_bool(oc, "cp-lens-detect-open", cp_get_lens_detect_open,
                                    cp_set_lens_detect_open);
     object_class_property_set_description(oc, "cp-lens-detect-open",

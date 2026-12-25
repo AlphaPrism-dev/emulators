@@ -866,6 +866,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-lens-mf": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-lens-detect-open": {
     "group": "model",
     "type": "bool"
