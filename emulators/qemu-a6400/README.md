@@ -347,7 +347,7 @@ are mostly zero-filled (also with the layer off). The HD encoder is fed
 about 29.97 pictures per virtual second. The stock 4K 30p path supplies
 about half that number. The SD card has no throughput model.
 
-### ILCE-6400 XAVC S HD 60p movie clock
+### ILCE-6400 XAVC S movie clocks
 
 The F01 front end supplies about 30 pictures per virtual second. The
 stock 60p movie stores 60,000/1,001 pictures per **media** second.
@@ -431,6 +431,68 @@ native menu steps and timeline verification, see
 [prism-research #1660](https://github.com/AlphaPrism-dev/prism-research/pull/1660).
 The 4K MP4 and XML can exist even when a separate JPEG operation
 fails and the thumbnail is missing.
+
+#### Experimental 24p field and audio timing
+
+The timecode worker sees a different bit from the one controlling the
+engine frame phase. With SYSV +0x28 bit 1 always clear it can keep 30
+as the applied rate while 24 remains pending. With an even current
+counter the guest then selected picture zero in four earlier runs.
+Odd counters also admitted a nonzero target without accepting 24 Hz.
+See [the two guest paths](https://github.com/AlphaPrism-dev/prism-research/pull/1662).
+
+For the ILCE-6400 F01 profile use `MOVIE_60P_CLOCK=1`,
+`MOVIE_CODEC_HLE=1`, `AUDIO_IO=1` and `CODEC_LIMITS=1`. Append the
+following arguments to the existing QEMU options, keeping the original
+icount, IIF1 and storage setup.
+
+```text
+-global cxd90014-vph.sysv-field-phase=1
+-global cxd90045-imola.movie-4k24-clock=on
+```
+
+The phase selector changes only bit 1. Value 1 sets it on even engine
+frames, 2 sets it on odd frames and 0 retains the register value.
+The first two settings both allowed the guest's pending 24 Hz change.
+Neither establishes the physical waveform.
+
+The separate audio option requires 3840×2160, timing 5,005/240,000,
+GOP 3/12/24, eight slices, target 57 or 97 Mbit/s and the same High
+Level 5.1 and pixel format checks as 4K30. At 15,000/1,001 inputs
+per virtual second and 24,000/1,001 pictures per media second it
+supplies 30,000 stereo frames per virtual second. For reordered
+pictures it removes the initial 11,261 ticks from both timestamps.
+In matched 36-picture menu experiments the original timing omitted
+6,005 stereo frames from the front. The aligned files retained all
+72,072 frames at each bitrate. This is a separate measurement from
+the field transition.
+
+#### Closing and reopening IMOLA
+
+The additional `-global cxd90045-imola.movie-restart=on` switch uses
+the same shared clock and codec prerequisites. By default the first
+boot releases VCD reset and the guest still reads zero at
+`0xf4000080` on its next open. The original Thumb code returns
+`0x10002000` and issues no new INIT in the observed interval.
+
+The option tracks a written final picture, any following 0x23 buffer
+releases on that channel, channel close 0x10 and common END 0x11.
+Only the following zero word at +0x1004 with no queued or unacknowledged
+result, pending timer or IRQ holds VCD in reset. Another command
+cancels a partial match. No queue is flushed. The next boot still
+requires the guest's reset release. The channel sequence wraps after
+the three data mailbox slots at a completed shutdown. The old allocator
+reached channel 4 on the fourth open. Reusing 1 immediately also failed
+on some repeat attempts. Keep the same properties across migration.
+
+The shutdown behavior is an explicit model assumption. A successful
+restart requires two complete channel lifecycles, two closed-card files
+and independent checks of both streams. Some repeat attempts, especially
+24p, still reached channel creation without a new encoder start.
+The [optional VFX reduction](https://github.com/AlphaPrism-dev/emulators/pull/22)
+addresses an independent thumbnail failure before the preview returns.
+
+#### Audio stop and state
 
 For type 6 LPCM the 64-bit STOP position is exclusive. A positive
 remainder within one ring drains through the normal queues, including

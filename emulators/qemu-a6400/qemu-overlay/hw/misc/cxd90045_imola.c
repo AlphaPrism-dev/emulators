@@ -44,6 +44,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(CxdImolaState, CXD90045_IMOLA)
 #define IMOLA_CORES      4u
 #define IMOLA_RES_QSIZE  64u
 
+enum ImolaCloseStep {
+    IMOLA_NO_CLOSE, IMOLA_FINAL_PICTURE, IMOLA_CHANNEL_CLOSED, IMOLA_END
+};
+
 typedef struct ImolaResItem {
     uint8_t pkt[64];
     uint32_t ring_pa;
@@ -55,6 +59,9 @@ struct CxdImolaState {
     bool color_bars;
     bool movie_60p_clock;
     bool movie_4k30_clock;
+    bool movie_4k24_clock;
+    bool movie_restart;
+    uint8_t close_step;
     qemu_irq irq;
     QEMUTimer *boot_timer;
     QEMUTimer *res_timer;
@@ -583,19 +590,31 @@ static double cl_fps(const CxdImolaState *s)
     return (double)s->cl_timescale / (2.0 * (double)s->cl_nuit);
 }
 
-static bool imola_clock_4k30(const CxdImolaState *s)
+static bool imola_clock_uhd(const CxdImolaState *s)
 {
     /*
-     * The observed 4K30 start has two stripes per job. Retain this
+     * The observed UHD starts have two stripes per job. Retain this
      * selection through the audio drain after STOP clears cl_valid.
      * An invalid format must not acquire it just by matching the rate.
      */
-    return s->movie_4k30_clock && s->cl_w == 3840 && s->cl_h == 2160 &&
-           s->cl_timescale == 240000 && s->cl_nuit == 4004 &&
-           s->cl_m == 3 && s->cl_n == 15 && s->cl_nd == 30 &&
-           s->cl_slices == 8 && s->cl_target == 97000000 &&
+    return s->cl_w == 3840 && s->cl_h == 2160 &&
+           s->cl_timescale == 240000 && s->cl_m == 3 && s->cl_slices == 8 &&
            s->cl_profile == 100 && s->cl_level == 51 &&
            s->cl_chroma == 1 && s->cl_depth == 0;
+}
+
+static bool imola_clock_4k30(const CxdImolaState *s)
+{
+    return s->movie_4k30_clock && imola_clock_uhd(s) &&
+           s->cl_nuit == 4004 && s->cl_n == 15 && s->cl_nd == 30 &&
+           s->cl_target == 97000000;
+}
+
+static bool imola_clock_4k24(const CxdImolaState *s)
+{
+    return s->movie_4k24_clock && imola_clock_uhd(s) &&
+           s->cl_nuit == 5005 && s->cl_n == 12 && s->cl_nd == 24 &&
+           (s->cl_target == 57000000 || s->cl_target == 97000000);
 }
 
 /* The A7C and opt-in ILCE-6400 front ends supply about 30000/1001
@@ -609,6 +628,10 @@ unsigned cxd90045_movie_pcm_rate(DeviceState *imola)
     if (imola) {
         CxdImolaState *s = CXD90045_IMOLA(imola);
 
+        if (imola_clock_4k24(s)) {
+            /* 15000/1001 inputs per virtual second at 24000/1001 media. */
+            return 30000;
+        }
         if (imola_clock_4k30(s) || (!s->cl_timescale && !s->cl_nuit) ||
             (uint64_t)s->cl_timescale * 1001 == (uint64_t)s->cl_nuit * 120000) {
             return 24000;
@@ -756,7 +779,7 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 
     s->cl_valid = false;
     if (!imola_ram_ok(w1, sizeof(b1)) || !imola_ram_ok(w2, sizeof(b2))) {
-        if (s->movie_4k30_clock) {
+        if (s->movie_4k30_clock || s->movie_4k24_clock) {
             /* A malformed restart cannot inherit the last 4K selection. */
             s->cl_w = 0;
         }
@@ -1459,6 +1482,46 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
     return pos;
 }
 
+/*
+ * E6400006. The guest checks +0x80 on every open. Follow its single
+ * encoder shutdown sequence, invalidating a partial match on any other
+ * command. The packet at 0x23 releases a coded buffer after a picture.
+ */
+static void imola_close_command(CxdImolaState *s, unsigned core,
+                                const uint8_t *cmd)
+{
+    uint8_t last = s->close_step;
+
+    s->close_step = IMOLA_NO_CLOSE;
+    if (s->vcd_rst || cmd[0] != core) {
+        return;
+    }
+    if (core == 0 && cmd[1] == 0x11 && last == IMOLA_CHANNEL_CLOSED) {
+        s->close_step = IMOLA_END;
+    } else if (core && cmd[4] == core && cmd[4] == s->enc_ch_id &&
+               last == IMOLA_FINAL_PICTURE) {
+        if (cmd[1] == 0x23) {
+            s->close_step = IMOLA_FINAL_PICTURE;
+        } else if (cmd[1] == 0x10) {
+            s->close_step = IMOLA_CHANNEL_CLOSED;
+        }
+    }
+}
+
+static bool imola_drained(CxdImolaState *s)
+{
+    if (s->irq_status || timer_pending(s->boot_timer) ||
+        timer_pending(s->res_timer)) {
+        return false;
+    }
+    for (unsigned i = 0; i < IMOLA_CORES; i++) {
+        if (s->res_inflight[i] || s->res_q_count[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
 {
     s->mbox_doorbell[core] = val;
@@ -1485,6 +1548,9 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
     }
 
     uint8_t op = cmd[1];
+    if (s->movie_restart) {
+        imola_close_command(s, core, cmd);
+    }
     s->cmd_count++;
     qemu_log_mask(LOG_UNIMP,
                   "cxd90045.imola: cmd #%u core=%u op=0x%02x "
@@ -1686,13 +1752,13 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
              */
             pts90k = 90000ULL + (uint64_t)(fd_disp + fd_m) * 180000ULL *
                                 s->cl_nuit / s->cl_timescale;
-            if (imola_clock_4k30(s) ||
+            if (imola_clock_4k30(s) || imola_clock_4k24(s) ||
                 (s->movie_60p_clock && s->cl_w == 1920 && s->cl_h == 1080 &&
                  s->cl_nuit == 2002 && s->cl_timescale == 240000 &&
                  fd_m == 3 && s->cl_n == 30 && s->cl_nd == 60)) {
                 /*
                  * The first coded PTS can lead the I/P origin by 4504
-                 * ticks at HD60 or 9009 ticks on the 4K30 profile.
+                 * ticks at HD60, 9009 at 4K30 or 11261 at 4K24.
                  * Subtract the same integer offset after both conversions
                  * to preserve every composition interval and B-picture POC.
                  */
@@ -1764,6 +1830,11 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         imola_queue_res(s, core, res_slot_pa, res_bso);
 
         if (is_final && s->codec_limits) {
+            if (s->movie_restart && cl && au_written && !s->vcd_rst &&
+                core && cmd[0] == core && ch_id == core &&
+                ch_id == s->enc_ch_id) {
+                s->close_step = IMOLA_FINAL_PICTURE;
+            }
             cl_report_stop(s, "final_picture");
         }
         if (is_final) {
@@ -1841,6 +1912,7 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
     uint32_t v = (uint32_t)val;
 
     if (off == 0x0080) {
+        s->close_step = IMOLA_NO_CLOSE;
         s->vcd_rst = v;
         if (v == 0) {
             timer_mod(s->boot_timer,
@@ -1866,6 +1938,29 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         s->vcd_cpu_ofs = v;
     } else if (off == 0x0090) {
         s->packet_ofs = v;
+    } else if (s->movie_restart && off == 0x1004 && size == 4) {
+        /*
+         * Model the last clock-off write as holding the drained VCD in
+         * reset. Leave every queue intact. Only the guest's subsequent
+         * reset release may start the boot timer or raise a boot IRQ.
+         */
+        if (v == 0 && s->close_step == IMOLA_END && imola_drained(s)) {
+            s->vcd_rst = 1;
+            /*
+             * END retires the single encoder. Preserve the observed
+             * allocation order, but wrap before the fourth open can ask
+             * for core 4. Core 0 handles control, leaving slots 1..3.
+             */
+            if (s->next_ch_id >= IMOLA_CORES) {
+                s->next_ch_id = 1;
+            }
+            qemu_log_mask(LOG_UNIMP, "cxd90045.imola: VCD held after END\n");
+        } else {
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.imola: unmodelled wr +0x1004 (4) = 0x%08x\n",
+                          v);
+        }
+        s->close_step = IMOLA_NO_CLOSE;
     } else if (off >= 0x4000 && off < 0x4010) {
         imola_handle_doorbell(s, (off - 0x4000) >> 2, v);
     } else if (off >= 0x4010 && off < 0x4020) {
@@ -1920,6 +2015,7 @@ static void cxd90045_imola_reset(DeviceState *dev)
     timer_del(s->res_timer);
     qemu_set_irq(s->irq, 0);
     s->vcd_rst = 1;
+    s->close_step = IMOLA_NO_CLOSE;
     s->vcd_cpu_ofs = 0;
     s->vcd_cfg84 = 0;
     s->packet_ofs = 0;
@@ -1965,6 +2061,16 @@ static void cxd90045_imola_realize(DeviceState *dev, Error **errp)
     }
     if (s->movie_4k30_clock && (!s->movie_60p_clock || !s->codec_limits)) {
         error_setg(errp, "cxd90045-imola: movie-4k30-clock needs the "
+                   "ILCE-6400 movie-60p-clock and codec-limits=on");
+        return;
+    }
+    if (s->movie_4k24_clock && (!s->movie_60p_clock || !s->codec_limits)) {
+        error_setg(errp, "cxd90045-imola: movie-4k24-clock needs the "
+                   "ILCE-6400 movie-60p-clock and codec-limits=on");
+        return;
+    }
+    if (s->movie_restart && (!s->movie_60p_clock || !s->codec_limits)) {
+        error_setg(errp, "cxd90045-imola: movie-restart needs the "
                    "ILCE-6400 movie-60p-clock and codec-limits=on");
         return;
     }
@@ -2019,6 +2125,9 @@ static int cxd90045_imola_post_load(void *opaque, int version_id)
     CxdImolaState *s = opaque;
 
     (void)version_id;
+    if (s->close_step > IMOLA_END || (s->close_step && !s->movie_restart)) {
+        return -EINVAL;
+    }
     for (unsigned core = 0; core < IMOLA_CORES; core++) {
         if (s->res_q_head[core] >= IMOLA_RES_QSIZE ||
             s->res_q_tail[core] >= IMOLA_RES_QSIZE ||
@@ -2117,6 +2226,23 @@ static const VMStateDescription vmstate_cxd90045_imola_fq = {
     }
 };
 
+static bool imola_restart_needed(void *opaque)
+{
+    CxdImolaState *s = opaque;
+    return s->movie_restart;
+}
+
+static const VMStateDescription vmstate_imola_restart = {
+    .name = "cxd90045-imola/movie-restart",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imola_restart_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(close_step, CxdImolaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd90045_imola = {
     .name = "cxd90045-imola",
     .version_id = 1,
@@ -2158,6 +2284,7 @@ static const VMStateDescription vmstate_cxd90045_imola = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd90045_imola_cl,
         &vmstate_cxd90045_imola_fq,
+        &vmstate_imola_restart,
         NULL
     }
 };
@@ -2166,6 +2293,8 @@ static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_BOOL("color-bars", CxdImolaState, color_bars, false),
     DEFINE_PROP_BOOL("movie-60p-clock", CxdImolaState, movie_60p_clock, false),
     DEFINE_PROP_BOOL("movie-4k30-clock", CxdImolaState, movie_4k30_clock, false),
+    DEFINE_PROP_BOOL("movie-4k24-clock", CxdImolaState, movie_4k24_clock, false),
+    DEFINE_PROP_BOOL("movie-restart", CxdImolaState, movie_restart, false),
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
     /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
     DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),

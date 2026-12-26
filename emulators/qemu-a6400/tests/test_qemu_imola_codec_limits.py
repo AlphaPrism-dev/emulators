@@ -55,8 +55,8 @@ from tools.research.qemu_codec_report import RATE_BOUNDARY_VECTORS, decode_rate 
 
 IMOLA = 0xF4000000
 PKT = 0x81000000
-CMD = [0x81001000, 0x81003000]
-RES = [0x81002000, 0x81004000]
+CMD = [0x81001000, 0x81003000, 0x81200000, 0x81300000]
+RES = [0x81002000, 0x81004000, 0x81210000, 0x81310000]
 BLK1, BLK2 = 0x81005000, 0x81006000
 AUG_NONVCL, AUG_VCL = 0x81007000, 0x81007040
 ES_BASE, ES_SIZE = 0x90000000, 0x06400000
@@ -147,7 +147,7 @@ class Vcd:
     def __init__(self, q):
         self.q = q
         hdr = bytearray(0x40)
-        for core in range(2):
+        for core in range(4):
             struct.pack_into("<II", hdr, 0x18 + core * 8, CMD[core], RES[core])
         q.write(PKT + 0xC0, bytes(hdr))
         q.writel(IMOLA + 0x90, PKT)
@@ -156,7 +156,7 @@ class Vcd:
         q.cmd("clock_step 1000000")
         q.readl(IMOLA + 0x4030)
 
-    def send(self, core, op, b4=0, b5=0, pic=0, words=None):
+    def send(self, core, op, b4=0, b5=0, pic=0, words=None, *, drain=True):
         pkt = bytearray(64)
         pkt[0], pkt[1], pkt[4], pkt[5] = core, op, b4, b5
         struct.pack_into("<H", pkt, 6, pic)
@@ -165,6 +165,8 @@ class Vcd:
         self.q.write(CMD[core], bytes(pkt))
         self.q.writel(IMOLA + 0x4000 + 4 * core, 0x80000000)
         ack = self.q.readl(IMOLA + 0x4020 + 4 * core)
+        if not drain:
+            return ack
         for _ in range(4):  # drain results so the queue never overflows
             self.q.cmd("clock_step 300000")
             self.q.readl(IMOLA + 0x4030 + 4 * core)
@@ -330,11 +332,13 @@ class ImolaCodecLimits(unittest.TestCase):
 
         def capture(enabled=True, width=3840, height=2160, tick=4004, slices=8,
                     target=97000000, n=15, nd=30, level=51, chroma=1, depth=0,
-                    invalid_restart=False):
+                    invalid_restart=False, clock24=False):
             extra = ["-global", "cxd90045-imola.codec-limits=on",
                      "-global", "cxd90045-imola.gop-fidelity=on"]
             if enabled:
                 extra += ["-global", "cxd90045-imola.movie-4k30-clock=on"]
+            if clock24:
+                extra += ["-global", "cxd90045-imola.movie-4k24-clock=on"]
             q = Qtest(extra, "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on")
             try:
                 vcd = Vcd(q)
@@ -370,16 +374,45 @@ class ImolaCodecLimits(unittest.TestCase):
                 q.close()
 
         self.assertEqual(capture(invalid_restart=True), (480, 480, 90000, 80991))
+        for target in (57000000, 97000000):
+            with self.subTest(target=target):
+                result = capture(enabled=False, clock24=True, tick=5005, target=target,
+                                 n=12, nd=24, invalid_restart=True)
+                self.assertEqual(result, (600, 600, 90000, 78739))
         for invalid in (dict(chroma=2), dict(depth=10)):
             with self.subTest(invalid=invalid):
                 self.assertEqual(capture(**invalid)[:2], (960, 960))
         for control in (dict(enabled=False), dict(width=1920, height=1080), dict(slices=4),
                         dict(target=57000000), dict(tick=5005), dict(n=12), dict(nd=24),
-                        dict(level=52), dict(tick=5005, n=12, nd=24, target=57000000)):
+                        dict(level=52), dict(tick=5005, n=12, nd=24, target=57000000),
+                        dict(enabled=False, clock24=True), dict(clock24=True, tick=5005),
+                        dict(clock24=True, tick=5005, n=12, nd=24, target=50000000)):
             with self.subTest(control=control):
                 samples, drain, pts, dts = capture(**control)
                 self.assertEqual((samples, drain, dts), (960, 960, 90000))
                 self.assertGreater(pts, dts)
+
+    def test_sysv_field_keeps_bit_zero_and_the_rest_of_the_status_word(self):
+        sysv = 0xF3402000
+        machine = "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on"
+        for phase in (0, 1, 2):
+            with self.subTest(phase=phase):
+                q = Qtest(["-global", f"cxd90014-vph.sysv-field-phase={phase}"], machine)
+                try:
+                    q.writel(sysv + 0x10, 1)
+                    q.writel(sysv + 0x30, 1)
+                    frames = []
+                    for i in range(6):
+                        value = 0x70000 | ((i // 2) & 1) * 2
+                        q.writel(sysv + 0x28, value)
+                        q.cmd("clock_step 33367000")
+                        count = q.readl(sysv + 0x98)
+                        frames.append(count)
+                        field = 2 * int((count & 1) == phase - 1) if phase else value & 2
+                        self.assertEqual(q.readl(sysv + 0x28), 0x70000 | (count & 1) | field)
+                    self.assertEqual(frames, list(range(frames[0], frames[0] + 6)))
+                finally:
+                    q.close()
 
     def test_4k30_clock_refuses_missing_board_or_codec_policy(self):
         for machine, limits in (("sony-a6400", True), ("sony-a7c", True),
@@ -394,6 +427,85 @@ class ImolaCodecLimits(unittest.TestCase):
                     input=b"", capture_output=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b"movie-4k30-clock needs", result.stderr)
+
+    def test_movie_restart_needs_a_drained_final_picture_and_both_close_commands(self):
+        def experiment(case):
+            extra = ["-global", "cxd90045-imola.codec-limits=on"]
+            if case != "default":
+                extra += ["-global", "cxd90045-imola.movie-restart=on"]
+            q = Qtest(extra, "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on")
+            try:
+                vcd = Vcd(q)
+                self.assertEqual(q.readl(IMOLA + 0x80), 0)
+                self.assertEqual(vcd.create() & 0xFFFF, 0)
+                self.assertEqual(vcd.start(STOCK_W1, STOCK_W2) & 0xFFFF, 0)
+                drain = case not in ("queued", "interrupt pending", "unacknowledged")
+                vcd.send(1, 0x1F, b4=1, drain=drain,
+                         words={0: int(case != "ordinary"), 1: BLK1, 7: AUG_NONVCL, 8: AUG_VCL})
+                vcd.send(1, 0x23, b4=1, drain=drain)
+                if case != "missing channel close":
+                    vcd.send(1, 0x10, b4=2 if case == "wrong channel" else 1, drain=drain)
+                if case != "missing END":
+                    vcd.send(0, 0x11, drain=drain)
+                if case == "new command":
+                    vcd.create()
+                if case in ("interrupt pending", "unacknowledged"):
+                    q.cmd("clock_step 1000000")
+                    self.assertEqual(q.readl(IMOLA + 0x4208), 0x20)
+                    if case == "unacknowledged":
+                        q.readl(IMOLA + 0x4034)
+                        self.assertEqual(q.readl(IMOLA + 0x4208), 0)
+                if case == "power up":
+                    q.writel(IMOLA + 0x1004, 5)
+                q.writel(IMOLA + 0x1004, 0)
+                q.cmd("clock_step 1000000")
+                self.assertEqual(q.readl(IMOLA + 0x80), int(case == "complete"))
+                if case == "complete":
+                    # The shutdown must not supply BOOTED or run the next open.
+                    self.assertEqual(q.readl(IMOLA + 0x4208), 0)
+                    q.writel(IMOLA + 0x80, 0)
+                    q.cmd("clock_step 499999")
+                    self.assertEqual(q.readl(IMOLA + 0x4208), 0)
+                    q.cmd("clock_step 1")
+                    self.assertEqual(q.readl(IMOLA + 0x4208), 0x10)
+                    self.assertEqual(q.readl(IMOLA + 0x4030), 0x80000000)
+                    self.assertEqual(q.readl(IMOLA + 0x4208), 0)
+                    q.writel(IMOLA + 0x1004, 0)
+                    self.assertEqual(q.readl(IMOLA + 0x80), 0)
+                    self.assertEqual(vcd.create() >> 16, 2)
+            finally:
+                q.close()
+
+        for case in ("complete", "default", "ordinary", "missing channel close",
+                     "missing END", "wrong channel", "new command",
+                     "queued", "interrupt pending", "unacknowledged", "power up"):
+            with self.subTest(case=case):
+                experiment(case)
+
+    def test_repeated_shutdown_does_not_allocate_a_fifth_mailbox(self):
+        q = Qtest(["-global", "cxd90045-imola.codec-limits=on",
+                   "-global", "cxd90045-imola.movie-restart=on"],
+                  "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on")
+        try:
+            vcd = Vcd(q)
+            for expected in (1, 2, 3, 1, 2, 3, 1):
+                ch = vcd.create() >> 16
+                self.assertEqual(ch, expected)
+                q.write(BLK1, STOCK_W1)
+                q.write(BLK2, STOCK_W2)
+                vcd.send(ch, 0x1E, b4=ch, words={0: 0x200, 1: BLK1, 2: BLK2})
+                vcd.send(ch, 0x1F, b4=ch, words={0: 1, 1: BLK1, 7: AUG_NONVCL, 8: AUG_VCL})
+                vcd.send(ch, 0x23, b4=ch)
+                vcd.send(ch, 0x10, b4=ch)
+                vcd.send(0, 0x11)
+                q.writel(IMOLA + 0x1004, 0)
+                self.assertEqual(q.readl(IMOLA + 0x80), 1)
+                q.writel(IMOLA + 0x1004, 5)
+                q.writel(IMOLA + 0x80, 0)
+                q.cmd("clock_step 1000000")
+                self.assertEqual(q.readl(IMOLA + 0x4030), 0x80000000)
+        finally:
+            q.close()
 
     def check_movie_clock(self, machine, limits=True):
         extra = ["-global", "cxd90045-imola.codec-limits=on"] if limits else []

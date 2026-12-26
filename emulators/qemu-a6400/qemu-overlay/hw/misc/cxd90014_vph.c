@@ -46,6 +46,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/cxd90045_movie_clock.h"
 #include "migration/vmstate.h"
+#include "qapi/error.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -78,6 +79,7 @@ struct VphState {
     bool sysv_cold;
     bool sysv_running;
     bool movie_60p_clock;
+    uint8_t sysv_field_phase;
     int64_t vd_due_ns; /* Derived from vtick after load. */
     QemuConsole *con;
     uint32_t w, h;
@@ -523,7 +525,18 @@ static uint64_t sysv_read(void *opaque, hwaddr off, unsigned size)
          * (docs/RE_ENGINE_STABILITY.md §1).  hypothesis: polarity/phase
          * relative to the engine frame event.
          */
-        return (s->sysv[off / 4] & ~1u) | (s->frame & 1);
+        uint32_t status = (s->sysv[off / 4] & ~1u) | (s->frame & 1);
+
+        if (s->sysv_field_phase) {
+            /*
+             * E1300024: the field input is bit 1, distinct from phase.
+             * The two experimental polarities both preserve frame parity.
+             * Samples from a physical camera do not specify a waveform.
+             */
+            bool high = (s->frame & 1u) == s->sysv_field_phase - 1u;
+            status = (status & ~2u) | (high ? 2u : 0u);
+        }
+        return status;
     }
     return s->sysv[off / 4];
 }
@@ -588,6 +601,13 @@ static void vph_reset(DeviceState *dev)
 static void vph_realize(DeviceState *dev, Error **errp)
 {
     VphState *s = CXD_VPH(dev);
+
+    if (s->sysv_field_phase > 2 ||
+        (s->sysv_field_phase && !s->movie_60p_clock)) {
+        error_setg(errp, "sysv-field-phase needs the ILCE-6400 movie clock "
+                   "and a phase of 0 (off), 1 (even) or 2 (odd)");
+        return;
+    }
     s->w = 640;
     s->h = 480;
     s->con = qemu_graphic_console_create(dev, 0, &vph_gfx_ops, s);
@@ -698,6 +718,7 @@ static const VMStateDescription vmstate_cxd_vph = {
 static const Property vph_props[] = {
     DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
     DEFINE_PROP_BOOL("movie-60p-clock", VphState, movie_60p_clock, false),
+    DEFINE_PROP_UINT8("sysv-field-phase", VphState, sysv_field_phase, 0),
     DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 0),
 };
 
