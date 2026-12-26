@@ -287,8 +287,16 @@ class ImolaCodecLimits(unittest.TestCase):
         return pics, es0, sps, events
 
     def test_a7c_capture_clock_follows_movie_mode(self):
-        q = Qtest(["-global", "cxd90045-imola.codec-limits=on"],
-                  "sony-a7c,movie-codec-hle=on,audio-io=on")
+        self.check_movie_clock("sony-a7c")
+
+    def test_ilce6400_opt_in_capture_clock_follows_movie_mode(self):
+        for limits in (False, True):
+            with self.subTest(limits=limits):
+                self.check_movie_clock("sony-a6400,movie-60p-clock=on", limits)
+
+    def check_movie_clock(self, machine, limits=True):
+        extra = ["-global", "cxd90045-imola.codec-limits=on"] if limits else []
+        q = Qtest(extra, machine + ",movie-codec-hle=on,audio-io=on")
         dma = 0xF3421000
         try:
             vcd = Vcd(q)
@@ -518,6 +526,12 @@ class RunShPlumbing(unittest.TestCase):
         self.assertIn("SA+=(-global cxd90045-imola.codec-limits=on)", text)
         self.assertIn('SA+=(-global "cxd90045-imola.codec-report=$CODEC_REPORT")', text)
         self.assertRegex(text, re.compile(r'CODEC_LIMITS=1 needs MOVIE_CODEC_HLE=1'))
+
+    def test_movie_clock_requires_explicit_opt_in(self):
+        text = RUN_SH.read_text()
+        self.assertIn('if [ "${MOVIE_60P_CLOCK:-0}" = 1 ]; then\n'
+                      '    MACHINE="$MACHINE,movie-60p-clock=on"\nfi', text)
+        self.assertEqual(text.count("movie-60p-clock=on"), 1)
 
 
 if __name__ == "__main__":

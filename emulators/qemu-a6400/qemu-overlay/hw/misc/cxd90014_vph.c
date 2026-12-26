@@ -44,6 +44,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/misc/cxd90045_movie_clock.h"
 #include "migration/vmstate.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
@@ -76,6 +77,8 @@ struct VphState {
     qemu_irq sysv_vd_out;           /* -> DFE SyncSeq 1V clock (60 Hz) */
     bool sysv_cold;
     bool sysv_running;
+    bool movie_60p_clock;
+    int64_t vd_due_ns; /* Derived from vtick after load. */
     QemuConsole *con;
     uint32_t w, h;
     QemuConsole *hdmi_con;          /* line output (HDMI) */
@@ -144,6 +147,15 @@ static void vph_vlower(void *opaque)
     qemu_set_irq(s->vd_out, 0);
 }
 
+static void vph_arm_vtick(VphState *s, int64_t now, bool continuing)
+{
+    int64_t due = s->movie_60p_clock && continuing ? s->vd_due_ns : 0;
+
+    s->vd_due_ns = cxd90045_movie_deadline(now, due, V_US * SCALE_US,
+                                           200 * SCALE_US);
+    timer_mod(s->vtick, s->vd_due_ns);
+}
+
 static void vph_vtick(void *opaque)
 {
     VphState *s = opaque;
@@ -153,7 +165,7 @@ static void vph_vtick(void *opaque)
     qemu_set_irq(s->irq_sysv, 1);
     qemu_set_irq(s->vd_out, 1);
     timer_mod(s->vlower, now + 200 * SCALE_US);
-    timer_mod(s->vtick, now + V_US * SCALE_US);
+    vph_arm_vtick(s, now, true);
 }
 
 static void vph_aif_done(VphState *s, unsigned k)
@@ -525,7 +537,7 @@ static void sysv_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
          off == 0x030 || off == 0x100)) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->sysv_running = true;
-        timer_mod(s->vtick, now + V_US * SCALE_US);
+        vph_arm_vtick(s, now, false);
         if (s->sysv_vd_out) {
             timer_mod(s->sysv_1v_timer, now + SYSV_1V_NS);
         }
@@ -561,11 +573,12 @@ static void vph_reset(DeviceState *dev)
     timer_del(s->sysv_1v_timer);
     if (s->sysv_cold) {
         s->sysv_running = false;
+        s->vd_due_ns = 0;
         timer_del(s->vtick);
         timer_del(s->vlower);
     } else {
         s->sysv_running = true;
-        timer_mod(s->vtick, now + V_US * SCALE_US);
+        vph_arm_vtick(s, now, false);
         if (s->sysv_vd_out) {
             timer_mod(s->sysv_1v_timer, now + SYSV_1V_NS);
         }
@@ -610,6 +623,10 @@ static void vph_init(Object *obj)
 static int vph_post_load(void *opaque, int version_id)
 {
     VphState *s = opaque;
+
+    /* A cold SYSV may have been started by the guest before migration. */
+    s->sysv_running = timer_pending(s->vtick);
+    s->vd_due_ns = s->sysv_running ? timer_expire_time_ns(s->vtick) : 0;
     if (s->con && s->w && s->h) {
         qemu_console_resize(s->con, s->w, s->h);
     }
@@ -680,6 +697,7 @@ static const VMStateDescription vmstate_cxd_vph = {
 
 static const Property vph_props[] = {
     DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
+    DEFINE_PROP_BOOL("movie-60p-clock", VphState, movie_60p_clock, false),
     DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 0),
 };
 

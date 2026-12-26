@@ -53,6 +53,7 @@ struct CxdImolaState {
     SysBusDevice parent_obj;
     MemoryRegion host_iomem;
     bool color_bars;
+    bool movie_60p_clock;
     qemu_irq irq;
     QEMUTimer *boot_timer;
     QEMUTimer *res_timer;
@@ -581,7 +582,8 @@ static double cl_fps(const CxdImolaState *s)
     return (double)s->cl_timescale / (2.0 * (double)s->cl_nuit);
 }
 
-/* The A7C front end supplies 30000/1001 pictures per virtual second.
+/* The A7C and opt-in ILCE-6400 front ends supply about 30000/1001
+ * pictures per virtual second.
  * Stock 60000/1001p therefore advances one media second in two virtual
  * seconds. The mic already supplies pre-roll before ENC_START and the muxer
  * drains it after ENC_STOP. Retain the selected timing across that interval,
@@ -1523,6 +1525,22 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             }
             s->cl_idr_count = 0;
             cl_decode_start(s, cmd);
+        } else if (s->movie_60p_clock) {
+            /* Clock selection also needs the timing words when rate
+             * reporting and access-unit synthesis are disabled. */
+            uint32_t w2 = imola_to_pa(ldl_le_p(cmd + 16));
+            uint8_t timing[6];
+
+            if (imola_ram_ok(w2, 0x40) &&
+                address_space_read(&address_space_memory, w2 + 0x36,
+                                   MEMTXATTRS_UNSPECIFIED, timing,
+                                   sizeof(timing)) == MEMTX_OK) {
+                s->cl_nuit = lduw_le_p(timing);
+                s->cl_timescale = ldl_le_p(timing + 2);
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "IMOLA movie clock: unavailable ENC_START timing\n");
+            }
         }
         res[0] = (uint8_t)core;
         res[1] = s->enc_ch_id;
@@ -1973,7 +1991,7 @@ static int cxd90045_imola_post_load(void *opaque, int version_id)
 static bool cxd90045_imola_cl_needed(void *opaque)
 {
     CxdImolaState *s = opaque;
-    return s->codec_limits;
+    return s->codec_limits || s->movie_60p_clock;
 }
 
 static const VMStateDescription vmstate_cxd90045_imola_cl = {
@@ -2105,6 +2123,7 @@ static const VMStateDescription vmstate_cxd90045_imola = {
 
 static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_BOOL("color-bars", CxdImolaState, color_bars, false),
+    DEFINE_PROP_BOOL("movie-60p-clock", CxdImolaState, movie_60p_clock, false),
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
     /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
     DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),

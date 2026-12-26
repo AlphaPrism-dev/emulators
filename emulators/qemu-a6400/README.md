@@ -346,6 +346,84 @@ B pictures); without the XDMAC descriptor-chain fix (E0804) the P samples of a m
 are mostly zero-filled (also with the layer off); the encoder is fed at ~29.97 pictures per
 virtual second whatever the declared frame rate; the SD card has no throughput model.
 
+### ILCE-6400 XAVC S HD 60p movie clock
+
+The F01 front end supplies about 30 pictures per virtual second. The
+stock 60p movie stores 60,000/1,001 pictures per **media** second.
+Recording 48,000 stereo PCM frames every **virtual** second can therefore
+give the MP4 nearly twice as much audio as video. An MP4 and a thumbnail
+alone do not establish timeline agreement.
+
+On the existing ILCE-6400 2.00 WBI movie recipe, opt in with
+`MOVIE_60P_CLOCK=1`. The corresponding machine property is
+`-M sony-a6400,movie-60p-clock=on`. It requires `movie-codec-hle=on`
+and either `audio-io=on` or `peripherals=on`. The launcher already
+sets the codec and audio options in the F01 movie flow. The clock
+experiment defaults to off and rejects other machine and body profiles.
+
+From the prism-research checkout, with a matching emulator build and a
+new private output directory, run the usual media flow once per policy.
+
+```sh
+export ALPHAPRISM_EMULATORS=/path/to/emulators
+export A6400_QEMU_DIR=/path/to/built-qemu
+export PYTHONPATH="$PWD"
+for clock in 0 1; do
+    out="$(mktemp -d "$work/movie-$clock.XXXXXXXX")" || exit 1
+    MOVIE_60P_CLOCK="$clock" python -m tools.research.qemu_wbi_media_flows movie \
+        --data-dir "$data" --ulogio "$ulogio" --out-dir "$out" || exit 1
+done
+```
+
+`work` is an existing private directory, `data` is the output of
+`tools.research.qemu_packaged_inputs` for the ILCE-6400 updater, and
+`ulogio` is its matching WBI logging input. Use absolute paths without
+spaces. Each run creates a fresh virtual SD image. Compare the three
+tracks of `export_movie/PRIVATE/M4ROOT/CLIP/C0001.MP4` separately. For
+90 coded pictures the expected video and metadata duration is 90,090
+ticks at 60 kHz, corresponding to 72,072 stereo frames at 48 kHz. A
+host decoder honoring the one-picture edit can display 89 pictures.
+
+The policy links AudioIp and SA3 to the existing IMOLA media clock.
+At the stock rate the supply is 24,000 stereo frames per virtual second.
+It preserves the 48 kHz file format. Periodic SYSV and encoder callbacks
+use their previous deadlines when the next event is still in the future
+and the 200 µs SYSV pulse can finish. A missed period rebases from the
+current clock. A fresh encoder START owns a full first interval.
+The encoder synchronizes the matching capture DMA ring before reading
+it. For active DMA the model holds back one complete audio unit until
+more input arrives or the guest supplies an exclusive end. This is a
+modeling assumption. At 570 SYSV intervals a full packet could otherwise
+commit 24 frames beyond the requested end. The model also reads the
+IMOLA timing words when codec reporting is disabled. A qtest switches
+the supply back to 48,000 at 30p. Full firmware boots here cover 60p.
+
+For type 6 LPCM the 64-bit STOP position is exclusive. A positive
+remainder within one ring drains through the normal queues, including
+a partial final access unit. An exact endpoint adds no descriptor.
+Completion waits for the descriptor read pointer to catch up. Ring
+changes during encoding or drain are rejected. An
+already passed or out-of-range target is reported without padding or
+an invented completion. Only the opt-in policy removes the ten-poll
+drain timeout. Preserve the same machine options across migration.
+
+Two corrections apply independently of the policy. Reading the START
+position as one little-endian 64-bit field preserves the high word when
+bit 31 is set. Restoring a running cold SYSV derives the running flag
+from its saved timer. The migration stream keeps its existing layout.
+
+The firmware still chooses the stop position and writes the file.
+The encoder and microphone are models. Agreement of track durations
+does not establish real sensor imagery, physical A/V synchronization,
+general frame-rate support or throughput. Use the PCM and IMOLA qtests
+for the model in isolation. Run these commands in the emulator checkout
+with the research checkout on `PYTHONPATH` as above.
+
+```sh
+python -m unittest emulators/qemu-a6400/tests/test_qemu_audio_pcm_wp.py \
+    emulators/qemu-a6400/tests/test_qemu_imola_codec_limits.py
+```
+
 ### USB baseline before streaming
 
 The virtual USB test resets the root port, reads descriptors on EP0, assigns

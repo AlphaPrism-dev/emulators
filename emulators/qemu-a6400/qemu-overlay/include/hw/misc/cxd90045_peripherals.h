@@ -34,6 +34,8 @@ bool cxd90045_hdmi_is_plugged(DeviceState *dev);
 DeviceState *cxd90045_audio_create(MachineState *machine, MemoryRegion *sysmem,
                                    const char *input_mode, bool mic_plugged,
                                    DeviceState *movie_clock);
+bool cxd90045_audio_ring_ready(DeviceState *dev, uint32_t base, uint32_t size,
+                               uint32_t read_pos, uint32_t bytes);
 
 /* Sony E-Mount Body-Lens (BL) controller & stepping/iris/zoom motor model */
 DeviceState *cxd90045_emount_lens_create(MachineState *machine,
