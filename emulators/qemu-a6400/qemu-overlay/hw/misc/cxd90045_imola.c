@@ -1666,6 +1666,21 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
              */
             pts90k = 90000ULL + (uint64_t)(fd_disp + fd_m) * 180000ULL *
                                 s->cl_nuit / s->cl_timescale;
+            if (s->movie_60p_clock && s->cl_w == 1920 && s->cl_h == 1080 &&
+                s->cl_nuit == 2002 && s->cl_timescale == 240000 &&
+                fd_m == 3 && s->cl_n == 30 && s->cl_nd == 60) {
+                /*
+                 * The stock HD60 movie loses the first 2402 PCM frames if
+                 * the first coded PTS starts 4504 ticks past the I/P origin.
+                 * Subtract the same integer offset after both conversions
+                 * to preserve every composition interval and B-picture POC.
+                 */
+                uint64_t lead = (uint64_t)fd_m * 180000 * s->cl_nuit /
+                                s->cl_timescale;
+
+                pts90k -= lead;
+                dts90k -= lead;
+            }
         }
         bool first_idr = (s->enc_frame_idx == 0u);
         uint16_t nonvcl_flags = 0x0080u |

@@ -294,6 +294,37 @@ class ImolaCodecLimits(unittest.TestCase):
             with self.subTest(limits=limits):
                 self.check_movie_clock("sony-a6400,movie-60p-clock=on", limits)
 
+    def test_ilce6400_clock_keeps_the_first_coded_pts_on_the_audio_origin(self):
+        extra = ["-global", "cxd90045-imola.codec-limits=on",
+                 "-global", "cxd90045-imola.gop-fidelity=on"]
+
+        def capture(machine, w2):
+            q = Qtest(extra, machine + ",movie-codec-hle=on,audio-io=on")
+            try:
+                vcd = Vcd(q)
+                self.assertEqual(vcd.create() & 0xFFFF, 0)
+                self.assertEqual(vcd.start(STOCK_W1, w2) & 0xFFFF, 0)
+                stamps = []
+                for i in range(6):
+                    self.assertEqual(vcd.picture(i)[0] & 0xFFFF, 0)
+                    vcl = q.read(AUG_VCL + 8, 16)
+                    self.assertEqual(vcl, q.read(AUG_NONVCL + 8, 16))
+                    hi_p, lo_p, hi_d, lo_d = struct.unpack("<4I", vcl)
+                    stamps.append((hi_p << 32 | lo_p, hi_d << 32 | lo_d))
+                return stamps
+            finally:
+                q.close()
+
+        normal = capture("sony-a6400", STOCK_W2)
+        aligned = capture("sony-a6400,movie-60p-clock=on", STOCK_W2)
+        self.assertEqual(normal[0], (94504, 90000))
+        self.assertEqual(aligned[0], (90000, 85496))
+        self.assertEqual(aligned, [(p - 4504, d - 4504) for p, d in normal])
+        self.assertEqual(normal, capture("sony-a7c", STOCK_W2))
+        hd30 = w2_block(3, 30, 60, 42, 50000000, 60000000, 64000000, ts=120000)
+        self.assertEqual(capture("sony-a6400", hd30),
+                         capture("sony-a6400,movie-60p-clock=on", hd30))
+
     def check_movie_clock(self, machine, limits=True):
         extra = ["-global", "cxd90045-imola.codec-limits=on"] if limits else []
         q = Qtest(extra, machine + ",movie-codec-hle=on,audio-io=on")

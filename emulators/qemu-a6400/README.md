@@ -398,6 +398,17 @@ commit 24 frames beyond the requested end. The model also reads the
 IMOLA timing words when codec reporting is disabled. A qtest switches
 the supply back to 48,000 at 30p. Full firmware boots here cover 60p.
 
+For the stock 1920×1080 HD 60p start block (M/N/Nd = 3/30/60),
+`GOP_FIDELITY=1` with `CODEC_LIMITS=1` also models B pictures. The
+first coded picture originally arrived at PTS 94,504. The I/P model
+starts at 90,000. With B pictures the guest omitted the first 2,402
+stereo frames even with the correct STOP position. With the opt-in
+clock, subtract the same 4,504 ticks from both timestamp fields. This
+preserves composition offsets. In a 60-picture paired test, video
+payload bytes stayed identical and the MP4 retained all 48,048 PCM
+frames from the encoder ring. The simpler I/P model can still lose its
+first displayed picture to the edit list.
+
 For type 6 LPCM the 64-bit STOP position is exclusive. A positive
 remainder within one ring drains through the normal queues, including
 a partial final access unit. An exact endpoint adds no descriptor.
