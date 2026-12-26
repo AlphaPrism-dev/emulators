@@ -54,6 +54,7 @@ struct CxdImolaState {
     MemoryRegion host_iomem;
     bool color_bars;
     bool movie_60p_clock;
+    bool movie_4k30_clock;
     qemu_irq irq;
     QEMUTimer *boot_timer;
     QEMUTimer *res_timer;
@@ -582,8 +583,23 @@ static double cl_fps(const CxdImolaState *s)
     return (double)s->cl_timescale / (2.0 * (double)s->cl_nuit);
 }
 
+static bool imola_clock_4k30(const CxdImolaState *s)
+{
+    /*
+     * The observed 4K30 start has two stripes per job. Retain this
+     * selection through the audio drain after STOP clears cl_valid.
+     * An invalid format must not acquire it just by matching the rate.
+     */
+    return s->movie_4k30_clock && s->cl_w == 3840 && s->cl_h == 2160 &&
+           s->cl_timescale == 240000 && s->cl_nuit == 4004 &&
+           s->cl_m == 3 && s->cl_n == 15 && s->cl_nd == 30 &&
+           s->cl_slices == 8 && s->cl_target == 97000000 &&
+           s->cl_profile == 100 && s->cl_level == 51 &&
+           s->cl_chroma == 1 && s->cl_depth == 0;
+}
+
 /* The A7C and opt-in ILCE-6400 front ends supply about 30000/1001
- * pictures per virtual second.
+ * HD pictures per virtual second.
  * Stock 60000/1001p therefore advances one media second in two virtual
  * seconds. The mic already supplies pre-roll before ENC_START and the muxer
  * drains it after ENC_STOP. Retain the selected timing across that interval,
@@ -593,7 +609,7 @@ unsigned cxd90045_movie_pcm_rate(DeviceState *imola)
     if (imola) {
         CxdImolaState *s = CXD90045_IMOLA(imola);
 
-        if ((!s->cl_timescale && !s->cl_nuit) ||
+        if (imola_clock_4k30(s) || (!s->cl_timescale && !s->cl_nuit) ||
             (uint64_t)s->cl_timescale * 1001 == (uint64_t)s->cl_nuit * 120000) {
             return 24000;
         }
@@ -740,6 +756,10 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 
     s->cl_valid = false;
     if (!imola_ram_ok(w1, sizeof(b1)) || !imola_ram_ok(w2, sizeof(b2))) {
+        if (s->movie_4k30_clock) {
+            /* A malformed restart cannot inherit the last 4K selection. */
+            s->cl_w = 0;
+        }
         cl_report(s, "{\"ev\":\"enc_start\",\"error\":\"param blocks out of RAM\"}");
         return;
     }
@@ -1666,12 +1686,13 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
              */
             pts90k = 90000ULL + (uint64_t)(fd_disp + fd_m) * 180000ULL *
                                 s->cl_nuit / s->cl_timescale;
-            if (s->movie_60p_clock && s->cl_w == 1920 && s->cl_h == 1080 &&
-                s->cl_nuit == 2002 && s->cl_timescale == 240000 &&
-                fd_m == 3 && s->cl_n == 30 && s->cl_nd == 60) {
+            if (imola_clock_4k30(s) ||
+                (s->movie_60p_clock && s->cl_w == 1920 && s->cl_h == 1080 &&
+                 s->cl_nuit == 2002 && s->cl_timescale == 240000 &&
+                 fd_m == 3 && s->cl_n == 30 && s->cl_nd == 60)) {
                 /*
-                 * The stock HD60 movie loses the first 2402 PCM frames if
-                 * the first coded PTS starts 4504 ticks past the I/P origin.
+                 * The first coded PTS can lead the I/P origin by 4504
+                 * ticks at HD60 or 9009 ticks on the 4K30 profile.
                  * Subtract the same integer offset after both conversions
                  * to preserve every composition interval and B-picture POC.
                  */
@@ -1942,6 +1963,11 @@ static void cxd90045_imola_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "cxd90045-imola: gop-fidelity needs codec-limits=on");
         return;
     }
+    if (s->movie_4k30_clock && (!s->movie_60p_clock || !s->codec_limits)) {
+        error_setg(errp, "cxd90045-imola: movie-4k30-clock needs the "
+                   "ILCE-6400 movie-60p-clock and codec-limits=on");
+        return;
+    }
     if (s->report_path && *s->report_path) {
         if (!s->codec_limits) {
             error_setg(errp, "cxd90045-imola: codec-report needs codec-limits=on");
@@ -2139,6 +2165,7 @@ static const VMStateDescription vmstate_cxd90045_imola = {
 static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_BOOL("color-bars", CxdImolaState, color_bars, false),
     DEFINE_PROP_BOOL("movie-60p-clock", CxdImolaState, movie_60p_clock, false),
+    DEFINE_PROP_BOOL("movie-4k30-clock", CxdImolaState, movie_4k30_clock, false),
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
     /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
     DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),

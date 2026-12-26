@@ -325,6 +325,76 @@ class ImolaCodecLimits(unittest.TestCase):
         self.assertEqual(capture("sony-a6400", hd30),
                          capture("sony-a6400,movie-60p-clock=on", hd30))
 
+    def test_ilce6400_4k30_timing_checks_the_full_start_shape(self):
+        dma = 0xF3421000
+
+        def capture(enabled=True, width=3840, height=2160, tick=4004, slices=8,
+                    target=97000000, n=15, nd=30, level=51, chroma=1, depth=0,
+                    invalid_restart=False):
+            extra = ["-global", "cxd90045-imola.codec-limits=on",
+                     "-global", "cxd90045-imola.gop-fidelity=on"]
+            if enabled:
+                extra += ["-global", "cxd90045-imola.movie-4k30-clock=on"]
+            q = Qtest(extra, "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on")
+            try:
+                vcd = Vcd(q)
+                self.assertEqual(vcd.create() & 0xFFFF, 0)
+                block = bytearray(w2_block(3, n, nd, level, target, 99999744, 104000000, nuit=tick))
+                block[0x15] = slices
+                block[0x19] = chroma
+                block[0x1A] = depth
+                self.assertEqual(vcd.start(w1_block(width, height), block) & 0xFFFF, 0)
+                q.writel(dma, 0x1D008000)
+                q.writel(dma + 4, 0x10000)
+                q.writel(dma + 0x38, 1)
+
+                def samples():
+                    q.cmd("clock_step 1000000")
+                    start = q.readl(dma + 0x14)
+                    q.cmd("clock_step 20000000")
+                    return (q.readl(dma + 0x14) - start) // 4
+
+                before = samples()
+                self.assertEqual(vcd.picture(0)[0] & 0xFFFF, 0)
+                self.assertEqual(q.read(AUG_VCL + 8, 16), q.read(AUG_NONVCL + 8, 16))
+                hi, pts, dhi, dts = struct.unpack("<4I", q.read(AUG_VCL + 8, 16))
+                self.assertEqual((hi, dhi), (0, 0))
+                self.assertEqual(vcd.stop() & 0xFFFF, 0)
+                drain = samples()
+                if invalid_restart:
+                    # The prior valid 4K profile survives STOP, not a bad START.
+                    vcd.send(1, 0x1E, b4=1, words={0: 0x200, 1: 0, 2: BLK2})
+                    self.assertEqual(samples(), 960)
+                return before, drain, pts, dts
+            finally:
+                q.close()
+
+        self.assertEqual(capture(invalid_restart=True), (480, 480, 90000, 80991))
+        for invalid in (dict(chroma=2), dict(depth=10)):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(capture(**invalid)[:2], (960, 960))
+        for control in (dict(enabled=False), dict(width=1920, height=1080), dict(slices=4),
+                        dict(target=57000000), dict(tick=5005), dict(n=12), dict(nd=24),
+                        dict(level=52), dict(tick=5005, n=12, nd=24, target=57000000)):
+            with self.subTest(control=control):
+                samples, drain, pts, dts = capture(**control)
+                self.assertEqual((samples, drain, dts), (960, 960, 90000))
+                self.assertGreater(pts, dts)
+
+    def test_4k30_clock_refuses_missing_board_or_codec_policy(self):
+        for machine, limits in (("sony-a6400", True), ("sony-a7c", True),
+                                ("sony-a6400,movie-60p-clock=on", False)):
+            with self.subTest(machine=machine, codec_limits=limits):
+                result = subprocess.run(
+                    [str(QEMU), "-M", machine + ",movie-codec-hle=on,audio-io=on",
+                     "-global", "cxd90045-imola.movie-4k30-clock=on",
+                     "-global", f"cxd90045-imola.codec-limits={'on' if limits else 'off'}",
+                     "-accel", "qtest", "-display", "none", "-serial", "none", "-net", "none",
+                     "-monitor", "none", "-qtest", "stdio"],
+                    input=b"", capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"movie-4k30-clock needs", result.stderr)
+
     def check_movie_clock(self, machine, limits=True):
         extra = ["-global", "cxd90045-imola.codec-limits=on"] if limits else []
         q = Qtest(extra, machine + ",movie-codec-hle=on,audio-io=on")
@@ -560,9 +630,11 @@ class RunShPlumbing(unittest.TestCase):
 
     def test_movie_clock_requires_explicit_opt_in(self):
         text = RUN_SH.read_text()
-        self.assertIn('if [ "${MOVIE_60P_CLOCK:-0}" = 1 ]; then\n'
+        self.assertIn('if [ "${MOVIE_60P_CLOCK:-0}" = 1 ] || [ "${MOVIE_4K30_CLOCK:-0}" = 1 ]; then\n'
                       '    MACHINE="$MACHINE,movie-60p-clock=on"\nfi', text)
         self.assertEqual(text.count("movie-60p-clock=on"), 1)
+        self.assertIn('MOVIE_4K30_CLOCK=1 needs CODEC_LIMITS=1', text)
+        self.assertEqual(text.count("cxd90045-imola.movie-4k30-clock=on"), 1)
 
 
 if __name__ == "__main__":

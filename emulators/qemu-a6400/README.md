@@ -343,8 +343,9 @@ python -m tools.research.qemu_codec_report OUT/codec-report.jsonl --clip OUT/exp
 
 Known limits: the model encodes no picture (zero-residual I slices, all-skip P slices, no
 B pictures); without the XDMAC descriptor-chain fix (E0804) the P samples of a muxed clip
-are mostly zero-filled (also with the layer off); the encoder is fed at ~29.97 pictures per
-virtual second whatever the declared frame rate; the SD card has no throughput model.
+are mostly zero-filled (also with the layer off). The HD encoder is fed
+about 29.97 pictures per virtual second. The stock 4K 30p path supplies
+about half that number. The SD card has no throughput model.
 
 ### ILCE-6400 XAVC S HD 60p movie clock
 
@@ -396,7 +397,7 @@ more input arrives or the guest supplies an exclusive end. This is a
 modeling assumption. At 570 SYSV intervals a full packet could otherwise
 commit 24 frames beyond the requested end. The model also reads the
 IMOLA timing words when codec reporting is disabled. A qtest switches
-the supply back to 48,000 at 30p. Full firmware boots here cover 60p.
+the supply back to 48,000 at HD 30p.
 
 For the stock 1920×1080 HD 60p start block (M/N/Nd = 3/30/60),
 `GOP_FIDELITY=1` with `CODEC_LIMITS=1` also models B pictures. The
@@ -408,6 +409,28 @@ preserves composition offsets. In a 60-picture paired test, video
 payload bytes stayed identical and the MP4 retained all 48,048 PCM
 frames from the encoder ring. The simpler I/P model can still lose its
 first displayed picture to the edit list.
+
+The independent `MOVIE_4K30_CLOCK=1` launcher option includes the
+shared clock and also enables
+`-global cxd90045-imola.movie-4k30-clock=on`. It requires
+`CODEC_LIMITS=1`. Its additional selection is limited to the observed
+3840×2160 30p 100M start with timing words 4,004 and 240,000,
+M/N/Nd of 3/15/30, eight slices, target 97,000,000 bits/s, High
+Level 5.1 and the stock chroma/depth words 1/0. The selector persists
+through STOP for the audio drain. Neither HD 30p nor 4K 24p selects it.
+
+The guest processes two stripes per 4K picture. The F01 model takes
+about two virtual seconds for one media second in this profile as
+well. Use the same 24,000 stereo frames per virtual second. With GOP
+fidelity, subtract the 9,009-tick lead from both presentation and
+decode timestamps. In a paired 45-picture test, the uncorrected GOP
+start omitted 4,804 of 72,072 stereo frames. The aligned file retained
+all 72,072. In a 120-picture test, the three tracks agreed at 4.004 s
+and all 192,192 PCM frames matched the encoded ring. For input checks,
+native menu steps and timeline verification, see
+[prism-research #1660](https://github.com/AlphaPrism-dev/prism-research/pull/1660).
+The 4K MP4 and XML can exist even when a separate JPEG operation
+fails and the thumbnail is missing.
 
 For type 6 LPCM the 64-bit STOP position is exclusive. A positive
 remainder within one ring drains through the normal queues, including
