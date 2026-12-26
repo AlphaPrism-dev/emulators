@@ -729,6 +729,38 @@ writes it there, so the panel shows the image while a movie records
 ([E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md)).
 The CCNR model writes luma only.
 
+#### Experimental 8:1 UYVY thumbnail reduction
+
+On the ILCE-6400 2.00 WBI movie flow, append
+`-global cxd90045-aif.vfx-box8=on` to the QEMU arguments to try an
+area filter in the final VFX reduction. Preserve the existing
+`-icount`, IIF1 and storage settings. The default still samples the
+top left pair. No clock option is required.
+
+The option applies only to the observed two-channel transfer on
+VFX0 or VFX1 (`0xf30a1000` or `0xf30b1000`). Both controls are 1.
+The source has 720 rows of 2,560 active bytes with 1,280 bytes of
+padding. The destination has 90 rows of 320 bytes with no padding.
+The firmware places it between two 15-row bands in a 160×120 image.
+Only active rows are written. The model averages each group of 8×8
+luma samples and each group of 8×8 chroma samples independently,
+rounding ties up. It checks both RAM spans before copying. The existing
+timer supplies the completion only after a successful transfer.
+
+The guest programs steps `0x8000` and offsets `0x3800` on both axes,
+consistent with an eight-pixel interval centered at 3.5. The filter
+is a model assumption. Selection uses the AIF geometry, not a decoded
+VFX coefficient bank. No values are inferred for the physical filter.
+
+In the repeated 4K 30p test, the original point samples produced a
+10,253-byte JPEG scan including EOI for a buffer with 10,159 bytes
+left. A separate 1280×720 JPEG already fit. With the area model the
+small scan occupied 5,928 bytes. The guest wrote the outer and embedded
+JPEGs and reacquired the preview resource. The JPEG encoder, tables,
+buffer limits, callback path and guest instructions were unchanged.
+This tests the thumbnail path. It does not qualify the video clock
+or establish that another recording can start.
+
 The CamPig/AIF overlay retains the a5000 model attribution and is licensed
 under GPL-2.0-or-later; see [COPYING](COPYING).
 

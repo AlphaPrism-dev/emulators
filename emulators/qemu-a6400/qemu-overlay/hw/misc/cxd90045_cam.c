@@ -1158,6 +1158,7 @@ struct Cxd90045AifState {
     uint32_t nch;
     uint32_t mmio_size;
     bool frame_sync;
+    bool vfx_box8;
     int32_t liveview_ch;
     uint32_t irq0_mask;
     uint32_t irq1_mask;
@@ -1287,6 +1288,81 @@ static int aif_find_dram_read_ch(const Cxd90045AifState *s, uint32_t mask)
         }
     }
     return -1;
+}
+
+/*
+ * E6400005: a 1280x720 UYVY plane at pitch 1920 is reduced to 160x90.
+ * The firmware programs a step of 8.0 and first centre of 3.5 in both
+ * axes on VFX0 or VFX1. Match the AIF geometry only. The coefficients
+ * and rounding of the physical resizer are unknown.
+ */
+static bool aif_vfx_box8_request(const Cxd90045AifState *s, uint32_t mask)
+{
+    return s->vfx_box8 && s->nch == 2 &&
+           (s->mmio_base == 0xF30A1000 || s->mmio_base == 0xF30B1000) &&
+           mask == (AIF_CH_BIT(0) | AIF_CH_BIT(1)) &&
+           s->regs[0x200 >> 2] == 1 && s->regs[0x280 >> 2] == 1 &&
+           s->regs[0x224 >> 2] == 2560 && s->regs[0x228 >> 2] == 1280 &&
+           (s->regs[0x22c >> 2] & 0x3fff) == 719 &&
+           s->regs[0x2a4 >> 2] == 320 && s->regs[0x2a8 >> 2] == 0 &&
+           (s->regs[0x2ac >> 2] & 0x3fff) == 89;
+}
+
+static bool aif_vfx_ram(uint32_t addr, hwaddr size, bool write)
+{
+    hwaddr offset, span = size;
+    MemoryRegion *mr;
+
+    if (!aif_dram_range_ok(addr, size)) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, addr, &offset, &span,
+                                 write, MEMTXATTRS_UNSPECIFIED);
+    return span >= size && memory_region_is_ram(mr) &&
+           !memory_region_is_rom(mr) && !memory_region_is_ram_device(mr);
+}
+
+static bool aif_vfx_box8(Cxd90045AifState *s)
+{
+    uint32_t src = s->regs[0x220 >> 2], dst = s->regs[0x2a0 >> 2];
+    g_autofree uint8_t *rows = NULL;
+    g_autofree uint8_t *out = NULL;
+
+    if (!aif_vfx_ram(src, 719 * 3840 + 2560, false) ||
+        !aif_vfx_ram(dst, 90 * 320, true)) {
+        return false;
+    }
+    /* Finish reading all input, even for overlapping buffers, before DMA. */
+    rows = g_malloc(8 * 2560);
+    out = g_malloc(90 * 320);
+    for (unsigned y = 0; y < 90; y++) {
+        for (unsigned row = 0; row < 8; row++) {
+            if (address_space_read(&address_space_memory,
+                                   src + (8 * y + row) * 3840,
+                                   MEMTXATTRS_UNSPECIFIED, rows + row * 2560,
+                                   2560) != MEMTX_OK) {
+                return false;
+            }
+        }
+        for (unsigned pair = 0; pair < 80; pair++) {
+            /* Each Y covers eight pixels. Cb and Cr cover eight pairs. */
+            unsigned sum[4] = { 0 };
+            for (unsigned row = 0; row < 8; row++) {
+                const uint8_t *p = rows + row * 2560 + pair * 32;
+                for (unsigned i = 0; i < 8; i++, p += 4) {
+                    sum[0] += p[0];
+                    sum[2] += p[2];
+                    sum[i < 4 ? 1 : 3] += p[1] + p[3];
+                }
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                out[y * 320 + pair * 4 + k] = (sum[k] + 32) >> 6;
+            }
+        }
+    }
+    return address_space_write(&address_space_memory, dst,
+                               MEMTXATTRS_UNSPECIFIED, out, 90 * 320) == MEMTX_OK;
 }
 
 static void aif_copy_dram_to_dram(Cxd90045AifState *s, unsigned src_ch,
@@ -1804,6 +1880,7 @@ static void aif_schedule(Cxd90045AifState *s)
 static void aif_complete_mask(Cxd90045AifState *s, uint32_t mask)
 {
     int src_ch = aif_find_dram_read_ch(s, mask);
+    bool box8 = aif_vfx_box8_request(s, mask);
     uint32_t en = s->regs[0x08 >> 2];
     uint32_t lv_bits = 0;
     if (s->liveview_ch >= 0) {
@@ -1819,8 +1896,19 @@ static void aif_complete_mask(Cxd90045AifState *s, uint32_t mask)
         }
     }
 
-    if (src_ch >= 0) {
-        aif_copy_dram_to_dram(s, (unsigned)src_ch, mask);
+    if (src_ch >= 0 || box8) {
+        if (box8) {
+            if (!aif_vfx_box8(s)) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "cxd90045.aif: VFX box8 transfer failed\n");
+                return;
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.aif: VFX box8 0x%08x -> 0x%08x\n",
+                          s->regs[0x220 >> 2], s->regs[0x2a0 >> 2]);
+        } else {
+            aif_copy_dram_to_dram(s, (unsigned)src_ch, mask);
+        }
         if (s->nch == 2 && src_ch == 0 && (mask & 0x11u) == 0x11u &&
             s->mmio_base != 0) {
             uint32_t lli = 0;
@@ -2139,6 +2227,7 @@ static const Property aif_props[] = {
     DEFINE_PROP_UINT32("nch", Cxd90045AifState, nch, 4),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045AifState, mmio_size, 0x800),
     DEFINE_PROP_BOOL("frame-sync", Cxd90045AifState, frame_sync, false),
+    DEFINE_PROP_BOOL("vfx-box8", Cxd90045AifState, vfx_box8, false),
     DEFINE_PROP_INT32("liveview-ch", Cxd90045AifState, liveview_ch, -1),
     DEFINE_PROP_UINT32("irq0-mask", Cxd90045AifState, irq0_mask, 0x000000F0u),
     DEFINE_PROP_UINT32("irq1-mask", Cxd90045AifState, irq1_mask, 0x0000F000u),

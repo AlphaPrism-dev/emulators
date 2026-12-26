@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract & CIEDE2000 test for RdcW0 Bayer DRAM -> RC1 AIF UYVY coupling (Item 2.4)."""
+"""DRAM contracts for RC1 Bayer conversion and the VFX UYVY reduction."""
 
 from __future__ import annotations
 
@@ -146,6 +146,94 @@ class _Qtest:
     def close(self) -> None:
         self.f.close()
         self.sock.close()
+
+
+@unittest.skipUnless(QEMU_BIN.is_file(), "qemu-system-arm not built")
+class TestVfxBox8(unittest.TestCase):
+    SRC = 0x15000000
+    DST = 0x17001000
+
+    def machine(self, enabled):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="vfx_", dir="/tmp"))
+        path = Path(tmp) / "qtest.sock"
+        extra = ["-global", "cxd90045-aif.vfx-box8=on"] if enabled else []
+        proc = subprocess.Popen(
+            [str(QEMU_BIN), "-M", "sony-a6400,peripherals=on,still-capture=on,"
+             "dfe-sensor=on,liveview-source=bars",
+             "-accel", "qtest", "-display", "none", "-serial", "none",
+             "-monitor", "none", "-net", "none", "-qtest",
+             f"unix:{path},server=on,wait=off", *extra],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait, timeout=5)
+        self.addCleanup(proc.kill)
+        qt = _Qtest(path)
+        qt.sock.settimeout(10)
+        self.addCleanup(qt.close)
+        # Alternate pairs and groups of eight rows. Padding is not image data.
+        for band in range(90):
+            tile = bytearray()
+            for row in range(8):
+                for x in range(80):
+                    delta = band % 4 + x % 2 + row
+                    for i in range(8):
+                        y = (40 if i < 4 else 190) + delta
+                        tile.extend((11 + 2*i + delta, y, 112 + 4*i + delta, y + 20))
+                tile.extend(b"\xff" * 1280)
+            qt.write_mem(self.SRC + band * len(tile), tile)
+        return qt
+
+    def transfer(self, qt, base, *, source=SRC, dest=DST, ctrl=1, pitch=3840):
+        guard = b"\xe7" * (320 * 90 + 8)
+        qt.write_mem(self.DST - 4, guard)
+        qt.writel(base + 4, 0x11)
+        qt.writel(base + 8, 0xff)
+        for ch, addr, active, skip, lines in (
+            (0x280, dest, 320, 0, 90), (0x200, source, 2560, pitch - 2560, 720)
+        ):
+            for i, val in enumerate((addr, active, skip, lines - 1)):
+                qt.writel(base + ch + 0x20 + 4*i, val)
+            qt.writel(base + ch, ctrl)
+        qt.step(2_000_000)
+        status = int(qt.cmd(f"readl {base:#x}").split()[1], 0)
+        result = qt.cmd(f"b64read {self.DST - 4:#x} {len(guard)}")
+        data = base64.b64decode(result.split()[1], validate=True)
+        self.assertEqual(len(data), len(guard))
+        self.assertEqual(data[:4] + data[-4:], guard[:8])
+        return status, data[4:-4]
+
+    def test_both_vfx_engines_average_the_two_luma_footprints_separately(self):
+        qt = self.machine(True)
+        # Cb = 11 + 7 + 3.5, Cr = 112 + 14 + 3.5. Round ties up.
+        # The first four pairs contribute to left Y, the rest to right Y.
+        expected = bytes(v + band % 4 + x % 2
+                         for band in range(90) for x in range(80)
+                         for v in (22, 54, 130, 204))
+        for base in (0xF30A1000, 0xF30B1000):
+            with self.subTest(base=base):
+                self.assertEqual(self.transfer(qt, base), (0x11, expected))
+        # A different control word still uses point sampling.
+        status, data = self.transfer(qt, 0xF30A1000, ctrl=0x2001)
+        self.assertEqual((status, data[:4]), (0x11, bytes((11, 40, 112, 60))))
+        # A tightly packed source has a different layout.
+        status, data = self.transfer(qt, 0xF30A1000, pitch=2560)
+        self.assertEqual((status, data[:4]), (0x11, bytes((11, 40, 112, 60))))
+
+    def test_default_preserves_top_left_pairs(self):
+        qt = self.machine(False)
+        expected = bytes(v + band % 4 + x % 2
+                         for band in range(90) for x in range(80)
+                         for v in (11, 40, 112, 60))
+        self.assertEqual(self.transfer(qt, 0xF30A1000), (0x11, expected))
+
+    def test_invalid_span_does_not_publish_a_completion(self):
+        qt = self.machine(True)
+        for params in ({"source": 0}, {"source": 0x3ffff000}, {"dest": 0x3ffff000}):
+            with self.subTest(params=params):
+                self.assertEqual(self.transfer(qt, 0xF30A1000, **params),
+                                 (0, b"\xe7" * (320 * 90)))
+                for ch in (0x200, 0x280):
+                    qt.writel(0xF30A1000 + ch, 0)
 
 
 @unittest.skipUnless(QEMU_BIN.is_file(), "qemu-system-arm not built")
