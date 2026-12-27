@@ -132,6 +132,9 @@ struct CxdSaState {
     QEMUTimer *done;
     QEMUTimer *done_b;
     QEMUTimer *done_c;
+    QEMUTimer *znr_timer;
+    uint32_t znr_share;
+    uint8_t znr_bank;
     qemu_irq irq[SA_NSRC];
 
     uint32_t r[SA_SIZE / 4];        /* latches */
@@ -193,6 +196,7 @@ struct CxdSaState {
     bool zma1_jpeg_fill;
     bool zma1_jpeg_decode;
     bool movie_codec_hle;
+    bool zoom_nr_release;
     uint8_t id[SA_IDLEN];
 };
 
@@ -227,6 +231,164 @@ static bool sa_ram_range(hwaddr addr, hwaddr len, bool write)
                                  &span, write, MEMTXATTRS_UNSPECIFIED);
     return span >= len && memory_region_is_ram(mr) &&
            !memory_region_is_rom(mr) && !memory_region_is_ram_device(mr);
+}
+
+/*
+ * ILCE-6400 v2.00 SA1. The host writes the loader table at 0x63a7d24e
+ * and 0x63a7d27c. The field at +0x30 is a payload address, 512 bytes
+ * past the original Zoom NR container. Match the complete three files,
+ * including the header selected by 0x63a71cc8, before accepting a job.
+ * The release-only model uses no PCM data and never posts an interrupt.
+ */
+#define SA_ZNR_TABLE       0x23fe8180u
+#define SA_ZNR_STARTUP     0x23fea000u
+#define SA_ZNR_PRESET_LEN  0x4000u
+#define SA_ZNR_SHARE_LEN   0x200u
+#define SA_ZNR_RING_LEN    0x10e000u
+#define SA_ZNR_POLL_NS     (NANOSECONDS_PER_SECOND / 60) /* timing hypothesis */
+
+static bool sa_znr_match(hwaddr pa, size_t size, const char *sha256)
+{
+    g_autofree uint8_t *data = NULL;
+    g_autofree char *hash = NULL;
+
+    if (!sa_ram_range(pa, size, false)) {
+        return false;
+    }
+    data = g_malloc(size);
+    if (address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                           data, size) != MEMTX_OK) {
+        return false;
+    }
+    hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, size);
+    return g_str_equal(hash, sha256);
+}
+
+static bool sa_znr_programs(void)
+{
+    /* sa_zima_startup_minna1, sa_integenc and sa_zoom_nr respectively. */
+    return sa_znr_match(SA_ZNR_TABLE, 64,
+        "1a28d3ef91bc76c03f57bdf5b690bce00c110a95ebb6b5af0d2b9d40b0451a93") &&
+        sa_znr_match(SA_ZNR_STARTUP, 3204,
+        "05799cab8f2c231d267bfb8bfa4d46da0146f5b4363bf9caeb48da0ba512601c") &&
+        sa_znr_match(0xfe000000, 380804,
+        "be96d41105adf2e6eec8fcb61c0e6422e55ba634b1514918f0e5552bb36a6f67") &&
+        sa_znr_match(0xfe2cb680, 94212,
+        "0fb1cba28f5b84e366ebf8fefa7bf9e6991cad71f0db290042c9b8b3fd61b735");
+}
+
+static bool sa_znr_live(CxdSaState *s)
+{
+    return s->zoom_nr_release && s->movie_codec_hle && s->index == 3 &&
+           R(SA_RUN) == 1 && R(SA_GO) == 1 && R(SA_PROG) == 0x80000000 &&
+           R(SA_ENTRY) == SA_ZNR_STARTUP + 0x200 &&
+           R(SA_MBOX_B) == SA_ZNR_TABLE && R(SA_MBOX_A) == s->znr_share;
+}
+
+static bool sa_znr_request(CxdSaState *s, const uint8_t *data)
+{
+    uint32_t preset = ldl_le_p(data + 4);
+    uint32_t base = ldl_le_p(data + 0x1d0);
+    uint32_t first = ldl_le_p(data + 0x1e0);
+    uint32_t second = ldl_le_p(data + 0x1e4);
+
+    /* Only the observed mode-9 layout with an initially empty second ring. */
+    if (ldl_le_p(data) != 9 || ldl_le_p(data + 0x1c4) != 9 ||
+        ldl_le_p(data + 0x1c8) != 1 ||
+        ldl_le_p(data + 0x1cc) != s->znr_bank ||
+        ldl_le_p(data + 0x1fc) ||
+        preset != s->znr_share - SA_ZNR_PRESET_LEN ||
+        base < 0x04000000 || (base & 3) ||
+        (uint64_t)base + SA_ZNR_RING_LEN > preset ||
+        ldl_le_p(data + 0x1d4) != SA_ZNR_RING_LEN ||
+        ldl_le_p(data + 0x1d8) != base || ldl_le_p(data + 0x1dc) != base ||
+        ldl_le_p(data + 0x1e8) != base ||
+        ldl_le_p(data + 0x1ec) != SA_ZNR_RING_LEN ||
+        ldl_le_p(data + 0x1f0) != base || ldl_le_p(data + 0x1f4) != base ||
+        ((first | second) & 3) || first < base || second < base ||
+        first - base >= SA_ZNR_RING_LEN || second - base >= SA_ZNR_RING_LEN ||
+        !sa_ram_range(base, SA_ZNR_RING_LEN, false)) {
+        return false;
+    }
+
+    /* The selected SYSV value is the sole populated word in this interval. */
+    for (unsigned off = 8; off < 0x1c4; off += 4) {
+        if (ldl_le_p(data + off) != (off == 0x194 ? 5 : 0)) {
+            return false;
+        }
+    }
+    return sa_znr_match(preset, SA_ZNR_PRESET_LEN,
+        "7c0863a9acb35523c9574763096e140d8f1ecea3180cf9ce02ba81c3c79de913") &&
+        sa_znr_programs();
+}
+
+static bool sa_znr_store(CxdSaState *s, unsigned offset, uint32_t value)
+{
+    uint8_t word[4];
+
+    stl_le_p(word, value);
+    return address_space_write(&address_space_memory, s->znr_share + offset,
+                               MEMTXATTRS_UNSPECIFIED, word, sizeof(word)) ==
+           MEMTX_OK;
+}
+
+static void sa_znr_cancel(CxdSaState *s)
+{
+    timer_del(s->znr_timer);
+    s->znr_share = 0;
+    s->znr_bank = 0;
+}
+
+static void sa_znr_tick(void *opaque)
+{
+    CxdSaState *s = opaque;
+    uint8_t data[SA_ZNR_SHARE_LEN];
+
+    if (!sa_znr_live(s) || s->znr_bank > 1 ||
+        s->znr_share < 0x04000000 + SA_ZNR_PRESET_LEN ||
+        s->znr_share > 0x40000000 - sizeof(data) || (s->znr_share & 3) ||
+        !sa_ram_range(s->znr_share, sizeof(data), false) ||
+        address_space_read(&address_space_memory, s->znr_share,
+                           MEMTXATTRS_UNSPECIFIED, data,
+                           sizeof(data)) != MEMTX_OK) {
+        sa_znr_cancel(s);
+        return;
+    }
+    if (ldl_le_p(data + 0x1f8) == 2) {
+        /*
+         * Terminal controller iteration only. The stock program selects the
+         * next bank (0x5de00bf2), consumes the request (0x5de00c22) and
+         * publishes 3 last (0x5de00c6a). Its peer handles 1, 3, 2 without
+         * reading the PCM ring for this preset. Fail closed on other inputs.
+         */
+        if (!sa_znr_request(s, data) ||
+            !sa_ram_range(s->znr_share, sizeof(data), true) ||
+            !sa_znr_store(s, 0x1cc, s->znr_bank ^ 1) ||
+            !sa_znr_store(s, 0x1c8, 0) || !sa_znr_store(s, 0x1f8, 3)) {
+            qemu_log_mask(LOG_UNIMP, "cxd90014-sa3: unsupported Zoom NR "
+                          "release at 0x%08x\n", s->znr_share);
+            sa_znr_cancel(s);
+            return;
+        }
+        qemu_log_mask(LOG_UNIMP, "cxd90014-sa3: Zoom NR release at 0x%08x "
+                      "bank %u\n", s->znr_share, s->znr_bank);
+        s->znr_bank ^= 1;
+    }
+    timer_mod(s->znr_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              SA_ZNR_POLL_NS);
+}
+
+static void sa_znr_start(CxdSaState *s)
+{
+    sa_znr_cancel(s);
+    s->znr_share = R(SA_MBOX_A);
+    if (!sa_znr_live(s) || s->mask[0] != SA_ZMA1_BOOT_FACTOR ||
+        s->mask[2] != SA_ZMA1_BOOT_FACTOR || !sa_znr_programs()) {
+        s->znr_share = 0;
+        return;
+    }
+    timer_mod(s->znr_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              SA_ZNR_POLL_NS);
 }
 
 /*
@@ -1591,6 +1753,9 @@ static uint8_t sa_start_factor(CxdSaState *s)
 
 static void sa_start(CxdSaState *s)
 {
+    if (s->zoom_nr_release) {
+        sa_znr_start(s);
+    }
     s->zma1_ready = false;
     s->tanz_valid = false;
     s->starts++;
@@ -1656,6 +1821,9 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
     switch (w) {
     case SA_GO:
         R(w) = (R(w) & ~m) | (v & m);
+        if (!(R(w) & 1) && s->zoom_nr_release) {
+            sa_znr_cancel(s);
+        }
         if ((m & 1) && (v & 1) && !s->running) {
             if (R(SA_RUN) & 1) {
                 sa_start(s);
@@ -1669,6 +1837,7 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
         R(w) = (R(w) & ~m) | (v & m);
         if (!(R(w) & 1)) {
             s->zma1_ready = false;
+            sa_znr_cancel(s);
             timer_del(s->done);
             s->running = false;
             if (s->fill_desc || s->pending_op) {
@@ -1869,6 +2038,7 @@ static void sa_reset(DeviceState *dev)
     timer_del(s->done_b);
     timer_del(s->done_c);
     timer_del(s->aud_enc_timer);
+    sa_znr_cancel(s);
     memset(s->r, 0, sizeof(s->r));
     memset(s->mbox_out_a, 0, sizeof(s->mbox_out_a));
     memset(s->factor, 0, sizeof(s->factor));
@@ -1924,6 +2094,8 @@ static void sa_unrealize(DeviceState *dev)
     s->done_c = NULL;
     timer_free(s->aud_enc_timer);
     s->aud_enc_timer = NULL;
+    timer_free(s->znr_timer);
+    s->znr_timer = NULL;
 }
 
 static void sa_realize(DeviceState *dev, Error **errp)
@@ -1951,6 +2123,7 @@ static void sa_init(Object *obj)
     s->done_b = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done_b, s);
     s->done_c = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done_c, s);
     s->aud_enc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_aud_enc_tick, s);
+    s->znr_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_znr_tick, s);
 }
 
 static const Property sa_props[] = {
@@ -1965,6 +2138,7 @@ static const Property sa_props[] = {
     DEFINE_PROP_BOOL("zma1-jpeg-fill", CxdSaState, zma1_jpeg_fill, false),
     DEFINE_PROP_BOOL("zma1-jpeg-decode", CxdSaState, zma1_jpeg_decode, false),
     DEFINE_PROP_BOOL("movie-codec-hle", CxdSaState, movie_codec_hle, false),
+    DEFINE_PROP_BOOL("zoom-nr-release", CxdSaState, zoom_nr_release, false),
 };
 
 static bool sa_src_b_needed(void *opaque)
@@ -2044,6 +2218,38 @@ static const VMStateDescription vmstate_cxd_sa_aud_enc = {
     }
 };
 
+static bool sa_znr_needed(void *opaque)
+{
+    CxdSaState *s = opaque;
+
+    return timer_pending(s->znr_timer);
+}
+
+static int sa_znr_post_load(void *opaque, int version_id)
+{
+    CxdSaState *s = opaque;
+
+    if (!sa_znr_live(s) || s->znr_bank > 1 || !timer_pending(s->znr_timer)) {
+        sa_znr_cancel(s);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxd_sa_znr = {
+    .name = "cxd90014-sa/zoom-nr-release",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sa_znr_needed,
+    .post_load = sa_znr_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(znr_share, CxdSaState),
+        VMSTATE_UINT8(znr_bank, CxdSaState),
+        VMSTATE_TIMER_PTR(znr_timer, CxdSaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd_sa = {
     .name = "cxd90014-sa",
     .version_id = 1,
@@ -2064,6 +2270,7 @@ static const VMStateDescription vmstate_cxd_sa = {
         &vmstate_cxd_sa_src_b,
         &vmstate_cxd_sa_src_c,
         &vmstate_cxd_sa_aud_enc,
+        &vmstate_cxd_sa_znr,
         NULL
     }
 };
