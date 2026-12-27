@@ -534,6 +534,46 @@ on the Python path and `A6400_QEMU_DIR` pointing to the build tree.
 python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_imola_cold_channel.py -v
 ```
 
+#### ILCE-6400 boot and result mailboxes
+
+Two independent IMOLA properties exercise
+[the original result writer and interrupt-side consumer](https://github.com/AlphaPrism-dev/prism-research/blob/409e67a6fe7b42ea69a79fb848c19f01fc1d5407/docs/evidence/3600034-vcdcodec-result-ring.md).
+Both default off and require the ILCE-6400 movie clock. Select the same
+properties across VM saves. The optional mailbox subsection records the
+configuration, the next unread position and the outstanding endpoint.
+
+- `-global cxd90045-imola.boot-mailbox=on` routes BOOTED through
+  `0xf4004104` with word `0x81221310` and mask `0x100`. The ARM
+  handler selects group 255 and clears the word with a zero store.
+  The original model uses group 0, mask `0x10` and `0xf4004030`.
+- `-global cxd90045-imola.result-batching=on` publishes the existing
+  HLE result bytes into the measured four-group table at `0x81d80000`.
+  Each ring has 256 slots of 64 bytes. Publication can continue while
+  an earlier notification is outstanding. The handler clears the
+  selected word at +0x4030 through +0x403c, reads the indicated slots
+  and acknowledges the last one at +0x4010 through +0x401c.
+  A matching acknowledgement exposes the latest pending index.
+  The model reserves one empty slot and defers queued work when the
+  next write would overtake the reader.
+
+The result policy requires the measured table dimensions, per-group
+addresses, running VCD and a complete request. The current model
+accepts the exact observed return format, bit 31 OR the announced
+index. Wrong or premature returns do not release an outstanding
+notification. Neither property changes the encoder or assigns
+a channel. The 500 µs boot delay and result timers remain modeling
+choices. The native CPU experiment followed *error* results with INIT
+pending. Applying the same delivery mechanism to the existing modeled
+video results is a hypothesis. No successful native INIT, native output
+serial or physical IRQ timing is implied.
+
+Run the boot-port, grouped results, wrap, finite-queue, shutdown and
+fresh-process VM restore controls with the same environment as above.
+
+```sh
+python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_imola_result_mailbox.py -v
+```
+
 #### Experimental 24p display cadence
 
 For repeated ILCE-6400 4K 24p movies, add
