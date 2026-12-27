@@ -46,6 +46,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 QEMU = Path(os.environ.get("A6400_QEMU_DIR",
                            str(Path.home() / "sony-a6400-qemu-11.1.3"))) / "build/qemu-system-arm"
@@ -60,6 +61,12 @@ RES = [0x81002000, 0x81004000, 0x81210000, 0x81310000]
 BLK1, BLK2 = 0x81005000, 0x81006000
 AUG_NONVCL, AUG_VCL = 0x81007000, 0x81007040
 ES_BASE, ES_SIZE = 0x90000000, 0x06400000
+
+VPH = 0xF3440000
+VPH_TICK_NS = 1_000_000_000 // 60
+# Observed ILCE-6400 mode 4 -> 6 writes, including all three banks.
+VPH_24P = {0x108: 0x10, 0x100: 0x21010000, 0x1E4: 0x10002,
+           0x15C: 0x1090000, 0x19C: 0x1090000, 0x1EC: 0x1090000}
 
 # Captured in a stock E0786 movie run (HD 59.94p, 50M): ENC_START w1 / w2 blocks.
 STOCK_W1 = bytes.fromhex("0100000000000000000000008007000038040000800700000000000200000000")
@@ -413,6 +420,109 @@ class ImolaCodecLimits(unittest.TestCase):
                     self.assertEqual(frames, list(range(frames[0], frames[0] + 6)))
                 finally:
                     q.close()
+
+    def test_24p_display_cadence_uses_vsync_and_the_programmed_format(self):
+        status = VPH + 0x11C
+        background = 0xA5F0F0F8
+        machine = "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on"
+        for enabled in (False, True):
+            extra = ["-global", "cxd90014-vph.movie-24p-cadence=on"] if enabled else []
+            with self.subTest(enabled=enabled):
+                q = Qtest(extra, machine)
+                try:
+                    q.writel(status, background)
+                    for reg, value in VPH_24P.items():
+                        q.writel(VPH + reg, value)
+                    self.assertEqual(q.readl(status), background)
+                    joint = []
+                    for tick in range(1, 81):
+                        q.cmd(f"clock_step {VPH_TICK_NS - 1}")
+                        previous = q.readl(status)
+                        q.cmd("clock_step 1")
+                        word = q.readl(status)
+                        expected = ((tick % 10) << 8) | (tick % 8) if enabled else 0
+                        self.assertEqual(word, background | expected)
+                        self.assertEqual(q.readl(status), word)
+                        self.assertEqual(previous != word, enabled)
+                        if word & 0xF07 == 0x907:
+                            joint.append(tick)
+                    self.assertEqual(joint, [39, 79] if enabled else [])
+
+                    # Preserve stored status bits outside the measured configuration.
+                    q.writel(status, background | 0x506)
+                    for reg, value in VPH_24P.items():
+                        q.cmd(f"clock_step {VPH_TICK_NS}")
+                        self.assertEqual(q.readl(status), background | (0x101 if enabled else 0x506))
+                        q.writel(VPH + reg, value ^ 1)
+                        self.assertEqual(q.readl(status), background | 0x506)
+                        q.cmd(f"clock_step {VPH_TICK_NS}")
+                        self.assertEqual(q.readl(status), background | 0x506)
+                        q.writel(VPH + reg, value)
+                        self.assertEqual(q.readl(status), background | (0 if enabled else 0x506))
+                finally:
+                    q.close()
+
+    @unittest.skipUnless(QEMU.with_name("qemu-img").is_file(), "needs the matching qemu-img")
+    def test_24p_display_cadence_restores_an_active_phase_and_clears_an_absent_one(self):
+        helpers = Path(__file__).resolve().parents[1] / "tools"
+        with patch.object(sys, "path", [str(helpers), *sys.path]):
+            from rear_panel import Qmp
+
+        with tempfile.TemporaryDirectory(prefix="vph-", dir="/tmp") as tmp:
+            sock = Path(tmp) / "monitor"
+            image = Path(tmp) / "test.qcow2"
+            subprocess.run([QEMU.with_name("qemu-img"), "create", "-q", "-f", "qcow2",
+                            image, "32M"], check=True, timeout=10)
+            for first in (True, False):
+                q = Qtest(["-global", "cxd90014-vph.movie-24p-cadence=on",
+                           "-qmp", f"unix:{sock},server=on,wait=off",
+                           "-drive", f"if=none,id=case,file={image},format=qcow2"],
+                          "sony-a6400,movie-codec-hle=on,audio-io=on,movie-60p-clock=on")
+                try:
+                    client = Qmp(sock, q.proc)
+                    try:
+                        client.socket.settimeout(30)
+
+                        def hmp(command):
+                            result = client.command("human-monitor-command", **{"command-line": command})
+                            self.assertEqual(result.strip(), "")
+
+                        if first:
+                            hmp("savevm idle")
+                            for reg, value in VPH_24P.items():
+                                q.writel(VPH + reg, value)
+                        # qtest keeps its own virtual time across loadvm. Match the
+                        # save instant so the restored timer has one tick left.
+                        for _ in range(37):
+                            q.cmd(f"clock_step {VPH_TICK_NS}")
+                        if first:
+                            self.assertEqual(q.readl(VPH + 0x11C), 0x705)
+                            hmp("savevm active")
+                            q.writel(VPH + 0x100, 0)
+                        hmp("loadvm active")
+                        self.assertEqual(q.readl(VPH + 0x11C), 0x705)
+                        for expected in (0x806, 0x907, 0, 0x101):
+                            q.cmd(f"clock_step {VPH_TICK_NS}")
+                            self.assertEqual(q.readl(VPH + 0x11C), expected)
+                        hmp("loadvm idle")
+                        for reg, value in VPH_24P.items():
+                            q.writel(VPH + reg, value)
+                        self.assertEqual(q.readl(VPH + 0x11C), 0)
+                    finally:
+                        client.close()
+                finally:
+                    q.close()
+
+    def test_24p_display_cadence_refuses_other_board_clocks(self):
+        for machine in ("sony-a6400", "sony-a7c"):
+            with self.subTest(machine=machine):
+                result = subprocess.run(
+                    [str(QEMU), "-M", machine, "-global", "cxd90014-vph.movie-24p-cadence=on",
+                     "-accel", "qtest", "-display", "none", "-serial", "none", "-net", "none",
+                     "-monitor", "none", "-qtest", "stdio"],
+                    input=b"", capture_output=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"movie-24p-cadence needs", result.stderr)
 
     def test_4k30_clock_refuses_missing_board_or_codec_policy(self):
         for machine, limits in (("sony-a6400", True), ("sony-a7c", True),

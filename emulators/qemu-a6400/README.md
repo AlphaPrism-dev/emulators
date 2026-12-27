@@ -487,10 +487,38 @@ on some repeat attempts. Keep the same properties across migration.
 
 The shutdown behavior is an explicit model assumption. A successful
 restart requires two complete channel lifecycles, two closed-card files
-and independent checks of both streams. Some repeat attempts, especially
-24p, still reached channel creation without a new encoder start.
+and independent checks of both streams. Some repeat attempts still
+reached channel creation without a new encoder start.
 The [optional VFX reduction](https://github.com/AlphaPrism-dev/emulators/pull/22)
 addresses an independent thumbnail failure before the preview returns.
+
+#### Experimental 24p display cadence
+
+For repeated ILCE-6400 4K 24p movies, add
+`-global cxd90014-vph.movie-24p-cadence=on` to the field, audio,
+restart and thumbnail options above. The default is off. The switch
+requires the ILCE-6400 movie clock. Keep it unchanged across migration.
+
+On the first return from 24p the guest requests display mode 4 while
+mode 6 is active. Its VPH handler checks bits 2:0 for 7 and bits 11:8
+for 9 at `0xf344011c`. With both fields still zero, the display
+transition stays pending and the next rate request cannot take the
+VDF semaphore. The encoder can open a channel in this state.
+
+The option advances two counters on the existing output vsync. They
+run only for the measured control and format words at offsets
+`0x100`, `0x108`, `0x15c`, `0x19c`, `0x1e4` and `0x1ec`.
+The guest programs 9 in all three format banks. The proposed periods
+of ten and eight ticks and their alignment are model assumptions.
+Reads neither advance the counters nor change other bits. Leaving the
+configuration resets the phase. An optional VMState subsection saves
+a nonzero phase.
+
+In the [F01 study](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
+the original guest completed five recordings at each 24p preset.
+The guest still makes the mode change, releases the semaphore and
+starts each movie. There is no physical waveform measurement or
+guarantee that every recording will complete.
 
 #### Audio stop and state
 
