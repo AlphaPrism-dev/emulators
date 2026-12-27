@@ -8497,6 +8497,21 @@ static void sony_set_movie_codec_hle(Object *obj, bool enabled, Error **errp)
 static bool sony_a6400_dfe_sensor;
 static bool sony_a6400_dfe_path_end;
 static bool sony_a6400_sysv_cold;
+static bool sony_a6400_ccnr_movie_stripes;
+
+static bool sony_get_ccnr_movie_stripes(Object *obj, Error **errp)
+{
+    return sony_a6400_ccnr_movie_stripes;
+}
+
+static void sony_set_ccnr_movie_stripes(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "ccnr-movie-stripes is a startup option");
+        return;
+    }
+    sony_a6400_ccnr_movie_stripes = enabled;
+}
 
 static bool sony_get_dfe_path_end(Object *obj, Error **errp)
 {
@@ -8632,6 +8647,14 @@ static void sony_a6400_init(MachineState *machine)
         body = &sony_body_profiles[0];
     }
     sony_active_body = body;
+    if (sony_a6400_ccnr_movie_stripes &&
+        (strcmp(mc->name, "sony-a6400") ||
+         strcmp(body->target_id, "ilce_6400") ||
+         !sony_a6400_movie_codec_hle)) {
+        error_report("ccnr-movie-stripes=on requires ILCE-6400 "
+                     "and movie-codec-hle=on");
+        exit(1);
+    }
     sony_a6400_hdmi_cec_dev = NULL;
     sony_a6400_caif = NULL;
     sony_a6400_caif_rx_active = false;
@@ -9579,7 +9602,8 @@ static void sony_a6400_init(MachineState *machine)
             object_property_add_child(OBJECT(machine), ccnr_units[k].name,
                                       OBJECT(ccnr));
             sysbus_realize_and_unref(SYS_BUS_DEVICE(ccnr), &error_fatal);
-            cxd90045_ccnr_set_source(ccnr, &sony_a6400_lv_src);
+            cxd90045_ccnr_set_source(ccnr, &sony_a6400_lv_src,
+                                     sony_a6400_ccnr_movie_stripes);
             sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ccnr), 0,
                                     ccnr_units[k].base, -400);
             sysbus_connect_irq(SYS_BUS_DEVICE(ccnr), 0,
@@ -10414,6 +10438,13 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "dfe-sensor",
         "Enable stateful CXD90045 DFE sensor front-end (Leo CRG, DFE mailbox, "
         "DfeTop, SyncSeq, DrvSGC0/1, P2S frame-sync gate, SLVS-EC, RdcW0)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "ccnr-movie-stripes",
+                                   sony_get_ccnr_movie_stripes,
+                                   sony_set_ccnr_movie_stripes);
+    object_class_property_set_description(OBJECT_CLASS(mc),
+        "ccnr-movie-stripes",
+        "ILCE-6400: place the two 4K CCNR outputs in separate columns "
+        "of the test image (requires movie-codec-hle=on)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-path-end",
                                    sony_get_dfe_path_end,
                                    sony_set_dfe_path_end);

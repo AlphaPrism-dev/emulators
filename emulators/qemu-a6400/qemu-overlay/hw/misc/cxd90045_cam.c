@@ -2385,6 +2385,8 @@ struct Cxd90045CcnrState {
     const Cxd90045LiveViewSource *lv_src;
     uint8_t *lv_cache;
     uint32_t lv_cache_w, lv_cache_h;
+    uint32_t lv_cache_frame_w, lv_cache_x;
+    bool movie_stripes;
     uint32_t kicks_logged;
 };
 
@@ -2410,31 +2412,75 @@ static bool ccnr_is_idle_poll_reg(hwaddr w)
 #define CCNR_OUT_PITCH 0x002Cu
 #define CCNR_OUT_Y     0x04A4u
 
+/*
+ * E1300028: the two ILCE-6400 outputs are 1920 bytes apart, but the
+ * local working widths include a 64-column margin. Treat the two
+ * programmed 1920-wide active rectangles as adjacent luma columns.
+ * This is a layout hypothesis for test images. It does not model
+ * the physical filter, the input margin or the reference surfaces.
+ */
+static bool ccnr_movie_stripe(const Cxd90045CcnrState *s, uint32_t base)
+{
+    const uint32_t *r = s->regs;
+    unsigned side;
+    uint32_t first;
+
+    if (!s->movie_stripes || (s->mmio_base != 0xf3850000 &&
+                             s->mmio_base != 0xf3950000)) {
+        return false;
+    }
+    side = s->mmio_base == 0xf3950000;
+    first = 0x27000000 + 1920 * side;
+    if (base < first || (base - first) % (3840 * 2160) ||
+        (base - first) / (3840 * 2160) >= 6) {
+        return false;
+    }
+    return r[CCNR_OUT_W / 4] == 1984 && r[CCNR_OUT_H / 4] == 2160 &&
+           r[CCNR_OUT_PITCH / 4] == 1984 && r[0x30 / 4] == 540 &&
+           r[0xa0 / 4] == side && r[0xf8 / 4] == 1856 * side &&
+           r[0x46c / 4] == 7680 && r[0x4b0 / 4] == 64 * (1 + side) &&
+           r[0x1c00 / 4] == 1 && r[0x1c04 / 4] == 2 - side &&
+           r[0x1c30 / 4] == side &&
+           r[0x2028 / 4] == 1920 && r[0x202c / 4] == 540 &&
+           r[0x3028 / 4] == 1920 && r[0x302c / 4] == 2160;
+}
+
 static void ccnr_fill_output(Cxd90045CcnrState *s)
 {
     uint32_t w = s->regs[CCNR_OUT_W >> 2], h = s->regs[CCNR_OUT_H >> 2];
     uint32_t pitch = s->regs[CCNR_OUT_PITCH >> 2], base = s->regs[CCNR_OUT_Y >> 2];
+    uint32_t x0 = 0, frame_w = w;
 
     if (s->kicks_logged < 16) {
         s->kicks_logged++;
         fprintf(stderr, "[CCNR] 0x%08" HWADDR_PRIx " kick out w=%u h=%u pitch=%u y=0x%08x\n",
                 s->mmio_base, w, h, pitch, base);
     }
+    if (ccnr_movie_stripe(s, base)) {
+        w = s->regs[0x3028 / 4];
+        x0 = s->regs[0xa0 / 4] * w;
+        frame_w = pitch = 2 * w;
+    }
     if (!s->lv_src || s->lv_src->kind == CXD90045_LV_NONE ||
-        w < 16 || w > 4096 || h < 16 || h > 4096 || pitch < w || pitch > 16384 ||
-        base < 0x04800000u || (uint64_t)base + (uint64_t)pitch * (h - 1) + w > 0x40000000ULL) {
+        w < 16 || w > 4096 || h < 16 || h > 4096 || pitch < w ||
+        pitch > 16384 || base < 0x04800000u ||
+        (uint64_t)base + (uint64_t)pitch * (h - 1) + w > 0x40000000ULL) {
         return;
     }
-    if (!s->lv_cache || s->lv_cache_w != w || s->lv_cache_h != h) {
+    if (!s->lv_cache || s->lv_cache_w != w || s->lv_cache_h != h ||
+        s->lv_cache_frame_w != frame_w || s->lv_cache_x != x0) {
         g_free(s->lv_cache);
         s->lv_cache = g_malloc((size_t)w * h);
         for (uint32_t y = 0; y < h; y++) {
             for (uint32_t x = 0; x < w; x++) {
-                s->lv_cache[(size_t)y * w + x] = cxd90045_liveview_sample(s->lv_src, x, y, w, h);
+                s->lv_cache[(size_t)y * w + x] =
+                    cxd90045_liveview_sample(s->lv_src, x0 + x, y, frame_w, h);
             }
         }
         s->lv_cache_w = w;
         s->lv_cache_h = h;
+        s->lv_cache_frame_w = frame_w;
+        s->lv_cache_x = x0;
     }
     if (pitch == w) {
         address_space_write(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED,
@@ -2447,9 +2493,14 @@ static void ccnr_fill_output(Cxd90045CcnrState *s)
     }
 }
 
-void cxd90045_ccnr_set_source(DeviceState *dev, const Cxd90045LiveViewSource *src)
+void cxd90045_ccnr_set_source(DeviceState *dev,
+                             const Cxd90045LiveViewSource *src,
+                             bool movie_stripes)
 {
-    CXD90045_CCNR(dev)->lv_src = src;
+    Cxd90045CcnrState *s = CXD90045_CCNR(dev);
+
+    s->lv_src = src;
+    s->movie_stripes = movie_stripes;
 }
 
 static void ccnr_update_irq(Cxd90045CcnrState *s)
