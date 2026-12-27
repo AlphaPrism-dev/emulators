@@ -714,21 +714,6 @@ on the virtual clock, using a 36 MHz source inferred in E0568. Event A
 latches status bit 0 and, when enabled, raises IRQ 35. The experiment
 covers the input event and leaves CamPig IRQ 36 and Ydet data unmodelled.
 
-### Experimental live-view input
-
-Set `LIVEVIEW_SOURCE=bars` to enable Sgc1 raster completion, CamPig/Ydet, and
-RC0 DMA. `ramp` selects a different built-in test image; `pgm:/absolute/path`
-uses a binary P5 grayscale image with an 8-bit maxval. `none` supplies a
-black scene with the models enabled. Leave `LIVEVIEW_SOURCE` unset to keep
-the default machine. The two diagnostic switches above are not required
-when the live-view model is enabled.
-
-The same test image's luma also goes to the movie frames: when av-cam
-kicks the CCNR engine (`0xF3850000`) with a DRAM output plane, the model
-writes it there, so the panel shows the image while a movie records
-([E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md)).
-The CCNR model writes luma only.
-
 ### ILCE-6400 movie stripes
 
 On ILCE-6400 v2.00, a 4K movie programs both CCNR units. Each local
@@ -764,6 +749,21 @@ The qtests require only the built emulator and generated test data.
 export A6400_QEMU_DIR=/path/to/the/built/qemu
 python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_ccnr_stripes.py -v
 ```
+
+### Experimental live-view input
+
+Set `LIVEVIEW_SOURCE=bars` to enable Sgc1 raster completion, CamPig/Ydet, and
+RC0 DMA. `ramp` selects a different built-in test image; `pgm:/absolute/path`
+uses a binary P5 grayscale image with an 8-bit maxval. `none` supplies a
+black scene with the models enabled. Leave `LIVEVIEW_SOURCE` unset to keep
+the default machine. The two diagnostic switches above are not required
+when the live-view model is enabled.
+
+The same test image's luma also goes to the movie frames: when av-cam
+kicks the CCNR engine (`0xF3850000`) with a DRAM output plane, the model
+writes it there, so the panel shows the image while a movie records
+([E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md)).
+The CCNR model writes luma only.
 
 The CamPig/AIF overlay retains the a5000 model attribution and is licensed
 under GPL-2.0-or-later; see [COPYING](COPYING).
