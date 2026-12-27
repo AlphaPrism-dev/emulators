@@ -18,6 +18,8 @@ from rear_panel import Qmp, hmp_cmd
 from test_qemu_imola_codec_limits import (
     AUG_NONVCL,
     AUG_VCL,
+    BLK1,
+    BLK2,
     ES_BASE,
     IMOLA,
     QEMU,
@@ -130,6 +132,19 @@ class StaticLuma(unittest.TestCase):
         self.assertEqual(access_unit(vcd.q)[1], 104271)
         descriptor(vcd.q, base=OPA+1024)
         self.assertEqual(picture(vcd, 1, opa=OPA+1024), 0x10000)
+
+    def test_group_zero_requires_a_matching_allocator(self):
+        vcd = self.start()
+        q = vcd.q
+        # A misrouted START alone cannot select the separate cold policy.
+        self.assertEqual(vcd.send(0, 0x1E, words={0: 0x200, 1: BLK1, 2: BLK2}), 0x10000)
+        first = OPA - 0x80000
+        descriptor(q, base=first)
+        q.write(ES_BASE, b"preserve")
+        q.writel(IMOLA+0x4020, 0)
+        self.assertEqual(vcd.send(0, 0x1F, words={2: first, 7: AUG_NONVCL, 8: AUG_VCL}), 0)
+        self.assertEqual(q.read(ES_BASE, 8), b"preserve")
+        self.assertEqual(q.readl(IMOLA+0x4208), 0)
 
     def test_unmatched_inputs_do_not_publish_any_result(self):
         vcd = self.start()

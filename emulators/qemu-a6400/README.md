@@ -787,6 +787,13 @@ checks the channel pool, descriptor, picture ordinal and frame extent.
 Only the measured luma path is consumed. Chroma is neutral (128).
 The last visible HD line extends through the coded padding.
 
+With the optional [cold allocator](https://github.com/AlphaPrism-dev/emulators/pull/21)
+enabled, group zero has its own measured OPA pool at `0x81e8ea00`.
+The first picture descriptor is at `0x81e8fa00` after the four
+start reservations. The same channel, pointer alignment, plane,
+ordinal and scene checks apply. With the ordinary allocator, a
+group-zero picture fails even if the command and descriptor agree.
+
 An intra slice uses an exact vertical or horizontal prediction where
 possible and literal I_PCM blocks elsewhere. Deblocking is disabled
 in this mode. If an intra picture exceeds the nominal byte target,

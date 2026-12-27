@@ -1253,7 +1253,9 @@ static uint8_t *imola_read_luma(CxdImolaState *s, unsigned core,
     g_autoptr(GChecksum) sum = NULL;
     g_autofree uint8_t *image = NULL;
 
-    if (!s->cl_valid || !core || core > 3 || core != s->enc_ch_id ||
+    /* Only the separate cold-channel allocator starts with group zero. */
+    if (!s->cl_valid || (!core && s->next_ch_id != 0) ||
+        core > 3 || core != s->enc_ch_id ||
         cmd[0] != core || cmd[4] != core || cmd[5] != s->enc_seq_id ||
         lduw_le_p(cmd + 6) != (uint16_t)s->enc_frame_idx ||
         !imola_luma_layout(s) ||
