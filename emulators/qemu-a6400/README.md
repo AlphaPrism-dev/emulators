@@ -354,6 +354,35 @@ the share address, retained bank and absolute timer deadline. Use the
 same property on both ends of a migration. The subsection is absent
 while idle.
 
+#### Interior start positions
+
+The existing release policy requires all four start positions at the
+ring base. For the separate recorded interior case, add
+`-global cxd90014-sa.zoom-nr-interior-start=on` to the options
+above. It defaults off and requires both `movie-codec-hle` and
+`zoom-nr-release`. Keep all three properties unchanged on restore.
+
+[The original ARM queries and DSP replay](https://github.com/AlphaPrism-dev/prism-research/pull/1667)
+separate both ring bounds from the four initial positions. The
+additional path accepts only the observed share at `0x3e978400`,
+ring at `0x3e842400`, bank 0 and four equal, word-aligned positions
+strictly inside the ring. The unused producer must still point
+3,200 bytes beyond that position with a single wrap. All mode,
+start, request, program, preset and both producer checks still apply.
+The timer and terminal store sequence are unchanged.
+
+The [earlier control](https://github.com/AlphaPrism-dev/prism-research/blob/5723ddd22695eb641e9a11a3c34576a333231f11/docs/evidence/6400011-static-luma-series.md)
+retains a failed release on movie three of lu2-30. Two independent
+qtests load the corresponding 512-byte cuts and compare the entire
+result with the original DSP. The base-only policy leaves both
+requests pending. With the new property the digests match the
+original controller and worker. This tests the measured states.
+The order that produced those entries in that run remains unknown.
+
+Set `A6400_ZOOM_NR_TERMINAL` to the original private
+`lu2-30/zoom-nr` folder for the two byte comparisons. The other
+checks use locally constructed shares and the inputs below.
+
 #### Inputs and setup
 
 Run from the emulator repository root with `A6400_QEMU_DIR` set to

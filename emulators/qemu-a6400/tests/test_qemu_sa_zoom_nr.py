@@ -32,6 +32,8 @@ SPAN = 0x10E000
 TICK = 1_000_000_000 // 60
 SABIN = os.environ.get("A6400_SABIN_DIR")
 PARAMS = os.environ.get("A6400_ZOOM_NR_PRESET")
+TERMINAL = os.environ.get("A6400_ZOOM_NR_TERMINAL")
+INTERIOR = ("-global", "cxd90014-sa.zoom-nr-interior-start=on")
 PROGRAMS = (
     (START, "sa_zima_startup_minna1", 3204,
      "05799cab8f2c231d267bfb8bfa4d46da0146f5b4363bf9caeb48da0ba512601c"),
@@ -76,6 +78,13 @@ def request(bank=0, signal=2, first=0x5C438, second=0xA28):
     return bytes(data)
 
 
+def interior(offset, bank=0):
+    data = bytearray(request(bank=bank, second=(offset + 3200) % SPAN))
+    for k in (0x1D8, 0x1DC, 0x1F0, 0x1F4):
+        struct.pack_into("<I", data, k, RING + offset)
+    return bytes(data)
+
+
 def expected(data):
     result = bytearray(data)
     for off, value in ((0x1CC, data[0x1CC] ^ 1), (0x1C8, 0), (0x1F8, 3)):
@@ -116,6 +125,23 @@ class Board(unittest.TestCase):
 
 @unittest.skipUnless(QEMU.is_file(), "build the a6400 QEMU with setup-qemu.sh")
 class PublicControls(Board):
+    def test_interior_option_needs_both_other_properties(self):
+        for option in ("movie-codec-hle", "zoom-nr-release"):
+            result = subprocess.run(
+                [str(QEMU), "-M", "sony-a6400", "-display", "none", "-serial", "none",
+                 "-monitor", "none", "-accel", "qtest", "-net", "none", *INTERIOR,
+                 "-global", f"cxd90014-sa.{option}=on", "-qtest", "stdio"],
+                input=b"", check=False, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"zoom-nr-interior-start needs", result.stderr)
+
+    def test_interior_needs_authentic_programs(self):
+        q = self.board(extras=INTERIOR)
+        q.write(SHARE, interior(6408))
+        boot(q)
+        step(q, 4*TICK)
+        self.assertEqual(q.read(SHARE, 512), interior(6408))
+
     def test_blank_programs_leave_request_untouched(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
@@ -138,6 +164,75 @@ class VerifiedPrograms(Board):
     @classmethod
     def setUpClass(cls):
         cls.images = inputs()
+
+    def test_interior_requires_explicit_opt_in(self):
+        for option in ((), ("-global", "cxd90014-sa.zoom-nr-interior-start=off"), INTERIOR):
+            with self.subTest(option=option):
+                q = self.board(extras=option)
+                before = interior(6408)
+                q.write(SHARE, before)
+                boot(q)
+                step(q, TICK-1)
+                self.assertEqual(q.read(SHARE, 512), before)
+                step(q, 1)
+                self.assertEqual(q.read(SHARE, 512), expected(before) if option == INTERIOR else before)
+
+    def test_interior_alignment_bounds_and_retained_peer(self):
+        q = self.board(extras=INTERIOR)
+        for offset in (-4, 1, 4, 8, 6408, 0x5000, SPAN//2, SPAN-6400, SPAN-4, SPAN, SPAN+4):
+            with self.subTest(offset=offset):
+                valid = 0 < offset < SPAN and offset % 4 == 0
+                before = interior(offset)
+                q.write(SHARE, before)
+                q.writel(RING, 0x12345678)
+                q.writel(RING+SPAN-4, 0x56789ABC)
+                boot(q)
+                step(q)
+                self.assertEqual(q.read(SHARE, 512), expected(before) if valid else before)
+                self.assertEqual(q.readl(RING), 0x12345678)
+                self.assertEqual(q.readl(RING+SPAN-4), 0x56789ABC)
+                q.writel(SA1+4, 0)
+                q.writel(SA1, 0)
+
+    def test_interior_needs_all_four_positions_and_the_unused_producer(self):
+        q = self.board(extras=INTERIOR)
+        for field in (0x1D8, 0x1DC, 0x1F0, 0x1F4, 0x1E4, 0x1E8, 0x1EC, 0x1FC):
+            with self.subTest(field=hex(field)):
+                before = bytearray(interior(6408))
+                before[field] ^= 4
+                q.write(SHARE, before)
+                boot(q)
+                step(q)
+                self.assertEqual(q.read(SHARE, 512), before)
+                q.writel(SA1+4, 0)
+                q.writel(SA1, 0)
+        q.write(SHARE, request())
+        boot(q)
+        step(q)
+        self.assertEqual(q.read(SHARE, 512), expected(request()))
+        before = interior(6408, bank=1)
+        q.write(SHARE, before)
+        step(q)
+        self.assertEqual(q.read(SHARE, 512), before)
+
+    @unittest.skipUnless(TERMINAL, "set A6400_ZOOM_NR_TERMINAL to the retained QMP directory")
+    def test_both_pinned_intermediate_and_end_cuts_against_original_dsp(self):
+        for name, old, new in (
+            ("c3record", "f4876827ca12d06eea240d1396fda64448db92a63792c7888c3ba37aed68556e",
+             "80ad6c0a0024031f951ea83e596952f31599b4c21b548340e48bfb39c1553326"),
+            ("c3c", "e377ea83f627d0d7d9505cf7361e163d4bb198020f45b8a7f88af560f802cd79",
+             "a58f5b93b50db58f535991b131f15c04017cc778b2598ed791d384ee20805dd2"),
+        ):
+            before = checked(Path(TERMINAL) / f"{name}-3e978400.bin", 512, old)
+            for enabled in (False, True):
+                with self.subTest(cut=name, enabled=enabled):
+                    q = self.board(extras=INTERIOR if enabled else ())
+                    q.write(SHARE, before)
+                    boot(q)
+                    step(q)
+                    after = q.read(SHARE, 512)
+                    self.assertEqual(hashlib.sha256(after).hexdigest(), new if enabled else old)
+                    self.assertEqual(after, expected(before) if enabled else before)
 
     def test_two_terminal_iterations_and_no_other_writes(self):
         q = self.board()

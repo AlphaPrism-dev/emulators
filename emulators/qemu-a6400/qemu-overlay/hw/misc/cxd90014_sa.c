@@ -197,6 +197,7 @@ struct CxdSaState {
     bool zma1_jpeg_decode;
     bool movie_codec_hle;
     bool zoom_nr_release;
+    bool zoom_nr_interior_start;
     uint8_t id[SA_IDLEN];
 };
 
@@ -285,6 +286,32 @@ static bool sa_znr_live(CxdSaState *s)
            R(SA_MBOX_B) == SA_ZNR_TABLE && R(SA_MBOX_A) == s->znr_share;
 }
 
+/*
+ * E1300032. The ARM start copies a single driver position to all four
+ * entries. A later update can move the selected producer independently.
+ * The additional case requires the original ring, bank zero and the
+ * unused producer still one measured 3200-byte step beyond that position.
+ */
+static bool sa_znr_positions(CxdSaState *s, const uint8_t *data,
+                             uint32_t base, uint32_t second)
+{
+    uint32_t origin = ldl_le_p(data + 0x1d8);
+    uint32_t offset = origin - base;
+
+    if (ldl_le_p(data + 0x1dc) != origin ||
+        ldl_le_p(data + 0x1f0) != origin ||
+        ldl_le_p(data + 0x1f4) != origin) {
+        return false;
+    }
+    if (origin == base) {
+        return true;
+    }
+    return s->zoom_nr_interior_start && !s->znr_bank &&
+           s->znr_share == 0x3e978400 && base == 0x3e842400 &&
+           !(offset & 3) && offset < SA_ZNR_RING_LEN &&
+           second == base + (offset + 3200) % SA_ZNR_RING_LEN;
+}
+
 static bool sa_znr_request(CxdSaState *s, const uint8_t *data)
 {
     uint32_t preset = ldl_le_p(data + 4);
@@ -301,10 +328,9 @@ static bool sa_znr_request(CxdSaState *s, const uint8_t *data)
         base < 0x04000000 || (base & 3) ||
         (uint64_t)base + SA_ZNR_RING_LEN > preset ||
         ldl_le_p(data + 0x1d4) != SA_ZNR_RING_LEN ||
-        ldl_le_p(data + 0x1d8) != base || ldl_le_p(data + 0x1dc) != base ||
+        !sa_znr_positions(s, data, base, second) ||
         ldl_le_p(data + 0x1e8) != base ||
         ldl_le_p(data + 0x1ec) != SA_ZNR_RING_LEN ||
-        ldl_le_p(data + 0x1f0) != base || ldl_le_p(data + 0x1f4) != base ||
         ((first | second) & 3) || first < base || second < base ||
         first - base >= SA_ZNR_RING_LEN || second - base >= SA_ZNR_RING_LEN ||
         !sa_ram_range(base, SA_ZNR_RING_LEN, false)) {
@@ -2102,6 +2128,12 @@ static void sa_realize(DeviceState *dev, Error **errp)
 {
     CxdSaState *s = CXD_SA(dev);
 
+    if (s->zoom_nr_interior_start &&
+        (!s->zoom_nr_release || !s->movie_codec_hle)) {
+        error_setg(errp, "cxd90014-sa: zoom-nr-interior-start needs "
+                   "zoom-nr-release=on and movie-codec-hle=on");
+        return;
+    }
     if (!s->core_id || strlen(s->core_id) != SA_IDLEN) {
         error_setg(errp, "cxd90014-sa: core-id must be %d characters",
                    SA_IDLEN);
@@ -2139,6 +2171,8 @@ static const Property sa_props[] = {
     DEFINE_PROP_BOOL("zma1-jpeg-decode", CxdSaState, zma1_jpeg_decode, false),
     DEFINE_PROP_BOOL("movie-codec-hle", CxdSaState, movie_codec_hle, false),
     DEFINE_PROP_BOOL("zoom-nr-release", CxdSaState, zoom_nr_release, false),
+    DEFINE_PROP_BOOL("zoom-nr-interior-start", CxdSaState,
+                     zoom_nr_interior_start, false),
 };
 
 static bool sa_src_b_needed(void *opaque)
