@@ -492,6 +492,48 @@ reached channel creation without a new encoder start.
 The [optional VFX reduction](https://github.com/AlphaPrism-dev/emulators/pull/22)
 addresses an independent thumbnail failure before the preview returns.
 
+#### Cold encoder allocation
+
+The separate `-global cxd90045-imola.cold-channel=on` switch models
+one encoder with a free group-zero slot at boot. It defaults off
+and requires `movie-restart=on`, `gop-fidelity=on` and their clock
+and codec prerequisites. Leave this option unchanged across VM saves.
+Omitting it keeps the rotating allocation above.
+
+The [ARM and MIPS study](https://github.com/AlphaPrism-dev/prism-research/blob/54deac575bc59f8bb075d2e502583705d01d4f50/docs/evidence/3600031-vcdcodec-activation.md)
+finds that the cold selector at `0x800dcbf0` returns index 0. The
+writer at `0x800dc78c` sets bit 31 separately from the index. The
+ARM poll at `0x639d380e` retries a raw zero. The CREATE consumer
+returns the eight-bit index from a nonzero response with a clear
+error field. The model applies this framing only to a validated
+CREATE on a fresh INIT. It leaves the existing HLE for INIT, the
+other command responses and the result delivery schedule in place.
+
+The supported ILCE-6400 request uses the control pair at
+`0x81d80100` and `0x81d80140`, a 3840 × 2160 allocation limit,
+the measured workspaces and a 100 MiB ES ring at `0xb3800000`.
+The guest's first free pool starts at `0x81e8ea00`. The two
+startup arguments and the independent picture and output pointers
+must use that pool. A second allocation, a malformed request,
+an unexpected command or a picture outside this lifecycle fails
+closed. Pending INIT results cannot be discarded to start CREATE.
+Normal release, close and END still require the final drain.
+
+In the [independent ARM replay](https://github.com/AlphaPrism-dev/prism-research/pull/1670),
+the guest reads `0x80000000` at `0xf4004020`, chooses lock
+`0x6805e7` and uses group zero for control, start, pictures and
+releases. The [closed-card collector](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
+checks repeat starts separately. These runs exercise an allocation
+hypothesis in the HLE. Physical channel ownership and the intervening
+device-side INIT handshake remain open.
+
+Run the local controls from this checkout with the research repository
+on the Python path and `A6400_QEMU_DIR` pointing to the build tree.
+
+```sh
+python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_imola_cold_channel.py -v
+```
+
 #### Experimental 24p display cadence
 
 For repeated ILCE-6400 4K 24p movies, add

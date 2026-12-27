@@ -48,6 +48,11 @@ enum ImolaCloseStep {
     IMOLA_NO_CLOSE, IMOLA_FINAL_PICTURE, IMOLA_CHANNEL_CLOSED, IMOLA_END
 };
 
+enum ImolaColdPhase {
+    IMOLA_COLD_BOOT, IMOLA_COLD_INIT, IMOLA_COLD_CREATED,
+    IMOLA_COLD_ACTIVE, IMOLA_COLD_REJECTED,
+};
+
 typedef struct ImolaResItem {
     uint8_t pkt[64];
     uint32_t ring_pa;
@@ -62,6 +67,8 @@ struct CxdImolaState {
     bool movie_4k24_clock;
     bool movie_restart;
     uint8_t close_step;
+    bool cold_channel;
+    uint8_t cold_phase;
     qemu_irq irq;
     QEMUTimer *boot_timer;
     QEMUTimer *res_timer;
@@ -1498,7 +1505,8 @@ static void imola_close_command(CxdImolaState *s, unsigned core,
     }
     if (core == 0 && cmd[1] == 0x11 && last == IMOLA_CHANNEL_CLOSED) {
         s->close_step = IMOLA_END;
-    } else if (core && cmd[4] == core && cmd[4] == s->enc_ch_id &&
+    } else if ((core || s->cold_channel) && cmd[4] == core &&
+               cmd[4] == s->enc_ch_id &&
                last == IMOLA_FINAL_PICTURE) {
         if (cmd[1] == 0x23) {
             s->close_step = IMOLA_FINAL_PICTURE;
@@ -1520,6 +1528,108 @@ static bool imola_drained(CxdImolaState *s)
         }
     }
     return true;
+}
+
+/*
+ * The 512-block channel-zero pool also supplies both result tables.
+ * The ARM free list can return blocks in a different order each lap.
+ */
+static bool imola_cold_blocks(const uint8_t cmd[64])
+{
+    uint32_t nested = ldl_le_p(cmd + 0x18);
+    uint32_t blocks[] = {
+        ldl_le_p(cmd + 0x10),
+        ldl_le_p(cmd + 0x24), ldl_le_p(cmd + 0x28),
+        ldl_le_p(cmd + 0x2c), ldl_le_p(cmd + 0x30),
+        nested,
+    };
+
+    unsigned count = nested ? ARRAY_SIZE(blocks) : ARRAY_SIZE(blocks) - 1;
+
+    for (unsigned i = 0; i < count; i++) {
+        if (blocks[i] - 0x81e8ea00u >= 0x80000u ||
+            (blocks[i] - 0x81e8ea00u) % 1024) {
+            return false;
+        }
+        for (unsigned j = 0; j < i; j++) {
+            if (blocks[i] == blocks[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Test the cold single-encoder allocation derived from the stock MIPS
+ * selector and response writer. Do not assign a second encoder or accept
+ * unknown workspaces. Group zero shares its control and picture slots.
+ */
+static bool imola_cold_command(CxdImolaState *s, unsigned core, uint32_t val,
+                               uint32_t pkt, uint32_t slot, uint32_t res,
+                               const uint8_t cmd[64])
+{
+    if (core || val != 0x80000000u || s->vcd_rst ||
+        pkt != 0x81d80000 || slot != pkt + 0x100 || res != pkt + 0x140 ||
+        cmd[0] || cmd[2] || cmd[3] || cmd[4]) {
+        return false;
+    }
+
+    switch (cmd[1]) {
+    case 0x0d: /* INIT. The tail can contain a previous command. */
+        if (s->cold_phase != IMOLA_COLD_BOOT || !imola_drained(s) ||
+            ldl_le_p(cmd + 8) != 0x03c00000 ||
+            ldl_le_p(cmd + 12) != 0x02f80000 ||
+            ldl_le_p(cmd + 16) != 0x00bb0000 ||
+            ldl_le_p(cmd + 28) != 0x00010001) {
+            return false;
+        }
+        s->cold_phase = IMOLA_COLD_INIT;
+        return true;
+    case 0x0f: /* CREATE_CH */
+        /* 0x639d268a and 0x639d268e write bytes 5 and 6 only. */
+        if (s->cold_phase != IMOLA_COLD_INIT || !imola_drained(s) ||
+            cmd[5] || cmd[6] ||
+            ldl_le_p(cmd + 8) != 0x08700f00 ||
+            ldl_le_p(cmd + 12) != 0x03010100 ||
+            ldl_le_p(cmd + 16) != 0x01000705 || ldl_le_p(cmd + 20) ||
+            ldl_le_p(cmd + 24) != 0xa7000000 ||
+            ldl_le_p(cmd + 28) != 0x06400000 ||
+            ldl_le_p(cmd + 32) != 0x82400000 ||
+            ldl_le_p(cmd + 36) != 0x00600000 ||
+            ldl_le_p(cmd + 40) != 0xb3800000 ||
+            ldl_le_p(cmd + 44) != 0x06400000 ||
+            ldl_le_p(cmd + 48) != 0xa1d91800 ||
+            ldl_le_p(cmd + 52) != 0x3f480) {
+            return false;
+        }
+        s->cold_phase = IMOLA_COLD_CREATED;
+        return true;
+    case 0x1e: /* ENC_START */
+        if (s->cold_phase != IMOLA_COLD_CREATED || cmd[5] ||
+            ldl_le_p(cmd + 12) != 0x81e8ea00 ||
+            ldl_le_p(cmd + 16) != 0x81e8ee00) {
+            return false;
+        }
+        s->cold_phase = IMOLA_COLD_ACTIVE;
+        return true;
+    case 0x1f: /* ENC_PICTURE */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               !s->close_step && cmd[5] == s->enc_seq_id &&
+               lduw_le_p(cmd + 6) == (uint16_t)s->enc_frame_idx &&
+               imola_cold_blocks(cmd);
+    case 0x23: /* Release one result */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               s->close_step <= IMOLA_FINAL_PICTURE;
+    case 0x10: /* DESTROY_CH */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               s->close_step == IMOLA_FINAL_PICTURE;
+    case 0x11: /* END */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               s->close_step == IMOLA_CHANNEL_CLOSED;
+    default:
+        return false;
+    }
 }
 
 static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
@@ -1548,6 +1658,19 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
     }
 
     uint8_t op = cmd[1];
+    if (s->cold_channel) {
+        s->mbox_cmd_ack[core] = 0;
+        if (!imola_cold_command(s, core, val, pkt_base, cmd_slot_pa,
+                                res_slot_pa, cmd)) {
+            qemu_log_mask(LOG_UNIMP, "cxd90045.imola: cold channel rejected "
+                          "op=0x%02x phase=%u core=%u close=%u\n",
+                          op, s->cold_phase, core, s->close_step);
+            s->cold_phase = IMOLA_COLD_REJECTED;
+            s->close_step = IMOLA_NO_CLOSE;
+            cl_report(s, "{\"ev\":\"cold_channel_rejected\"}");
+            return;
+        }
+    }
     if (s->movie_restart) {
         imola_close_command(s, core, cmd);
     }
@@ -1568,14 +1691,17 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
                   ldl_le_p(cmd + 40), ldl_le_p(cmd + 44));
 
     if (op == 0x0Fu) {
-        /* ImolaCreateCh: bits[23:16] = channel id (non-zero), low16 = 0 (OK) */
+        /* 0x800dc78c frames the result independently of bits 23:16. */
         uint8_t ch = s->next_ch_id;
-        s->next_ch_id = (ch >= 15u) ? 1u : (ch + 1u);
+        if (!s->cold_channel) {
+            s->next_ch_id = (ch >= 15u) ? 1u : (ch + 1u);
+        }
         s->enc_es_bus_base = ldl_le_p(cmd + 40);     /* w8: ES buffer RAM1 PA */
         s->enc_es_size = ldl_le_p(cmd + 44);         /* w9: ES buffer size */
         s->enc_es_wp = 0;
         s->enc_frame_idx = 0;
-        s->mbox_cmd_ack[core] = ((uint32_t)ch << 16);
+        s->mbox_cmd_ack[core] = ((uint32_t)ch << 16) |
+                                (s->cold_channel ? 0x80000000u : 0);
         if (s->codec_limits) {
             uint32_t w0 = ldl_le_p(cmd + 8);
             char js[200];
@@ -1611,6 +1737,11 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             }
             s->cl_idr_count = 0;
             cl_decode_start(s, cmd);
+            if (s->cold_channel && !s->cl_valid) {
+                s->mbox_cmd_ack[core] = 0;
+                s->cold_phase = IMOLA_COLD_REJECTED;
+                return;
+            }
         } else if (s->movie_60p_clock) {
             /* Clock selection also needs the timing words when rate
              * reporting and access-unit synthesis are disabled. */
@@ -1831,7 +1962,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
 
         if (is_final && s->codec_limits) {
             if (s->movie_restart && cl && au_written && !s->vcd_rst &&
-                core && cmd[0] == core && ch_id == core &&
+                (core || s->cold_channel) && cmd[0] == core && ch_id == core &&
                 ch_id == s->enc_ch_id) {
                 s->close_step = IMOLA_FINAL_PICTURE;
             }
@@ -1918,6 +2049,7 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
             timer_mod(s->boot_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
         } else {
+            s->cold_phase = IMOLA_COLD_BOOT;
             timer_del(s->boot_timer);
             timer_del(s->res_timer);
             memset(s->mbox_doorbell, 0, sizeof(s->mbox_doorbell));
@@ -1946,10 +2078,11 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
          */
         if (v == 0 && s->close_step == IMOLA_END && imola_drained(s)) {
             s->vcd_rst = 1;
+            s->cold_phase = IMOLA_COLD_BOOT;
             /*
-             * END retires the single encoder. Preserve the observed
-             * allocation order, but wrap before the fourth open can ask
-             * for core 4. Core 0 handles control, leaving slots 1..3.
+             * END retires the single encoder. The rotating policy must
+             * wrap before it can ask for core 4. Cold allocation reuses
+             * group zero after INIT and never advances next_ch_id.
              */
             if (s->next_ch_id >= IMOLA_CORES) {
                 s->next_ch_id = 1;
@@ -2028,7 +2161,8 @@ static void cxd90045_imola_reset(DeviceState *dev)
     s->irq_status = 0;
     s->irq_mask = 0;
     s->reg4104 = 0;
-    s->next_ch_id = 1;
+    s->cold_phase = IMOLA_COLD_BOOT;
+    s->next_ch_id = s->cold_channel ? 0 : 1;
     s->cmd_count = 0;
     s->enc_es_bus_base = 0;
     s->enc_es_size = 0;
@@ -2067,6 +2201,11 @@ static void cxd90045_imola_realize(DeviceState *dev, Error **errp)
     if (s->movie_4k24_clock && (!s->movie_60p_clock || !s->codec_limits)) {
         error_setg(errp, "cxd90045-imola: movie-4k24-clock needs the "
                    "ILCE-6400 movie-60p-clock and codec-limits=on");
+        return;
+    }
+    if (s->cold_channel && (!s->movie_restart || !s->gop_fidelity)) {
+        error_setg(errp, "cxd90045-imola: cold-channel needs "
+                   "movie-restart=on and gop-fidelity=on");
         return;
     }
     if (s->movie_restart && (!s->movie_60p_clock || !s->codec_limits)) {
@@ -2126,6 +2265,13 @@ static int cxd90045_imola_post_load(void *opaque, int version_id)
 
     (void)version_id;
     if (s->close_step > IMOLA_END || (s->close_step && !s->movie_restart)) {
+        return -EINVAL;
+    }
+    if (s->cold_channel != (s->next_ch_id == 0) ||
+        s->cold_phase > IMOLA_COLD_REJECTED ||
+        (!s->cold_channel && s->cold_phase) ||
+        (s->cold_channel && s->close_step &&
+         s->cold_phase != IMOLA_COLD_ACTIVE)) {
         return -EINVAL;
     }
     for (unsigned core = 0; core < IMOLA_CORES; core++) {
@@ -2226,6 +2372,23 @@ static const VMStateDescription vmstate_cxd90045_imola_fq = {
     }
 };
 
+static bool imola_cold_needed(void *opaque)
+{
+    CxdImolaState *s = opaque;
+    return s->cold_channel;
+}
+
+static const VMStateDescription vmstate_imola_cold = {
+    .name = "cxd90045-imola/cold-channel",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imola_cold_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(cold_phase, CxdImolaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool imola_restart_needed(void *opaque)
 {
     CxdImolaState *s = opaque;
@@ -2285,6 +2448,7 @@ static const VMStateDescription vmstate_cxd90045_imola = {
         &vmstate_cxd90045_imola_cl,
         &vmstate_cxd90045_imola_fq,
         &vmstate_imola_restart,
+        &vmstate_imola_cold,
         NULL
     }
 };
@@ -2295,6 +2459,7 @@ static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_BOOL("movie-4k30-clock", CxdImolaState, movie_4k30_clock, false),
     DEFINE_PROP_BOOL("movie-4k24-clock", CxdImolaState, movie_4k24_clock, false),
     DEFINE_PROP_BOOL("movie-restart", CxdImolaState, movie_restart, false),
+    DEFINE_PROP_BOOL("cold-channel", CxdImolaState, cold_channel, false),
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
     /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
     DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),
