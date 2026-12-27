@@ -313,64 +313,6 @@ replay receipts must separately prove it was the same card reopened
 in a fresh QEMU process. Current firmware playback and capture
 limits are in [E0650](../../docs/evidence/0650-qemu-virtual-media-gates.md).
 
-### Encode the ILCE-6400 static luma plane
-
-The optional machine property `imola-static-luma=on` samples the
-picture selected by the firmware for each H.264 command. It defaults
-off. This experiment targets the four observed AVC starts on the
-ILCE-6400 profile, HD 60p 50M, 4K 30p 100M and 4K 24p 60M or 100M.
-It requires the original row pitch to match the visible width.
-
-[The ARM comparison](https://github.com/AlphaPrism-dev/prism-research/pull/1670)
-and [the MIPS receiver study](https://github.com/AlphaPrism-dev/prism-research/pull/1648)
-place the descriptor pointer at picture command +0x10. The next
-indirection yields a plane from the observed movie ring. The model
-checks the channel pool, descriptor, picture ordinal and frame extent.
-Only the measured luma path is consumed. Chroma is neutral (128).
-The last visible HD line extends through the coded padding.
-
-An intra slice uses an exact vertical or horizontal prediction where
-possible and literal I_PCM blocks elsewhere. Deblocking is disabled
-in this mode. If an intra picture exceeds the nominal byte target,
-later pictures use correspondingly less filler. The ordinary P and
-B slices use skipped blocks. The model checks the entire input
-against the first successfully written plane before each later
-picture. The reference digest survives VM save and restore.
-
-Invalid descriptors, a changed scene or more than 1,024 literal
-blocks in one picture stop publication. With `codec-report` enabled,
-the reason appears in a `luma_rejected` event. Use a fresh recording
-after a rejection. Motion, chroma input, noise reduction, hardware
-quantization and physical transfer timing remain outside this model.
-
-#### Inputs and setup
-
-Build the ARM emulator and both image tools as above. With the
-existing ILCE-6400 recording inputs, add these arguments at startup.
-The [CCNR change](https://github.com/AlphaPrism-dev/emulators/pull/24)
-is required for the full-width 4K bars experiment. An isolated qtest
-can also provide its own test plane without CCNR.
-
-```sh
-"$A6400_QEMU_DIR/build/qemu-system-arm" "${boot_args[@]}" \
-    -M sony-a6400,movie-codec-hle=on,liveview-source=bars,imola-static-luma=on \
-    -global cxd90045-imola.codec-limits=on \
-    -global cxd90045-imola.gop-fidelity=on
-```
-
-For the combined 4K run also pass `-M ccnr-movie-stripes=on`.
-Keep the same options on snapshot restore. The [collector and timeline
-checks](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
-cover the menu and closed MP4. Run the tests from this repository
-with the research checkout on the Python path. FFmpeg enables the
-two independent decoder tests. The test data are constructed locally.
-
-```sh
-export A6400_QEMU_DIR=/path/to/the/built/qemu
-PYTHONPATH=/path/to/prism-research python -m unittest discover \
-    -s emulators/qemu-a6400/tests -p test_qemu_imola_static_luma.py -v
-```
-
 ### Movie codec limits: a measurement layer, not a gate
 
 `MOVIE_CODEC_HLE=1` replaces the IMOLA/ZIMA video encoder with a high-level model. By default it
@@ -828,6 +770,64 @@ GPU, SA DSP ID responses, and a P2S writer. Five guest seconds after
 `SetContentTarget`, graphic console 0 shows the viewfinder readout (E0536).
 In that replay the YUV layer was off. Forcing `isOutputEvf` to return 0 did
 not select the rear-LCD skin (E0541). See [STATUS.md](STATUS.md).
+
+### Encode the ILCE-6400 static luma plane
+
+The optional machine property `imola-static-luma=on` samples the
+picture selected by the firmware for each H.264 command. It defaults
+off. This experiment targets the four observed AVC starts on the
+ILCE-6400 profile, HD 60p 50M, 4K 30p 100M and 4K 24p 60M or 100M.
+It requires the original row pitch to match the visible width.
+
+[The ARM comparison](https://github.com/AlphaPrism-dev/prism-research/pull/1670)
+and [the MIPS receiver study](https://github.com/AlphaPrism-dev/prism-research/pull/1648)
+place the descriptor pointer at picture command +0x10. The next
+indirection yields a plane from the observed movie ring. The model
+checks the channel pool, descriptor, picture ordinal and frame extent.
+Only the measured luma path is consumed. Chroma is neutral (128).
+The last visible HD line extends through the coded padding.
+
+An intra slice uses an exact vertical or horizontal prediction where
+possible and literal I_PCM blocks elsewhere. Deblocking is disabled
+in this mode. If an intra picture exceeds the nominal byte target,
+later pictures use correspondingly less filler. The ordinary P and
+B slices use skipped blocks. The model checks the entire input
+against the first successfully written plane before each later
+picture. The reference digest survives VM save and restore.
+
+Invalid descriptors, a changed scene or more than 1,024 literal
+blocks in one picture stop publication. With `codec-report` enabled,
+the reason appears in a `luma_rejected` event. Use a fresh recording
+after a rejection. Motion, chroma input, noise reduction, hardware
+quantization and physical transfer timing remain outside this model.
+
+#### Inputs and setup
+
+Build the ARM emulator and both image tools as above. With the
+existing ILCE-6400 recording inputs, add these arguments at startup.
+The [CCNR change](https://github.com/AlphaPrism-dev/emulators/pull/24)
+is required for the full-width 4K bars experiment. An isolated qtest
+can also provide its own test plane without CCNR.
+
+```sh
+"$A6400_QEMU_DIR/build/qemu-system-arm" "${boot_args[@]}" \
+    -M sony-a6400,movie-codec-hle=on,liveview-source=bars,imola-static-luma=on \
+    -global cxd90045-imola.codec-limits=on \
+    -global cxd90045-imola.gop-fidelity=on
+```
+
+For the combined 4K run also pass `-M ccnr-movie-stripes=on`.
+Keep the same options on snapshot restore. The [collector and timeline
+checks](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
+cover the menu and closed MP4. Run the tests from this repository
+with the research checkout on the Python path. FFmpeg enables the
+two independent decoder tests. The test data are constructed locally.
+
+```sh
+export A6400_QEMU_DIR=/path/to/the/built/qemu
+PYTHONPATH=/path/to/prism-research python -m unittest discover \
+    -s emulators/qemu-a6400/tests -p test_qemu_imola_static_luma.py -v
+```
 
 ## USB and sensor diagnostics
 
