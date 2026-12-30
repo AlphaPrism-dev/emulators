@@ -23,15 +23,16 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. An emulated boot
 - **Navigate the camera.** Open the menu, change settings and return to a grayscale live view.
 - **Shoot a local scene.** Supply an image or use color bars. Capture a 7952 × 5304 JPEG and a compressed ARW that LibRaw can decode.
 - **Check playback.** Reopen the same virtual card in a fresh process and browse photos with the camera's own controls.
+- **Record a test clip.** The [optional host recorder](docs/MOVIES.md) plays back 1080p and 4K H.264 samples from a separate virtual card on the QEMU panel.
 
 > [!IMPORTANT]
-> This is an experimental machine. The image source and parts of the hardware are simulated. The JPEG and RAW paths share an input scene. The 4K monitor can show REC, but recording a playable movie remains unverified.
+> This is an experimental machine. The JPEG and RAW paths share a simulated scene. Sony's movie monitor can show REC, but the firmware still stalls on stop. The host recorder uses FFmpeg and silent audio. Native XAVC S recording remains open.
 
 ## Quick start
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Build and run the 33 tests | A development machine and QEMU sources | [Build without firmware](docs/BUILD.md) |
+| Build and run the 42 tests | A development machine and QEMU sources | [Build without firmware](docs/BUILD.md) |
 | Boot the camera | Your copy of the 4.01 Windows update | [Prepare a virtual camera](docs/RUN.md) |
 | Test RAW, JPEG and playback | The included card builder | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
 | Review the hardware models | Source, test cases and evidence | [Model boundaries](STATUS.md) · [Front end](docs/reference/RE_FRONTEND.md) |
@@ -68,6 +69,16 @@ Press **Enter** to create the media database. Open **M → Quality → RAW & JPE
 | First boot with a blank card | Live view after setup |
 | :---: | :---: |
 | ![Sony database creation prompt](docs/images/a7r2-updater-first-boot.png) | ![Sony live view with simulated luminance ramp](docs/images/a7r2-updater-live.png) |
+
+## Movie experiments
+
+After preparing a profile, install Pillow and FFmpeg with libx264 and MP4 LPCM support. Try the following command with the same environment.
+
+```sh
+python tools/a7r2_movie.py --preset uhd25-100 --pan --sdma docs/images/a7r2-raw-lake.png
+```
+
+Press **R** to start and stop. Wait for the save to finish, then press **P** to play. **Shift+P** opens native photo playback. [See the measured rates, SD transfer tests and limitations](docs/MOVIES.md).
 
 ## Contributing
 

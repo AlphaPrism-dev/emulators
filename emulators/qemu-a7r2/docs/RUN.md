@@ -77,7 +77,9 @@ Replace the sample number with the actual filename. `--jpeg` selects a different
 
 ## Other profiles and existing dumps
 
-To try another factory template, run `python tools/prepare_a7r2.py --synthetic --region CX79500_ALLLANG` and set `A7R2_SYNTHETIC=CX79500_ALLLANG` before launching. Profiles are isolated. Only `CX79500_UC2` has the full still capture validation. The `CX79501_CN2` profile failed during initial UI drawing in two runs.
+To use the tested Simplified Chinese profile, run `python tools/prepare_a7r2.py --synthetic --region CX79501_CN2` and set `export A7R2_SYNTHETIC=CX79501_CN2` before launching. Older builds omitted required fonts from the work partition. With QEMU closed, back up and move the old `artifacts/state/synthetic/CX79501_CN2` directory before preparing a fresh one. Preparation preserves existing profiles, including their cards. Keep the old directory until you have recovered any photos.
+
+For movie controls, recording limits and the optional host codec, see [Movie experiments](MOVIES.md).
 
 For a dump-backed boot, use a matching 4.01 **logical** `/dev/nflasha` image (506,462,208 bytes) at `artifacts/dump/NAND.BIN`. Keep the updater tree and supply a writable copy of a FAT32 card image. This path has separate state under `artifacts/state/` and `artifacts/loader.cpio`.
 

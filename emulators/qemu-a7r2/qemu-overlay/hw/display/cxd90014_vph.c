@@ -34,6 +34,9 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
+#include "chardev/char-fe.h"
+#include "hw/display/cxd90014_movie.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -69,11 +72,96 @@ struct VphState {
     /* engine frame CPU barrier (docs/RE_ENGINE_OOPS.md §5.1) */
     bool cpu_sync;
     bool uyvy_by_shape;
+    CharBackend movie;
+    uint8_t *movie_rx, *movie_panel;
+    size_t movie_used;
+    uint8_t movie_tx[1024];
+    size_t movie_pending;
+    bool movie_visible;
     uint32_t gate_gen;
     int gate_pending;
 };
 
 #define R(o) (s->vph[(o) / 4])
+
+/* Optional host codec link, separate from the firmware's OSD and DDR.
+ * The front end can replace only the displayed 640x480 surface. No guest
+ * pointers, paths, commands or dimensions are accepted on this channel.
+ * 0 = return to native display, 1 = one complete BGRX frame follows. */
+#define MOVIE_BYTES (640 * 480 * 4)
+static int movie_can_read(void *opaque)
+{
+    VphState *s = opaque;
+    return MOVIE_BYTES + 1 - s->movie_used;
+}
+
+static void movie_rx(void *opaque, const uint8_t *data, int len)
+{
+    VphState *s = opaque;
+
+    while (len > 0) {
+        if (!s->movie_used && *data != 1) {
+            s->movie_visible = false;
+            data++;
+            len--;
+            continue;
+        }
+        int n = MIN(len, movie_can_read(s));
+        memcpy(s->movie_rx + s->movie_used, data, n);
+        s->movie_used += n;
+        data += n;
+        len -= n;
+        if (s->movie_used == MOVIE_BYTES + 1) {
+            memcpy(s->movie_panel, s->movie_rx + 1, MOVIE_BYTES);
+            s->movie_visible = true;
+            s->movie_used = 0;
+        }
+    }
+}
+
+static void movie_event(void *opaque, QEMUChrEvent event)
+{
+    VphState *s = opaque;
+
+    if (event == CHR_EVENT_CLOSED || event == CHR_EVENT_OPENED) {
+        s->movie_visible = false;
+        s->movie_used = 0;
+        s->movie_pending = 0;
+    }
+}
+
+static void movie_send(VphState *s, char key, int64_t now)
+{
+    int n;
+    size_t room = sizeof(s->movie_tx) - s->movie_pending;
+
+    if (!qemu_chr_fe_backend_open(&s->movie)) {
+        return;
+    }
+    /* Never wait for the encoder under the BQL. Keep a partial line and
+     * prioritize button edges over ticks. Times are absolute nanoseconds. */
+    if (room >= 96 && (key != 'V' || !s->movie_pending)) {
+        s->movie_pending += g_snprintf(
+            (char *)s->movie_tx + s->movie_pending, room,
+            "%c %u %" PRId64 " %u %u %u %u\n", key, s->frame, now,
+            s->sysv[0x2c / 4], R(AIF(0) + 0x24),
+            R(AIF(0) + 0x28), R(AIF(0) + 0x2c));
+    }
+    n = qemu_chr_fe_write(&s->movie, s->movie_tx, s->movie_pending);
+    if (n > 0) {
+        s->movie_pending -= n;
+        memmove(s->movie_tx, s->movie_tx + n, s->movie_pending);
+    }
+}
+
+bool cxd90014_movie_key(DeviceState *dev, char key)
+{
+    if (!dev || !qemu_chr_fe_backend_open(&CXD_VPH(dev)->movie)) {
+        return false;
+    }
+    movie_send(CXD_VPH(dev), key, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    return true;
+}
 
 /*
  * SYSV is the master V clock of the camera engine: one V per engine frame
@@ -115,6 +203,7 @@ static void vph_gate_fire(VphState *s)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     s->frame++;
+    movie_send(s, 'V', now);
     qemu_set_irq(s->irq_sysv, 1);
     qemu_set_irq(s->vd_out, 1);
     timer_mod(s->vlower, now + 200 * SCALE_US);
@@ -351,6 +440,12 @@ static void vph_update(void *opaque)
     vph_compose(s, surface_data(surf), W, H, R(0x144) & 1, 0, 2,
                 (R(0x404) & 1) ? 4 : 2, false);
     vph_osd_hle(s, surface_data(surf), W, H);
+    if (s->movie_visible && W == 640 && H == 480) {
+        for (unsigned y = 0; y < H; y++) {
+            memcpy((uint8_t *)surface_data(surf) + y * surface_stride(surf),
+                   s->movie_panel + y * W * 4, W * 4);
+        }
+    }
     dpy_gfx_update_full(s->con);
 }
 
@@ -473,6 +568,8 @@ static void vph_reset(DeviceState *dev)
     memset(s->vph, 0, sizeof(s->vph));
     memset(s->sysv, 0, sizeof(s->sysv));
     s->frame = 0;
+    s->movie_visible = false;
+    movie_send(s, 'X', qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     s->gate_gen++;              /* drop pending gate acks */
     s->gate_pending = 0;
     timer_mod(s->tick, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -486,6 +583,12 @@ static void vph_realize(DeviceState *dev, Error **errp)
     VphState *s = CXD_VPH(dev);
     s->w = 640;
     s->h = 480;
+    if (qemu_chr_fe_backend_connected(&s->movie)) {
+        s->movie_rx = g_malloc(MOVIE_BYTES + 1);
+        s->movie_panel = g_malloc(MOVIE_BYTES);
+        qemu_chr_fe_set_handlers(&s->movie, movie_can_read, movie_rx,
+                                 movie_event, NULL, s, NULL, true);
+    }
     s->con = graphic_console_init(dev, 0, &vph_gfx_ops, s);
     qemu_console_resize(s->con, s->w, s->h);
     s->hdmi_con = graphic_console_init(dev, 1, &vph_hdmi_ops, s);
@@ -534,6 +637,7 @@ static void vph_set_osd(Object *o, const char *v, Error **errp)
 }
 
 static const Property vph_properties[] = {
+    DEFINE_PROP_CHR("movie-link", VphState, movie),
     DEFINE_PROP_BOOL("cpu-sync", VphState, cpu_sync, true),
     DEFINE_PROP_BOOL("pal-timing", VphState, pal_timing, false),
     DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),
@@ -548,11 +652,19 @@ static void vph_class_init(ObjectClass *klass, const void *data)
     object_class_property_add_str(klass, "osd", vph_get_osd, vph_set_osd);
 }
 
+static void vph_finalize(Object *obj)
+{
+    VphState *s = CXD_VPH(obj);
+    g_free(s->movie_rx);
+    g_free(s->movie_panel);
+}
+
 static const TypeInfo vph_info = {
     .name = TYPE_CXD_VPH,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(VphState),
     .instance_init = vph_init,
+    .instance_finalize = vph_finalize,
     .class_init = vph_class_init,
 };
 

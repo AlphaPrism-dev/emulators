@@ -69,6 +69,42 @@ class Synthetic(unittest.TestCase):
         with self.assertRaises(ValueError):
             synth.blank_fat(12345)
 
+    def test_chinese_work_assets(self):
+        work = self.root / "0800_appli/tmp"
+        images = work / "images"
+        images.mkdir(parents=True)
+        (work / "config.spec").write_bytes(b"test config")
+        names = ["MYingHeiC-GB18030-SJ_wIcon.ltt", "MYingHeiC-Big5-SJ_wIcon.ltt",
+                 "Sony_DI_Icons.ttf"]
+        for name in names:
+            (images / name).write_bytes(b"fixture/" + name.encode())
+        data = synth.volume(self.root, 10, 2 << 20, None)
+        # The FAT builder supplies generated short aliases. Check the
+        # actual LFN records in the work partition's images directory.
+        fat = synth.blank_fat(len(data))
+        entry = fat.root[0][0] + 64
+        self.assertEqual(data[entry + 43], 0x10)
+        self.assertEqual((data[entry + 1:entry + 11] + data[entry + 14:entry + 16])
+                         .decode("utf-16le"), "images")
+        cluster = struct.unpack_from("<H", data, entry + 58)[0]
+        start = fat.data + (cluster - 2) * fat.cluster
+        lfns, parts = [], []
+        for pos in range(start, start + fat.cluster, 32):
+            record = data[pos:pos + 32]
+            if not record[0]:
+                break
+            if record[11] == 15:
+                parts.insert(0, record[1:11] + record[14:26] + record[28:32])
+            elif parts:
+                lfns.append(b"".join(parts).decode("utf-16le").split("\0")[0])
+                parts = []
+        self.assertEqual(lfns, names)
+        for name in names:
+            self.assertTrue(b"fixture/" + name.encode() in data)
+        (images / names[0]).write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "empty work partition"):
+            synth.volume(self.root, 10, 2 << 20, None)
+
     def test_table_and_overlap(self):
         rows = [(512, 1024, 1, 0), (1536, 512, 3, 0xffffffff)]
         sector = synth.table_sector(rows)

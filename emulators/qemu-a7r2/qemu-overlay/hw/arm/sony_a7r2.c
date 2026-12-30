@@ -40,6 +40,7 @@
 #include "hw/misc/cxd90014_adc.h"
 #include "hw/misc/cxd90014_sa.h"
 #include "hw/misc/cxd90014_zima.h"
+#include "hw/display/cxd90014_movie.h"
 #include "hw/dma/cxd90014_aif.h"
 #include "hw/misc/cxd90014_jog.h"
 #include "ui/input.h"
@@ -172,6 +173,8 @@ struct A7R2MachineState {
     bool audio_capture;
     char *still_source;
     CxdStill *still;
+    DeviceState *movie_vph;
+    bool movie_p, movie_r;
     bool lens_ekit;
     bool lens_pwr_req;              /* slot-B TX TLV 0x0A data[1] bit0 */
     DeviceState *lens_dev;          /* a5k-lens (lens=ekit) */
@@ -1256,9 +1259,23 @@ static void a7r2_key_event(DeviceState *dev, QemuConsole *src,
         a7r2_submicro_front_key(s, 2, down);
         break;
     case Q_KEY_CODE_P:
+        if (down && !s->movie_p && !s->key_shift) {
+            s->movie_p = cxd90014_movie_key(s->movie_vph, 'P');
+        }
+        if (s->movie_p) {
+            s->movie_p = down;
+            break;
+        }
         a7r2_submicro_front_key(s, 1, down);
         break;
     case Q_KEY_CODE_R:
+        if (down && !s->movie_r) {
+            s->movie_r = cxd90014_movie_key(s->movie_vph, 'R');
+        }
+        if (s->movie_r) {
+            s->movie_r = down;
+            break;
+        }
         if (s->gpio) {
             qemu_set_irq(qdev_get_gpio_in(s->gpio, 10 * 32 + 10), !down);
         }
@@ -2552,6 +2569,7 @@ static void a7r2_init(MachineState *ms)
 
     /* timing-event selector 0xF3C30000, IRQ 83 (8 ch) / 84 (10 src) */
     DeviceState *vph = dev;
+    s->movie_vph = vph;
     dev = qdev_new("cxd90014-evsel");
     /* engine frame event (source 29) is driven by the SYSV V clock */
     qdev_prop_set_bit(dev, "ext-vd", true);

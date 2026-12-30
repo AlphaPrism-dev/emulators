@@ -218,6 +218,15 @@ def volume(tree, index, size, template):
             fat.add_dir(name)
     elif index == 10:
         fat.add_file("config.spec", (app / "tmp/config.spec").read_bytes())
+        # The 4.01 font list points both Chinese fonts at /tmp/images on
+        # the work partition. The Android system fonts are separate.
+        images = fat.add_dir("images")
+        for name in ("MYingHeiC-GB18030-SJ_wIcon.ltt",
+                     "MYingHeiC-Big5-SJ_wIcon.ltt", "Sony_DI_Icons.ttf"):
+            data = (app / "tmp/images" / name).read_bytes()
+            if not data:
+                raise ValueError(f"empty work partition asset: {name}")
+            fat.add_file(name, data, images)
     elif index == 18:
         lenses = sorted(path for path in (app / "lens").glob("VX????_lensfile.bin")
                         if path.is_file() and not path.is_symlink())
