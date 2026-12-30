@@ -1,5 +1,5 @@
 #!/bin/sh
-# A7R2 (ILCE-7RM2): boot the stock 4.01 firmware from the real NAND dump and
+# A7R2 (ILCE-7RM2): boot the stock 4.01 firmware from local virtual NAND and
 # show the camera UI in the QEMU window (VPH panel console, 640x480).
 #
 #   ./tools/run_a7r2.sh                 # window, UI
@@ -14,6 +14,23 @@ QEMU="${A7R2_QEMU:-$E/qemu/build/qemu-system-arm}"
 FW="$E/artifacts/fw/firmware.tar_unpacked/0700_part_image/dev/nflasha3_unpacked_unpacked"
 K="$FW/vmlinux.bin"
 STATE="$E/artifacts/state"
+if [ -n "${A7R2_SYNTHETIC:-}" ]; then
+    case "$A7R2_SYNTHETIC" in
+        *[!A-Z0-9_]*|'' ) echo "Invalid synthetic profile" >&2; exit 1 ;;
+        CX7950[01]_?*) ;;
+        *) echo "Expected a 4.01 region name" >&2; exit 1 ;;
+    esac
+    STATE="$STATE/synthetic/$A7R2_SYNTHETIC"
+    A7R2_NAND="$STATE/a7r2.nand"
+    A7R2_FRAMES="$STATE/submicro_frames.bin"
+    A7R2_LOADER="$STATE/loader.cpio"
+    if [ ! -f "$STATE/card.img" ] || [ ! -f "$A7R2_NAND" ] ||
+       [ ! -f "$A7R2_FRAMES" ] || [ ! -f "$A7R2_LOADER" ]; then
+        echo "Run python3 tools/prepare_a7r2.py --synthetic --region $A7R2_SYNTHETIC" >&2
+        exit 1
+    fi
+    set -- -drive "if=sd,format=raw,file=$STATE/card.img" "$@"
+fi
 NAND="${A7R2_NAND:-$STATE/a7r2.nand}"
 FRAMES="${A7R2_FRAMES:-$STATE/submicro_frames.bin}"
 LOADER="${A7R2_LOADER:-$E/artifacts/loader.cpio}"

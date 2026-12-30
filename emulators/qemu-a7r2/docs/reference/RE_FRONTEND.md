@@ -8,6 +8,12 @@ The board models a quad Cortex-A5 system with 1 GiB DDR. A short boot stub, inhe
 
 `research-hle=on` explicitly accepts these assumptions. Without it the machine exits before boot. The launcher also selects `submicro=on` and supplies two locally extracted status frames. Still processing, image injection, UHS-I, audio capture and the experimental lens have separate controls.
 
+## Booting from the updater
+
+The [NAND builder](../../tools/synth_a7r2.py) follows the A6000 approach with the ILCE-7RM2 layout. It writes a 512-byte `82461.00` sector with 30 rows from `0300_partconf/partinf.conf`. The last occupied partition ends at `0x1b6c0000`. Logical flash extends to `0x1e300000`. Partitions 3, 5, 7, 15 and 16 come directly from the update. Partition 4 is filled with `0xff`. Remaining nonempty partitions use FAT12 or FAT16.
+
+The default `0110_backup/MainDest.txt` names `CX79500_UC2.bin`. Its factory settings include the load table. The builder uses that template for both settings copies in partition 2, takes `DmmConfig.bin` from `0800_appli/setting` and requires one 3,372-byte log configuration chain in the warm boot image. Partitions 10 and 18 receive the updater's configuration and lens data. This reproduces boot defaults without per-unit calibration. The guest flash driver then provisions the virtual NAND. The temporary logical image is discarded.
+
 ## From shutter to card
 
 1. **Body communication.** SIO4 models the `0x39` family for stabilization startup and mode changes. SIO3 carries status slots and the single-shot CAIF exchange. The shutter state advances through exposure and readout. The CAIF model supplies placeholder metadata.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Prepare local ILCE-7RM2 4.01 runtime files without modifying the camera dump."""
+"""Prepare ILCE-7RM2 4.01 from the updater alone (--synthetic) or a logical NAND."""
 from __future__ import annotations
 
+import argparse
 import binascii
 import os
 from pathlib import Path
@@ -55,9 +56,8 @@ def read_frames() -> bytes:
     raise ValueError("4.01 RX slots missing from nflasha5")
 
 
-def provision(tmp: Path) -> Path:
+def provision(tmp: Path, dump: Path) -> Path:
     qemu = Path(os.environ.get("A7R2_QEMU", ROOT / "qemu/build/qemu-system-arm")).resolve()
-    dump = ART / "dump/NAND.BIN"
     if dump.stat().st_size != 0x1e300000:
         raise ValueError("unexpected ILCE-7RM2 logical NAND size")
     tokens = (FW / "0800_appli/setting/kemco.txt").read_text().split()
@@ -96,10 +96,26 @@ def provision(tmp: Path) -> Path:
 def main() -> None:
     os.umask(0o077)
     print("Preparing private state with high-level emulation (research-hle=on).")
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    frames, nand = STATE / "submicro_frames.bin", STATE / "a7r2.nand"
-    loader = ART / "loader.cpio"
-    with tempfile.TemporaryDirectory(dir=STATE) as tmpdir:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--synthetic", action="store_true",
+                        help="use only the 4.01 updater and a separate virtual card")
+    parser.add_argument("--region", help="updater template name, e.g. CX79500_UC2")
+    args = parser.parse_args()
+    if args.region is not None and not args.synthetic:
+        parser.error("--region requires --synthetic")
+    state = STATE
+    if args.synthetic:
+        from synth_a7r2 import build, region_backup
+        from a7r2_sd import mksd
+        try:
+            region = region_backup(FW, args.region).stem
+        except (ValueError, OSError) as exc:
+            parser.error(f"{exc}. Check the region and run tools/unpack_a7r2.py first.")
+        state = STATE / "synthetic" / region
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    frames, nand = state / "submicro_frames.bin", state / "a7r2.nand"
+    loader = (state if args.synthetic else ART) / "loader.cpio"
+    with tempfile.TemporaryDirectory(dir=state) as tmpdir:
         tmp = Path(tmpdir)
         if frames.exists():
             saved = frames.read_bytes()
@@ -114,7 +130,22 @@ def main() -> None:
                             tmp / loader.name, "loader_a7r2.sh"], check=True)
             os.link(tmp / loader.name, loader)
         if not nand.exists():
-            os.link(provision(tmp), nand)
+            if args.synthetic:
+                dump = tmp / "logical.bin"
+                build(FW, dump, region)
+            else:
+                dump = ART / "dump/NAND.BIN"
+                if not dump.is_file():
+                    parser.error("For an updater-only boot, use --synthetic.")
+            os.link(provision(tmp, dump), nand)
+        if args.synthetic:
+            card = state / "card.img"
+            if not card.exists():
+                mksd(tmp / card.name)
+                os.link(tmp / card.name, card)
+            print(f"Run: A7R2_SYNTHETIC={region} ./tools/run_a7r2.sh "
+                  "-icount shift=1,sleep=off -M still-capture=on,sd-uhs-u3=on "
+                  "-global cxd90014-aif.lv-source=ramp")
     print(f"Ready: {nand}, {frames}, {loader}")
 
 

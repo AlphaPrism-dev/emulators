@@ -2,7 +2,7 @@
 
 [Overview](README.md) · [Reproduce a capture](docs/RUN.md) · [Device notes](docs/reference/RE_FRONTEND.md)
 
-**Target** · ILCE-7RM2, firmware 4.01, QEMU 10.1.0, ARM TCG. These are emulator observations from one body configuration. They do not measure camera image quality, stabilization accuracy or card speed.
+**Target** · ILCE-7RM2, firmware 4.01, QEMU 10.1.0, ARM TCG. Tests cover the default updater profile and an optional dump-backed setup. They do not measure camera image quality, stabilization accuracy or card speed.
 
 | Path | Observed result | Boundary |
 | --- | --- | --- |
@@ -16,7 +16,20 @@
 | Playback | A fresh process opens both photos and pages between them | Full-screen playback uses the embedded 1616 × 1080 preview. Zoom and index behavior need more testing |
 | Movie mode | XAVC S 4K 25p 100M selection, REC overlay and changing monitor image | No validated video file, audio track, muxing, playback or measured bitrate |
 
-## What the pixels show
+## Updater-only validation
+
+A clean working directory contained the build, tools and a local copy of the [Windows update](docs/RUN.md#boot-from-the-sony-update). There was no `artifacts/dump` directory or existing card. The `CX79500_UC2` factory template reached the Sony UI, initialized the card and saved a RAW + JPEG pair. Repeating preparation left the same state files in place. The panel below shows the saved photo reopened after quitting QEMU and starting a new process with grayscale live input.
+
+![Native playback of the first updater-only exposure after a restart](docs/images/a7r2-updater-playback.png)
+
+| File on the generated card | Size | External check |
+| --- | ---: | --- |
+| `DSC00001.JPG` | 1,277,952 bytes | 7952 × 5304 RGB decode |
+| `DSC00001.ARW` | 42,795,008 bytes | LibRaw 0.21.4, 8000 × 5320 mosaic, active samples 512–15380 |
+
+Two independent preparations produced the same color-bar strip digest, `2d9582961163a8b6bb78ba235ce9b6d93174c6b5290e51751c8f29f1567b2b9b`. The downsampled RGB mean absolute difference was 1.362/255. The factory template does not reproduce a particular body’s calibration. The separate `CX79501_CN2` profile aborted during initial UI rendering in two runs.
+
+## Two-scene test with a logical dump
 
 | First exposure | Second exposure |
 | :---: | :---: |
@@ -41,6 +54,6 @@ Two monitor output buffers feed the display in the tested 4K mode. The red REC l
 
 ## Testing boundaries
 
-- `python3 -B tests/test_a7r2_frontend.py` runs 24 checks with no proprietary inputs. It exercises the hardware interfaces and the explicit opt-in requirement.
-- Owner tests require matching firmware and NAND. They cover boot, controls, saved media, playback in a fresh process and external pixel checks. Runtime files stay local.
+- `python3 -B -m unittest discover -s tests` runs 24 device and front-end checks and nine preparation tests without proprietary inputs. These include the explicit opt-in requirement, FAT layout and profile isolation.
+- End-to-end tests require a local 4.01 update. A logical NAND is optional. Runtime files stay local.
 - Long sessions, other firmware revisions, EVF, full control coverage and hardware accuracy remain open. This is an experimental target for a dedicated QEMU checkout.

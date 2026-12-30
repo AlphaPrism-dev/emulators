@@ -2,13 +2,17 @@
 
 [Build QEMU and the guest helper](BUILD.md) · [Status](../STATUS.md) · [Device notes](reference/RE_FRONTEND.md)
 
-## Prepare private inputs
+## Boot from the Sony update
 
-Use your own ILCE-7RM2 running 4.01. Place a **logical** `/dev/nflasha` image from that body at `artifacts/dump/NAND.BIN` (506,462,208 bytes). The update alone lacks the individual settings, load table and calibration in this boot path. A raw flash image with spare bytes is a different layout.
+The only camera input you need is **Sony's ILCE-7RM2 4.01 Windows update**. No camera, NAND dump, settings backup, existing SD image or Windows installation is required. Build [QEMU and the ARM guest helper](BUILD.md) first. Run all commands from the project directory on the host.
 
-Keep the updater, NAND, camera settings, extracted files, logs, photos and all runtime state private. A dump can contain serial numbers and Wi-Fi settings. Never give the emulator a physical drive. Use trusted local files and disposable copies. The procedure runs guest software on your computer and requires no connected camera.
+Place your copy of `Update_ILCE7RM2V401.exe` in `firmware/`. The tested Windows package is 274,158,784 bytes. The wrapper accepts this SHA-256 only.
 
-If the firmware is already unpacked in the layout below, skip the unpack command. To prepare it from your copy of the Sony update, place `Update_ILCE7RM2V401.exe` in `firmware/`. Use [ma1co/fwtool.py](https://github.com/ma1co/fwtool.py) as a separate local dependency. The preparation step imports its WBI reader.
+```text
+257690fc2a8e3cc81cc0bfb257de89de3c4cd30c846526fba20c8ebfe2210cb8
+```
+
+### Install the unpacking dependency
 
 ```sh
 umask 077
@@ -17,34 +21,37 @@ python3 -m venv .venv
 python -m pip install pycryptodomex PyYAML Pillow
 git clone https://github.com/ma1co/fwtool.py.git tools/fwtool.py
 git -C tools/fwtool.py checkout --detach cdba742b73eed5981480c326aeb30033aabf0223
-mkdir -p artifacts/fw
-python tools/fwtool.py/fwtool.py unpack -f firmware/Update_ILCE7RM2V401.exe -o artifacts/fw
-python tools/prepare_a7r2.py
 ```
 
-Under `artifacts/fw/firmware.tar_unpacked/` the tools expect `0800_appli/setting/kemco.txt` and the `0700_part_image/dev/` tree. They use `nflasha5`, the expanded kernel and initrd under `nflasha3_unpacked_unpacked/`, and the expanded `nflasha7` and `nflasha15` trees.
-
-Preparation validates both microcontroller frames, clears the power-off bit in the local copy, builds the loader and provisions a new virtual NAND through the guest's flash driver. It leaves existing state in place. When changing inputs, move the old `artifacts/state/` and `artifacts/loader.cpio` aside first.
-
-## Start with a disposable card
-
-Use a writable copy of a 4 GiB FAT32 SDHC image at `artifacts/card.img`. Keep an untouched copy. Allow the camera to create its media database if prompted. The camera can modify both the card and the virtual NAND. Close one instance before using its files again.
+### Unpack and prepare
 
 ```sh
+python tools/unpack_a7r2.py
+python tools/prepare_a7r2.py --synthetic
+```
+
+The first command checks the full package, copies its embedded DAT file to a private temporary directory and calls [fwtool.py](https://github.com/ma1co/fwtool.py) on that file. It never executes the installer. Passing this EXE directly to the pinned fwtool version gives `Unknown exe file`. If you already have a complete `artifacts/fw/firmware.tar_unpacked/` tree from this package, skip the first command. Move any incomplete `artifacts/fw/` aside before unpacking.
+
+The second command uses the default `CX79500_UC2` factory template, validates the microcontroller frames, builds the loader, provisions virtual NAND through the guest flash driver and creates a sparse 4 GiB FAT32 card. All four runtime files live in `artifacts/state/synthetic/CX79500_UC2/`. Preparation preserves existing files. For a fresh start, stop QEMU and move that profile directory aside. The emulator can write both images. Use one instance per profile and never attach a physical drive.
+
+### Start with a disposable card
+
+```sh
+export A7R2_SYNTHETIC=CX79500_UC2
 ./tools/run_a7r2.sh -icount shift=1,sleep=off \
-  -global cxd90014-aif.lv-source=ramp \
-  -M still-capture=on \
-  -drive if=sd,format=raw,file=artifacts/card.img
+  -M still-capture=on,sd-uhs-u3=on \
+  -global cxd90014-aif.lv-source=ramp
 ```
 
-This recipe uses a moving gray ramp for live view and color bars for stills. For the UI alone omit the card and `-M still-capture=on`. Boot can take several minutes. A black image behind the UI is expected when no live source is selected. The wrapper enables `research-hle=on,submicro=on` and announces this on stderr. See [model limits](../STATUS.md).
+Keep the export in each new shell. The launcher attaches the profile card automatically. Adding another SD drive will conflict. It explicitly enables `research-hle=on,submicro=on`. Boot can take several minutes. At the image database prompt, press **Enter** to create it and confirm when finished. A moving gray ramp appears behind the controls. Stills use color bars.
 
-To use a photo or illustration, the scene helper scales it and creates temporary P5 and P6 images. The camera sees a grayscale viewfinder and a color still source. For a reproducible example, reuse the included lake preview.
+For a custom scene, close QEMU and run this in the same shell. The helper converts a local image to grayscale for live view and color for stills.
 
 ```sh
-python tools/a7r2_scene.py docs/images/a7r2-raw-lake.png \
-  -drive if=sd,format=raw,file=artifacts/card.img
+python tools/a7r2_scene.py docs/images/a7r2-raw-lake.png -M sd-uhs-u3=on
 ```
+
+## Photograph and replay
 
 | Key | Action |
 | --- | --- |
@@ -55,7 +62,7 @@ python tools/a7r2_scene.py docs/images/a7r2-raw-lake.png \
 | P | Enter playback after writing finishes |
 | Left and Right | Browse stored photos in playback |
 
-For 42M verification, select 3:2, large, compressed RAW + JPEG. With no lens, check the camera setting for releasing the shutter without a lens. Quit cleanly after writes finish. Start a new QEMU process with the same card, `still-capture=on` and no original input photo. Press P and verify the image survives the restart.
+The default profile starts in Fine JPEG. For a pair, open the first camera menu page and choose **Image Size → L: 42M**, **Aspect Ratio → 3:2**, **Quality → RAW & JPEG** and **RAW File Type → Compressed**. With no lens, check the camera setting for releasing the shutter without a lens. Quit cleanly after writes finish. Start a new QEMU process with the same card, `still-capture=on` and no original input photo. Press P and verify the image survives the restart.
 
 ## Check the files
 
@@ -68,6 +75,22 @@ python tools/verify_a7r2_still.py artifacts/DSC00001.ARW --png artifacts/preview
 
 Replace the sample number with the actual filename. `--jpeg` selects a different path. `--sha256` compares the compressed strip to a separately captured front-end buffer digest. The checker decodes the pixels with LibRaw, validates dimensions and compares downsampled RGB images. It refuses to overwrite an existing preview. See [the reference results](../STATUS.md).
 
+## Other profiles and existing dumps
+
+To try another factory template, run `python tools/prepare_a7r2.py --synthetic --region CX79500_ALLLANG` and set `A7R2_SYNTHETIC=CX79500_ALLLANG` before launching. Profiles are isolated. Only `CX79500_UC2` has the full still capture validation. The `CX79501_CN2` profile failed during initial UI drawing in two runs.
+
+For a dump-backed boot, use a matching 4.01 **logical** `/dev/nflasha` image (506,462,208 bytes) at `artifacts/dump/NAND.BIN`. Keep the updater tree and supply a writable copy of a FAT32 card image. This path has separate state under `artifacts/state/` and `artifacts/loader.cpio`.
+
+```sh
+unset A7R2_SYNTHETIC
+python tools/prepare_a7r2.py
+./tools/run_a7r2.sh -icount shift=1,sleep=off \
+  -global cxd90014-aif.lv-source=ramp -M still-capture=on \
+  -drive if=sd,format=raw,file=artifacts/card.img
+```
+
+Keep all updater files, runtime images, settings, captures and logs private. A dump may contain serial numbers and Wi-Fi credentials.
+
 ## Options
 
 | Option | Effect |
@@ -78,4 +101,4 @@ Replace the sample number with the actual filename. `--jpeg` selects a different
 | `-M audio-capture=on` | Advance a silent PCM input buffer for experiments |
 | `-display none` | Run without a window |
 
-`A7R2_QEMU`, `A7R2_NAND`, `A7R2_FRAMES` and `A7R2_LOADER` override paths. `A7R2_NAND` refers to a **provisioned virtual NAND**, never the original dump. For headless runs use a unique private QMP socket per machine and keep QMP off the network.
+`A7R2_QEMU` overrides the executable. With a synthetic profile selected, the launcher ignores `A7R2_NAND`, `A7R2_FRAMES` and `A7R2_LOADER`. Those overrides apply only to the dump-backed path. `A7R2_NAND` refers to a **provisioned virtual NAND**, never the original dump. For headless runs use a unique private QMP socket per machine and keep QMP off the network.

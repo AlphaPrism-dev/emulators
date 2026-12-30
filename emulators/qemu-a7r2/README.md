@@ -2,7 +2,7 @@
 
 # Sony α7R II Emulator
 
-**Run the ILCE-7RM2 camera interface in QEMU, take a simulated 42 MP photo and play it back in the camera.**
+**Boot Sony’s original 4.01 camera interface in QEMU from the official Windows update alone. No camera or NAND dump required.**
 
 [![QEMU 10.1.0](https://img.shields.io/badge/QEMU-10.1.0-263746?style=flat-square)](docs/BUILD.md)
 [![Firmware 4.01](https://img.shields.io/badge/ILCE--7RM2-4.01-c65318?style=flat-square)](docs/RUN.md)
@@ -27,13 +27,13 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. An emulated boot
 > [!IMPORTANT]
 > This is an experimental machine. The image source and parts of the hardware are simulated. The JPEG and RAW paths share an input scene. The 4K monitor can show REC, but recording a playable movie remains unverified.
 
-## Start here
+## Quick start
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Build and run the 24 device tests | A development machine and QEMU sources | [Build without firmware](docs/BUILD.md) |
-| Boot the camera | Your own 4.01 update and matching logical NAND dump | [Prepare private inputs](docs/RUN.md) |
-| Test RAW, JPEG and playback | A disposable FAT32 card image | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
+| Build and run the 33 tests | A development machine and QEMU sources | [Build without firmware](docs/BUILD.md) |
+| Boot the camera | Your copy of the 4.01 Windows update | [Prepare a virtual camera](docs/RUN.md) |
+| Test RAW, JPEG and playback | The included card builder | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
 | Review the hardware models | Source, test cases and evidence | [Model boundaries](STATUS.md) · [Front end](docs/reference/RE_FRONTEND.md) |
 
 After installing the [host dependencies](docs/BUILD.md#host-tools), run these commands from the directory containing this README.
@@ -42,17 +42,32 @@ After installing the [host dependencies](docs/BUILD.md#host-tools), run these co
 ./setup-qemu.sh
 (cd qemu/build && ../configure --target-list=arm-softmmu --disable-docs --disable-werror --enable-plugins)
 ninja -C qemu/build qemu-system-arm
-python3 -B tests/test_a7r2_frontend.py
+python3 -B -m unittest discover -s tests
 ```
 
-Once you have [prepared the camera files](docs/RUN.md), try the included scene with a writable copy of your test card.
+### Boot without a camera
+
+[Build the guest helper](docs/BUILD.md#build-the-guest-helper) and [install fwtool.py](docs/RUN.md#install-the-unpacking-dependency). Place your copy of `Update_ILCE7RM2V401.exe` in `firmware/`. With the virtual environment active, run the following commands once.
 
 ```sh
-python3 tools/a7r2_scene.py docs/images/a7r2-raw-lake.png \
-  -drive if=sd,format=raw,file=artifacts/card.img
+python tools/unpack_a7r2.py
+python tools/prepare_a7r2.py --synthetic
 ```
 
-Hold **S**, press **Space**, then release Space and S. Wait for the card write to finish and press **P**. Use **←** and **→** to browse.
+The tools read the updater's factory settings and build a private virtual NAND and a blank 4 GiB FAT32 card. Start the camera with the default profile.
+
+```sh
+export A7R2_SYNTHETIC=CX79500_UC2
+./tools/run_a7r2.sh -icount shift=1,sleep=off \
+  -M still-capture=on,sd-uhs-u3=on \
+  -global cxd90014-aif.lv-source=ramp
+```
+
+Press **Enter** to create the media database. Open **M → Quality → RAW & JPEG** on the first camera menu page. Return to live view, hold **S**, press **Space**, then release Space and S. Wait for the card write to finish and press **P**. [Try a local scene or check the files](docs/RUN.md#start-with-a-disposable-card).
+
+| First boot with a blank card | Live view after setup |
+| :---: | :---: |
+| ![Sony database creation prompt](docs/images/a7r2-updater-first-boot.png) | ![Sony live view with simulated luminance ramp](docs/images/a7r2-updater-live.png) |
 
 ## Contributing
 

@@ -22,12 +22,12 @@ sudo apt-get install build-essential git python3-venv ninja-build pkg-config \
 (cd qemu/build && ../configure --target-list=arm-softmmu --disable-docs --disable-werror --enable-plugins)
 ninja -C qemu/build qemu-system-arm
 qemu/build/qemu-system-arm -M sony-a7r2,help
-python3 -B tests/test_a7r2_frontend.py
+python3 -B -m unittest discover -s tests
 ```
 
 Setup accepts a fresh checkout of QEMU `v10.1.0` at `f8b2f64e2336a28bf0d50b6ef8a7d8c013e9bcf3` or clones that tag into `qemu/`. It applies the A5000 base patch, then the A7R II patch, and copies `qemu-overlay/` into the tree. Use a dedicated checkout. The patches change shared QEMU code including ARM, SD and the host UI. The A5000 board builds as a dependency of this patch layout. Only `sony-a7r2` is tested here.
 
-The 24 tests use Python's standard library, QEMU qtest, temporary files and virtual time. One negative case deliberately gives the JPEG decoder a short buffer. An intermediate `FAILED` decoder log is expected. The suite must finish with `OK`. A sparse 4 GiB image exercises SD tuning. No live USB device or network connection is needed for the tests.
+The 33 tests cover 24 board and front-end cases and nine updater preparation cases. They use Python's standard library, QEMU qtest, temporary files and virtual time. One negative case deliberately gives the JPEG decoder a short buffer. An intermediate `FAILED` decoder log is expected. The suite must finish with `OK`. A sparse 4 GiB image exercises SD tuning. No live USB device or network connection is needed for the tests.
 
 For a different build, set `A7R2_QEMU` to the absolute path of its `qemu-system-arm`. The test suite checks that the board refuses to start without `research-hle=on`.
 
@@ -45,7 +45,7 @@ The setup script refuses a dirty tree. To test a revised patch series, save any 
 
 ## Build the guest helper
 
-Only the [owner boot procedure](RUN.md) needs this program. Install the GNU Arm bare-metal toolchain (`gcc-arm-none-eabi` on Debian). Build from source in the same project directory.
+Both [boot methods](RUN.md) need this program. Install the GNU Arm bare-metal toolchain (`gcc-arm-none-eabi` on Debian). Build from source in the same project directory.
 
 ```sh
 arm-none-eabi-gcc -march=armv7-a -marm -O2 -nostdlib -static \
