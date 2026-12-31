@@ -7,7 +7,7 @@
 | Goal | Start here | Verified scope |
 | --- | --- | --- |
 | Use Sony's recorder | [Start the Beaune peer and QEMU](#record-a-short-4k-clip) | [Two takes on one card](#two-clips-on-one-card) and [one 24 s take](#limits-and-earlier-controls). The firmware muxed and saved the MP4s with synthetic bars and silent LPCM. |
-| Use Sony's player | [Set up paced playback](#beaune-playback) | One 36-frame clip reached the panel in order. FFmpeg reconstructs pixels. Exiting can fail. |
+| Use Sony's player | [Set up paced playback](#beaune-playback) | One 36-frame clip reached the panel in order. After 48 silent audio blocks, P returned to the gallery. |
 | Try the host recorder | [Run a host take](#run-a-host-take) | Separate FFmpeg muxer, card and [host playback examples](#host-playback-results). |
 
 ## Sony 4K playback on the emulated panel
@@ -16,7 +16,7 @@
 | :---: | :---: |
 | ![Sony's XAVC S 4K player showing the first moving bars and the progress marker on the left](images/a7r2-pal-play-start.png) | ![The bars have shifted and Sony's playback counter reads one second](images/a7r2-pal-play-end.png) |
 
-These 640 × 480 panel captures show Sony's player opening a 1.44 s, 3840 × 2160 test clip from the virtual card. The player displayed all 36 pictures in order. FFmpeg reconstructed the pixels and QMP paced execution below real time. [Playback details](#beaune-playback) cover the display checks and the remaining exit failure.
+These 640 × 480 panel captures show Sony's player opening a 1.44 s, 3840 × 2160 test clip from the virtual card. The player displayed all 36 pictures in order. FFmpeg reconstructed the pixels and QMP paced execution below real time. Once the [audio queue drained](#playback-audio-and-shutdown), **P** returned to the gallery.
 
 The [native recording observations](#native-recording-observations) include earlier failures and control runs.
 
@@ -522,7 +522,19 @@ The peer sends one zlib-compressed NV12 picture (`VDO1` plus epoch-tagged `VDAT`
 
 The scalers at `0xf31a1000` and `0xf31b1000` read two overlapping 1,984-byte windows. The model discards 64 bytes at each inner edge before scaling to two 1,024-byte outputs per row. The normal VPH path reads the resulting 2,048-byte rows and combines the video with the guest OSD. In the control with no pixel transport, VDO and the time bar advanced while the picture stayed black. With no flow control the panel skipped pictures.
 
-The clip-end acknowledgement and the later player close are separate. Exiting with **P** can still trigger an audio-manager assertion in `abb_mng.cxx` when event `0x8509` arrives in state 2. An earlier run also saw error `0x13` on a late `0x032b0000`. Speaker output, seeking, reliable exit and repeated playback are unverified.
+#### Playback audio and shutdown
+
+Keep `--pcm` enabled during playback. The model consumes audio at the external output port without sending sound to the host speakers. The two scratch regions at `0x1fc20400` and `0x1fc23400` are each 12 KiB. The firmware alternates buffers at `0x1fc26400` and `0x1fc2f400`. The output task commits 45 × 128 bytes for 1,440 stereo pairs. Each output interrupt corresponds to a queued descriptor. Repeating the interrupt without a submission overflowed the task queue in a negative control.
+
+The sync event uses bit 1 at `0x11000040`. The controller checks the output clock at `0x11000008` against 2,700 ticks per block. Leaving this latch at zero generated repeated `astc_checker` reports. The completion handler acknowledges bit 17 at `0x5c01c800`. The available-slot bits must survive that acknowledgement so the next packet can be submitted inside the handler.
+
+In the isolated close test, 48 silent blocks accounted for 69,120 stereo pairs. The audio manager returned from state 3 to 1. Closing earlier in state 2 had triggered an assertion on event `0x8509` in `abb_mng.cxx`. The controller needs both the cyclic timer and the scheduler tick after `0x02040000`. Verify the firmware reply `0x02020000` separately from clip end `0x03220000`. An earlier timing experiment returned error `0x13` on a late `0x032b0000`.
+
+In a full-system cold boot, the first blank ch51 buffer was followed by 36 different complete surfaces matching decoded positions 0 through 35. The ARM acknowledged clip end, then **P** returned to gallery entry 2/2 with its play icon. The peer reported 48 output blocks, zero queued descriptors and the ARM acknowledgement of `0x02020000`. There were no audio clock reports in this run. Returning to live view, seeking, audible playback and repeated playback still need separate tests.
+
+#### Offline regression tests
+
+Run `python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k player_pcm_drain` with the same fixture as the isolated video test below. This checks all 48 output blocks, the wrapped output clock, absence of audio timing reports and the actual close response.
 
 The current model stores the accelerator planes separately. Adding the capture RAM base to every plane address overwrote the third picture's compressed input. The VDO plane registers select addresses in units of 64 MBP steps. Linear NV12 is a model of the output. Its physical tiling is unknown.
 

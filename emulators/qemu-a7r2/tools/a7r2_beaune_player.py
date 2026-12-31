@@ -69,6 +69,7 @@ class Player:
         self.last_display = None
         self.on_display = None
         self.audio_releases = 0
+        self.output = controller.pcm_output
         # Pair JAL with its delay-slot store in both progress paths and
         # the VDEC trace writer. Unicorn can duplicate the callee prologue.
         for pc in (0x80004080, 0x80004234, 0x800B33B4, 0x80156BF8,
@@ -256,6 +257,10 @@ class Player:
                     raise ValueError("Unsupported player ring wrap")
                 self.ends[i] = RINGS[i] + end
         elif op in (0x02040000, 0x0E000000):
+            if self.output and self.active and op == 0x02040000:
+                self.output.drain_close()
+                print(f"PCM output blocks={self.output.blocks} queued={len(self.output.queue)}",
+                      flush=True)
             self.close()
 
     def running(self):
@@ -287,6 +292,8 @@ class Player:
             c.interrupt(VDO_IRQ, 0x1000, VDO_CLEAR)
             c.dispatch_workers()
             self.display()
+        if self.output and self.pictures:
+            self.output.advance(self.displayed)
 
     def descriptor(self):
         c = self.c

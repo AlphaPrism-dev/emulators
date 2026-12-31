@@ -1,17 +1,118 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Experimental 4.01 PAL external PCM input and firmware-authored audio DMA."""
+"""Experimental 4.01 PAL PCM capture and playback DMA."""
 
 import struct
 
 from a7r2_beaune_avc import AvcProbe, DMA
 
 PCM = 0x5C01C000
+PCM_OUT = 0x5C01C800
+OUTPUT_IRQ = 1 << 26
 SYNC = 0x11000040
 CLOCK = 0x11000004
+OUTPUT_CLOCK = 0x11000008
 AUDIO_BUS = 0x52E10000
 INDEX_BUS = 0x43EF56D0
 FRAME_BYTES = 1440 * 4
 RING_BYTES = 512 << 10
+
+
+class PcmOutput:
+    """Consume the firmware's ping-pong PAL output descriptors without host audio."""
+
+    def __init__(self, core):
+        self.core = core
+        self.queue = []
+        self.blocks = self.elapsed = 0
+        self.started = self.primed = False
+        self.on_samples = None
+        # Firmware zeros two 0x3000-byte scratch regions at +0x400 and
+        # +0x3400. The alternating output buffers end at +0x10a80.
+        core.cpu.mem_map(0x1FC20000, 0x11000)
+        for first, end in ((0x24928, 0x24A50), (0x25C28, 0x25D78),
+                           (0x170F38, 0x171AE0)):
+            core.install_arithmetic(first, end)
+        # Pair memory slots with their JALs in the audio output task.
+        # A repeated callee prologue shifts the stack by 0x50 and causes
+        # the third buffer submission to return to the audio data.
+        for addr in range(0x23C00, 0x27200, 4):
+            if core.word(addr) >> 26 == 3 and core.word(addr + 4) >> 26 in (33, 35, 36, 40, 43):
+                core.hook(0x80000000 + addr, core.jump_memory)
+        # At 0x801a1a38 the BNEL/LW pair precedes the semaphore wait.
+        # Re-entering the taken branch leaves SP one stack frame short.
+        for pc in (0x80023898, 0x80023854, 0x800239EC, 0x80023A00, 0x80023A14,
+                   0x801A1A38, 0x801A1A8C, 0x801A1AC0):
+            core.hook(pc, core.jump_memory)
+        core.put(PCM_OUT, 6)
+        core.hook(0x801813DC, self.submit)
+        core.cpu.hook_add(core.uc.UC_HOOK_MEM_READ, self.status, begin=PCM_OUT, end=PCM_OUT)
+        core.cpu.hook_add(core.uc.UC_HOOK_MEM_WRITE, self.ack, begin=PCM_OUT, end=PCM_OUT)
+
+    def submit(self, machine, pc, size, user):
+        c = self.core
+        self.enqueue(c.word(PCM_OUT + 32), c.word(PCM_OUT + 36), c.read(c.reg.UC_MIPS_REG_V0))
+
+    def enqueue(self, base, size, samples):
+        if (base not in (0x1FC26400, 0x1FC2F400) or base in self.queue or
+                (size + 1) * 128 != FRAME_BYTES or (samples + 1) * 4 != FRAME_BYTES):
+            raise ValueError(f"Invalid PCM output descriptor {base:#x} {size} {samples}")
+        self.queue.append(base)
+
+    def status(self, machine, access, addr, size, value, user):
+        # The driver polls bits 1 and 2 inside the completion handler.
+        # A write clearing bit 17 must not clear the available-slot bits.
+        c = self.core
+        c.put(PCM_OUT, 6 | (0x20000 if c.word(0x10000030) == OUTPUT_IRQ else 0))
+
+    def ack(self, machine, access, addr, size, value, user):
+        c = self.core
+        if size != 4 or value != 0x20000 or c.word(0x10000030) != OUTPUT_IRQ:
+            raise ValueError("Unexpected PCM output acknowledgement")
+        c.put(0x10000030, 0)
+        c.acks.append(addr)
+
+    def advance(self, displayed):
+        c = self.core
+        if not self.primed:
+            self.primed = True
+            return
+        c.pcm.timer()
+        if not self.queue:
+            return
+        if not self.started:
+            if displayed and c.word(SYNC + 4) & 2:
+                c.put(SYNC, 2)
+                c.interrupt(1 << 27, 0x2000, SYNC)
+                c.dispatch_workers()
+                self.started = True
+            return
+        self.elapsed += 40
+        while self.queue and self.elapsed >= 30:
+            self.elapsed -= 30
+            base = self.queue.pop(0)
+            samples = bytes(c.cpu.mem_read(base, FRAME_BYTES))
+            if self.on_samples:
+                self.on_samples(samples)
+            # astc_checker reads the output latch at 0x8001e104. A
+            # 1,440-pair block spans 2,700 ticks on the 90 kHz clock.
+            c.put(OUTPUT_CLOCK, (c.word(OUTPUT_CLOCK) + 2700) & 0xFFFF)
+            c.put(PCM_OUT, 0x20006)
+            c.interrupt(OUTPUT_IRQ, 0x2000, PCM_OUT)
+            c.put(PCM_OUT, 6)
+            c.dispatch_workers()
+            self.blocks += 1
+
+    def drain_close(self):
+        # The controller can finish asynchronously after the ARM closes.
+        # Service both clocks only while enabled and stop at a real reply.
+        c = self.core
+        for i in range(120):
+            if c.packets or not c.word(0x5C02A008):
+                return
+            c.put(0x5C02A010, 1)
+            c.high_irq(1)
+            if i % 10 == 0:
+                c.pcm.timer()
 
 
 class PcmInput:
@@ -63,9 +164,10 @@ class PcmInput:
     def clear_sync(self, machine, pc, size, user):
         # JR ra with SW in the delay slot. This port is write-one-to-clear.
         c = self.core
+        lane = 2 if c.player and c.player.running() else 1
         if (c.word(0x1E190) != 0x03E00008 or c.word(0x1E194) != 0xAC450000 or
                 c.read(c.reg.UC_MIPS_REG_V0) != 0xB1000040 or
-                c.read(c.reg.UC_MIPS_REG_A1) != 1 or c.word(SYNC) != 1 or
+                c.read(c.reg.UC_MIPS_REG_A1) != lane or c.word(SYNC) != lane or
                 c.word(0x10000030) != 1 << 27):
             raise ValueError("Unexpected PCM sync acknowledgement")
         c.put(SYNC, 0)

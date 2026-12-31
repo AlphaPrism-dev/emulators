@@ -98,15 +98,17 @@ class MipsCore:
         # Execute just the verified instruction pair, including the access.
         addr = pc & 0x1FFFFFFF
         op, slot = self.word(addr), self.word(addr + 4)
-        # BEQL annuls the load when the branch is not taken. In the
-        # stop path the taken load supplies the next virtual method.
-        if op >> 26 == 20:
+        # Both BEQL and BNEL annul the memory slot on a fall-through.
+        if op >> 26 in (20, 21):
             base = self.reg.UC_MIPS_REG_0
-            if self.read(base + ((op >> 21) & 31)) != self.read(base + ((op >> 16) & 31)):
+            equal = self.read(base + ((op >> 21) & 31)) == self.read(base + ((op >> 16) & 31))
+            if equal != (op >> 26 == 20):
                 self.write(self.reg.UC_MIPS_REG_PC, pc + 8)
                 return
-            op = (op & 0x03FFFFFF) | (4 << 26)
-        dest = self.jump_target(pc, op)
+            delta = ((op & 0xFFFF) ^ 0x8000) - 0x8000
+            dest = (pc + 4 + 4 * delta) & 0xFFFFFFFF
+        else:
+            dest = self.jump_target(pc, op)
         base = self.read(self.reg.UC_MIPS_REG_0 + ((slot >> 21) & 31))
         rt = self.reg.UC_MIPS_REG_0 + ((slot >> 16) & 31)
         offset = ((slot & 0xFFFF) ^ 0x8000) - 0x8000
@@ -510,6 +512,7 @@ class Controller(MipsCore):
         self.vdo_initialized = False
         self.esp = None
         self.player = None
+        self.pcm_output = None
         self.input_divider = 1
         self.edges = 0
         self.follow_parameters = False
@@ -761,6 +764,12 @@ class Controller(MipsCore):
             for _ in range(6):
                 self.put(TIMER + 16, 1)
                 self.high_irq(1)
+        # The output task starts during playback activation. Install its
+        # scratch RAM and instruction hooks before Unicorn translates it.
+        if (command == 0x0F010000 and self.pcm and self.pcm_output is None and
+                struct.unpack_from("<I", payload, 8)[0] == 0x23030001):
+            from a7r2_beaune_pcm import PcmOutput
+            self.pcm_output = PcmOutput(self)
         self.cpu.mem_write(0x5C005100, payload)
         self.put(INBOX + 8, 1, "little")
         self.put(INBOX + 0x2C, 4, "little")

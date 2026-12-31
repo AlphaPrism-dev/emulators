@@ -32,6 +32,89 @@ class BeauneBoot(unittest.TestCase):
         struct.pack_into(">6I", data, 16, 256, size, base, end, 0, 0)
         return data + b"EndM"
 
+    @unittest.skipUnless(os.getenv("A7R2_BEAUNE") and os.getenv("A7R2_PREROLL"),
+                         "requires private 36-picture PAL playback inputs")
+    def test_player_pcm_drain(self):
+        from a7r2_beaune_player import VINFO, VIDEO, AUDIO
+        from a7r2_beaune_pcm import PcmInput
+        root = Path(os.environ["A7R2_PREROLL"])
+        files = {addr: (root / name).read_bytes() for addr, name in
+                 ((VINFO, "indices.bin"), (VIDEO, "video.bin"), (AUDIO, "pcm.bin"))}
+        devices = []
+        replay(Path(os.environ["A7R2_BEAUNE"]), 32, workers=True, on_ready=devices.append)
+        c, = devices
+        c.pcm = PcmInput(c)
+        commands = (root / "commands.bin").read_bytes()
+        self.assertEqual(len(commands), 7 * 256)
+        for offset in range(0, len(commands), 256):
+            c.command(commands[offset:offset + 256])
+        player = c.player
+        self.addCleanup(player.close)
+        blocks = []
+        player.output.on_samples = blocks.append
+        # ARM start, status polls and stop on the measured short-clip schedule.
+        schedule = {3: [(0x02060000, 0)], 5: [(0x022A0000, 10), (0x032C0000, 12)],
+                    9: [(0x02030000, 0)], 18: [(0x02060000, 0)], 31: [(0x02060000, 0)],
+                    32: [(0x02030000, 0)], 44: [(0x032B0000, 53)]}
+        results = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            for tick in range(84):
+                for op, param in schedule.get(tick, ()):
+                    c.command(struct.pack("<II", op, param) + bytes(248))
+                player.pulse()
+                results.extend(struct.unpack_from("<I", pkt)[0] for pkt in c.packets)
+                c.packets.clear()
+                for _ in range(12000):
+                    request = player.next_request(b"test")
+                    if request is None:
+                        break
+                    addr, n = struct.unpack_from("<II", request, 8)
+                    base = next(a for a, b in files.items() if a <= addr and addr + n <= a + len(b))
+                    body = files[base][addr - base:addr - base + n]
+                    player.receive(request[8:16] + body.ljust(248, b"\0"))
+                else:
+                    self.fail("Playback DMA did not drain")
+            self.assertEqual(player.displayed, 36)
+            self.assertEqual(results.count(0x03220000), 1)
+            self.assertFalse(any((op & 0xFFFF0000) == 0x08400000 for op in results))
+            self.assertEqual(c.word(0x11000008), (2700 * 48) & 0xFFFF)
+            self.assertEqual(blocks, [bytes(5760)] * 48)
+            self.assertFalse(player.output.queue)
+            c.command(struct.pack("<I", 0x02040000) + bytes(252))
+        self.assertEqual(c.packets, [struct.pack("<I", 0x02020000) + bytes(60)])
+        self.assertFalse(player.running())
+
+    def test_branch_likely_load(self):
+        from a7r2_beaune_link import MipsCore
+        for opcode in (20, 21):
+            for taken in (False, True):
+                regs = {0: 0, 1: int(taken == (opcode == 21)), 2: 123}
+                branch = (opcode << 26) | (1 << 21) | 0xFFFD
+                slot = (35 << 26) | (2 << 16) | 12
+                cpu = SimpleNamespace(mem_read=mock.Mock(return_value=b"\x01\x02\x03\x04"))
+                core = SimpleNamespace(read=regs.get, write=regs.__setitem__,
+                                       reg=SimpleNamespace(UC_MIPS_REG_0=0, UC_MIPS_REG_PC=40),
+                                       word={256: branch, 260: slot}.__getitem__)
+                MipsCore.jump_memory(core, cpu, 256, 4, None)
+                self.assertEqual(regs[40], 248 if taken else 264)
+                self.assertEqual(regs[2], 0x01020304 if taken else 123)
+                self.assertEqual(cpu.mem_read.call_count, int(taken))
+
+    def test_playback_pcm_slots(self):
+        from a7r2_beaune_pcm import PcmOutput
+        pcm = PcmOutput.__new__(PcmOutput)
+        pcm.queue = []
+        first, second = 0x1FC26400, 0x1FC2F400
+        for base, length, count in ((first - 128, 44, 1439), (first, 43, 1439),
+                                    (first, 44, 1440)):
+            with self.assertRaises(ValueError):
+                pcm.enqueue(base, length, count)
+        pcm.enqueue(first, 44, 1439)
+        pcm.enqueue(second, 44, 1439)
+        with self.assertRaises(ValueError):
+            pcm.enqueue(first, 44, 1439)
+        self.assertEqual(pcm.queue, [first, second])
+
     def test_vdo_packets(self):
         import zlib
         from a7r2_beaune_decode import FRAME

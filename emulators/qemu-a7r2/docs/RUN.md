@@ -81,7 +81,7 @@ Use a disposable profile with PAL selected and a blank test card. Create the dat
 
 1. Follow [Record a short 4K clip](MOVIES.md#record-a-short-4k-clip) in two terminals. Use the short-take settings for the two-clip test.
 2. Press **R** to start and **R** again to stop. Wait for REC to clear and card activity to finish. [Verify both files](MOVIES.md#two-clips-on-one-card) only after QEMU exits.
-3. For [short playback](MOVIES.md#beaune-playback), restart with a copy of the recorded card, the paced peer and the QMP socket. Press **P**, select a clip and press **Enter**. The 36-frame test reached the end. Exiting the player may still fail.
+3. For [short playback](MOVIES.md#beaune-playback), restart with a copy of the recorded card, the paced peer and the QMP socket. Keep `--pcm` enabled. Press **P**, select a clip and press **Enter**. After all 36 pictures and 48 silent audio blocks, **P** returned to the gallery in the tested run. [Check the close reply separately](MOVIES.md#playback-audio-and-shutdown).
 
 For a separate host-only movie, see [Run a host take](MOVIES.md#run-a-host-take). Its files live outside the Sony gallery.
 

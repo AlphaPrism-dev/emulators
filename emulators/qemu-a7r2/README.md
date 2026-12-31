@@ -30,7 +30,7 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. Sony's 4.01 firm
 | **JPEG and compressed RAW** | Capture a 7952 × 5304 JPEG and an ARW with an 8000 × 5320 mosaic verified in LibRaw. Both encoders use the same simulated scene. |
 | **Photo playback** | Restart QEMU with the same card and browse photos in Sony's gallery using the embedded previews. |
 | **[4K recording](docs/MOVIES.md#record-a-short-4k-clip)** | With the optional Beaune peer, Sony's recorder finalized two 1.44 s takes on one virtual card. A separate 24 s take returned to standby. Moving bars and silent audio only in these tests. |
-| **[4K playback](docs/MOVIES.md#beaune-playback)** | The stock player displayed all 36 frames of a 1.44 s clip in order. FFmpeg reconstructs the pixels. Exit can still fail. |
+| **[4K playback](docs/MOVIES.md#beaune-playback)** | The stock player displayed all 36 frames of a 1.44 s clip in order. After 48 silent audio blocks, **P** returned to the gallery. FFmpeg reconstructs pixels and QMP paces playback. |
 | **[Optional host recorder](docs/MOVIES.md)** | FFmpeg records 1080p and 4K H.264 clips with silent audio on a separate virtual card. Clips play on the QEMU panel, outside Sony's gallery. |
 
 [See test results, screenshots and hardware limitations](STATUS.md).
@@ -39,7 +39,7 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. Sony's 4.01 firm
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Build and run the suite | 91 tests discovered, some require private fixtures | [Build without firmware](docs/BUILD.md) |
+| Build and run the suite | 94 tests discovered, some require private fixtures | [Build without firmware](docs/BUILD.md) |
 | Boot the camera | Your copy of the 4.01 Windows update | [Prepare a virtual camera](docs/RUN.md) |
 | Test RAW, JPEG and playback | The included card builder | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
 | Review the hardware models | Source, test cases and evidence | [Model boundaries](STATUS.md) · [Front end](docs/reference/RE_FRONTEND.md) |
