@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Experimental 4.01 PAL PCM capture and playback DMA."""
 
+from contextlib import contextmanager
 import struct
+import wave
 
 from a7r2_beaune_avc import AvcProbe, DMA
 
@@ -15,6 +17,45 @@ AUDIO_BUS = 0x52E10000
 INDEX_BUS = 0x43EF56D0
 FRAME_BYTES = 1440 * 4
 RING_BYTES = 512 << 10
+
+
+def swap_samples(data):
+    """Convert between the external big-endian port and little-endian WAV."""
+    if len(data) % 4:
+        raise ValueError("Incomplete stereo pair")
+    result = bytearray(len(data))
+    result[::2], result[1::2] = data[1::2], data[::2]
+    return bytes(result)
+
+
+@contextmanager
+def wave_source(path):
+    """A new take always starts at pair zero. Pad short input with silence."""
+    with wave.open(str(path), "rb") as src:
+        if (src.getnchannels(), src.getsampwidth(), src.getframerate()) != (2, 2, 48000):
+            raise ValueError("Expected a 48 kHz stereo 16-bit PCM WAV")
+
+        def read(index):
+            first = index * (FRAME_BYTES // 4)
+            if first >= src.getnframes():
+                return bytes(FRAME_BYTES)
+            if src.tell() != first:
+                src.setpos(first)
+            n = min(FRAME_BYTES // 4, src.getnframes() - first)
+            data = src.readframes(n)
+            if len(data) != n * 4:
+                raise ValueError("Truncated WAV input")
+            return swap_samples(data).ljust(FRAME_BYTES, b"\0")
+
+        yield read
+
+
+@contextmanager
+def wave_sink(path):
+    """Collect the blocks consumed by the firmware's output port."""
+    with path.open("xb") as dest, wave.open(dest, "wb") as out:
+        out.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+        yield lambda data: out.writeframesraw(swap_samples(data))
 
 
 class PcmOutput:
@@ -116,7 +157,7 @@ class PcmOutput:
 
 
 class PcmInput:
-    """Model silence on the external input. The third MIPS core runs the codec."""
+    """Feed stereo blocks to the external port. The third MIPS core runs the codec."""
 
     def reset_take(self):
         self.data = AUDIO_BUS
@@ -130,6 +171,7 @@ class PcmInput:
 
     def __init__(self, core):
         self.reset_take()
+        self.source = None
         self.core = core
         worker = core.workers[2]
         worker.install_arithmetic(0x3D000, 0x46000)
@@ -206,9 +248,11 @@ class PcmInput:
             return
         self.elapsed += elapsed
         if not self.started:
-            # PAL starts observed at two or three field intervals (90 kHz).
-            if c.word(0x11000020) not in (3600, 5400) or not c.word(0x11000044) & 1:
-                raise ValueError("Expected the PAL audio sync configuration")
+            # Latches observed on 4.01 at the three UHD input cadences.
+            sync = {4800: (3600, 5400), 4004: (3003,), 5005: (7506,)}
+            if (c.word(0x11000020) not in sync.get(c.frame_tick, ())
+                    or not c.word(0x11000044) & 1):
+                raise ValueError(f"Unexpected PCM sync {c.word(0x11000020)} for {c.frame_tick}")
             c.put(SYNC, 1)
             c.interrupt(1 << 27, 0x2000, SYNC)
             c.dispatch_workers()
@@ -216,7 +260,10 @@ class PcmInput:
         while self.queue and self.elapsed >= 30 and not c.dma_pending():
             self.elapsed -= 30
             base = self.queue.pop(0)
-            c.cpu.beaune_ram[base:base + FRAME_BYTES] = bytes(FRAME_BYTES)
+            block = self.source(self.ticks // 2700) if self.source else bytes(FRAME_BYTES)
+            if len(block) != FRAME_BYTES:
+                raise ValueError("Short PCM input block")
+            c.cpu.beaune_ram[base:base + FRAME_BYTES] = block
             self.ticks += 2700
             c.put(CLOCK, self.ticks & 0xFFFF)
             c.put(PCM, 0x10006)

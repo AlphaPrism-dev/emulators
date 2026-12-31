@@ -94,6 +94,7 @@ struct AifState {
     uint32_t lv_ram_size;
     bool m2m;
     CxdRawFrameFn raw_frame;
+    CxdMovieScene *scene;
     void *raw_opaque;
     CxdVdoFrameFn vdo_frame;
     void *vdo_opaque;
@@ -125,6 +126,10 @@ static const uint8_t lv_bars[8] = { 191, 170, 134, 112, 79, 57, 22, 16 };
 static uint8_t lv_sample(AifState *s, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, uint32_t frame)
 {
+    if (s->scene && s->scene->current) {
+        return s->scene->current[(y * A7R2_MON_H / h) * A7R2_MON_W +
+                                 x * A7R2_MON_W / w];
+    }
     switch (s->lv_mode) {
     case LV_BARS:
         return lv_bars[(uint64_t)x * 8 / w];
@@ -316,7 +321,16 @@ static void aif_movie_half(AifState *s, unsigned unit, uint32_t bus,
         return;
     }
     for (unsigned y = 0; y < rows; y++) {
-        if (monitor) {
+        if (s->scene && s->scene->current) {
+            const uint8_t *pixels = s->scene->current;
+            unsigned sy = y * A7R2_MON_H / rows;
+            const uint8_t *yr = pixels + sy * A7R2_MON_W;
+            const uint8_t *uv = pixels + A7R2_MON_W * (A7R2_MON_H + sy / 2);
+            for (unsigned x = 0; x < HALF; x++) {
+                unsigned sx = (unit * HALF + x) * A7R2_MON_W / PITCH;
+                row[x] = monitor && !(x & 1) ? uv[(sx & ~1u) + ((x >> 1) & 1)] : yr[sx];
+            }
+        } else if (monitor) {
             for (unsigned x = 0; x < HALF; x += 2) {
                 row[x] = 128;
                 row[x + 1] = lv_sample(s, (unit * HALF + x) / 2, y,
@@ -345,6 +359,11 @@ void cxd90014_aif_movie_luma(DeviceState *dev, unsigned unit, uint32_t bus,
                              uint32_t frame)
 {
     aif_movie_half(CXD_AIF(dev), unit, bus, frame, false);
+}
+
+void cxd90014_aif_set_scene(DeviceState *dev, CxdMovieScene *scene)
+{
+    CXD_AIF(dev)->scene = scene;
 }
 
 void cxd90014_aif_set_raw(DeviceState *dev, CxdRawFrameFn frame, void *opaque)

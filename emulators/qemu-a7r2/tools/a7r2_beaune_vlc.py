@@ -6,6 +6,7 @@ import struct
 START = b"\0\0\0\1"
 BUS_OFFSET = 0x800000
 STREAM = 0x2FD0000
+STREAM_SIZE = 0xAD0000
 TRAILER = 0x75CA000
 
 
@@ -159,10 +160,17 @@ class HeaderReader:
     def enqueue(self, fifo):
         source, length = fifo[0x601], fifo[0x602]
         if self.pending is None:
-            if (not STREAM <= source < STREAM + 0xAD0000 or
-                    not 0 < length <= 2 << 20 or source + length > self.limit):
+            if (not STREAM <= source < STREAM + STREAM_SIZE or
+                    not 0 < length <= 2 << 20 or source + length > self.limit or
+                    length > (self.limit - source - 1) % STREAM_SIZE + 1):
                 raise ValueError("AVC parser range outside committed ESP data")
             self.pending = source, length
+            return
+        if source == STREAM and sum(self.pending) == STREAM + STREAM_SIZE:
+            start, tail = self.pending
+            if not 0 < length <= min((2 << 20) - tail, (self.limit - STREAM) % STREAM_SIZE):
+                raise ValueError("Invalid wrapped AVC descriptor")
+            self.pending = start, tail + length
             return
         if (source, length) != (TRAILER, 18):
             raise ValueError("Expected AVC end marker descriptor")
@@ -172,7 +180,10 @@ class HeaderReader:
             raise ValueError("Unexpected MBP end marker")
         source, length = self.pending
         self.pending = None
-        self.stream = bytes(read(source + BUS_OFFSET, length))
+        tail = min(length, STREAM + STREAM_SIZE - source)
+        self.stream = bytes(read(source + BUS_OFFSET, tail))
+        if tail != length:
+            self.stream += bytes(read(STREAM + BUS_OFFSET, length - tail))
         self.offset = source & 127
         self.pos = 0
         self.header = self.bits = self.result = None

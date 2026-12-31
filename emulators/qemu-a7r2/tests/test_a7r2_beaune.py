@@ -208,6 +208,83 @@ class BeauneBoot(unittest.TestCase):
         with self.assertRaises(ValueError):
             store_picture(None, {}, bytes(FRAME))
 
+    def test_beaune_mes_geometry(self):
+        from a7r2_beaune_video import MesGrid, UHD_GRID
+        self.assertEqual((UHD_GRID.groups, UHD_GRID.blocks), (0x441E, 0x87F0))
+        # The start transition first configures a 1440 x 544 preview.
+        self.assertEqual(MesGrid.from_size(1440, 544), MesGrid(90, 34, 24, 10))
+        for width, expected in ((720, 24), (721, 12), (2048, 32), (2049, 18)):
+            self.assertEqual(MesGrid.from_size(width, 1080).groups_x, expected)
+        self.assertEqual(MesGrid.from_size(1920, 1080, frame=False).groups_y, 34)
+        for w, h in ((0, 1), (1, -1), (4081, 2160), (3840, 4096)):
+            with self.assertRaises(ValueError):
+                MesGrid.from_size(w, h)
+
+    def test_beaune_cod_weights(self):
+        from a7r2_beaune_video import intra_satd
+        from a7r2_beaune_avc import check_cod, cod_weights
+        self.assertEqual(intra_satd(bytes([129]) * 256, 128), 128)
+        self.assertEqual(intra_satd(bytes([129]) + bytes([128]) * 255, 128), 8)
+        self.assertEqual(cod_weights([0] * 135), (1,) * 8)
+        rows = [0] * 135
+        rows[15:17] = [100, 200]
+        rows[134] = 50
+        weights = (100, 200, 1, 1, 1, 1, 1, 50)
+        base = 0x100
+        ram = bytearray(0x1000)
+        core = SimpleNamespace(cpu=SimpleNamespace(mem_read=lambda a, n: ram[a:a+n]),
+                               word=lambda a: struct.unpack_from(">I", ram, a)[0])
+        struct.pack_into(">8I", ram, base + 0xAB8, *weights)
+        struct.pack_into(">I", ram, base + 0xA78, sum(weights))
+        self.assertEqual(check_cod(core, base, rows), weights)
+        for off in (0xA78, 0xAB8, 0xAD4):
+            ram[base + off] ^= 1
+            with self.assertRaisesRegex(ValueError, "COD"):
+                check_cod(core, base, rows)
+            ram[base + off] ^= 1
+
+    def test_beaune_cbe_accounting(self):
+        from a7r2_beaune_avc import check_cbe
+        parts = [struct.pack(">I", i) + bytes(i) for i in range(1, 9)]
+        memory = bytearray(0x1000)
+        core = SimpleNamespace(cpu=SimpleNamespace(mem_read=lambda a, n: memory[a:a+n]),
+                               word=lambda a: struct.unpack_from(">I", memory, a)[0])
+        for slot, sizes in ((0xB80, (5, 6, 7, 8)), (0xBDC, (9, 10, 11, 12))):
+            struct.pack_into(">4I", memory, slot + 0x24, *(8*n for n in sizes))
+            struct.pack_into(">I4xII", memory, slot + 0x4C, sum(sizes)-16, sum(sizes), sum(sizes))
+        struct.pack_into(">4I", memory, 0xAD8, 26, 42, 26, 42)
+        struct.pack_into(">I", memory, 0xA9C, 68)
+        struct.pack_into(">I", memory, 0xAAC, 36)
+        self.assertEqual(check_cbe(core, 0, parts), (26, 42))
+        for off in (0xBA4, 0xBCC, 0xBD4, 0xBD8, 0xC34, 0xAD8, 0xAE4, 0xA9C, 0xAAC):
+            memory[off] ^= 1
+            with self.assertRaisesRegex(ValueError, "CBE"):
+                check_cbe(core, 0, parts)
+            memory[off] ^= 1
+        probe = AvcProbe(None, None)
+        with self.assertRaisesRegex(ValueError, "Out-of-order"):
+            probe.count_part(core, 1, 0)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            probe.finish(core)
+
+    def test_motion_cost_dispatch(self):
+        from array import array
+        from a7r2_beaune_video import BlockProbe, VideoInput, WIDTH
+        video = VideoInput(None)
+        self.assertIsNone(video.costs_for(2))
+        video.motion_search = object()
+        video.motion_by_slot = {6: (2, array("H", [7]) * BLOCKS),
+                                7: (0, array("H", [53]) * BLOCKS)}
+        probe = BlockProbe(video)
+        probe.motion = video.costs_for(0)
+        probe.measure(bytes([128]) * (WIDTH * 16), 0, 0)
+        probe.results.clear()
+        self.assertTrue(probe.ready(SimpleNamespace(local={0x476: 0}), 0x80018EA0, 0x407))
+        self.assertEqual(probe.results, {0x410: 0, 0x413: 53})
+        video.motion_by_slot[7] = (4, probe.motion)
+        with self.assertRaisesRegex(ValueError, "VDI frame"):
+            video.costs_for(0)
+
     def test_motion_trace(self):
         try:
             import cv2
@@ -221,6 +298,10 @@ class BeauneBoot(unittest.TestCase):
             path = Path(directory) / "trace.bin"
             with contextlib.closing(MotionTrace(path)) as trace:
                 trace(tuple(range(15)), raw.tobytes(), moved.tobytes())
+                black = bytes(544 * 960)
+                costs = trace.search.costs(black, b"\xff" * len(black))
+                self.assertEqual((costs.typecode, len(costs), min(costs), max(costs)),
+                                 ("H", BLOCKS, 65280, 65280))
                 moved[540:] ^= 0xFF
                 self.assertFalse(trace.search.measure(np.roll(raw, (4, -5), (0, 1)).tobytes(),
                                                       moved.tobytes()).any())
@@ -622,7 +703,7 @@ class BeauneBoot(unittest.TestCase):
             StreamProcessor(device)
         self.assertFalse(device.packets)
 
-    def start_uhd(self, sync_offset=1800, setup=None):
+    def start_uhd(self, sync_offset=1800, setup=None, *, tick=4800, mbps=100):
         devices = []
         replay(Path(os.environ["A7R2_BEAUNE"]), 32, workers=True, on_ready=devices.append)
         device, = devices
@@ -633,11 +714,15 @@ class BeauneBoot(unittest.TestCase):
                 setup.append(payload)
             device.command(payload)
 
-        # Construct only the meaningful words of the 25p activation request.
+        # Activation uses the whole picture period. The AVC timebase
+        # uses two ticks per progressive picture.
+        gop = 15 if tick == 4004 else 12
+        hrd = mbps * 1_000_000 // 8192 - 1
+        target = (mbps - 3) * 1_000_000 // 64 - 1
         # The fourth word varied between runs with different SYSV timing.
         command = struct.pack("<14I", 14 << 24, 0, 0x26030605, sync_offset,
                               (3840 << 16) | 2160, 0, 0, 0, 16, 0x01108080,
-                              0, 0x25800100, 0x0300000C, 0)
+                              0, tick * 2 << 16 | 256, 0x03000000 | gop, 0)
         send(command.ljust(256, b"\0"))
         self.assertEqual(device.read(device.reg.UC_MIPS_REG_PC), HALT)
         self.assertEqual([w.requests for w in device.workers], [1, 0, 1])
@@ -680,8 +765,8 @@ class BeauneBoot(unittest.TestCase):
             (0x10590000, 0, 0x1E0C0032, 0x03C003B6, 0x32000A, 0x14000B, *([0] * 10)),
             (0x0A300000, 0, *descriptor),
             (0x10110000, 0xFFFFFFFF, 0x6433EF86, 0xDD420104, 0x03000500,
-             0x01010B01, 4800, 240000, 0x030C0018, 0x07000003, 0x07002FAE,
-             0x172068, 0x05031974, 0x170F0518, 0x2001B, 0),
+             0x01010B01, tick, 240000, 0x03000000 | gop << 16 | gop * 2,
+             0x07000003, 0x07000000 | hrd, target, 0x05031974, 0x170F0518, 0x2001B, 0),
         ]
         for words in commands:
             self.assertEqual(len(words), words[0] >> 24)
@@ -712,6 +797,62 @@ class BeauneBoot(unittest.TestCase):
     @unittest.skipUnless(os.getenv("A7R2_BEAUNE") and os.getenv("A7R2_MBP_LOOP")
                          and shutil.which("ffmpeg"), "requires the native loop and 4.01")
     def test_two_moving_takes_and_pcm_wrap(self):
+        self.replay_moving_takes((9, 78))
+
+    @unittest.skipUnless(os.getenv("A7R2_BEAUNE") and os.getenv("A7R2_MBP_LOOP")
+                         and shutil.which("ffmpeg"), "requires the native loop and 4.01")
+    def test_five_takes_with_motion_costs(self):
+        from a7r2_beaune_motion import MotionSearch
+        try:
+            search = MotionSearch()
+        except ImportError:
+            self.skipTest("optional OpenCV and NumPy")
+        self.replay_moving_takes((9, 36, 12, 24, 78), search)
+
+    @unittest.skipUnless(os.getenv("A7R2_BEAUNE") and os.getenv("A7R2_MBP_LOOP")
+                         and shutil.which("ffmpeg"), "requires the native loop and 4.01")
+    def test_fractional_uhd_profiles(self):
+        from a7r2_beaune_bars import MovingBars
+        from a7r2_beaune_check import verify_frames
+        for tick, mbps in ((5005, 60), (4004, 100), (4800, 60)):
+            with self.subTest(tick=tick), tempfile.TemporaryDirectory() as root:
+                device = self.start_uhd(round(tick * 1.5), tick=tick, mbps=mbps)
+                path = Path(root) / "inter.h264"
+                device.set_scene(MovingBars(inter=True), avc_probe=path, pcm=True)
+                video = device.workers[0].probe
+                self.assertEqual(device.frame_tick, tick)
+                self.assertEqual(video.gop, 15 if tick == 4004 else 12)
+                device.video_sync()
+                device.packets.clear()
+                device.command(struct.pack("<II", 0x02050000, 0) + bytes(248))
+                device.packets.clear()
+                device.command(struct.pack("<10I", 0x0A100000, 13, 0x1FFFFFF, 0x7FFFF,
+                                           0x1FF01FF, 0x632EA00, 90000, 90000, 99, 90000)
+                               + bytes(216))
+                for _ in range(55):
+                    device.video_sync()
+                    while device.dma_pending():
+                        device.video_ack(device.pcm.expected_ack or video.expected_ack)
+                    device.packets.clear()
+                    if video.count >= 2 * video.gop + 3:
+                        break
+                self.assertGreaterEqual(video.count, 2 * video.gop + 3)
+                self.assertGreater(video.skipped_blocks, 0)
+                result = subprocess.run([
+                    "ffmpeg", "-nostdin", "-loglevel", "info", "-xerror", "-i", str(path),
+                    "-map", "0:v", "-c:v", "copy", "-bsf:v", "trace_headers",
+                    "-frames:v", "1", "-f", "null", "-"], capture_output=True, check=True)
+                for key, expected in (("num_units_in_tick", tick), ("time_scale", 240000),
+                                      (r"bit_rate_value_minus1\[0\]", mbps * 1_000_000 // 8192 - 1)):
+                    self.assertRegex(result.stderr.decode(), rf"{key}\s+[01]+ = {expected}\b")
+                frames = subprocess.check_output([
+                    "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+                    "-i", str(path), "-fps_mode", "passthrough", "-pix_fmt", "nv12",
+                    "-f", "framemd5", "-"])
+                verify_frames([row.split()[-1].decode() for row in frames.splitlines()
+                               if row.startswith(b"0,")], video.count, True, inter=True)
+
+    def replay_moving_takes(self, lengths, search=None):
         from a7r2_beaune_bars import MovingBars
         from a7r2_beaune_check import verify_frames
         from a7r2_beaune_pcm import AUDIO_BUS, RING_BYTES
@@ -723,10 +864,12 @@ class BeauneBoot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             stream = Path(directory) / "motion.h264"
             device.set_scene(MovingBars(), avc_probe=stream, pcm=True)
+            device.video.motion_search = search
             with self.assertRaisesRegex(ValueError, "still active"):
                 device.next_take()
-            for take, stop, expected in [(1, 15, 9), (2, 84, 78)]:
-                if take == 2:
+            for take, expected in enumerate(lengths, 1):
+                stop = expected + 6
+                if take > 1:
                     for message in setup:
                         device.command(message)
                         device.packets.clear()
@@ -738,7 +881,7 @@ class BeauneBoot(unittest.TestCase):
                 video, pcm = device.workers[0].probe, device.pcm
                 self.assertEqual(device.take, take)
                 self.assertEqual(video.output, stream if take == 1 else
-                                 stream.with_name("motion-0002.h264"))
+                                 stream.with_name(f"motion-{take:04d}.h264"))
                 split = 0
                 for tick in range(stop + 13):
                     # ARM consumed complete groups of 16 PCM records.
@@ -762,9 +905,11 @@ class BeauneBoot(unittest.TestCase):
                     for packet in device.packets:
                         self.assertEqual(struct.unpack_from("<II", packet), (0x04310000, 0))
                     device.packets.clear()
-                self.assertEqual(split, take - 1)
+                self.assertEqual(split, int(expected == 78))
                 self.assertTrue(pcm.ended)
                 self.assertEqual(video.count, expected)
+                self.assertEqual(video.motion_pictures,
+                                 expected - (expected + 11) // 12 if search else 0)
                 device.command(struct.pack("<II", 0x02040000, 0) + bytes(248))
                 self.assertEqual(device.packets.pop(), struct.pack("<II", 0x02020000, 0) + bytes(56))
                 self.assertTrue(device.closed)

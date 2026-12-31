@@ -8,10 +8,10 @@ import re
 import struct
 import subprocess
 
-from a7r2_beaune_video import BlockProbe, WIDTH, HEIGHT, RAM_BASE
+from a7r2_beaune_video import BlockProbe, WIDTH, HEIGHT, RAM_BASE, UHD_GRID
 
-COLUMNS = WIDTH // 16
-ROWS = HEIGHT // 16
+COLUMNS = UHD_GRID.columns
+ROWS = UHD_GRID.rows
 BLOCKS = COLUMNS * ROWS
 # The worker puts seven boundaries on its stack before the 0x901 loop.
 CUTS = (0, 16, 33, 50, 67, 84, 101, 118, ROWS)
@@ -231,6 +231,49 @@ DMA_STATUS = 0x5C018028
 DMA_CLEAR = 0x5C018038
 
 
+def cod_weights(row_costs):
+    """Mirror MBP0's per-slice reduction and its zero-weight rule."""
+    if len(row_costs) != ROWS:
+        raise ValueError("Incomplete COD rows")
+    return tuple(max(1, sum(row_costs[a:b])) for a, b in zip(CUTS, CUTS[1:]))
+
+
+def check_cod(core, job, row_costs):
+    # AlphaPrism E3600027 identified separate weights and sum_isatd.
+    # These offsets and the >> 2 before accumulation are specific to 4.01.
+    weights = cod_weights(row_costs)
+    actual = struct.unpack(">8I", core.cpu.mem_read(job + 0xAB8, 32))
+    if actual != weights or core.word(job + 0xA78) != sum(weights):
+        raise ValueError(f"Invalid COD weights or sum_isatd: {actual}, expected {weights}")
+    return weights
+
+
+def check_cbe(core, job, parts):
+    """Cross-check the two guest accounting slots before the BSIO handoff."""
+    if len(parts) != 8:
+        raise ValueError("Expected eight CBE partitions")
+    lengths = []
+    for bank in range(2):
+        # Same stride and final field as IMOLA, different record base.
+        slot = job + 0xB80 + 0x5C * bank
+        counts = struct.unpack(">4I", core.cpu.mem_read(slot + 0x24, 16))
+        group = parts[bank * 4:bank * 4 + 4]
+        if counts != tuple(8 * len(part) for part in group):
+            raise ValueError(f"CBE partition bit count mismatch in bank {bank}")
+        payload = sum(len(part) - 4 for part in group)
+        total = payload + 4 * len(group)
+        # 4.01 length-prefixed mode includes the four NAL sizes in both
+        # +0x54 and +0x58. +0x4c excludes them. Sample only after 0x30.
+        if (core.word(slot + 0x4C) != payload or
+                any(core.word(addr) != total for addr in
+                    (slot + 0x54, slot + 0x58, job + 0xAD8 + bank * 4, job + 0xAE0 + bank * 4))):
+            raise ValueError(f"CBE length mismatch in bank {bank}")
+        lengths.append(total)
+    if core.word(job + 0xA9C) != sum(lengths) or core.word(job + 0xAAC) != sum(lengths) - 32:
+        raise ValueError("CBE aggregate length mismatch")
+    return tuple(lengths)
+
+
 class AvcProbe(BlockProbe):
     """Hold the current picture until the ARM peer commits both writes."""
 
@@ -238,6 +281,11 @@ class AvcProbe(BlockProbe):
         super().__init__(video)
         self.output = output
         self.count = 0
+        self.motion_pictures = 0
+        self.skipped_blocks = 0
+        self.gop = 12
+        self.last_anchor = None
+        self.inter_encoder = None
         self.video_addr, self.info_addr = VIDEO_BUS, INFO_BUS
         self.payloads = None
         self.reference = None
@@ -249,6 +297,10 @@ class AvcProbe(BlockProbe):
     def reset_job(self):
         self.samples.clear()
         self.left = None
+        self.motion = None
+        self.row_costs = [0] * ROWS
+        self.weights = None
+        self.parts_seen = 0
         self.picture = None
         self.analyzed = self.consumed = 0
         self.pending = 0
@@ -260,7 +312,7 @@ class AvcProbe(BlockProbe):
 
     def begin(self, core):
         if (core.last_request != struct.pack(">II", 0x20, 0x8035FB40)
-                or core.local.get(0x901) != (ROWS << 8 | COLUMNS)
+                or core.local.get(0x901) != UHD_GRID.blocks
                 or core.local.get(0x93F) != 1 or not self.video.last_planes):
             raise ValueError("Unexpected AVC job")
         y, uv = (RAM_BASE + core.local[k] * 8 for k in (0x910, 0x912))
@@ -278,14 +330,14 @@ class AvcProbe(BlockProbe):
         # Like IMOLA, the first two B pictures precede the IDR in display
         # order. PAL uses 12-picture groups and a 24-picture IDR period.
         # Check this prediction against the controller's AUD at transfer.
-        q = self.count % 24
+        q = self.count % (2 * self.gop)
         number = 1 + (q - 1) // 3
         self.poc = q if q % 3 == 0 else q - 3
-        self.kind = "I" if q % 12 == 0 else "B" if q % 3 else "P"
+        self.kind = "I" if q % self.gop == 0 else "B" if q % 3 else "P"
+        if self.kind != "I":
+            self.motion = self.video.costs_for(frame)
         if self.video.dynamic:
             from a7r2_beaune_bars import MovingBars, bars_picture
-            if type(self.video.scene) is not MovingBars:
-                raise ValueError("Only the moving column source supports dynamic AVC")
             # A stop between anchors can leave one or two pictures. The
             # worker selects the last queued image for the final reference.
             if (self.video.stopping and self.kind == "P"
@@ -293,7 +345,15 @@ class AvcProbe(BlockProbe):
                 self.poc = q + frame - self.count - 2
             if frame != self.count - q + self.poc + 2:
                 raise ValueError(f"Unexpected VDI frame {frame} for AVC job {self.count}")
-            self.picture = bars_picture(self.kind, number, self.poc, not q, ram, y, uv)
+            if not isinstance(self.video.scene, MovingBars):
+                from a7r2_beaune_inter import InterEncoder
+                if self.inter_encoder is None:
+                    self.inter_encoder = InterEncoder(self.gop)
+                self.picture = self.inter_encoder.picture(
+                    self.video, frame, scene, self.kind, number, self.poc, not q)
+            else:
+                mask = self.skip_columns(scene) if self.video.scene.inter else 0
+                self.picture = bars_picture(self.kind, number, self.poc, not q, ram, y, uv, mask)
         elif not q:
             if self.reference is None:
                 self.reference = Picture.encode(ram, y, uv)
@@ -306,6 +366,20 @@ class AvcProbe(BlockProbe):
             self.picture = inter_picture(self.payloads, self.kind, number, self.poc)
         if core.native:
             core.native.prepare(core, self, y)
+
+    def skip_columns(self, scene):
+        from a7r2_beaune_bars import LANES
+        # Constant columns make zero-vector prediction unambiguous.
+        # Preserve intra coding for changes and reordered B jobs.
+        columns = [(scene.luma[x], scene.chroma[x:x + 2])
+                   for x in range(0, WIDTH, WIDTH // LANES)]
+        mask = 0
+        if self.kind == "P" and self.last_anchor:
+            mask = sum(1 << i for i, value in enumerate(columns) if value == self.last_anchor[i])
+        if self.kind != "B":
+            self.last_anchor = columns
+        self.skipped_blocks += mask.bit_count() * BLOCKS // LANES
+        return mask
 
     def ready(self, core, pc, key):
         if self.finished or self.results:
@@ -363,6 +437,8 @@ class AvcProbe(BlockProbe):
     def count_part(self, core, bank, part):
         # At 0x8fd30854 the guest passes bank, last flag and part index.
         # At 0x8fd309c0 it rounds its own header contribution up to bytes.
+        if (bank, part) != (self.parts_seen % 2, self.parts_seen // 2) or self.parts_seen >= 8:
+            raise ValueError("Out-of-order CBE partition interrupt")
         slot = self.job + 0xB80 + 0x5C * bank
         header = core.word(slot + 0x24 + part * 4)
         bits = 8 * len(self.picture.parts[4 * bank + part])
@@ -371,9 +447,12 @@ class AvcProbe(BlockProbe):
         # 0x3d7 is modeled empty. The guest discards the 0x3dc read.
         self.results = {0x3D9: 1, 0x3DB: 1, 0x3D7: 0, 0x3DA: bits - ((header + 7) & ~7),
                         0x3DC: 0}
+        self.parts_seen += 1
 
     def finish(self, core):
-        self.lengths = tuple(core.word(self.job + offset) for offset in (0xAD8, 0xADC))
+        if self.parts_seen != 8 or self.results or self.pending or self.weights is None:
+            raise ValueError("Incomplete COD or CBE handoff")
+        self.lengths = check_cbe(core, self.job, self.picture.parts)
         if self.lengths != tuple(len(payload) for _, payload in self.banks):
             raise ValueError("MBP lengths disagree with the two VCL banks")
         data = b"".join(bytes(core.cpu.beaune_ram[addr:addr + len(part)])
@@ -433,7 +512,7 @@ class AvcProbe(BlockProbe):
         # change the stream sent to the ARM guest or the Annex B export.
         if not self.count:
             self.parameter_sets = START + nals[0] + START + nals[1]
-        if self.count and self.count % 24 == 0:
+        if self.count and self.count % (2 * self.gop) == 0:
             self.period = self.parameter_sets
         period = self.period + annex
         if not self.video.dynamic:
@@ -471,6 +550,8 @@ class AvcProbe(BlockProbe):
         if not self.finished or not self.expected_ack or ack != self.expected_ack:
             raise ValueError("Unexpected video DMA acknowledgement")
         self.complete_dma(controller, self.fence)
+        if self.motion is not None:
+            self.motion_pictures += 1
         self.video_addr, self.info_addr = struct.unpack("<II", ack)
         self.transfers = ()
         self.count += 1

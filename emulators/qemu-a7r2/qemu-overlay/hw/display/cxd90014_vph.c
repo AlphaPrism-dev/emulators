@@ -62,6 +62,7 @@ struct VphState {
     bool pal_timing;
     bool syshs_frame_pulse;
     bool sysv_subcount;
+    bool field_bit;
     int64_t last_v_ns;
     QEMUTimer *tick, *lower, *vtick, *vlower;
     qemu_irq irq_sysv, irq_v101, irq_v102;
@@ -563,7 +564,13 @@ static uint64_t sysv_read(void *opaque, hwaddr off, unsigned size)
          * (docs/RE_ENGINE_STABILITY.md §1).  hypothesis: polarity/phase
          * relative to the engine frame event.
          */
-        return (s->sysv[off / 4] & ~1u) | (s->frame & 1);
+        /* Oein/a5000-emulator, playback 0006. The display samples
+         * field parity at start. Keep its inferred polarity opt-in. */
+        uint32_t phase = (s->sysv[off / 4] & ~1u) | (s->frame & 1);
+        if (s->field_bit) {
+            phase = (phase & ~2u) | ((s->frame & 1) ? 0 : 2);
+        }
+        return phase;
     }
     return s->sysv[off / 4];
 }
@@ -668,6 +675,7 @@ static const Property vph_properties[] = {
     DEFINE_PROP_BOOL("pal-timing", VphState, pal_timing, false),
     DEFINE_PROP_BOOL("syshs-frame-pulse", VphState, syshs_frame_pulse, false),
     DEFINE_PROP_BOOL("sysv-subcount", VphState, sysv_subcount, false),
+    DEFINE_PROP_BOOL("field-bit", VphState, field_bit, false),
     DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),
 };
 

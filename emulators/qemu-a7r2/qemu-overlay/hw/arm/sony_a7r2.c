@@ -193,7 +193,7 @@ struct A7R2MachineState {
     bool beaune_pcm;
     bool beaune_player;
     bool beaune_player_rings;
-    uint32_t beaune_read_end[4];
+    uint64_t beaune_read_end[4], beaune_read_pos[4];
     uint32_t beaune_occupied[4];
     uint32_t pcm_start, pcm_next, ainfo_start, ainfo_next;
     uint32_t beaune_video_next, beaune_info_next;
@@ -216,6 +216,9 @@ struct A7R2MachineState {
     uint32_t pcie_bridge_regs[0x1000 / 4];
     char *still_source;
     CxdStill *still;
+    CxdMovieScene movie_scene;
+    uint8_t *scene_z;
+    unsigned scene_size, scene_used;
     DeviceState *movie_vph;
     bool movie_p, movie_r;
     bool lens_ekit;
@@ -2280,8 +2283,11 @@ static void beaune_reset_vdo(A7R2MachineState *s)
     s->beaune_picture_used = 0;
 }
 
+static void beaune_clear_scene(A7R2MachineState *s);
+
 static void beaune_reset_link(A7R2MachineState *s)
 {
+    beaune_clear_scene(s);
     s->beaune_epoch++;
     s->beaune_running = false;
     s->beaune_mirror = false;
@@ -2625,19 +2631,36 @@ static void beaune_player_command(A7R2MachineState *s, const uint8_t *cmd)
         }
         s->beaune_player_rings = true;
         memset(s->beaune_read_end, 0, sizeof(s->beaune_read_end));
+        memset(s->beaune_read_pos, 0, sizeof(s->beaune_read_pos));
+    } else if (s->beaune_player_rings && op == 0x0a210000 &&
+               ldl_le_p(cmd + 8) == 0x01010000) {
+        /* PAL trick play republishes the IDR and its index at byte zero.
+         * Keep the displayed image until VDO selects a replacement. */
+        g_clear_pointer(&s->vdo_ready, g_free);
+        memset(s->beaune_read_end, 0, sizeof(s->beaune_read_end));
+        memset(s->beaune_read_pos, 0, sizeof(s->beaune_read_pos));
     } else if (s->beaune_player_rings && op == 0x04320000) {
         uint32_t info = ldl_le_p(cmd + 8);
         uint32_t index = info & 0xffff;
         uint32_t last = ldl_le_p(cmd + 12);
         unsigned lane = info >> 24;
-        if (lane > 1 || index >= 640 || last >= player_capacity[lane] ||
-            last + 1 < s->beaune_read_end[lane] ||
-            (index + 1) * 32 < s->beaune_read_end[2 + lane]) {
+        if (lane > 1 || index >= 640 || last >= player_capacity[lane]) {
             s->beaune_player_rings = false;
             return;
         }
-        s->beaune_read_end[lane] = last + 1;
-        s->beaune_read_end[2 + lane] = (index + 1) * 32;
+        for (unsigned i = lane; i < 4; i += 2) {
+            unsigned cap = player_capacity[i];
+            unsigned end = i < 2 ? last + 1 : (index + 1) * 32;
+            unsigned delta = (cap + end - s->beaune_read_end[i] % cap) % cap;
+            if (!s->beaune_read_end[i] && end == cap) {
+                delta = cap;
+            }
+            if (s->beaune_read_end[i] + delta > s->beaune_read_pos[i] + cap) {
+                s->beaune_player_rings = false;
+                return;
+            }
+            s->beaune_read_end[i] += delta;
+        }
     }
 }
 
@@ -2651,14 +2674,16 @@ static void beaune_player_read(A7R2MachineState *s, const uint8_t *body)
         return;
     }
     for (int i = 0; i < 4; i++) {
-        if (addr >= player_base[i] && count <= s->beaune_read_end[i] &&
-            addr - player_base[i] <= s->beaune_read_end[i] - count) {
+        uint32_t offset = s->beaune_read_pos[i] % player_capacity[i];
+        if (addr == player_base[i] + offset && count <= player_capacity[i] - offset &&
+            s->beaune_read_pos[i] + count <= s->beaune_read_end[i]) {
             memcpy(reply, body, 8);
             if (address_space_read(&address_space_memory, addr + 0x40000000u,
                                    MEMTXATTRS_UNSPECIFIED, reply + 8,
                                    count) != MEMTX_OK) {
                 return;
             }
+            s->beaune_read_pos[i] += count;
             beaune_link_send(s, "PDAT", reply, count + 8);
             return;
         }
@@ -2727,6 +2752,52 @@ static const uint8_t *beaune_vdo_frame(void *opaque, unsigned side, uint32_t bas
     return s->vdo_current;
 }
 
+static void beaune_clear_scene(A7R2MachineState *s)
+{
+    g_clear_pointer(&s->movie_scene.current, g_free);
+    g_clear_pointer(&s->movie_scene.poster, g_free);
+    g_clear_pointer(&s->scene_z, g_free);
+    s->scene_used = s->scene_size = 0;
+}
+
+/* The peer cannot choose a guest address. Stage one complete, bounded
+ * NV12 preview before updating live view or the two movie thumbnails. */
+static void beaune_scene_packet(A7R2MachineState *s, const uint8_t *frame)
+{
+    if (!s->still || !s->beaune_stream || s->beaune_player) {
+        return;
+    }
+    if (!memcmp(frame, "SCN1", 4)) {
+        unsigned n = ldl_le_p(frame + 8);
+        g_clear_pointer(&s->scene_z, g_free);
+        s->scene_used = s->scene_size = 0;
+        if (n && n <= compressBound(A7R2_MON_BYTES) &&
+            ldl_le_p(frame + 12) == A7R2_MON_BYTES) {
+            s->scene_z = g_malloc(n);
+            s->scene_size = n;
+        }
+    } else if (s->scene_size) {
+        unsigned n = MIN(64u, s->scene_size - s->scene_used);
+        memcpy(s->scene_z + s->scene_used, frame + 8, n);
+        s->scene_used += n;
+        if (s->scene_used == s->scene_size) {
+            uLongf len = A7R2_MON_BYTES;
+            g_autofree uint8_t *p = g_malloc(len);
+            if (uncompress(p, &len, s->scene_z, s->scene_size) == Z_OK &&
+                len == A7R2_MON_BYTES) {
+                if (!s->movie_scene.poster) {
+                    s->movie_scene.poster = g_malloc(len);
+                    memcpy(s->movie_scene.poster, p, len);
+                }
+                g_free(s->movie_scene.current);
+                s->movie_scene.current = g_steal_pointer(&p);
+            }
+            g_clear_pointer(&s->scene_z, g_free);
+            s->scene_size = s->scene_used = 0;
+        }
+    }
+}
+
 static void beaune_receive(void *opaque, const uint8_t *buf, int size)
 {
     A7R2MachineState *s = opaque;
@@ -2752,6 +2823,7 @@ static void beaune_receive(void *opaque, const uint8_t *buf, int size)
          * Subsequent FREE messages retire exactly one submitted command. */
         unsigned window = ldl_le_p(frame + 8);
         if (!s->beaune_window) {
+            beaune_clear_scene(s);
             if (window > 16) {
                 return;
             }
@@ -2767,6 +2839,10 @@ static void beaune_receive(void *opaque, const uint8_t *buf, int size)
             return;
         }
         r[0x4000 / 4] = s->beaune_pending < s->beaune_window;
+        return;
+    }
+    if (!memcmp(frame, "SCN1", 4) || !memcmp(frame, "SDAT", 4)) {
+        beaune_scene_packet(s, frame);
         return;
     }
     if (!memcmp(frame, "PGET", 4)) {
@@ -3564,6 +3640,7 @@ static void a7r2_init(MachineState *ms)
      * line output = console 1 (HMP: screendump FILE vph 1) */
     if (s->still_capture) {
         s->still = cxd90014_still_new(s->still_source, &error_fatal);
+        cxd90014_still_set_movie(s->still, &s->movie_scene);
     } else if (s->still_source && *s->still_source) {
         error_report("still-source requires still-capture=on");
         exit(1);
@@ -3662,6 +3739,7 @@ static void a7r2_init(MachineState *ms)
         DeviceState *rc_output[2] = { NULL, NULL };
         for (int i = 0; i < ARRAY_SIZE(aifg); i++) {
             aif[i] = qdev_new("cxd90014-aif");
+            cxd90014_aif_set_scene(aif[i], &s->movie_scene);
             qdev_prop_set_uint64(aif[i], "base", aifg[i].base);
             qdev_prop_set_uint32(aif[i], "nch", aifg[i].nch);
             qdev_prop_set_bit(aif[i], "frame-sync", i < 2);

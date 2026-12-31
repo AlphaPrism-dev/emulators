@@ -12,6 +12,8 @@ typedef struct {
     uint32_t analyzed, consumed, status, cost, seen, local[4096], bits[BLOCKS];
     uint8_t *ram;
     uc_hook hook;
+    uint32_t row_costs[BLOCKS / (WIDTH / 16)];
+    const uint16_t *motion;
 } Loop;
 
 static uint32_t read_reg(uc_engine *uc, int reg)
@@ -24,6 +26,36 @@ static uint32_t read_reg(uc_engine *uc, int reg)
 static void write_reg(uc_engine *uc, int reg, uint32_t value)
 {
     uc_reg_write(uc, reg, &value);
+}
+
+/* The same 4x4 transform as intra_satd in the Python prologue. The
+ * pass order and signs do not affect the sum of absolute coefficients. */
+static inline void hadamard(int a, int b, int c, int d, int out[4])
+{
+    out[0] = a + b + c + d;
+    out[1] = a + b - c - d;
+    out[2] = a - b + c - d;
+    out[3] = a - b - c + d;
+}
+
+static unsigned intra_satd(const uint8_t *p, int dc)
+{
+    unsigned total = 0;
+    for (int y = 0; y < 16; y += 4) {
+        for (int x = 0; x < 16; x += 4) {
+            int rows[4][4];
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t *q = p + (y + i) * WIDTH + x;
+                hadamard(q[0] - dc, q[1] - dc, q[2] - dc, q[3] - dc, rows[i]);
+            }
+            for (int i = 0; i < 4; ++i) {
+                int v[4];
+                hadamard(rows[0][i], rows[1][i], rows[2][i], rows[3][i], v);
+                total += abs(v[0]) + abs(v[1]) + abs(v[2]) + abs(v[3]);
+            }
+        }
+    }
+    return total >> 1;
 }
 
 static void measure(Loop *s)
@@ -48,11 +80,13 @@ static void measure(Loop *s)
             cost += abs(value - dc);
         }
     }
+    s->local[0x410] = activity ? intra_satd(p, dc) : 128 * abs(mean - dc);
+    s->row_costs[n / 240] += s->local[0x410] >> 2;
     activity = (activity + 128) / 256;
     s->local[0x902] = activity;
     s->local[0x903] = mean;
     s->local[0x905] = activity > 64 ? 64 : activity;
-    s->cost = cost;
+    s->cost = s->motion ? s->motion[n] : (unsigned)cost;
 }
 
 static int port(Loop *s, uint32_t op, uint32_t *rt)
@@ -70,7 +104,7 @@ static int port(Loop *s, uint32_t op, uint32_t *rt)
         } else if (key == 0x404 && s->seen == 32) {
             s->seen = 64;
         } else if (key == 0x407 && s->seen == 64) {
-            s->local[0x410] = s->local[0x413] = s->cost;
+            s->local[0x413] = s->cost;
             s->seen = 128 | 256;
         } else {
             goto fail;

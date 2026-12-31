@@ -235,7 +235,9 @@ def replay(directory, strap, *, workers=False, handoff=HANDOFF, on_ready=None):
             cpu.hook_add(uc.UC_HOOK_CODE, custom, (op, target), begin=address, end=address)
 
     def execute(start, stop, budget):
-        cpu.emu_start(start, stop, timeout=8_000_000, count=budget)
+        # A concurrent QEMU run can leave the IPL midway through its
+        # copies at the old wall timeout. Keep the instruction cap.
+        cpu.emu_start(start, stop, timeout=60_000_000, count=budget)
         actual = cpu.reg_read(reg.UC_MIPS_REG_PC)
         if actual != stop:
             raise ValueError(f"Replay stopped at {actual:#x}, expected {stop:#x}")

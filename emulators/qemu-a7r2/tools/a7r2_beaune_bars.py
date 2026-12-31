@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Moving NV12 columns and an intra-only CABAC data path for PAL 4K.
+"""Moving NV12 columns and a CABAC data path for PAL 4K.
 
 Inspired by Oein's A5000 SA0 experiment (05742f1). Independent implementation
 using H.264 tables 9-44, 9-45 and the context initialization for idc 0.
@@ -47,8 +47,14 @@ def colors(frame):
 
 
 class MovingBars:
+    def __init__(self, *, inter=False):
+        self.inter = inter
+
     def at(self, frame):
         columns = list(colors(frame))
+        if self.inter:
+            still = list(colors(0))
+            columns[:4], columns[-4:] = still[:4], still[-4:]
         width = WIDTH // LANES
         y = b"".join(bytes([v]) * width for v, _, _ in columns)
         uv = b"".join(bytes([u, v]) * (width // 2) for _, u, v in columns)
@@ -129,16 +135,27 @@ class Cabac:
             self.low, self.width, self.first = 0, 510, True
 
 
-@lru_cache(maxsize=6)
-def template(kind, rows):
+@lru_cache(maxsize=20)
+def template(kind, rows, skipped=0):
     coder = Cabac(kind)
     emit = coder.bin
     offsets, bits = [], []
     previous = 0
+
+    def skip(x):
+        return (skipped >> (x // (COLUMNS // LANES))) & 1
+
     for mb in range(rows * COLUMNS):
         y, x = divmod(mb, COLUMNS)
         seed = y == 0 and x % (COLUMNS // LANES) == 0
-        neighbors = int(x > 0) + int(y > 0)
+        neighbors = int(x > 0 and not skip(x - 1)) + int(y > 0 and not skip(x))
+        if skip(x):
+            emit((11 if kind == "P" else 24) + neighbors, 1)
+            coder.terminate(mb == rows * COLUMNS - 1)
+            position = len(coder.out) * 8 + coder.used + coder.pending
+            bits.append(position - previous)
+            previous = position
+            continue
         if kind == "I":
             emit(3 + neighbors, 1)
             contexts = (6, 7, 9, 10)
@@ -157,14 +174,16 @@ def template(kind, rows):
             contexts = (33, 34, 35, 35)
         coder.terminate(seed)
         if seed:
-            offsets.append(len(coder.out))
+            offsets.append((len(coder.out), x // (COLUMNS // LANES)))
             coder.out.extend(b"\x80" * 384)
         else:
-            left = not x or (not y and (x - 1) % (COLUMNS // LANES) == 0)
+            left = not x or (not y and (x - 1) % (COLUMNS // LANES) == 0 and not skip(x - 1))
             above = not y or (y == 1 and x % (COLUMNS // LANES) == 0)
             for ctx, bit in zip(contexts, (0, 0, 0, int(not y))):
                 emit(ctx, bit)
-            emit(66 - left - above, 1)
+            # Skipped neighbours have no chroma mode, but unlike an
+            # unavailable block they count as zero for luma DC.
+            emit(66 - left - above - int(x > 0 and skip(x - 1)), 1)
             emit(67, int(y != 0))
             if y:
                 emit(67, 0)
@@ -178,6 +197,7 @@ def template(kind, rows):
     escaped = bytearray()
     seeds = []
     count = zeroes = 0
+    by_offset = dict(offsets)
     for i, length in enumerate(bits):
         end = count + length
         for pos in range(count // 8, end // 8):
@@ -186,17 +206,19 @@ def template(kind, rows):
                 escaped.append(3)
                 bits[i] += 8
                 zeroes = 0
-            if pos in offsets:
-                seeds.append(len(escaped))
+            if pos in by_offset:
+                seeds.append((len(escaped), by_offset[pos]))
             escaped.append(byte)
             zeroes = zeroes + 1 if not byte else 0
         count = end
     return bytes(escaped), seeds, tuple(bits)
 
 
-def bars_picture(kind, number, poc, idr, ram, y, uv):
+def bars_picture(kind, number, poc, idr, ram, y, uv, skipped=0):
     if kind not in ("I", "P", "B") or (idr and kind != "I"):
         raise ValueError("Invalid bar slice type")
+    if not 0 <= skipped < 1 << LANES or (kind != "P" and skipped):
+        raise ValueError("Invalid skip mask")
     seeds = []
     for x in range(0, WIDTH, WIDTH // LANES):
         seeds.append(bytes([ram[y + x]]) * 256 + bytes([ram[uv + x]]) * 64 +
@@ -213,10 +235,10 @@ def bars_picture(kind, number, poc, idr, ram, y, uv):
                        f"{number & 15:04b}{poc & 31:05b}" + "0" + ue(22) + ue(1))
         else:
             header = inter_header(first, kind, number, poc)
-        raw, positions, sizes = template(kind, end - start)
+        raw, positions, sizes = template(kind, end - start, skipped)
         data = bytearray(raw)
-        for offset, seed in zip(positions, seeds, strict=True):
-            data[offset:offset + 384] = seed
+        for offset, lane in positions:
+            data[offset:offset + 384] = seeds[lane]
         nal = header + data
         parts.append(struct.pack(">I", len(nal)) + nal)
         counts.extend(sizes)

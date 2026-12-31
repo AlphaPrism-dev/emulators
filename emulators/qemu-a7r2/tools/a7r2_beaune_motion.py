@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Optional motion measurements on the two VDI previews selected by MES."""
 
+from array import array
 import struct
 
-WIDTH, HEIGHT, STRIDE_HEIGHT = 960, 540, 544
-ROWS, COLS = HEIGHT // 4, WIDTH // 4
+from a7r2_beaune_video import WIDTH as FULL_WIDTH, HEIGHT as FULL_HEIGHT, PITCH_HEIGHT, UHD_GRID
+
+WIDTH, HEIGHT, STRIDE_HEIGHT = FULL_WIDTH // 4, FULL_HEIGHT // 4, PITCH_HEIGHT // 4
+ROWS, COLS = UHD_GRID.rows, UHD_GRID.columns
 
 
 class MotionSearch:
@@ -17,7 +20,7 @@ class MotionSearch:
         self.y, self.x = np.indices((HEIGHT, WIDTH), dtype=np.float32)
 
     def measure(self, first, second):
-        """Return dx, dy in preview pixels and SAD, from MES word 4 to word 6."""
+        """Return dx, dy in preview pixels and SAD from first to second."""
         import cv2
         import numpy as np
 
@@ -50,6 +53,15 @@ class MotionSearch:
             for i, values in enumerate((vx, vy, cost)):
                 best[:, :, i][better] = values[better]
         return best
+
+    def costs(self, reference, current):
+        # Anchor the field to the picture being coded. The MES1 trace
+        # uses the opposite direction, so it cannot supply this array.
+        field = self.measure(current, reference)
+        costs = array("H")
+        # Scale 4x4 preview SAD to the area of a 16x16 block (max 65280).
+        costs.frombytes((field[:, :, 2].astype("=u2") * 16).tobytes())
+        return costs
 
 
 class MotionTrace:

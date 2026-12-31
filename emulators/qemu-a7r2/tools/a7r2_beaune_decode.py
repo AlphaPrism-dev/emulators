@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Bounded FFmpeg reference surfaces for 4.01 UHD25 decoder requests."""
+"""Decode one independently seekable 4.01 picture group at a time."""
 
 import json
+import re
 import subprocess
 import tempfile
+import threading
+import zlib
 
 from a7r2_beaune_video import WIDTH, HEIGHT
 
 FRAME = WIDTH * HEIGHT * 3 // 2
-MAX_FRAMES = 64
+MAX_FRAMES = 24  # PAL reference interval, not a clip length
+PREFIX = b"\x00\x00\x00\x01"
 
 
-class Pictures:
+class _Window:
     """Match display-order output to coded-order descriptors by packet offset."""
 
     def __init__(self, stream):
@@ -36,30 +40,128 @@ class Pictures:
             cursor += size
         if cursor != len(stream) or len(self.positions) != len(info):
             raise ValueError("Incomplete AVC picture map")
-        self.file = tempfile.TemporaryFile()
-        try:
-            subprocess.run([
+        # Keep the coded group on disk only while feeding FFmpeg. Compress
+        # each decoded frame separately for random access in MBP job order.
+        self.frames = []
+        with tempfile.TemporaryFile() as src:
+            src.write(stream)
+            src.seek(0)
+            args = [
                 "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
                 "-f", "h264", "-i", "-", "-frames:v", str(len(info)), "-fps_mode", "passthrough",
-                "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
-                input=stream, stdout=self.file, timeout=60, check=True)
-            if self.file.tell() != len(info) * FRAME:
-                raise ValueError("Truncated AVC output")
-        except BaseException:
-            self.close()
-            raise
+                "-pix_fmt", "nv12", "-f", "rawvideo", "-"]
+            with subprocess.Popen(args, stdin=src, stdout=subprocess.PIPE) as decoder:
+                deadline = threading.Timer(60, decoder.kill)
+                deadline.start()
+                try:
+                    for _ in info:
+                        frame = decoder.stdout.read(FRAME)
+                        if len(frame) != FRAME:
+                            raise ValueError("Truncated AVC output")
+                        self.frames.append(zlib.compress(frame, 1))
+                    if decoder.stdout.read(1) or decoder.wait():
+                        raise ValueError("Unexpected AVC output or decoder error")
+                finally:
+                    deadline.cancel()
+                    if decoder.poll() is None:
+                        decoder.kill()
 
     def picture(self, start, size):
         if (start, size) not in self.positions:
             raise ValueError(f"Unmatched AVC range {start:#x}+{size:#x}")
-        self.file.seek(FRAME * self.positions[start, size])
-        frame = self.file.read(FRAME)
+        frame = zlib.decompress(self.frames[self.positions[start, size]])
         if len(frame) != FRAME:
             raise ValueError("Short decoder read")
         return frame
 
     def close(self):
-        self.file.close()
+        self.frames.clear()
+
+
+class Pictures:
+    """A5000-style bounded lookahead. Keep parameter sets across IDRs.
+
+    ESP supplies one complete access unit per command, except the initial
+    parameter block. Persist only compressed data ahead of the MBP job.
+    Each group has its own display order, including the two leading Bs.
+    """
+    def __init__(self, stream=None):
+        self.groups = []
+        self.headers = b""
+        self.current = None
+        self.positions = {}
+        self.offset = self.display_base = 0
+        if stream is not None:
+            if not stream or len(stream) > 0xAD0000:
+                raise ValueError("Unexpected ESP window")
+            # Standalone input uses the same boundaries as the MIPS ESP.
+            starts = [m.start() for m in re.finditer(PREFIX + b"\x09", stream)]
+            if not starts:
+                raise ValueError("Discontinuous picture ranges")
+            for left, right in zip([0, *starts[1:]], [*starts[1:], len(stream)]):
+                self.append(stream[left:right])
+
+    def append(self, data):
+        if not data.startswith(PREFIX) or len(data) > 2 << 20:
+            raise ValueError("Invalid ESP unit")
+        units = data.split(PREFIX)[1:]
+        if not all(units):
+            raise ValueError("Empty ESP NAL")
+        types = [u[0] & 31 for u in units]
+        if not self.groups and not self.display_base and not self.headers:
+            self.headers = b"".join(PREFIX + u for u in units if u[0] & 31 in (7, 8))
+            if len(self.headers) > 65536 or not {7, 8} <= set(types):
+                raise ValueError("Missing or oversized decoder setup")
+        # During a speed change the producer sends SPS/PPS separately
+        # before each IDR. These bytes belong to the next MBP range.
+        if not self.groups or 5 in types or ({7, 8} <= set(types) and 9 not in types):
+            if not self.groups or self.groups[-1][2]:
+                self.groups.append([self.offset, bytearray(), 0])
+        group = self.groups[-1]
+        group[2] += types.count(9)
+        if group[2] > MAX_FRAMES or self.offset + len(data) - self.groups[0][0] > 0xAD0000:
+            raise ValueError("ESP lookahead overflow or missing IDR")
+        group[1].extend(data)
+        self.offset += len(data)
+
+    def picture(self, start, size):
+        if not 0 <= start < start + size <= self.offset:
+            raise ValueError("Unmatched AVC range")
+        while len(self.groups) > 1 and start >= self.groups[1][0]:
+            self.close_window()
+            self.display_base += self.groups.pop(0)[2]
+        if not self.groups or start < self.groups[0][0]:
+            raise ValueError("Unmatched AVC range before active group")
+        if (start, size) not in self.positions and self.current is None:
+            base, data, count = self.groups[0]
+            prefix = self.headers if base else b""
+            self.current = _Window(prefix + data)
+            if len(self.current.positions) != count:
+                self.close_window()
+                raise ValueError("Incomplete picture group")
+            self.mapping = {}
+            for (pos, n), index in self.current.positions.items():
+                key = (base + max(pos - len(prefix), 0), n - (0 if pos else len(prefix)))
+                self.mapping[key] = pos, n
+                self.positions[key] = self.display_base + index
+            self.decoded_end = base + len(data)
+        if (start, size) not in self.positions:
+            if self.decoded_end < self.groups[0][0] + len(self.groups[0][1]):
+                # A short publication can later gain more B pictures.
+                self.close_window()
+                return self.picture(start, size)
+            raise ValueError(f"Unmatched AVC range {start:#x}+{size:#x}")
+        return self.current.picture(*self.mapping[start, size])
+
+    def close_window(self):
+        if self.current:
+            self.current.close()
+            self.current = None
+        self.positions.clear()
+
+    def close(self):
+        self.close_window()
+        self.groups.clear()
 
 
 def store_picture(c, jobs, frame):

@@ -11,7 +11,7 @@ import socket
 import struct
 
 from a7r2_beaune_video import COMMIT, MES, VDI, BlockProbe, Scene, VideoInput
-from a7r2_beaune_avc import DMA_CLEAR, DMA_STATUS, AvcProbe, transfer_frames
+from a7r2_beaune_avc import DMA_CLEAR, DMA_STATUS, AvcProbe, check_cod, transfer_frames
 
 HALT = 0x800005A4
 PENDING = 0x10000030
@@ -514,6 +514,8 @@ class Controller(MipsCore):
         self.player = None
         self.pcm_output = None
         self.input_divider = 1
+        self.frame_tick = 4800
+        self.gop = 12
         self.edges = 0
         self.follow_parameters = False
         self.input_count = 0
@@ -648,22 +650,60 @@ class Controller(MipsCore):
             self.acks.append(addr)
 
     def resume(self, start):
-        self.run(start, timeout=4_000_000, count=2_000_000)
+        for _ in range(64):
+            self.run(start, timeout=4_000_000, count=2_000_000)
+            if not self.player or not self.player.return_state:
+                break
+            start, sp = self.player.return_state
+            self.player.return_state = None
+            self.write(self.reg.UC_MIPS_REG_RA, start)
+            self.write(self.reg.UC_MIPS_REG_SP, sp)
+        else:
+            raise ValueError("Queue return budget exhausted")
         actual = self.read(self.reg.UC_MIPS_REG_PC)
         if actual != HALT or self.cause:
             raise ValueError(f"Controller did not return to HALT at {actual:#x}")
 
-    def interrupt(self, pending, mask, ack):
+    def _enter_irq(self, pending, mask):
         status = self.read(self.reg.UC_MIPS_REG_CP0_STATUS)
         if status & 7 != 1 or not status & mask or not self.word(0x10000020) & pending:
             raise ValueError("Masked interrupt")
-        self.acks.clear()
         self.cause = mask
-        self.put(PENDING, pending)
         self.write(self.reg.UC_MIPS_REG_CP0_STATUS, status | 2)
         self.resume(0x80000000)
+
+    def interrupt(self, pending, mask, ack):
+        self.acks.clear()
+        self.put(PENDING, pending)
+        self._enter_irq(pending, mask)
+        # During a burst the 4.01 ISR can mask the inbox while leaving the
+        # command latched. Only the cyclic task can reopen it. Keep the same
+        # command and pending level until the firmware writes the doorbell.
+        if ((pending, mask, ack) == (4, 0x400, INBOX + 12) and self.player
+                and self.player.running() and not self.acks
+                and not self.word(INBOX + 0x20) & 0x04000000):
+            self._wait_for_inbox()
         if self.acks != [ack]:
-            raise ValueError("Missing mailbox acknowledgement")
+            raise ValueError(f"Expected acknowledgement {ack:#x}, got "
+                             f"{[hex(a) for a in self.acks]}, pending={self.word(PENDING):#x}")
+
+    def _wait_for_inbox(self):
+        # Borrow at most one PAL period from the next VDO edge. Do not
+        # dispatch workers over the still pending low-bank interrupt.
+        while self.player.elapsed_ticks < 40:
+            if (self.word(PENDING) != 4 or self.word(INBOX + 8) != 0x01000000
+                    or self.word(INBOX + 0x2C) != 0x04000000
+                    or self.word(TIMER) != 27000 or not self.word(TIMER + 8)):
+                break
+            self.put(TIMER + 16, 1)
+            self.high_irq(1, dispatch=False)
+            self.player.elapsed_ticks += 1
+            if self.acks:
+                break
+            if self.word(INBOX + 0x20) & 0x04000000:
+                if self.word(PENDING) == 4 and self.word(INBOX + 8) == 0x01000000:
+                    self._enter_irq(4, 0x400)
+                break
 
     def boot(self, run_worker):
         self.resume(0x8000057C)
@@ -738,6 +778,7 @@ class Controller(MipsCore):
         previous = self.video
         self.video = VideoInput(previous.scene)
         self.video.motion_trace = previous.motion_trace
+        self.video.motion_search = previous.motion_search
         self.workers[0].probe = AvcProbe(self.video, output)
         if self.pcm:
             self.pcm.reset_take()
@@ -752,6 +793,16 @@ class Controller(MipsCore):
         if self.word(INBOX + 0x20) & 0x04000000 == 0:
             raise ValueError("Command interrupts disabled")
         command, = struct.unpack_from("<I", payload)
+        if command == 0x10110000:
+            # AVC num_units_in_tick, time_scale and the two GOP periods.
+            # Observe the sender's timing. Never rewrite the ARM command.
+            tick, scale, layout = struct.unpack_from("<III", payload, 24)
+            gop = 15 if tick == 4004 else 12
+            if (tick in (4004, 4800, 5005) and scale == 240000 and
+                    layout == (0x03000000 | gop << 16 | 2 * gop)):
+                self.frame_tick, self.gop = tick, gop
+                if self.video and isinstance(self.workers[0].probe, AvcProbe):
+                    self.workers[0].probe.gop = gop
         if command == 0x0F010000:
             self.prepare_vdo()
         if self.closed and command == 0x0E000000:
@@ -782,9 +833,9 @@ class Controller(MipsCore):
             # Once locked, allow the next contiguous 12-picture target
             # even when the encoder is more than four groups behind.
             # A missing target or a different cadence cannot extend the gap.
-            limit = self.input_count + 48
-            if self.target is not None and frame == self.target + 12:
-                limit = self.input_count + 192
+            limit = self.input_count + 4 * self.gop
+            if self.target is not None and frame == self.target + self.gop:
+                limit = self.input_count + 16 * self.gop
             if 3 <= frame <= limit and (self.target is None or frame > self.target):
                 self.target = frame
         if (command == 0x0F010000 and self.word(VDO_CLOCK) & 1
@@ -814,7 +865,7 @@ class Controller(MipsCore):
             raise ValueError("Invalid BAR4 parameter write")
         self.cpu.mem_write(PARAM_BASE + offset, body[4:4 + length])
 
-    def high_irq(self, bit):
+    def high_irq(self, bit, *, dispatch=True):
         # IP6 uses a different pending register from the mailbox IRQs.
         status = self.read(self.reg.UC_MIPS_REG_CP0_STATUS)
         if (status & 0x4007 != 0x4001 or not self.word(0x10000024) & bit
@@ -826,7 +877,8 @@ class Controller(MipsCore):
         self.resume(0x80000000)
         if self.word(PENDING_HI):
             raise ValueError("Missing IP6 acknowledgement")
-        self.dispatch_workers()
+        if dispatch:
+            self.dispatch_workers()
 
     def start_capture(self):
         # Bounded startup only. The guest enables the clock, programs its
@@ -881,6 +933,7 @@ class Controller(MipsCore):
         if avc_probe is not None:
             self.export = Path(avc_probe)
             self.workers[0].enable_avc(AvcProbe(self.video, avc_probe))
+            self.workers[0].probe.gop = self.gop
             if pcm:
                 from a7r2_beaune_pcm import PcmInput
                 self.pcm = PcmInput(self)
@@ -888,11 +941,11 @@ class Controller(MipsCore):
 
     def video_sync(self):
         if self.clock_armed():
-            # Measured reload 27000. Assume a 27 MHz clock and a 40 ms
-            # PAL interval. Firmware cyclic tasks renew the command budget.
+            # One millisecond per 27000 cycles. Carry fractional frame
+            # intervals across edges, including 24000/1001 and 30000/1001.
             if self.word(TIMER) != 27000 or not self.word(TIMER + 8):
                 raise ValueError("Unexpected Beaune cyclic timer configuration")
-            for _ in range(40):
+            for _ in range(frame_ms(self.edges, self.frame_tick)):
                 self.put(TIMER + 16, 1)
                 self.high_irq(1)
             # A stalled accelerator must not stop the separate cyclic
@@ -911,7 +964,7 @@ class Controller(MipsCore):
             if self.video:
                 self.video.advance(self)
                 if self.pcm:
-                    self.pcm.advance(40)
+                    self.pcm.advance(frame_ms(self.input_count - 1, self.frame_tick))
                 for worker in self.workers:
                     if worker.waiting is not None:
                         samples = worker.probe.samples if worker.probe else []
@@ -953,9 +1006,14 @@ class Controller(MipsCore):
                     if reply is not None:
                         if core.reader and request[:4] == struct.pack(">I", 0x31):
                             core.reader.completed(request, reply)
+                        if picture:
+                            # Check the COD result before delivering 0x20. A
+                            # successful mailbox write alone proves no work.
+                            if reply != struct.pack(">II", 0x20, 0) or not core.probe.drained(core):
+                                raise ValueError("Incomplete COD reply")
+                            core.probe.weights = check_cod(core, core.probe.job, core.probe.row_costs)
                         self.worker_reply(i, bank, reply)
-                        if (isinstance(core.probe, AvcProbe) and core.probe.picture
-                                and not core.probe.finished):
+                        if picture:
                             for result in core.finish_avc():
                                 self.worker_reply(i, bank, result)
                             core.probe.collect(self)
@@ -976,17 +1034,31 @@ class Controller(MipsCore):
 
 def vdo_packets(tag, pixels):
     """Transport a complete UHD surface without any peer-selected ARM address."""
-    import zlib
-
     if len(tag) != 4 or len(pixels) != 3840 * 2160 * 3 // 2:
         raise ValueError("Invalid VDO epoch or surface size")
+    yield from _surface_packets(tag, pixels, b"VDO1", b"VDAT")
+
+
+def scene_packets(tag, scene):
+    pixels = scene.monitor()
+    if len(tag) != 4 or len(pixels) != 640 * 360 * 3 // 2:
+        raise ValueError("Malformed monitor surface")
+    yield from _surface_packets(tag, pixels, b"SCN1", b"SDAT")
+
+
+def _surface_packets(tag, pixels, header, kind):
+    import zlib
     data = zlib.compress(pixels, 1)
-    yield b"VDO1" + tag + struct.pack("<II", len(data), len(pixels)) + bytes(56)
-    prefix = b"VDAT" + tag
-    for start in range(0, len(data), 65536):
-        block = data[start:start + 65536]
-        yield b"".join(prefix + block[i:i + 64].ljust(64, b"\0")
-                       for i in range(0, len(block), 64))
+    yield header + tag + struct.pack("<II", len(data), len(pixels)) + bytes(56)
+    prefix = kind + tag
+    for offset in range(0, len(data), 65536):
+        chunk = data[offset:offset + 65536]
+        yield b"".join(prefix + chunk[i:i + 64].ljust(64, b"\0")
+                       for i in range(0, len(chunk), 64))
+
+
+def frame_ms(index, tick):
+    return (index + 1) * tick // 120 - index * tick // 120
 
 
 def take_path(base, number):
@@ -994,7 +1066,8 @@ def take_path(base, number):
 
 
 def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_probe=None,
-          pcm=False, pace_qmp=None, follow_parameters=False, motion_trace=None):
+          pcm=False, pace_qmp=None, follow_parameters=False, motion_trace=None, motion_search=None,
+          shared_scene=False, wav_input=None, wav_output=None):
     from contextlib import ExitStack
     from a7r2_beaune_replay import replay
     device = None
@@ -1003,6 +1076,8 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
     sync_requested = False
     player = None
     display = None
+    preview = None
+    output_number = 0
 
     def stage_picture(position, pixels):
         nonlocal display
@@ -1034,14 +1109,20 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
                 device, = devices
                 player = None
                 display = None
+                preview = None
                 device.input_divider = input_divider
                 device.follow_parameters = follow_parameters
                 device.pace_qmp = pace_qmp
                 if scene:
                     output = take_path(avc_probe, ordinal) if avc_probe else None
                     device.set_scene(scene, block_probe, output, pcm)
+                    if wav_input:
+                        from a7r2_beaune_pcm import wave_source
+                        device.pcm.source = resources.enter_context(wave_source(wav_input))
                     if motion_trace:
                         device.video.motion_trace = motion_trace
+                    if motion_search is not None:
+                        device.video.motion_search = motion_search
                     if avc_probe:
                         device.export = avc_probe
                         device.take = ordinal
@@ -1054,6 +1135,10 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
                 device.parameters(body)
             elif kind == b"SEND":
                 print("command", body[:8].hex(), flush=True)
+                if (player and player.trick_end and body[:4] == struct.pack("<I", 0x02040000)
+                        and display is None and not outstanding):
+                    with pause_for_picture(pace_qmp) if pace_qmp else nullcontext():
+                        player.drain_trick_stop()
                 # Return the command slot when the MIPS ISR releases it.
                 # Running the downstream tasks can outlast an ARM poll loop.
                 device.on_consumed = lambda: conn.sendall(b"FREE" + tag + bytes(64))
@@ -1062,6 +1147,11 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
                     if device.player and device.player is not player:
                         resources.callback(device.player.close)
                         device.player.on_display = stage_picture
+                        if wav_output:
+                            from a7r2_beaune_pcm import wave_sink
+                            output_number += 1
+                            sink = take_path(wav_output, output_number)
+                            device.player.output.on_samples = resources.enter_context(wave_sink(sink))
                         display = None
                     player = device.player
                 finally:
@@ -1077,12 +1167,15 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
                 # Hold virtual time only while the final chunk runs the
                 # worker. ARM must stay runnable between requests to ACK
                 # pending results and release the transport.
-                final = player.read and player.read.length - len(player.read.data) <= 248
+                final = (player.read and len(player.read.pending) == 1 and
+                         player.read.length - len(player.read.data) <= 248)
                 with pause_for_picture(pace_qmp) if pace_qmp and final else nullcontext():
                     player.receive(body)
             elif kind == b"DACK" and avc_probe and not any(body[8:]):
                 device.video_ack(body[:8])
             elif kind == b"RACK" and outstanding:
+                if body[:4] != outstanding or any(body[4:]):
+                    raise ValueError("Mismatched Beaune result acknowledgement")
                 outstanding = False
                 print("result acknowledged", body[:4].hex(), flush=True)
             else:
@@ -1095,6 +1188,22 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
                     features += b"PCM1"
                 welcome = (struct.pack("<II", COMMAND_WINDOW, 1) + features).ljust(64, b"\0")
                 conn.sendall(b"FREE" + tag + welcome)
+                # The ARM can request both thumbnails before VDI commits
+                # its first DMA. Prime from the exact same source at boot.
+                if shared_scene:
+                    initial = scene.at(0) if device.video.dynamic else scene
+                    for packet in scene_packets(tag, initial):
+                        conn.sendall(packet)
+                    preview = (device.take, 0)
+            if (shared_scene and not outstanding and not player and device.video.last_planes
+                    and device.video.dynamic and not device.closed):
+                video = device.video
+                number, captured = video.captured[video.last_planes[:2]]
+                key = (device.take, number)
+                if key != preview:
+                    for packet in scene_packets(tag, captured):
+                        conn.sendall(packet)
+                    preview = key
             if avc_probe and device.dma_pending():
                 probe = device.pcm if device.pcm and device.pcm.expected_ack else device.workers[0].probe
                 if probe.transfers:
@@ -1113,16 +1222,21 @@ def serve(conn, directory, scene=None, block_probe=False, input_divider=1, avc_p
                     display = None
             if device.packets and not outstanding:
                 packet = device.packets.pop(0)
+                if player and player.active:
+                    player.result(packet)
                 if player and player.running() and packet[:4] == struct.pack("<I", 0x06230000):
                     conn.sendall(player.picture_info(tag, packet))
                 conn.sendall(b"RSLT" + tag + packet)
-                outstanding = True
+                outstanding = packet[:4]
                 print("result", packet[:8].hex(), flush=True)
             if player and player.running() and not sync_requested:
-                request = player.next_request(tag)
+                # Amortize chardev round trips within a single verified DMA.
+                # Never pipeline past the end of the current descriptor.
+                request = player.next_request(tag, batch=16)
                 if request:
                     conn.sendall(request)
-                elif not player.read and not device.packets and not outstanding:
+                elif (not player.read and not device.packets and not outstanding
+                      and not player.awaiting_start):
                     try:
                         conn.sendall(b"VREQ" + tag + bytes(64))
                     except BrokenPipeError:
@@ -1140,12 +1254,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("socket", type=Path)
+    traces = parser.add_mutually_exclusive_group()
+    traces.add_argument("--record-link", type=Path,
+                        help="save a private link journal including input media")
+    traces.add_argument("--replay-link", type=Path,
+                        help="verify a private journal offline, ignoring the socket and QMP")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--scene", type=Path, help="experimental static 4K input photo")
+    inputs.add_argument("--frames", type=Path, help="loop a directory of images in filename order")
     inputs.add_argument("--moving-bars", action="store_true",
                         help="encode changing NV12 columns with the built-in CABAC encoder")
-    parser.add_argument("--pcm", action="store_true", help="experimental silent PAL audio input")
+    parser.add_argument("--pcm", action="store_true", help="enable PAL PCM ports, silent by default")
+    parser.add_argument("--wav-input", type=Path, help="48 kHz stereo PCM16 WAV to the capture port")
+    parser.add_argument("--wav-output", type=Path, help="save the native player output as a new WAV")
+    parser.add_argument("--shared-scene", action="store_true",
+                        help="send VDI previews to the AIF and both movie JPEGs")
+    parser.add_argument("--inter-bars", action="store_true",
+                        help="use P-skip on unchanged columns, keeping half the lanes static")
     parser.add_argument("--motion-trace", type=Path, help="measure VDI motion using OpenCV DIS")
+    parser.add_argument("--motion-costs", action="store_true",
+                        help="feed measured preview SAD to MBP port 0x413 on P and B pictures")
     parser.add_argument("--pace-qmp", type=Path, metavar="SOCKET",
                         help="pause QEMU during AVC jobs and playback work via a dedicated QMP socket")
     probes = parser.add_mutually_exclusive_group()
@@ -1158,22 +1286,65 @@ def main():
     parser.add_argument("--follow-parameters", action="store_true",
                         help="use the PAL frame targets to catch up after the initial divided input")
     args = parser.parse_args()
+    if args.shared_scene and not args.avc_probe:
+        parser.error("--shared-scene requires --avc-probe")
+    if args.inter_bars and not args.moving_bars:
+        parser.error("--inter-bars requires --moving-bars")
+    if (args.wav_input or args.wav_output) and not args.pcm:
+        parser.error("WAV ports require --pcm")
+    if args.wav_input:
+        from a7r2_beaune_pcm import wave_source
+        with wave_source(args.wav_input):
+            pass
+    if args.wav_output and args.wav_output.exists():
+        parser.error("WAV output already exists")
     if (args.pcm or args.pace_qmp) and not args.avc_probe:
         parser.error("--pcm and --pace-qmp require --avc-probe")
-    if args.moving_bars and not args.avc_probe:
-        parser.error("--moving-bars requires --avc-probe")
-    if args.follow_parameters and not (args.moving_bars and args.pcm and args.input_divider == 2):
-        parser.error("--follow-parameters requires --moving-bars --pcm --input-divider 2")
-    if (args.block_probe or args.avc_probe) and not (args.scene or args.moving_bars):
-        parser.error("AVC probes require --scene or --moving-bars")
+    dynamic = args.moving_bars or args.frames
+    if dynamic and not args.avc_probe:
+        parser.error("Dynamic sources require --avc-probe")
+    if args.follow_parameters and not (dynamic and args.pcm and args.input_divider == 2):
+        parser.error("--follow-parameters requires a dynamic source, --pcm and --input-divider 2")
+    if (args.block_probe or args.avc_probe) and not (args.scene or dynamic):
+        parser.error("AVC probes require --scene, --frames or --moving-bars")
     if args.avc_probe and args.avc_probe.exists():
         parser.error("--avc-probe output already exists")
-    if args.motion_trace and not (args.moving_bars or args.scene):
-        parser.error("--motion-trace requires --moving-bars or --scene")
+    if args.motion_trace and not (dynamic or args.scene):
+        parser.error("--motion-trace requires a scene source")
+    search = None
+    if args.motion_costs:
+        if not args.avc_probe:
+            parser.error("--motion-costs requires --avc-probe")
+        from a7r2_beaune_motion import MotionSearch
+        try:
+            search = MotionSearch()
+        except ImportError:
+            parser.error("--motion-costs requires OpenCV and NumPy")
     scene = Scene.load(args.scene) if args.scene else None
+    if args.frames:
+        from a7r2_beaune_inter import Sequence
+        try:
+            scene = Sequence(args.frames)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     if args.moving_bars:
         from a7r2_beaune_bars import MovingBars
-        scene = MovingBars()
+        scene = MovingBars(inter=args.inter_bars)
+
+    def session(conn):
+        with open_motion_trace(args.motion_trace) as motion_trace:
+            serve(conn, args.directory, scene, args.block_probe, args.input_divider,
+                  args.avc_probe, args.pcm, None if args.replay_link else args.pace_qmp,
+                  args.follow_parameters, motion_trace, search, args.shared_scene,
+                  args.wav_input, args.wav_output)
+
+    if args.replay_link:
+        from a7r2_beaune_journal import Journal
+        with args.replay_link.open("rb") as trace:
+            session(Journal(trace))
+        return
+    if args.record_link and args.record_link.exists():
+        parser.error("Link journal already exists")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(str(args.socket))
         try:
@@ -1181,9 +1352,13 @@ def main():
             server.listen(1)
             print("Listening", args.socket, flush=True)
             conn, _ = server.accept()
-            with conn, open_motion_trace(args.motion_trace) as motion_trace:
-                serve(conn, args.directory, scene, args.block_probe, args.input_divider,
-                      args.avc_probe, args.pcm, args.pace_qmp, args.follow_parameters, motion_trace)
+            with conn:
+                if args.record_link:
+                    from a7r2_beaune_journal import Journal
+                    with args.record_link.open("xb") as trace:
+                        session(Journal(trace, conn))
+                else:
+                    session(conn)
         finally:
             args.socket.unlink(missing_ok=True)
 

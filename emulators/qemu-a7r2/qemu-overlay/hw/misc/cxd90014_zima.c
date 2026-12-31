@@ -92,7 +92,13 @@ typedef struct { unsigned w, h, ch; uint8_t *px; } SaPic;
 struct CxdStill {
     SaPic pic;
     uint8_t *raw;
+    CxdMovieScene *movie;
 };
+
+void cxd90014_still_set_movie(CxdStill *still, CxdMovieScene *scene)
+{
+    still->movie = scene;
+}
 
 /* binary PGM / PPM, maxval 255 */
 static bool sa_load_pnm(const char *path, SaPic *p)
@@ -439,6 +445,42 @@ static void sa_desc_qtables(CxdZima *s, const uint8_t *d)
     }
 }
 
+/* A5000 movie/0009 and A6400 E6400005: both JPEGs must use the
+ * capture input. Model the scaler with the first VDI preview, including
+ * the two borders on the embedded image. Do not reuse a still scan. */
+static void movie_render(const uint8_t *src, unsigned w, unsigned h,
+                         unsigned bar, uint8_t *yp, uint8_t *cb, uint8_t *cr)
+{
+    unsigned rows = h - 2 * bar;
+    memset(yp, 0, w * h);
+    memset(cb, 128, w * h / 2);
+    memset(cr, 128, w * h / 2);
+    for (unsigned y = 0; y < rows; y++) {
+        unsigned sy = y * A7R2_MON_H / rows;
+        const uint8_t *yr = src + sy * A7R2_MON_W;
+        const uint8_t *uv = src + A7R2_MON_W * (A7R2_MON_H + sy / 2);
+        for (unsigned x = 0; x < w; x += 2) {
+            unsigned pos = (y + bar) * w + x;
+            unsigned sx = x * A7R2_MON_W / w;
+            /* Movie VUI is limited-range BT.709. JPEG uses full-range
+             * BT.601. Resample both chroma sites before 4:2:2 packing. */
+            int usum = 0, vsum = 0;
+            for (unsigned i = 0; i < 2; i++) {
+                unsigned p = i ? (x + 1) * A7R2_MON_W / w : sx;
+                int u = uv[p & ~1u] - 128, v = uv[p | 1u] - 128;
+                int luma = 1192 * (yr[p] - 16) + 118 * u + 229 * v;
+                yp[pos + i] = CLAMP((luma + 512) >> 10, 0, 255);
+                usum += u;
+                vsum += v;
+            }
+            int u = 1154 * usum - 129 * vsum;
+            int v = 1146 * vsum - 84 * usum;
+            cb[pos / 2] = CLAMP(128 + ((u + 1024) >> 11), 0, 255);
+            cr[pos / 2] = CLAMP(128 + ((v + 1024) >> 11), 0, 255);
+        }
+    }
+}
+
 /* Encode a w x h picture and write its scan to bus address `out`;
  * returns the length, 0 if it does not fit into `space`. */
 /*
@@ -456,10 +498,12 @@ typedef struct SaScan {
 } SaScan;
 
 static uint32_t sa_encode(CxdZima *s, unsigned w, unsigned h,
-                          unsigned bar, uint32_t out, uint32_t space)
+                          unsigned bar, uint32_t out, uint32_t space,
+                          const uint8_t *poster)
 {
     static SaScan cache[4];
     static unsigned next;
+    SaScan temp = { 0 };
     SaScan *c = NULL;
     uint32_t len;
 
@@ -467,7 +511,7 @@ static uint32_t sa_encode(CxdZima *s, unsigned w, unsigned h,
         2 * bar >= h) {
         return 0;
     }
-    for (unsigned i = 0; i < ARRAY_SIZE(cache); i++) {
+    for (unsigned i = 0; !poster && i < ARRAY_SIZE(cache); i++) {
         if (cache[i].ecs && cache[i].s == s && cache[i].w == w &&
             cache[i].h == h && cache[i].bar == bar &&
             !memcmp(cache[i].jq, s->jq, sizeof(cache[i].jq))) {
@@ -479,11 +523,15 @@ static uint32_t sa_encode(CxdZima *s, unsigned w, unsigned h,
         g_autofree uint8_t *cb = g_malloc((size_t)(w / 2) * h);
         g_autofree uint8_t *cr = g_malloc((size_t)(w / 2) * h);
 
-        c = &cache[next++ % ARRAY_SIZE(cache)];
+        c = poster ? &temp : &cache[next++ % ARRAY_SIZE(cache)];
         if (c->ecs) {
             g_byte_array_unref(c->ecs);
         }
-        sa_render(s, w, h, bar, y, cb, cr);
+        if (poster) {
+            movie_render(poster, w, h, bar, y, cb, cr);
+        } else {
+            sa_render(s, w, h, bar, y, cb, cr);
+        }
         c->ecs = cxd90014_jpeg_encode_422(y, cb, cr, w, h, s->jq[0],
                                           s->jq[1]);
         c->s = s;
@@ -499,6 +547,7 @@ static uint32_t sa_encode(CxdZima *s, unsigned w, unsigned h,
                             len) != MEMTX_OK) {
         len = 0;
     }
+    g_clear_pointer(&temp.ecs, g_byte_array_unref);
     return len;
 }
 
@@ -534,7 +583,7 @@ static uint32_t sa_sort(CxdZima *s, const uint8_t *d)
             i += 2 + sl;
         }
     }
-    return sa_encode(s, w, h, 0, out, space);
+    return sa_encode(s, w, h, 0, out, space, NULL);
 }
 
 void cxd90014_zima_command(void *opaque, unsigned index, int src,
@@ -626,7 +675,8 @@ void cxd90014_zima_command(void *opaque, unsigned index, int src,
         }
         sa_desc_qtables(s, d);
         len = sa_encode(s, w, h, bar, ldl_le_p(d + 0x44) + ofs,
-                        space > ofs ? space - ofs : 0);
+                        space > ofs ? space - ofs : 0,
+                        movie && s->still->movie ? s->still->movie->poster : NULL);
         info_report("cxd90014-zima%u: JPEG %ux%u, %u bytes", s->index, w, h,
                     len);
         /* The encoder reports the end relative to the aligned DMA base.

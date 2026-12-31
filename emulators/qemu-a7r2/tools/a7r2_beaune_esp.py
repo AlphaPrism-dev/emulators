@@ -3,6 +3,10 @@
 
 import struct
 
+from a7r2_beaune_vlc import BUS_OFFSET, STREAM, STREAM_SIZE
+
+STREAM_BASE = STREAM + BUS_OFFSET
+
 IMAGE = 0x5C040000
 MASK = 0x5C058008
 STATUS = 0x5C058010
@@ -65,14 +69,16 @@ class StreamProcessor:
         cpu.reg_write(self.controller.reg.UC_MIPS_REG_PC, 0x90)
 
     def signal(self, cpu, access, addr, size, value, user):
-        # The ESP signals index rollover (7) separately from exhaustion
-        # (6). Only the latter is enabled for this 4.01 PAL profile.
-        if (size == 4 and value == 7 and not self.controller.word(ENABLE) & 0x80
-                and cpu.reg_read(self.controller.reg.UC_MIPS_REG_PC) == 0xDEC):
+        # The payload (5) and index (7) rollover notifications are
+        # independent of exhaustion (4/6) and command completion (1).
+        # Check the actual mask and producer PC before filtering either.
+        pc = cpu.reg_read(self.controller.reg.UC_MIPS_REG_PC)
+        if (size == 4 and (value, pc) in ((5, 0xB58), (5, 0x1020), (7, 0xDEC))
+                and not self.controller.word(ENABLE) & (1 << value)):
             return
         if size != 4 or value >= 32 or self.events:
-            raise ValueError("Unexpected ESP notification")
-        self.events.append((cpu.reg_read(self.controller.reg.UC_MIPS_REG_PC), value))
+            raise ValueError(f"Unexpected ESP notification {value} at {pc:#x}")
+        self.events.append((pc, value))
 
     def ack(self, cpu, access, addr, size, value, user):
         c = self.controller
@@ -145,9 +151,13 @@ class StreamProcessor:
                     raise ValueError("Invalid ESP fence")
                 self.fences.append(dest)
             else:
-                if self.remaining or self.fences or dest != 0x037D0000 + self.offset + len(self.output):
-                    raise ValueError("Invalid ESP stream destination")
-                self.remaining = value & 0x7FFFFFFF
+                pos = (self.offset + len(self.output) + self.remaining) % STREAM_SIZE
+                n = value & 0x7FFFFFFF
+                if (self.fences or dest != STREAM_BASE + pos or (self.remaining and pos)
+                        or not 0 < n <= len(self.input) - len(self.output) - self.remaining):
+                    raise ValueError(f"Invalid ESP stream destination {dest:#x}, expected "
+                                     f"{STREAM_BASE + pos:#x} size={n:#x}")
+                self.remaining += n
                 self.done = False
         elif addr == 0x1A2A4:
             literal = self.core.word(0x1A2A0)
@@ -203,8 +213,8 @@ class StreamProcessor:
         command = bytes(c.cpu.mem_read(IMAGE + 0xC000, 512))
         self.offset = c.word(IMAGE + 0xC050)
         if (c.word(IMAGE + 0xC010) != 1 or c.word(IMAGE + 0xC080) != 0x30000000 | len(data)
-                or c.word(IMAGE + 0xC040) != 0x037D0000 or c.word(IMAGE + 0xC044) != 0xAD0000
-                or self.offset + len(data) > 0xAD0000 or c.word(MASK) != 1
+                or c.word(IMAGE + 0xC040) != STREAM_BASE or c.word(IMAGE + 0xC044) != STREAM_SIZE
+                or self.offset >= STREAM_SIZE or not 0 < len(data) <= 2 << 20 or c.word(MASK) != 1
                 or not c.word(ENABLE) & 2 or c.word(PENDING) or c.word(EVENTS) or c.word(STATUS)):
             raise ValueError("Invalid ESP input command or interrupt state")
         self.input = data
@@ -228,10 +238,13 @@ class StreamProcessor:
         self.cpu.emu_start(POLL, 0x20000, count=200_000, timeout=2_000_000)
         if (self.cpu.reg_read(c.reg.UC_MIPS_REG_PC) != POLL or self.events != [(0x148, 1)]
                 or not self.fenced or self.core.word(0xC010) or self.core.word(0xC004)
-                or self.core.word(0xC050) != self.offset + len(data)):
+                or self.core.word(0xC050) != (self.offset + len(data)) % STREAM_SIZE):
             raise ValueError("Incomplete ESP stream command")
         # Make writes visible together before raising IP3.
-        c.cpu.mem_write(0x037D0000 + self.offset, bytes(self.output))
+        tail = min(len(data), STREAM_SIZE - self.offset)
+        c.cpu.mem_write(STREAM_BASE + self.offset, bytes(self.output[:tail]))
+        if tail < len(data):
+            c.cpu.mem_write(STREAM_BASE, bytes(self.output[tail:]))
         for dest in self.fences:
             c.put(dest, self.core.word(0xC030))
         c.cpu.mem_write(IMAGE + 0xC000, bytes(self.cpu.mem_read(0xC000, 512)))

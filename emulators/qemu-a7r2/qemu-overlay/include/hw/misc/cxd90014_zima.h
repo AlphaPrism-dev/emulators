@@ -20,6 +20,8 @@ typedef struct CxdZima CxdZima;
 
 /* One immutable source per machine, shared by JPEG and FE capture. */
 typedef struct CxdStill CxdStill;
+struct CxdMovieScene;
+void cxd90014_still_set_movie(CxdStill *still, struct CxdMovieScene *scene);
 CxdStill *cxd90014_still_new(const char *source, Error **errp);
 CxdZima *cxd90014_zima_new(unsigned index, CxdStill *still);
 const uint8_t *cxd90014_still_raw(void *opaque);
