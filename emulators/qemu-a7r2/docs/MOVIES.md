@@ -1,6 +1,6 @@
 # Movie experiments on ILCE-7RM2 4.01
 
-[Project](../README.md) · [Recorder](../tools/a7r2_movie.py) · [Rate comparison](../tools/a7r2_movie_bench.py) · [SDHCI test](../tools/a7r2_sd_bench.py)
+[Project](../README.md) · [Sony recording](#record-a-short-4k-clip) · [Sony playback](#beaune-playback) · [Host recorder](../tools/a7r2_movie.py) · [Rate comparison](../tools/a7r2_movie_bench.py) · [SDHCI test](../tools/a7r2_sd_bench.py)
 
 ## Choose a movie path
 
@@ -8,13 +8,17 @@
 | --- | --- | --- |
 | Use Sony's recorder | [Start the Beaune peer and QEMU](#record-a-short-4k-clip) | [Two takes on one card](#two-clips-on-one-card) and [one 24 s take](#limits-and-earlier-controls). The firmware muxed and saved the MP4s with synthetic bars and silent LPCM. |
 | Use Sony's player | [Set up paced playback](#beaune-playback) | One 36-frame clip reached the panel in order. FFmpeg reconstructs pixels. Exiting can fail. |
-| Try the host recorder | [Run a host take](#run-a-host-take) | Separate FFmpeg muxer, card and playback path. Its panel output appears below. |
+| Try the host recorder | [Run a host take](#run-a-host-take) | Separate FFmpeg muxer, card and [host playback examples](#host-playback-results). |
 
-The [native recording observations](#native-recording-observations) include earlier failures and control runs. For the current setup, follow the links above.
+## Sony 4K playback on the emulated panel
 
-| 1080p playback | 4K playback after SDMA verification |
+| Sony player at 0:00:00 | Same clip at 0:00:01 |
 | :---: | :---: |
-| ![1080p host playback on the QEMU panel](images/a7r2-movie-hd-play.png) | ![UHD host playback on the QEMU panel](images/a7r2-movie-uhd-sdma.png) |
+| ![Sony's XAVC S 4K player showing the first moving bars and the progress marker on the left](images/a7r2-pal-play-start.png) | ![The bars have shifted and Sony's playback counter reads one second](images/a7r2-pal-play-end.png) |
+
+These 640 × 480 panel captures show Sony's player opening a 1.44 s, 3840 × 2160 test clip from the virtual card. The player displayed all 36 pictures in order. FFmpeg reconstructed the pixels and QMP paced execution below real time. [Playback details](#beaune-playback) cover the display checks and the remaining exit failure.
+
+The [native recording observations](#native-recording-observations) include earlier failures and control runs.
 
 ## Run a host take
 
@@ -41,7 +45,15 @@ Set options before the photo. Arguments after it go to QEMU. Each take gets its 
 - The host builds a separate card for each take. By default it writes the payload directly. With `--sdma`, a second, firmware-free QEMU board writes and reads back the payload through the modeled SDHCI controller. The host builds the directory and FATs in both cases. The running camera's card is never edited by the recorder.
 - The verifier compares both FATs, walks the directory and cluster chain, checks the clip digest, probes the two streams and strictly decodes both. The playback test removes the loose file before pressing P. The video panel is independent of the guest's framebuffer and is restored to the guest at end of play.
 
-## Results
+## Host playback results
+
+The following examples use the separate host recorder. The HOST HLE label identifies its display path.
+
+| 1080p host playback | 4K host playback after SDMA verification |
+| :---: | :---: |
+| ![1080p host playback on the QEMU panel](images/a7r2-movie-hd-play.png) | ![UHD host playback on the QEMU panel](images/a7r2-movie-uhd-sdma.png) |
+
+### Results
 
 The following short takes used a moving lake scene and QEMU key events. Each completed playback and returned to the Sony surface. At 640 × 360 the first and last decoded frames of these six clips matched the expected crops within 2.22 mean absolute RGB levels out of 255. The first and last frames differed from each other by more than 10 levels in every clip.
 
