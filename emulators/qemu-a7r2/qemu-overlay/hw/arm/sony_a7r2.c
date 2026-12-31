@@ -21,6 +21,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <zlib.h>
 #include "qemu/units.h"
 #include "qemu/timer.h"
 #include "qemu/error-report.h"
@@ -57,6 +58,7 @@
 #include "system/runstate.h"
 #include "system/rtc.h"
 #include "chardev/char.h"
+#include "chardev/char-fe.h"
 #include "monitor/qdev.h"
 #include "qom/object.h"
 
@@ -171,6 +173,47 @@ struct A7R2MachineState {
     bool still_capture;
     bool sd_uhs_u3;
     bool audio_capture;
+    bool pcie_linkup;
+    bool beaune;
+    MemoryRegion pcie_config;
+    MemoryRegion beaune_mem[3];
+    MemoryRegion beaune_params;
+    MemoryRegion beaune_picture_info;
+    uint8_t beaune_picture_data[1024];
+    uint8_t beaune_picture_staging[512];
+    unsigned beaune_picture_used;
+    uint8_t *vdo_compressed, *vdo_ready, *vdo_current;
+    unsigned vdo_size, vdo_used, vdo_sides;
+    uint32_t vdo_base;
+    uint8_t beaune_data[64 * KiB];
+    unsigned beaune_first, beaune_end;
+    bool beaune_mirror;
+    bool beaune_avc;
+    bool beaune_stream;
+    bool beaune_pcm;
+    bool beaune_player;
+    bool beaune_player_rings;
+    uint32_t beaune_read_end[4];
+    uint32_t beaune_occupied[4];
+    uint32_t pcm_start, pcm_next, ainfo_start, ainfo_next;
+    uint32_t beaune_video_next, beaune_info_next;
+    uint32_t beaune_video_start, beaune_info_start;
+    uint8_t beaune_config[256];
+    CharBackend beaune_link;
+    qemu_irq beaune_irq;
+    qemu_irq syshs_irq;
+    uint32_t beaune_regs[0x10000 / 4];
+    uint32_t beaune_epoch;
+    unsigned beaune_window;
+    unsigned beaune_pending;
+    uint8_t beaune_rx[8 + 64];
+    unsigned beaune_used;
+    bool beaune_running;
+    bool beaune_vrequest;
+    MemoryRegion pcie_dbi;
+    MemoryRegion pcie_bridge;
+    uint8_t pcie_regs[0x2000];
+    uint32_t pcie_bridge_regs[0x1000 / 4];
     char *still_source;
     CxdStill *still;
     DeviceState *movie_vph;
@@ -2196,6 +2239,923 @@ static void a7r2_sd_uhs_init(DeviceState *dev, qemu_irq out)
     qemu_register_reset(a7r2_sd_reset, w);
 }
 
+/*
+ * 4.01 pcie_ctl_start (40050fc4) brings up the root complex during the
+ * transition to XAVC S 4K. Compare AlphaPrism E0790. On this SoC the
+ * control page immediately follows DBI. The next page belongs to MDMA.
+ * Model an immediately trained link after the RC enable sequence. A
+ * separate option adds a configuration target and passive BAR storage.
+ */
+#define A7R2_PCIE_CTRL 0x1000
+#define A7R2_PCIE_UP   (1u << 30)
+
+/*
+ * beaune_drv maps BARs 4, 2 and 0, then loads its second image at
+ * BAR4 + 0x1fc00000. Sizes and PCI class are estimates. Back the boot
+ * window and the parameter area returned by command 0x02050000.
+ */
+#define BEAUNE_PARAMS 0x007f0000
+#define BEAUNE_PICTURE_INFO 0x005f2e00
+static const uint32_t beaune_size[] = { 64 * KiB, 1 * MiB, 512 * MiB };
+static const uint32_t beaune_offset[] = { 0, 0, 0x1fc00000 };
+
+static bool a7r2_pcie_up(A7R2MachineState *s)
+{
+    uint32_t ctrl = ldl_le_p(s->pcie_regs + A7R2_PCIE_CTRL);
+
+    return (ctrl & 0x80000001u) == 0x80000001u;
+}
+
+/*
+ * Optional local Beaune coprocessor link. Only send the handoff and digests
+ * of the two images on reset release. The peer must have its own matching
+ * 4.01 images. The peer can opt into ordered BAR4 parameter writes.
+ */
+static void beaune_reset_vdo(A7R2MachineState *s)
+{
+    g_clear_pointer(&s->vdo_compressed, g_free);
+    g_clear_pointer(&s->vdo_ready, g_free);
+    g_clear_pointer(&s->vdo_current, g_free);
+    s->vdo_size = s->vdo_used = s->vdo_sides = 0;
+    s->beaune_picture_used = 0;
+}
+
+static void beaune_reset_link(A7R2MachineState *s)
+{
+    s->beaune_epoch++;
+    s->beaune_running = false;
+    s->beaune_mirror = false;
+    s->beaune_avc = false;
+    s->beaune_stream = false;
+    s->beaune_pcm = false;
+    s->beaune_player = false;
+    s->beaune_player_rings = false;
+    beaune_reset_vdo(s);
+    memset(s->beaune_picture_data, 0, sizeof(s->beaune_picture_data));
+    memset(s->beaune_read_end, 0, sizeof(s->beaune_read_end));
+    s->pcm_start = s->pcm_next = s->ainfo_start = s->ainfo_next = 0;
+    s->beaune_video_next = s->beaune_info_next = 0;
+    s->beaune_video_start = s->beaune_info_start = 0;
+    s->beaune_first = s->beaune_end = 0;
+    memset(s->beaune_data, 0, sizeof(s->beaune_data));
+    s->beaune_vrequest = false;
+    s->beaune_window = s->beaune_pending = 0;
+    memset(s->beaune_regs, 0, sizeof(s->beaune_regs));
+    qemu_irq_lower(s->beaune_irq);
+}
+
+static void beaune_link_send(A7R2MachineState *s, const char *type,
+                             const uint8_t *data, size_t len)
+{
+    uint8_t frame[8 + 256] = { 0 };
+
+    assert(len <= 256);
+    memcpy(frame, type, 4);
+    stl_le_p(frame + 4, s->beaune_epoch);
+    memcpy(frame + 8, data, len);
+    if (qemu_chr_fe_write(&s->beaune_link, frame, sizeof(frame)) != sizeof(frame)) {
+        error_report("Beaune link write failed");
+        beaune_reset_link(s);
+        qemu_chr_fe_disconnect(&s->beaune_link);
+    }
+}
+
+/* The ARM copy loop performs a readback after every word. Keep local
+ * readback synchronous and coalesce contiguous writes for the peer. */
+static void beaune_flush_params(A7R2MachineState *s)
+{
+    if (s->beaune_end > s->beaune_first && s->beaune_mirror) {
+        uint8_t data[256];
+        unsigned len = s->beaune_end - s->beaune_first;
+
+        assert(len <= 252);
+        stw_le_p(data, s->beaune_first);
+        stw_le_p(data + 2, len);
+        memcpy(data + 4, s->beaune_data + s->beaune_first, len);
+        beaune_link_send(s, "PARM", data, len + 4);
+    }
+    s->beaune_first = s->beaune_end = 0;
+}
+
+static uint64_t beaune_param_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    return ldn_le_p(s->beaune_data + off, size);
+}
+
+static void beaune_param_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+
+    if (s->beaune_end && (s->beaune_end != off ||
+                          off + size - s->beaune_first > 252)) {
+        beaune_flush_params(s);
+    }
+    stn_le_p(s->beaune_data + off, size, v);
+    if (s->beaune_running && s->beaune_mirror) {
+        if (!s->beaune_end) {
+            s->beaune_first = off;
+        }
+        s->beaune_end = off + size;
+        if (!(s->beaune_end & 127)) {
+            beaune_flush_params(s);
+        }
+    }
+}
+
+static const MemoryRegionOps beaune_param_ops = {
+    .read = beaune_param_read,
+    .write = beaune_param_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static uint64_t beaune_picture_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+
+    return ldn_le_p(s->beaune_picture_data + off, size);
+}
+
+static const MemoryRegionOps beaune_picture_ops = {
+    .read = beaune_picture_read,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* At most one outstanding sync request. Drop V edges while the peer
+ * processes a previous edge or while a command burst is in flight. */
+static void beaune_vsync(void *opaque, int n, int level)
+{
+    A7R2MachineState *s = opaque;
+    const uint8_t reserved[4] = { 0 };
+
+    qemu_set_irq(s->syshs_irq, level);
+    if (level && s->beaune_running && s->beaune_end) {
+        beaune_flush_params(s);
+    }
+    if (level && s->beaune_running && s->beaune_vrequest &&
+        !s->beaune_pending && s->beaune_mem[0].enabled) {
+        /* A 25p VFX job spans two SYSHS edges. Do not let the next
+         * VDO pulse replace an unclaimed surface on the first edge.
+         * The ARM and result mailbox remain runnable while it waits. */
+        if (s->beaune_player_rings && s->vdo_ready) {
+            return;
+        }
+        s->beaune_vrequest = false;
+        beaune_link_send(s, "VSYN", reserved, sizeof(reserved));
+    }
+}
+
+static void beaune_digest(const uint8_t *src, size_t size, uint8_t *dst)
+{
+    GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+    gsize len = 32;
+
+    g_checksum_update(sum, src, size);
+    g_checksum_get_digest(sum, dst, &len);
+    g_checksum_free(sum);
+}
+
+static void beaune_boot(A7R2MachineState *s)
+{
+    uint8_t *ipl = memory_region_get_ram_ptr(&s->beaune_mem[2]);
+    const uint32_t fwsize = 2953492;
+    g_autofree uint8_t *fw = NULL;
+    uint8_t boot[36 + 64];
+
+    beaune_reset_link(s);
+    memcpy(boot, ipl + 0x5fd0, 36);
+    if (ldl_le_p(boot) != 0x94000000 || !(s->beaune_config[4] & 4) ||
+        !s->beaune_mem[2].enabled) {
+        return;
+    }
+    fw = g_malloc(fwsize);
+    if (address_space_read(&address_space_memory, 0x94000000,
+                           MEMTXATTRS_UNSPECIFIED, fw, fwsize) != MEMTX_OK) {
+        return;
+    }
+    beaune_digest(ipl, 18892, boot + 36);
+    beaune_digest(fw, fwsize, boot + 68);
+    s->beaune_running = true;
+    beaune_link_send(s, "BOOT", boot, sizeof(boot));
+}
+
+static int beaune_can_read(void *opaque)
+{
+    A7R2MachineState *s = opaque;
+
+    return s->beaune_regs[0x4088 / 4] ? 0 :
+           sizeof(s->beaune_rx) - s->beaune_used;
+}
+
+/* Ring DMA for the measured 4.01 PAL configuration only. The ARM
+ * setup command grants sequential windows. Never interpret a peer
+ * address as an arbitrary machine address. No interrupt is synthesized. */
+#define BEAUNE_AVC_BUS  0x50e10000u
+#define BEAUNE_INFO_BUS 0x43ef96f0u
+#define BEAUNE_PCM_BUS  0x52e10000u
+#define BEAUNE_AINFO_BUS 0x43ef56d0u
+#define BEAUNE_PCM_BYTES (512 * KiB)
+#define BEAUNE_VIDEO_BYTES (32 * MiB)
+#define BEAUNE_LIST_BYTES (512 * 32)
+
+/* ARM returns the last consumed byte and 32-byte record, both inclusive.
+ * Derive the last reader position from committed writes. Never release
+ * bytes still being transferred, even if SEND arrives before VEND. */
+static void beaune_release(A7R2MachineState *s, const uint8_t *cmd)
+{
+    uint32_t info = ldl_le_p(cmd + 8), last = ldl_le_p(cmd + 12);
+    uint32_t index = info & 0xffff, lane = info >> 24;
+    uint32_t bytes = lane ? BEAUNE_PCM_BYTES : BEAUNE_VIDEO_BYTES;
+    uint32_t data, records, released, returned;
+
+    if (lane > 1 || last >= bytes || index >= 512 ||
+        !s->beaune_video_start || (lane && !s->pcm_start)) {
+        return;
+    }
+    data = lane ? s->pcm_start - BEAUNE_PCM_BUS :
+                  s->beaune_video_start - BEAUNE_AVC_BUS;
+    records = lane ? s->ainfo_start - BEAUNE_AINFO_BUS :
+                     s->beaune_info_start - BEAUNE_INFO_BUS;
+    released = (last + 1 - data + s->beaune_occupied[lane]) & (bytes - 1);
+    returned = ((index + 1) * 32 - records + s->beaune_occupied[lane + 2])
+               & (BEAUNE_LIST_BYTES - 1);
+    if (released && returned && released <= s->beaune_occupied[lane] &&
+        returned <= s->beaune_occupied[lane + 2]) {
+        s->beaune_occupied[lane] -= released;
+        s->beaune_occupied[lane + 2] -= returned;
+    }
+}
+
+static uint32_t beaune_pcm_used(A7R2MachineState *s)
+{
+    /* A record can cross the ring boundary once. Keep the per-record cap. */
+    return (s->pcm_next - s->pcm_start) & (BEAUNE_PCM_BYTES - 1);
+}
+
+static void beaune_video_write(A7R2MachineState *s, const uint8_t *body)
+{
+    uint32_t addr = ldl_le_p(body);
+    uint32_t size = ldl_le_p(body + 4);
+    uint32_t *cursor;
+    uint32_t base, bytes, used, lane;
+    uint32_t video = (s->beaune_video_next - s->beaune_video_start) &
+                     (BEAUNE_VIDEO_BYTES - 1);
+    uint32_t info = (s->beaune_info_next - s->beaune_info_start) &
+                    (BEAUNE_LIST_BYTES - 1);
+
+    if (!s->beaune_avc || !(s->beaune_config[4] & 4) || !size || size > 56 ||
+        !s->beaune_video_next || !s->beaune_info_next) {
+        return;
+    }
+    if (s->beaune_pcm && s->pcm_start && addr == s->pcm_next &&
+        s->ainfo_start == s->ainfo_next &&
+        addr <= BEAUNE_PCM_BUS + BEAUNE_PCM_BYTES - size &&
+        beaune_pcm_used(s) <= 5760 - size) {
+        cursor = &s->pcm_next;
+        lane = 1;
+        base = BEAUNE_PCM_BUS;
+        bytes = BEAUNE_PCM_BYTES;
+        used = beaune_pcm_used(s);
+    } else if (s->beaune_pcm && s->ainfo_start && addr == s->ainfo_next &&
+               beaune_pcm_used(s) &&
+               addr <= BEAUNE_AINFO_BUS + 512 * 32 - size &&
+               addr <= s->ainfo_start + 32 - size) {
+        cursor = &s->ainfo_next;
+        lane = 3;
+        base = BEAUNE_AINFO_BUS;
+        bytes = BEAUNE_LIST_BYTES;
+        used = s->ainfo_next - s->ainfo_start;
+    } else if (addr == s->beaune_video_next && !info &&
+               video <= 2 * 0x204e00 + 4096 - size) {
+        cursor = &s->beaune_video_next;
+        lane = 0;
+        base = BEAUNE_AVC_BUS;
+        bytes = BEAUNE_VIDEO_BYTES;
+        used = video;
+    } else if (addr == s->beaune_info_next && video && info <= 64 - size) {
+        cursor = &s->beaune_info_next;
+        lane = 2;
+        base = BEAUNE_INFO_BUS;
+        bytes = BEAUNE_LIST_BYTES;
+        used = info;
+    } else {
+        return;
+    }
+    if (addr < base || addr - base > bytes - size ||
+        s->beaune_occupied[lane] + used + size >= bytes) {
+        return;
+    }
+    if (address_space_write(&address_space_memory, addr + 0x40000000u,
+                            MEMTXATTRS_UNSPECIFIED, body + 8, size) != MEMTX_OK) {
+        error_report("Beaune stream DMA failed");
+        s->beaune_avc = false;
+        return;
+    }
+    *cursor += size;
+    if (*cursor == base + bytes) {
+        *cursor = base;
+    }
+    if (!s->beaune_stream && s->beaune_info_next == BEAUNE_INFO_BUS + 64) {
+        s->beaune_avc = false;
+    }
+}
+
+static void beaune_video_commit(A7R2MachineState *s, const uint8_t *body)
+{
+    uint32_t size = (s->beaune_info_next - s->beaune_info_start) &
+                    (BEAUNE_LIST_BYTES - 1);
+    uint32_t video = (s->beaune_video_next - s->beaune_video_start) &
+                     (BEAUNE_VIDEO_BYTES - 1);
+    uint32_t pcm = beaune_pcm_used(s);
+
+    if (s->beaune_avc && s->beaune_pcm && (s->beaune_config[4] & 4) &&
+        pcm && !(pcm & 3) && ((s->ainfo_next - s->ainfo_start) &
+                              (BEAUNE_LIST_BYTES - 1)) == 32 &&
+        ldl_le_p(body) == s->pcm_next && ldl_le_p(body + 4) == s->ainfo_next) {
+        s->beaune_occupied[1] += pcm;
+        s->beaune_occupied[3] += 32;
+        s->pcm_start = s->pcm_next;
+        s->ainfo_start = s->ainfo_next;
+        beaune_link_send(s, "DACK", body, 8);
+        return;
+    }
+
+    /* ACK only after every synchronous address_space_write succeeded.
+     * The peer matches both exclusive cursors before raising MIPS IP3. */
+    if (!s->beaune_stream || !s->beaune_avc || !(s->beaune_config[4] & 4) ||
+        (size != 32 && size != 64) || !video ||
+        ldl_le_p(body) != s->beaune_video_next || ldl_le_p(body + 4) != s->beaune_info_next) {
+        s->beaune_avc = false;
+        return;
+    }
+    s->beaune_occupied[0] += video;
+    s->beaune_occupied[2] += size;
+    s->beaune_video_start = s->beaune_video_next;
+    s->beaune_info_start = s->beaune_info_next;
+    beaune_link_send(s, "DACK", body, 8);
+}
+
+/* Measured 4.01 PAL player rings, in PCI bus address order. Only expose
+ * bytes published by the ARM producer in this playback session. */
+static const uint32_t player_base[] = {
+    0x50d72000, 0x52d72000, 0x43edf630, 0x43ee4650
+};
+static const uint32_t player_capacity[] = {
+    32 * MiB, 512 * KiB, 640 * 32, 640 * 32
+};
+
+static void beaune_player_command(A7R2MachineState *s, const uint8_t *cmd)
+{
+    uint32_t op = ldl_le_p(cmd);
+    if (op == 0x0f010000 || op == 0x0e000000 || op == 0x02040000) {
+        beaune_reset_vdo(s);
+        s->beaune_player = op == 0x0f010000 && ldl_le_p(cmd + 8) == 0x23030001;
+        s->beaune_player_rings = false;
+        memset(s->beaune_read_end, 0, sizeof(s->beaune_read_end));
+    } else if (s->beaune_player && op == 0x0a300000) {
+        beaune_reset_vdo(s);
+        s->beaune_player_rings = false;
+        for (int i = 0; i < 4; i++) {
+            if (ldl_le_p(cmd + 8 + i * 8) != player_base[i] - 0x40000000 ||
+                ldl_le_p(cmd + 12 + i * 8) != player_capacity[i] / (i < 2 ? 1 : 32)) {
+                return;
+            }
+        }
+        s->beaune_player_rings = true;
+        memset(s->beaune_read_end, 0, sizeof(s->beaune_read_end));
+    } else if (s->beaune_player_rings && op == 0x04320000) {
+        uint32_t info = ldl_le_p(cmd + 8);
+        uint32_t index = info & 0xffff;
+        uint32_t last = ldl_le_p(cmd + 12);
+        unsigned lane = info >> 24;
+        if (lane > 1 || index >= 640 || last >= player_capacity[lane] ||
+            last + 1 < s->beaune_read_end[lane] ||
+            (index + 1) * 32 < s->beaune_read_end[2 + lane]) {
+            s->beaune_player_rings = false;
+            return;
+        }
+        s->beaune_read_end[lane] = last + 1;
+        s->beaune_read_end[2 + lane] = (index + 1) * 32;
+    }
+}
+
+static void beaune_player_read(A7R2MachineState *s, const uint8_t *body)
+{
+    uint32_t addr = ldl_le_p(body), count = ldl_le_p(body + 4);
+    uint8_t reply[256] = { 0 };
+
+    if (!s->beaune_player_rings || !(s->beaune_config[4] & 4) ||
+        !count || count > sizeof(reply) - 8) {
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (addr >= player_base[i] && count <= s->beaune_read_end[i] &&
+            addr - player_base[i] <= s->beaune_read_end[i] - count) {
+            memcpy(reply, body, 8);
+            if (address_space_read(&address_space_memory, addr + 0x40000000u,
+                                   MEMTXATTRS_UNSPECIFIED, reply + 8,
+                                   count) != MEMTX_OK) {
+                return;
+            }
+            beaune_link_send(s, "PDAT", reply, count + 8);
+            return;
+        }
+    }
+}
+
+/* Only the firmware's VFX descriptors select DDR destinations. VDO1
+ * describes one compressed NV12 surface, followed by tagged VDAT chunks.
+ * Never publish a partial or malformed picture to either AIF. */
+static void beaune_vdo_packet(A7R2MachineState *s, const uint8_t *frame)
+{
+    if (!s->beaune_player_rings || !(s->beaune_config[4] & 4)) {
+        return;
+    }
+    if (!memcmp(frame, "VDO1", 4)) {
+        unsigned size = ldl_le_p(frame + 8);
+
+        s->vdo_size = s->vdo_used = 0;
+        g_clear_pointer(&s->vdo_compressed, g_free);
+        if (size && size <= compressBound(A7R2_VDO_BYTES) &&
+            ldl_le_p(frame + 12) == A7R2_VDO_BYTES) {
+            s->vdo_size = size;
+            s->vdo_compressed = g_malloc(size);
+        }
+        return;
+    }
+    if (!s->vdo_size) {
+        return;
+    }
+    unsigned len = MIN(64u, s->vdo_size - s->vdo_used);
+    memcpy(s->vdo_compressed + s->vdo_used, frame + 8, len);
+    s->vdo_used += len;
+    if (s->vdo_used == s->vdo_size) {
+        uLongf bytes = A7R2_VDO_BYTES;
+        g_autofree uint8_t *pixels = g_malloc(bytes);
+
+        if (uncompress(pixels, &bytes, s->vdo_compressed, s->vdo_size) == Z_OK &&
+            bytes == A7R2_VDO_BYTES) {
+            g_free(s->vdo_ready);
+            s->vdo_ready = g_steal_pointer(&pixels);
+        }
+        g_clear_pointer(&s->vdo_compressed, g_free);
+        s->vdo_size = s->vdo_used = 0;
+    }
+}
+
+static const uint8_t *beaune_vdo_frame(void *opaque, unsigned side, uint32_t base)
+{
+    A7R2MachineState *s = opaque;
+
+    if (!s->beaune_player_rings || !(s->beaune_config[4] & 4)) {
+        return NULL;
+    }
+    if (!s->vdo_sides || (s->vdo_sides & (1u << side)) || base != s->vdo_base) {
+        s->vdo_base = base;
+        s->vdo_sides = 0;
+        if (s->vdo_ready) {
+            g_free(s->vdo_current);
+            s->vdo_current = g_steal_pointer(&s->vdo_ready);
+        }
+    }
+    s->vdo_sides |= 1u << side;
+    if (s->vdo_sides == 3) {
+        s->vdo_sides = 0;
+    }
+    return s->vdo_current;
+}
+
+static void beaune_receive(void *opaque, const uint8_t *buf, int size)
+{
+    A7R2MachineState *s = opaque;
+    uint8_t *frame = s->beaune_rx;
+    uint32_t *r = s->beaune_regs;
+
+    if (size <= 0 || size > beaune_can_read(s)) {
+        return;
+    }
+    memcpy(frame + s->beaune_used, buf, size);
+    s->beaune_used += size;
+    if (s->beaune_used != sizeof(s->beaune_rx)) {
+        return;
+    }
+    s->beaune_used = 0;
+    if (!s->beaune_running || ldl_le_p(frame + 4) != s->beaune_epoch ||
+        !s->beaune_mem[0].enabled) {
+        return;
+    }
+    if (!memcmp(frame, "FREE", 4)) {
+        /* The initial FREE negotiates a bounded number of commands in
+         * flight on the ordered socket. Legacy peers offer a single slot.
+         * Subsequent FREE messages retire exactly one submitted command. */
+        unsigned window = ldl_le_p(frame + 8);
+        if (!s->beaune_window) {
+            if (window > 16) {
+                return;
+            }
+            s->beaune_window = window ? window : 1;
+            s->beaune_mirror = ldl_le_p(frame + 12) == 1;
+            s->beaune_stream = s->beaune_mirror && !memcmp(frame + 16, "AVC2", 4);
+            s->beaune_pcm = s->beaune_stream && !memcmp(frame + 20, "PCM1", 4);
+            s->beaune_avc = s->beaune_stream ||
+                            (s->beaune_mirror && !memcmp(frame + 16, "AVC1", 4));
+        } else if (!window && s->beaune_pending) {
+            s->beaune_pending--;
+        } else {
+            return;
+        }
+        r[0x4000 / 4] = s->beaune_pending < s->beaune_window;
+        return;
+    }
+    if (!memcmp(frame, "PGET", 4)) {
+        beaune_player_read(s, frame + 8);
+        return;
+    }
+    /* 4.01 copies 512 bytes from BAR4 + 0x5f2e00 on result 0x0623.
+     * Buffer an entire snapshot before making it visible to the ARM. */
+    if (!memcmp(frame, "PINF", 4)) {
+        if (s->beaune_player_rings && s->beaune_picture_used < 512) {
+            memcpy(s->beaune_picture_staging + s->beaune_picture_used, frame + 8, 64);
+            s->beaune_picture_used += 64;
+        }
+        return;
+    }
+    if (!memcmp(frame, "VDO1", 4) || !memcmp(frame, "VDAT", 4)) {
+        beaune_vdo_packet(s, frame);
+        return;
+    }
+    if (!memcmp(frame, "VDMA", 4)) {
+        beaune_video_write(s, frame + 8);
+        return;
+    }
+    if (!memcmp(frame, "VEND", 4)) {
+        beaune_video_commit(s, frame + 8);
+        return;
+    }
+    if (!memcmp(frame, "VREQ", 4)) {
+        s->beaune_vrequest = true;
+        return;
+    }
+    if (memcmp(frame, "RSLT", 4) || !frame[11] || frame[11] > 16) {
+        return;
+    }
+    if (s->beaune_player_rings && ldl_le_p(frame + 8) == 0x06230000) {
+        uint32_t offset = ldl_le_p(frame + 16) - BEAUNE_PICTURE_INFO;
+        if (s->beaune_picture_used != 512 || (offset != 0 && offset != 512)) {
+            return;
+        }
+        memcpy(s->beaune_picture_data + offset, s->beaune_picture_staging, 512);
+        s->beaune_picture_used = 0;
+    }
+    for (int i = 0; i < 16; i++) {
+        r[0x5200 / 4 + i] = ldl_le_p(frame + 8 + 4 * i);
+    }
+    r[0x4088 / 4] = 1;
+    r[0x40a4 / 4] = 4;
+    r[0x40b0 / 4] = 4;
+    qemu_irq_raise(s->beaune_irq);
+}
+
+static void beaune_event(void *opaque, QEMUChrEvent event)
+{
+    A7R2MachineState *s = opaque;
+
+    if (event == CHR_EVENT_CLOSED) {
+        s->beaune_used = 0;
+        beaune_reset_link(s);
+    }
+}
+
+static uint64_t beaune_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+
+    return s->beaune_regs[off / 4];
+}
+
+static void beaune_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    uint32_t *r = s->beaune_regs;
+    uint8_t command[256];
+
+    switch (off) {
+    case 0x2000:
+        if (!value) {
+            beaune_boot(s);
+        } else {
+            beaune_reset_link(s);
+            r[off / 4] = value;
+        }
+        break;
+    case 0x4000:
+    case 0x4088:
+    case 0x40a4:
+    case 0x40b0:
+        break;
+    case 0x4004:
+        if (value == 1 && r[0x4000 / 4]) {
+            for (int i = 0; i < 64; i++) {
+                stl_le_p(command + 4 * i, r[0x5000 / 4 + i]);
+            }
+            beaune_flush_params(s);
+            if (!s->beaune_running) {
+                break;
+            }
+            s->beaune_pending++;
+            r[0x4000 / 4] = s->beaune_pending < s->beaune_window;
+            beaune_player_command(s, command);
+            if (s->beaune_avc && ldl_le_p(command) == 0x04310000) {
+                beaune_release(s, command);
+            }
+            if (s->beaune_avc && !s->beaune_player && ldl_le_p(command) == 0x0a300000) {
+                if (!s->beaune_video_next &&
+                    ldl_le_p(command + 8) == BEAUNE_AVC_BUS - 0x40000000 &&
+                    ldl_le_p(command + 12) == 32 * MiB &&
+                    ldl_le_p(command + 24) == BEAUNE_INFO_BUS - 0x40000000 &&
+                    ldl_le_p(command + 28) == 512) {
+                    memset(s->beaune_occupied, 0, sizeof(s->beaune_occupied));
+                    s->beaune_video_start = s->beaune_video_next = BEAUNE_AVC_BUS;
+                    s->beaune_info_start = s->beaune_info_next = BEAUNE_INFO_BUS;
+                    if (s->beaune_pcm &&
+                        ldl_le_p(command + 16) == BEAUNE_PCM_BUS - 0x40000000 &&
+                        ldl_le_p(command + 20) == 512 * KiB &&
+                        ldl_le_p(command + 32) == BEAUNE_AINFO_BUS - 0x40000000 &&
+                        ldl_le_p(command + 36) == 512) {
+                        s->pcm_start = s->pcm_next = BEAUNE_PCM_BUS;
+                        s->ainfo_start = s->ainfo_next = BEAUNE_AINFO_BUS;
+                    }
+                } else {
+                    s->beaune_avc = false;
+                }
+            }
+            beaune_link_send(s, "SEND", command, sizeof(command));
+        }
+        break;
+    case 0x408c:
+        if (value == 1 && r[0x4088 / 4]) {
+            /* Drop the old windows only on an acknowledged successful close.
+             * A subsequent take must configure every DMA window again. */
+            if (s->beaune_stream && r[0x5200 / 4] == 0x02020000 &&
+                !r[0x5204 / 4] && s->beaune_video_next == s->beaune_video_start &&
+                s->beaune_info_next == s->beaune_info_start &&
+                s->pcm_next == s->pcm_start && s->ainfo_next == s->ainfo_start) {
+                s->beaune_video_start = s->beaune_video_next = 0;
+                s->beaune_info_start = s->beaune_info_next = 0;
+                s->pcm_start = s->pcm_next = 0;
+                s->ainfo_start = s->ainfo_next = 0;
+            }
+            r[0x4088 / 4] = 0;
+            r[0x40b0 / 4] = 0;
+            qemu_irq_lower(s->beaune_irq);
+            beaune_link_send(s, "RACK", s->beaune_rx + 8, 4);
+            qemu_chr_fe_accept_input(&s->beaune_link);
+        }
+        break;
+    default:
+        if (off < 0x5200 || off >= 0x5240) {
+            r[off / 4] = value;
+        }
+        break;
+    }
+}
+
+static const MemoryRegionOps beaune_ops = {
+    .read = beaune_read,
+    .write = beaune_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void a7r2_beaune_map(A7R2MachineState *s)
+{
+    if (!s->beaune) {
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(beaune_size); i++) {
+        MemoryRegion *mr = &s->beaune_mem[i];
+        uint32_t base = ldl_le_p(s->beaune_config + 0x10 + 8 * i) & ~15u;
+        bool enable = a7r2_pcie_up(s) && (s->beaune_config[4] & 2) &&
+                      base >= 0x40000000 && base <= 0x80000000 - beaune_size[i];
+
+        if (enable) {
+            memory_region_set_address(mr, base + beaune_offset[i]);
+        }
+        if (i == 2) {
+            if (enable) {
+                memory_region_set_address(&s->beaune_params, base + BEAUNE_PARAMS);
+                memory_region_set_address(&s->beaune_picture_info,
+                                          base + BEAUNE_PICTURE_INFO);
+            }
+            memory_region_set_enabled(&s->beaune_params, enable);
+            memory_region_set_enabled(&s->beaune_picture_info, enable);
+        }
+        memory_region_set_enabled(mr, enable);
+        if (!enable && i == 0 && s->beaune_running) {
+            beaune_reset_link(s);
+        }
+    }
+}
+
+static void a7r2_pcie_reset(void *opaque)
+{
+    A7R2MachineState *s = opaque;
+    uint8_t *dbi = s->pcie_regs;
+
+    memset(dbi, 0, sizeof(s->pcie_regs));
+    if (s->beaune_irq) {
+        beaune_reset_link(s);
+    }
+    memset(s->pcie_bridge_regs, 0, sizeof(s->pcie_bridge_regs));
+    stl_le_p(dbi, 0x200010cf); /* Placeholder IDs from the A7C model. */
+    stw_le_p(dbi + 0x06, 0x10); /* Capabilities list */
+    stw_le_p(dbi + 0x0a, 0x0604);
+    dbi[0x0e] = 1;             /* Type 1 bridge */
+    dbi[0x34] = 0x70;
+    stl_le_p(dbi + 0x70, 0x01420010); /* PCIe v2 root port with slot */
+    stl_le_p(dbi + 0x7c, 0x00100011); /* x1, 2.5 GT/s */
+    stl_le_p(dbi + 0x84, 0x000c0042); /* Slot 1, hot plug, power control */
+    stl_le_p(dbi + 0x88, s->beaune ? 0x00400400 : 0x400);
+    memset(s->beaune_config, 0, sizeof(s->beaune_config));
+    stl_le_p(s->beaune_config, 0x9093104d);
+    stl_le_p(s->beaune_config + 8, 0x04800000);
+    s->beaune_config[0x3d] = 1;
+    for (unsigned i = 0; i < ARRAY_SIZE(beaune_size); i++) {
+        s->beaune_config[0x10 + 8 * i] = 4; /* 64-bit memory BAR */
+    }
+    a7r2_beaune_map(s);
+}
+
+static uint64_t a7r2_pcie_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    uint32_t value = ldl_le_p(s->pcie_regs + (off & ~3u));
+    bool up = a7r2_pcie_up(s);
+
+    switch (off & ~3u) {
+    case A7R2_PCIE_CTRL:
+        value = (value & ~A7R2_PCIE_UP) | (up ? A7R2_PCIE_UP : 0);
+        break;
+    case 0x80:
+        value = (value & 0xffffu) | (up ? 0x20110000u : 0);
+        break;
+    case 0x844:
+        value = (value & ~0x40u) | (up ? 0x40u : 0);
+        break;
+    }
+    return extract32(value, 8 * (off & 3), 8 * size);
+}
+
+static void a7r2_pcie_write(void *opaque, hwaddr off, uint64_t value,
+                            unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    uint8_t *p = s->pcie_regs + (off & ~3u);
+    uint32_t old = ldl_le_p(p);
+    uint32_t v = deposit32(old, 8 * (off & 3), 8 * size, value);
+
+    switch (off & ~3u) {
+    case 0:
+    case 8:
+    case 0xc:
+    case 0x10:
+    case 0x14:
+    case 0x34:
+    case 0x38:
+    case 0x70:
+    case 0x74:
+    case 0x7c:
+    case 0x84:
+        return;
+    case 4:
+    case 0x78:
+    case 0x80:
+    case 0x88:
+    case 0x8c:
+        v = (old & 0xffff0000u) | (v & 0xffff);
+        break;
+    }
+    stl_le_p(p, v);
+    if ((off & ~3u) == A7R2_PCIE_CTRL) {
+        a7r2_beaune_map(s);
+    }
+}
+
+static const MemoryRegionOps a7r2_pcie_ops = {
+    .read = a7r2_pcie_read,
+    .write = a7r2_pcie_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* pcie_ctl_init maps the separate outbound bridge at PA 0x3f000000.
+ * Each configuration read clears bit 9 of +0x800 before checking it. */
+static uint64_t a7r2_bridge_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    return s->pcie_bridge_regs[off / 4];
+}
+
+static void a7r2_bridge_write(void *opaque, hwaddr off, uint64_t value,
+                              unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    if (off == 0x800) {
+        s->pcie_bridge_regs[off / 4] &= ~value;
+    } else {
+        s->pcie_bridge_regs[off / 4] = value;
+    }
+}
+
+static const MemoryRegionOps a7r2_bridge_ops = {
+    .read = a7r2_bridge_read,
+    .write = a7r2_bridge_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static bool a7r2_config_selected(A7R2MachineState *s)
+{
+    uint32_t bdf = s->pcie_bridge_regs[0x200 / 4];
+
+    if (s->beaune && a7r2_pcie_up(s) && bdf == 0x100) {
+        return true;
+    }
+    s->pcie_bridge_regs[0x800 / 4] |= 0x200;
+    return false;
+}
+
+static uint64_t a7r2_config_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7R2MachineState *s = opaque;
+
+    if (!a7r2_config_selected(s)) {
+        return UINT32_MAX;
+    }
+    if (off >= sizeof(s->beaune_config)) {
+        return 0;
+    }
+    return extract32(ldl_le_p(s->beaune_config + (off & ~3u)),
+                     8 * (off & 3), 8 * size);
+}
+
+static void a7r2_config_write(void *opaque, hwaddr off, uint64_t value,
+                              unsigned size)
+{
+    A7R2MachineState *s = opaque;
+    unsigned reg = off & ~3u;
+    uint8_t *p;
+    uint32_t v;
+
+    if (!a7r2_config_selected(s) || reg >= sizeof(s->beaune_config)) {
+        return;
+    }
+    p = s->beaune_config + reg;
+    v = deposit32(ldl_le_p(p), 8 * (off & 3), 8 * size, value);
+
+    if (reg >= 0x10 && reg < 0x28) {
+        unsigned i = (reg - 0x10) / 8;
+        v = (reg & 4) ? 0 : ((v & -beaune_size[i]) | 4);
+    } else if (reg == 4) {
+        v &= 0xffff;
+    } else if (reg == 0x3c) {
+        v = (v & 0xff) | 0x100;
+    } else {
+        return;
+    }
+    stl_le_p(p, v);
+    a7r2_beaune_map(s);
+}
+
+static const MemoryRegionOps a7r2_config_ops = {
+    .read = a7r2_config_read,
+    .write = a7r2_config_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static bool a7r2_get_beaune(Object *obj, Error **errp)
+{
+    return A7R2_MACHINE(obj)->beaune;
+}
+
+static void a7r2_set_beaune(Object *obj, bool value, Error **errp)
+{
+    A7R2_MACHINE(obj)->beaune = value;
+}
+
+static bool a7r2_get_pcie_linkup(Object *obj, Error **errp)
+{
+    return A7R2_MACHINE(obj)->pcie_linkup;
+}
+
+static void a7r2_set_pcie_linkup(Object *obj, bool value, Error **errp)
+{
+    A7R2_MACHINE(obj)->pcie_linkup = value;
+}
+
 static bool a7r2_get_audio_capture(Object *obj, Error **errp)
 {
     return A7R2_MACHINE(obj)->audio_capture;
@@ -2416,6 +3376,61 @@ static void a7r2_init(MachineState *ms)
         }
     }
 
+    if (s->beaune && (!s->pcie_linkup || s->provision)) {
+        error_report("beaune=on requires pcie-linkup=on and an unused PCI window");
+        exit(1);
+    }
+    if (s->pcie_linkup) {
+        memory_region_init_io(&s->pcie_dbi, OBJECT(s), &a7r2_pcie_ops, s,
+                              "a7r2-pcie-dbi", sizeof(s->pcie_regs));
+        memory_region_add_subregion(sysmem, 0xf0100000, &s->pcie_dbi);
+        memory_region_init_io(&s->pcie_bridge, OBJECT(s), &a7r2_bridge_ops, s,
+                              "a7r2-pcie-bridge", sizeof(s->pcie_bridge_regs));
+        memory_region_add_subregion(sysmem, 0x3f000000, &s->pcie_bridge);
+        memory_region_init_io(&s->pcie_config, OBJECT(s), &a7r2_config_ops, s,
+                              "a7r2-pcie-config", 0x1000);
+        memory_region_add_subregion(sysmem, 0x3c000000, &s->pcie_config);
+        if (s->beaune) {
+            Chardev *peer = qemu_chr_find("beaune");
+
+            memory_region_init_io(&s->beaune_params, OBJECT(s), &beaune_param_ops,
+                                  s, "beaune.params", sizeof(s->beaune_data));
+            memory_region_set_enabled(&s->beaune_params, false);
+            memory_region_add_subregion_overlap(sysmem, 0x40000000,
+                                                &s->beaune_params, 3);
+            memory_region_init_io(&s->beaune_picture_info, OBJECT(s),
+                                  &beaune_picture_ops, s, "beaune.picture-info",
+                                  sizeof(s->beaune_picture_data));
+            memory_region_set_readonly(&s->beaune_picture_info, true);
+            memory_region_set_enabled(&s->beaune_picture_info, false);
+            memory_region_add_subregion_overlap(sysmem, 0x40000000,
+                                                &s->beaune_picture_info, 3);
+
+            for (unsigned i = 0; i < ARRAY_SIZE(beaune_size); i++) {
+                g_autofree char *name = g_strdup_printf("beaune.bar%u", 2 * i);
+                MemoryRegion *mr = &s->beaune_mem[i];
+
+                if (i == 0 && peer) {
+                    memory_region_init_io(mr, OBJECT(s), &beaune_ops, s,
+                                          name, beaune_size[i]);
+                } else {
+                    memory_region_init_ram(mr, NULL, name,
+                                           beaune_size[i] - beaune_offset[i],
+                                           &error_fatal);
+                }
+                memory_region_set_enabled(mr, false);
+                memory_region_add_subregion_overlap(sysmem, 0x40000000, mr, i + 1);
+            }
+            if (peer) {
+                s->beaune_irq = pic[GIC_ID(240)];
+                qemu_chr_fe_init(&s->beaune_link, peer, &error_fatal);
+                qemu_chr_fe_set_handlers(&s->beaune_link, beaune_can_read,
+                                         beaune_receive, beaune_event, NULL,
+                                         s, NULL, true);
+            }
+        }
+        qemu_register_reset(a7r2_pcie_reset, s);
+    }
     if (s->audio_capture) {
         sysbus_create_simple("cxd90014-audio-capture", 0xf3421000, NULL);
         sysbus_create_simple("cxd90014-audio-capture", 0xf3421400, NULL);
@@ -2566,6 +3581,9 @@ static void a7r2_init(MachineState *ms)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(98)]);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, pic[GIC_ID(101)]);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2, pic[GIC_ID(102)]);
+    s->syshs_irq = pic[GIC_ID(99)];
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3, s->beaune ?
+                       qemu_allocate_irq(beaune_vsync, s, 0) : s->syshs_irq);
 
     /* timing-event selector 0xF3C30000, IRQ 83 (8 ch) / 84 (10 src) */
     DeviceState *vph = dev;
@@ -2578,6 +3596,9 @@ static void a7r2_init(MachineState *ms)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF3C30000);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[GIC_ID(83)]);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, pic[GIC_ID(84)]);
+
+    /* MDMA1 is also the RC strip loader. Map both DMA units below. */
+    DeviceState *rc_mdma = qdev_new("cxd90014-mdma");
 
     /* ---- camera front end (docs/RE_SENSOR_ISP.md §4.a) ---- */
     {
@@ -2638,6 +3659,7 @@ static void a7r2_init(MachineState *ms)
             { 0xF3800000, 5 }, { 0xF3900000, 5 }, { 0xF31D0000, 3 },
         };
         DeviceState *aif[ARRAY_SIZE(aifg)];
+        DeviceState *rc_output[2] = { NULL, NULL };
         for (int i = 0; i < ARRAY_SIZE(aifg); i++) {
             aif[i] = qdev_new("cxd90014-aif");
             qdev_prop_set_uint64(aif[i], "base", aifg[i].base);
@@ -2667,6 +3689,25 @@ static void a7r2_init(MachineState *ms)
             }
             sysbus_realize_and_unref(SYS_BUS_DEVICE(aif[i]), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(aif[i]), 0, aifg[i].base);
+            if (s->still_capture) {
+                unsigned side = (aifg[i].base >> 20) & 1;
+
+                switch (aifg[i].base) {
+                case 0xF3800000:
+                case 0xF3900000:
+                    cxd90014_aif_set_vdo(aif[i], beaune_vdo_frame, s, side);
+                    break;
+                case 0xF3881000:
+                case 0xF3981000:
+                    rc_output[side] = aif[i];
+                    break;
+                case 0xF3811000:
+                case 0xF3911000:
+                    /* SPICA input selector 2/3 consumes RC output 2. */
+                    cxd90014_aif_set_rc(aif[i], rc_output[side], rc_mdma, side);
+                    break;
+                }
+            }
             if (aifg[i].irq1) {
                 sysbus_connect_irq(SYS_BUS_DEVICE(aif[i]), 1,
                                    pic[GIC_ID(aifg[i].irq1)]);
@@ -2803,7 +3844,8 @@ static void a7r2_init(MachineState *ms)
 
     /* av-cam memory DMA, 2 x 8 channels, GIC 173..188 */
     for (int u = 0; u < 2; u++) {
-        dev = qdev_new("cxd90014-mdma");
+        dev = u ? rc_mdma : qdev_new("cxd90014-mdma");
+        qdev_prop_set_bit(dev, "rc-lists", u == 1 && s->still_capture);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF0102000 + u * 0x1000);
         for (int c = 0; c < 8; c++) {
@@ -3504,6 +4546,13 @@ static void a7r2_class_init(ObjectClass *oc, const void *data)
         "~1 s) like the real camera instead of a full cold boot "
         "(docs/RE_WARM_RESUME.md). The snapshot bytes are loaded at runtime "
         "and never committed");
+    object_class_property_add_bool(oc, "beaune", a7r2_get_beaune, a7r2_set_beaune);
+    object_class_property_set_description(oc, "beaune",
+        "Experimental Beaune PCI function and boot memory (requires pcie-linkup)");
+    object_class_property_add_bool(oc, "pcie-linkup", a7r2_get_pcie_linkup,
+                                   a7r2_set_pcie_linkup);
+    object_class_property_set_description(oc, "pcie-linkup",
+        "Experimental PCIe root-port registers and link training (default off)");
     object_class_property_add_bool(oc, "audio-capture", a7r2_get_audio_capture,
                                    a7r2_set_audio_capture);
     object_class_property_set_description(oc, "audio-capture",

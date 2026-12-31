@@ -18,6 +18,7 @@
  * av-cam's DGI JPEG layer (tsk_jpeg, "src/dgi_jpeg_*.c") sends:
  *   0x11  decode a picture for Playback
  *   0x13  fill a YC surface (thumbnail letterbox bars)
+ *   0x14  movie preview and thumbnail (1280x720 and 160x120)
  *   0x16  encode one picture (screennail 1616x1080, thumbnail 160x120)
  *   0x18  "tanz ready": start of a strip ("tanzaku") encode
  *   0x19  "tanz encode": one vertical strip of the 24M still; 125 strips,
@@ -598,13 +599,31 @@ void cxd90014_zima_command(void *opaque, unsigned index, int src,
     case 0x13:                          /* fill */
         sa_report(ldl_le_p(d + 0x5C), 0);
         break;
+    case 0x14:                          /* movie thumbnail */
     case 0x16: {                        /* encode one picture */
+        bool movie = ((op >> 8) & 0xFF) == 0x14;
         unsigned w = ldl_le_p(d + 0x20), h = ldl_le_p(d + 0x1C);
-        /* a 4:3 frame (the thumbnail) letterboxes the 3:2 picture */
-        unsigned bar = h * 3 > w * 2 ? (h * 3 - w * 2 + 5) / 6 : 0;
+        unsigned bar;
         uint32_t ofs = ldl_le_p(d + 0x04) & 0x7F;
         uint32_t space = ldl_le_p(d + 0x48);
 
+        /* Oein/a5000-emulator movie/0009. On 7RM2 the main movie
+         * preview is 80 MCUs wide with a separate 1920-pixel pitch.
+         * The two small 0x13 fills frame a 160x90 centre image. */
+        if (movie) {
+            unsigned mcus = ldl_le_p(d + 0x18);
+            if (!((mcus == 80 && h == 720 && w == 1920) ||
+                  (mcus == 10 && h == 120 && w == 160))) {
+                break;
+            }
+            w = mcus * 16;
+            bar = (h - w * 9 / 16) / 2;
+        } else {
+            bar = h * 3 > w * 2 ? (h * 3 - w * 2 + 5) / 6 : 0;
+        }
+        if (ldl_le_p(d + 0x44) > UINT32_MAX - ofs) {
+            break;
+        }
         sa_desc_qtables(s, d);
         len = sa_encode(s, w, h, bar, ldl_le_p(d + 0x44) + ofs,
                         space > ofs ? space - ofs : 0);

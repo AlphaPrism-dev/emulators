@@ -60,8 +60,12 @@ struct VphState {
     uint32_t sysv[0x1000 / 4];
     uint32_t frame;
     bool pal_timing;
+    bool syshs_frame_pulse;
+    bool sysv_subcount;
+    int64_t last_v_ns;
     QEMUTimer *tick, *lower, *vtick, *vlower;
     qemu_irq irq_sysv, irq_v101, irq_v102;
+    qemu_irq irq_syshs;
     qemu_irq vd_out;                /* -> evsel engine frame (source 29) */
     QemuConsole *con;
     uint32_t w, h;
@@ -176,10 +180,18 @@ bool cxd90014_movie_key(DeviceState *dev, char key)
  */
 #define V_US 33367
 
+static int64_t vph_period_ns(const VphState *s)
+{
+    /* The 4.01 PAL profile programs +0x2c=216000 for 40000 event ticks. */
+    return (s->pal_timing && s->sysv[0x2c / 4] == 216000 ?
+            40000 : V_US) * SCALE_US;
+}
+
 static void vph_vlower(void *opaque)
 {
     VphState *s = opaque;
     qemu_set_irq(s->irq_sysv, 0);
+    qemu_set_irq(s->irq_syshs, 0);
     qemu_set_irq(s->vd_out, 0);
 }
 
@@ -203,15 +215,17 @@ static void vph_gate_fire(VphState *s)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     s->frame++;
+    s->last_v_ns = now;
     movie_send(s, 'V', now);
     qemu_set_irq(s->irq_sysv, 1);
+    /* A5000 movie experiments use one SYSHS event per armed V.
+     * The hardware line compare phase is still unknown on the 7RM2. */
+    if (s->syshs_frame_pulse && (s->sysv[0x4c / 4] & 1)) {
+        qemu_set_irq(s->irq_syshs, 1);
+    }
     qemu_set_irq(s->vd_out, 1);
     timer_mod(s->vlower, now + 200 * SCALE_US);
-    /* The 4.01 PAL dump programs +0x2c=216000 for 40000 event ticks.
-     * Treat it as a mode signature until the SYSV divider is known. */
-    unsigned period = s->pal_timing && s->sysv[0x2c / 4] == 216000 ?
-                      40000 : V_US;
-    timer_mod(s->vtick, now + period * SCALE_US);
+    timer_mod(s->vtick, now + vph_period_ns(s));
 }
 
 static void vph_gate_ack(CPUState *cs, run_on_cpu_data data)
@@ -321,6 +335,10 @@ static void vph_compose(VphState *s, uint32_t *dst, uint32_t W, uint32_t H,
             uint32_t height = H;
             if (movie) {
                 lb = pitch;
+                height = MIN(H, W * 9 / 16);
+            } else if (packed && ky == 0 && pitch == 2048 &&
+                       lb == pitch && lines == 576) {
+                /* 4.01 movie playback after the split resize. */
                 height = MIN(H, W * 9 / 16);
             } else if (preview) {
                 lb = 1616 * 2;
@@ -527,6 +545,11 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 static uint64_t sysv_read(void *opaque, hwaddr off, unsigned size)
 {
     VphState *s = opaque;
+    if (off == 0x94 && s->sysv_subcount) {
+        /* Hypothesis from the A5000. Freeze at one period during a CPU gate. */
+        int64_t delta = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->last_v_ns;
+        return muldiv64(CLAMP(delta, 0, vph_period_ns(s)), 180, SCALE_MS);
+    }
     if (off == 0x98) {
         return s->frame;
     }
@@ -568,6 +591,8 @@ static void vph_reset(DeviceState *dev)
     memset(s->vph, 0, sizeof(s->vph));
     memset(s->sysv, 0, sizeof(s->sysv));
     s->frame = 0;
+    s->last_v_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qemu_set_irq(s->irq_syshs, 0);
     s->movie_visible = false;
     movie_send(s, 'X', qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     s->gate_gen++;              /* drop pending gate acks */
@@ -606,6 +631,7 @@ static void vph_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq_sysv);
     sysbus_init_irq(sbd, &s->irq_v101);
     sysbus_init_irq(sbd, &s->irq_v102);
+    sysbus_init_irq(sbd, &s->irq_syshs);
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_tick, s);
     s->lower = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_lower, s);
     s->vtick = timer_new_ns(QEMU_CLOCK_VIRTUAL, vph_vtick, s);
@@ -640,6 +666,8 @@ static const Property vph_properties[] = {
     DEFINE_PROP_CHR("movie-link", VphState, movie),
     DEFINE_PROP_BOOL("cpu-sync", VphState, cpu_sync, true),
     DEFINE_PROP_BOOL("pal-timing", VphState, pal_timing, false),
+    DEFINE_PROP_BOOL("syshs-frame-pulse", VphState, syshs_frame_pulse, false),
+    DEFINE_PROP_BOOL("sysv-subcount", VphState, sysv_subcount, false),
     DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),
 };
 

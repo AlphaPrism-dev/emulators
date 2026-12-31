@@ -51,6 +51,8 @@ struct CxdPpuState {
     uint32_t index;
     uint32_t done_us;
     DeviceState *preview;
+    bool movie_luma;
+    uint32_t movie_bus;
     uint32_t frame;
     QEMUTimer *done;
     qemu_irq irq;
@@ -63,10 +65,43 @@ static void ppu_update(CxdPpuState *s)
     qemu_set_irq(s->irq, R(PPU_STATUS) != 0);
 }
 
+/*
+ * Compare AlphaPrism E3000007 and emulators PR #24. The 4.01 PAL 25p
+ * trace alternates two 3840 * 2160 allocations. Each unit covers 1984
+ * samples locally, of which 1920 go to the shared surface. Restrict this
+ * test layout to those two allocations and the matching split program.
+ * The monitor at +0x420 is a separate allocation.
+ */
+static uint32_t ppu_movie_bus(CxdPpuState *s)
+{
+    unsigned side = s->index;
+    uint32_t bus = R(0x4a4);
+
+    if (!s->movie_luma || !s->preview || side > 1 ||
+        R(0x24) != 1984 || R(0x28) != 2160 ||
+        R(0x2c) != 1984 || R(0x30) != 540 ||
+        R(0xa0) != side || R(0xf8) != side * 1856 ||
+        R(0x400) != 0x64000000u + (side << 24) ||
+        R(0x46c) != 7680 || R(0x4b0) != 64 * (1 + side) ||
+        R(0x1c00) != 1 || R(0x1c04) != 2 - side ||
+        R(0x1c30) != side) {
+        return 0;
+    }
+    if (bus != 0x1b7c6000 + side * 1920 &&
+        bus != 0x1bfaf000 + side * 1920) {
+        return 0;
+    }
+    return bus;
+}
+
 static void ppu_done(void *opaque)
 {
     CxdPpuState *s = opaque;
 
+    if (s->movie_bus) {
+        cxd90014_aif_movie_luma(s->preview, s->index, s->movie_bus, s->frame);
+        s->movie_bus = 0;
+    }
     /* Compare AlphaPrism E0825 and Oein movie/0007. 7RM2 ch51 matches
      * +0x420, not +0x4a4. Match only the split 4K monitor job. */
     if (s->preview && R(0x24) == 1984 && R(0x28) == 2160 &&
@@ -100,6 +135,7 @@ static void ppu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case PPU_START:
         R(off) = v;
         if (v & 1) {
+            s->movie_bus = ppu_movie_bus(s);
             timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       (int64_t)s->done_us * SCALE_US);
         }
@@ -119,6 +155,7 @@ static void ppu_reset(DeviceState *dev)
     CxdPpuState *s = CXD_PPU(dev);
 
     memset(s->r, 0, sizeof(s->r));
+    s->movie_bus = 0;
     s->frame = 0;
     timer_del(s->done);
     ppu_update(s);
@@ -135,6 +172,7 @@ static void ppu_init(Object *obj)
 }
 
 static const Property ppu_props[] = {
+    DEFINE_PROP_BOOL("movie-luma", CxdPpuState, movie_luma, false),
     DEFINE_PROP_LINK("preview", CxdPpuState, preview, "cxd90014-aif",
                      DeviceState *),
     DEFINE_PROP_UINT32("index", CxdPpuState, index, 0),

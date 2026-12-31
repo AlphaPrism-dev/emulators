@@ -14,7 +14,8 @@
 | JPEG | 7952 × 5304 file, valid preview, two consecutive captures | High-level codec generates a scan from a test scene. Strip timing and lengths are approximations |
 | Compressed RAW | LibRaw decodes an 8000 × 5320 mosaic with a 7952 × 5304 active area | Synthetic cRAW2, no uncompressed RAW or physical sensor readout |
 | Playback | A fresh process opens both photos and pages between them | Full-screen playback uses the embedded 1616 × 1080 preview. Zoom and index behavior need more testing |
-| Native movie mode | XAVC S 4K 25p 100M selection, REC overlay and changing monitor image | Stop stalls and no finalized movie has been recovered |
+| Sony 4K recorder | Two consecutive clips on one virtual card and a separate 600-frame take, all closed with REC cleared | PAL 25p with the Beaune peer, synthetic bars, restricted AVC coding and silent LPCM. Longer runs can fail during shutdown |
+| Sony 4K player | 36/36 decoded pictures and 36/36 complete display surfaces matched in order | One 1.44 s sample with FFmpeg reconstruction and QMP pacing. Playback exit, seeking and audio remain open |
 | [Optional host movies](docs/MOVIES.md) | Repeated HD and UHD recording, FAT32 readback and playback in the QEMU panel | Host FFmpeg, silent LPCM and a separate test image. Sony XAVC S compatibility remains unverified |
 
 ## Updater-only validation
@@ -59,12 +60,20 @@ For each exposure the compressed strip matched the corresponding FE1 channel 0 b
 
 <img src="docs/images/a7r2-4k-lake.png" width="480" alt="Grayscale simulated movie monitor with the red REC overlay">
 
-Two monitor output buffers feed the display in the tested 4K mode. The red REC label comes from the guest UI. Stopping can stall. The optional PCM model supplies silence and the experimental kit lens can disconnect after retries.
+The monitor above shows a simulated scene under the guest's REC overlay. The [Beaune experiment](docs/MOVIES.md#record-a-short-4k-clip) supplies moving bars separately. Sony's firmware writes the MP4, XML and JPEG preview. The preview uses the simulated still scene.
+
+| Test | What was checked |
+| --- | --- |
+| [Record twice in one boot](docs/MOVIES.md#two-clips-on-one-card) | Each 1.44 s MP4 contained 36 matching UHD pictures, 288 coded slices and 69,120 silent stereo pairs. Both stops returned to standby. |
+| [Longer recording](docs/MOVIES.md#limits-and-earlier-controls) | The 24.00 s file passed all 600 picture and 4,800 slice checks. Its guest timer showed 29 s. A 25.44 s file passed validation but the controller failed during shutdown. |
+| [Short playback](docs/MOVIES.md#beaune-playback) | On a separate boot, the player advanced past one second. Channel 51 delivered all 36 matching 1024 × 576 surfaces and the panel showed 36 distinct picture interiors. Pressing P to exit can trigger an audio-manager assertion. |
+
+The playback check covers only the short clip. The current player accepts at most 64 pictures and a contiguous input of up to `0xad0000` bytes. The test does not establish real-time operation, microphone or speaker support, or general moving-scene encoding.
 
 The separate [host experiment](docs/MOVIES.md) completed six takes, including 1080p and UHD transfers through an isolated SDHCI controller. Its HOST HLE label appears only on the emulator surface. The native gallery cannot see those clips.
 
 ## Testing boundaries
 
-- `python3 -B -m unittest discover -s tests` runs 24 device and front-end checks, ten preparation tests and eight movie and storage cases without proprietary inputs. These include the explicit opt-in requirement, FAT layout, profile isolation, display restoration and a card-only replay.
+- [Test discovery](docs/BUILD.md#build-and-test) found 91 cases. With the public setup, 78 passed and 13 skipped. With the local firmware, replay fixtures and optional helper, all 91 passed. These checks are separate from the manual full-system runs above.
 - End-to-end tests require a local 4.01 update. A logical NAND is optional. Runtime files stay local.
 - Long sessions, other firmware revisions, EVF, full control coverage and hardware accuracy remain open. This is an experimental target for a dedicated QEMU checkout.

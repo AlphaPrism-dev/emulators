@@ -9,6 +9,10 @@
 
 #include "hw/qdev-core.h"
 
+/* Consume one completed RC strip list on the corresponding SPICA input. */
+bool cxd90014_mdma_rc_consume(DeviceState *dev, unsigned side, uint32_t ctrl,
+                              uint32_t addr, uint32_t size);
+
 /* Called when a channel with dst == fifo starts: the bytes it sends. */
 typedef void (*CxdMdmaPeriphTx)(void *opaque, const uint8_t *buf, size_t len);
 

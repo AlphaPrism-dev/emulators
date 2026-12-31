@@ -50,6 +50,28 @@ class Card(Scratch):
             with self.assertRaises(FileExistsError):
                 extract(image, copy)
 
+    def test_clip_number(self):
+        clip, card, out = (self.root / name for name in ("clip", "card", "copy"))
+        clip.write_bytes(b"second take")
+        publish(clip, card)
+        for number in (0, 2, 10000):
+            with self.assertRaises(ValueError):
+                extract(card, out, clip_number=number)
+            self.assertFalse(out.exists())
+        # Rename the one fixture entry in the CLIP directory.
+        with card.open("r+b") as disk:
+            disk.seek(4194304 + 14)
+            reserved = int.from_bytes(disk.read(2), "little")
+            disk.seek(4194304 + 36)
+            fat = int.from_bytes(disk.read(4), "little")
+            offset = 4194304 + 512 * (reserved + 2 * fat) + 3 * CLUSTER + 64
+            disk.seek(offset)
+            self.assertEqual(disk.read(11), b"C0001   MP4")
+            disk.seek(offset)
+            disk.write(b"C0002   MP4")
+        extract(card, out, clip_number=2)
+        self.assertEqual(out.read_bytes(), clip.read_bytes())
+
     def test_bad_fat(self):
         clip, card = self.root / "clip", self.root / "card"
         clip.write_bytes(bytes(CLUSTER + 1))
@@ -127,6 +149,8 @@ class Movie(Scratch):
             event("V", 90)
             event("R", 210)
             self.assertEqual(session.last.frames, 5)
+            self.assertAlmostEqual(session.last.info["audio_seconds"], 0.2, places=6)
+            self.assertFalse(session.last.video.exists())
             self.assertEqual(session.last.info["card"]["transport"], "qtest-sdhci")
             self.assertEqual(sent[-1], 1)
             session.last.clip.unlink()
@@ -136,8 +160,10 @@ class Movie(Scratch):
             self.assertIsNone(session.playing)
             self.assertEqual(sent[-1], 1)
             event("R", 800)
+            video = session.recording.video
             event("X", 900)
             self.assertIsNone(session.recording)
+            self.assertFalse(video.exists())
             self.assertEqual(sent[-1], 1)
 
 

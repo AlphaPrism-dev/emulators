@@ -102,6 +102,7 @@ class Recorder:
         root.mkdir(parents=True, exist_ok=True)
         self.folder = Path(tempfile.mkdtemp(prefix=preset + "-", dir=root))
         self.clip = self.folder / "C0001.MP4"
+        self.video = self.folder / "video.tmp.mp4"
         self.card = self.folder / "movie.img"
         gop = round(mode.fps)
         rate = str(mode.mbps) + "M"
@@ -110,18 +111,15 @@ class Recorder:
         self.proc = subprocess.Popen([
             "ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "rawvideo",
             "-pix_fmt", "rgb24", "-s", f"{mode.width}x{mode.height}",
-            "-r", str(mode.fps), "-i", "pipe:0", "-f", "lavfi", "-i",
-            "anullsrc=channel_layout=stereo:sample_rate=48000:nb_samples=480",
-            "-map", "0:v:0", "-map", "1:a:0", "-shortest",
+            "-r", str(mode.fps), "-i", "pipe:0", "-map", "0:v:0",
             "-vf", "scale=out_color_matrix=bt709,format=yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-c:v", "libx264", "-preset", "veryfast", "-threads", "4",
             "-profile:v", "high", "-level:v", "5.1" if mode.width > 1920 else "4.2",
             "-g", str(gop), "-bf", "2", "-b:v", rate, "-maxrate", rate,
             "-bufsize", rate, "-x264-params", "nal-hrd=cbr:vbv-init=1:force-cfr=1:scenecut=0",
-            "-c:a", "pcm_s16be", "-movflags", "+faststart",
-            "-metadata", "comment=ILCE-7RM2 synthetic movie HLE",
-            "-f", "mp4", str(self.clip)], stdin=subprocess.PIPE)
+            "-movie_timescale", "240000", "-f", "mp4", str(self.video)],
+            stdin=subprocess.PIPE)
 
     def push(self):
         image = self.sensor.frame(self.frames)
@@ -135,6 +133,7 @@ class Recorder:
         self.proc.wait()
         if not self.proc.stdin.closed:
             self.proc.stdin.close()
+        self.video.unlink(missing_ok=True)
 
     def finish(self, sdma=False):
         if not self.frames:
@@ -143,7 +142,19 @@ class Recorder:
         try:
             self.proc.stdin.close()
             if self.proc.wait(timeout=90):
-                raise RuntimeError("FFmpeg could not finalize the clip")
+                raise RuntimeError("FFmpeg could not finalize the video")
+            # At the stop edge the video length is known. Trim the silence
+            # to whole sample frames, independent of encoder lookahead or
+            # how far the lavfi producer ran ahead of the input pipe.
+            samples = round(self.frames * 48000 / self.mode.fps)
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-v", "error", "-n", "-i", str(self.video),
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                "-af", f"atrim=end_sample={samples}", "-c:a", "pcm_s16be",
+                "-movie_timescale", "240000", "-movflags", "+faststart",
+                "-metadata", "comment=ILCE-7RM2 synthetic movie HLE",
+                "-f", "mp4", str(self.clip)], check=True, timeout=90)
         finally:
             self.cancel()
         info = self.info

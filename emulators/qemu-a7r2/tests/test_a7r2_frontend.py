@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """A7R2 front-end regressions. No NAND, camera or proprietary image needed."""
 import binascii
+from hashlib import sha256
 import os
 from pathlib import Path
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -45,7 +49,9 @@ class Board(unittest.TestCase):
         self.assertIn("research-hle=on is required", vm.stderr)
 
     def run_bus(self, commands, submicro=False, still=False, source=None, audio=False,
-                uhs=False, pcm=False, card=False):
+                uhs=False, pcm=False, card=False, movie_luma=False, zoom_idle=False,
+                live_grid=False, pcie=False, beaune=False, peer=None,
+                syshs=False, subcount=False, irq_events=None):
         # qtest drives virtual time. No TCG CPUs are running to ack the VD gate.
         with tempfile.TemporaryDirectory() as tmp:
             kernel = Path(tmp) / "empty"
@@ -55,6 +61,10 @@ class Board(unittest.TestCase):
                 machine += ",sd-uhs-u3=on"
             if pcm:
                 machine += ",audio-capture=on"
+            if pcie:
+                machine += ",pcie-linkup=on"
+            if beaune:
+                machine += ",beaune=on"
             if still:
                 machine += ",still-capture=on"
             if source is not None:
@@ -71,6 +81,18 @@ class Board(unittest.TestCase):
                     "-global", "cxd90014-aif.lv-source=bars"]
             if audio:
                 args += ["-global", "cxd90014-sa.audio-boot=on"]
+            if peer:
+                args += ["-chardev", f"socket,id=beaune,path={peer}"]
+            if movie_luma:
+                args += ["-global", "cxd90014-ppu.movie-luma=on"]
+            if zoom_idle:
+                args += ["-global", "cxd90014-sa.zoom-idle=on"]
+            if live_grid:
+                args += ["-global", "cxd90014-opd.live-grid=on"]
+            if syshs:
+                args += ["-global", "cxd90014-vph.syshs-frame-pulse=on"]
+            if subcount:
+                args += ["-global", "cxd90014-vph.sysv-subcount=on"]
             if card:
                 sd = Path(tmp) / "sd.img"
                 with sd.open("wb") as f:
@@ -83,7 +105,11 @@ class Board(unittest.TestCase):
                         vm.stdin.write(cmd + "\n")
                         vm.stdin.flush()
                         result = vm.stdout.readline().strip()
-                        self.assertTrue(result.startswith("OK"), (cmd, result))
+                        while irq_events is not None and result.startswith("IRQ "):
+                            _, edge, index = result.split()
+                            irq_events.append((edge, int(index)))
+                            result = vm.stdout.readline().strip()
+                        self.assertTrue(result.startswith("OK"), (cmd.split()[:3], result))
                         if callable(expected):
                             expected(result.split()[1])
                         elif expected is not None:
@@ -91,6 +117,627 @@ class Board(unittest.TestCase):
                 finally:
                     vm.terminate()
                     vm.wait(timeout=5)
+
+    def test_movie_syshs(self):
+        # IRQ outputs 0, 1, 2 and 3 are SYSV, two displays and SYSHS.
+        for enabled in (False, True):
+            events = []
+            commands = [("irq_intercept_out /machine/peripheral/vph sysbus-irq", None)]
+            for arm in (2, 1, 3, 0):
+                commands.extend([write(0xf340204c, arm), ("clock_step 33367000", None)])
+            commands.extend([("clock_step 200000", None), read(0xf3402098, 4)])
+            self.run_bus(commands, syshs=enabled, irq_events=events)
+            for index, count in ((0, 4), (3, 2 if enabled else 0)):
+                self.assertEqual([edge for edge, line in events if line == index],
+                                 ["raise", "lower"] * count)
+
+    def test_movie_sysv_subcount(self):
+        count = 0xf3402094
+        self.run_bus([write(count, 42), ("clock_step 1000000", None), read(count, 42)])
+        self.run_bus([
+            read(count, 0), ("clock_step 1000000", None), read(count, 180),
+            write(0xf340202c, 216000), ("clock_step 32367000", None),
+            read(count, 0), read(count + 4, 1),
+            ("clock_step 39999999", None), read(count, 7199),
+            ("clock_step 1", None), read(count, 0), read(count + 4, 2),
+        ], subcount=True)
+
+    def test_movie_pcie_link(self):
+        dbi = 0xf0100000
+        ctrl = dbi + 0x1000
+        # The board's fallback I/O region only echoes writes.
+        self.run_bus([read(dbi, 0), write(ctrl, 0x80000001), read(ctrl, 0x80000001)])
+        self.run_bus([
+            read(dbi, 0x200010cf), read(dbi + 8, 0x06040000),
+            read(ctrl, 0), write(ctrl, 0x40000000), read(ctrl, 0),
+            write(ctrl, 0), write(ctrl, 0x80000000), read(ctrl, 0x80000000),
+            ("writeb 0xf0101000 1", None), read(ctrl, 0xc0000001),
+            ("readb 0xf0101003", 0xc0), ("readw 0xf0100082", 0x2011),
+            ("writew 0xf0100080 0x103", None), read(dbi + 0x80, 0x20110103),
+            write(ctrl, 0xc0000000), read(ctrl, 0x80000000),
+            read(dbi + 0x80, 0x103), write(ctrl, 1), read(ctrl, 1),
+        ], pcie=True)
+
+    def test_movie_pcie_configuration(self):
+        ctrl, bridge, cfg = 0xf0101000, 0x3f000000, 0x3c000000
+        rc = 0xf0100000
+        start = [
+            write(rc + 0x38, 0xffffffff), read(rc + 0x38, 0),
+            write(bridge, 0x40000000), read(bridge, 0x40000000),
+            write(bridge + 0x200, 0x100), read(cfg, 0xffffffff),
+            read(bridge + 0x800, 0x200), write(bridge + 0x800, 0x200),
+            read(bridge + 0x800, 0), write(ctrl, 0x80000001),
+            read(rc + 0x844, 0x40),
+        ]
+        self.run_bus(start + [read(cfg, 0xffffffff)], pcie=True)
+        self.run_bus(start + [
+            read(cfg, 0x9093104d), write(cfg, 0), read(cfg, 0x9093104d),
+            write(bridge + 0x200, 0x101), read(cfg, 0xffffffff),
+            write(bridge + 0x200, 0x100), write(bridge + 0x800, 0x200),
+            write(cfg + 0x10, 0xffffffff), read(cfg + 0x10, 0xffff0004),
+            write(cfg + 0x18, 0xffffffff), read(cfg + 0x18, 0xfff00004),
+            write(cfg + 0x20, 0xffffffff), read(cfg + 0x20, 0xe0000004),
+            write(cfg + 0x10, 0x60100000), write(cfg + 0x18, 0x60000000),
+            write(cfg + 0x20, 0x40000000), write(cfg + 4, 6),
+            write(0x60102000, 0x123), write(0x60000000, 0x456),
+            write(0x5fc05fd0, 0x789), read(0x60102000, 0x123),
+            read(0x60000000, 0x456), read(0x5fc05fd0, 0x789),
+            write(0x407f0000, 0x11223344), write(0x407ffffc, 0xaabbccdd),
+            read(0x407f0000, 0x11223344), read(0x407ffffc, 0xaabbccdd),
+            write(cfg + 0x20, 0x60000000), read(0x607f0000, 0x11223344),
+            read(0x607ffffc, 0xaabbccdd), read(0x7fc05fd0, 0x789),
+            write(cfg + 0x20, 0x40000000),
+            write(cfg + 0x10, 0x60200000), read(0x60202000, 0x123),
+            write(ctrl, 0), read(cfg, 0xffffffff),
+        ], pcie=True, beaune=True)
+
+    def test_beaune_mailbox(self):
+        self.check_beaune_mailbox(b"AVC1")
+
+    def test_beaune_stream_dma(self):
+        self.check_beaune_mailbox(b"AVC2PCM1")
+
+    def check_beaune_mailbox(self, features):
+        # Use blank RAM images. This exercises the transport without Sony files.
+        cfg, bar = 0x3c000000, 0x60100000
+
+        def wait(addr, value):
+            stop = time.monotonic() + 3
+            seen = []
+            while not seen or seen[-1] != value:
+                self.assertLess(time.monotonic(), stop, (hex(addr), seen[-1:]))
+                yield f"readl {bar + addr:#x}", lambda x: seen.append(int(x, 0))
+                if seen[-1] != value:
+                    time.sleep(0.002)
+
+        def sequence(server):
+            with server.accept()[0] as conn, conn.makefile("rb") as stream:
+                conn.settimeout(3)
+                yield write(0xf0101000, 0x80000001)
+                yield write(0x3f000200, 0x100)
+                yield write(cfg + 0x10, bar)
+                yield write(cfg + 0x20, 0x40000000)
+                yield write(cfg + 4, 6)
+                yield write(bar + 0x2000, 0)
+                yield read(bar + 0x4000, 0)
+                yield write(0x5fc05fd0, 0x94000000)
+                yield write(bar + 0x2000, 0)
+                request = stream.read(264)
+                self.assertEqual(request[:4], b"BOOT")
+                self.assertEqual(request[8:44], struct.pack("<I", 0x94000000) + bytes(32))
+                self.assertEqual(request[44:76], sha256(bytes(18892)).digest())
+                self.assertEqual(request[76:108], sha256(bytes(2953492)).digest())
+                tag = request[4:8]
+                result = struct.pack("<II", 0x02000000, 0x12345678) + bytes(56)
+                conn.sendall(b"RSLT" + bytes(4) + result)
+                conn.sendall(b"RSLT" + tag + bytes(64))
+                conn.sendall(b"FREE" + tag + struct.pack("<I", 17) + bytes(60))
+                welcome = (struct.pack("<II", 2, 1) + features).ljust(64, b"\0")
+                conn.sendall(b"FREE" + tag + welcome)
+                yield from wait(0x4000, 1)
+                # The ARM firmware copies 512 bytes and reads back each word.
+                for off in range(0, 512, 4):
+                    yield write(0x407f0000 + off, off | 0xaa000000)
+                    yield read(0x407f0000 + off, off | 0xaa000000)
+                    if off % 128 == 124:
+                        start = off - 124
+                        payload = b"".join(struct.pack("<I", i | 0xaa000000)
+                                           for i in range(start, start + 128, 4))
+                        self.assertEqual(stream.read(264), b"PARM" + tag +
+                                         struct.pack("<HH", start, 128) + payload + bytes(124))
+                yield write(0x407f0200, 0x1234)
+                yield read(bar + 0x4088, 0)
+                yield write(bar + 0x5000, 0x02000000)
+                yield write(bar + 0x4004, 1)
+                self.assertEqual(stream.read(264), b"PARM" + tag +
+                                 struct.pack("<HHI", 512, 4, 0x1234) + bytes(248))
+                yield read(bar + 0x4000, 1)
+                yield write(bar + 0x5004, 7)
+                yield write(bar + 0x4004, 1)
+                yield read(bar + 0x4000, 0)
+                self.assertEqual(stream.read(264), b"SEND" + tag + result[:4] + bytes(252))
+                second = b"SEND" + tag + result[:4] + struct.pack("<I", 7) + bytes(248)
+                self.assertEqual(stream.read(264), second)
+                conn.sendall(b"FREE" + tag + bytes(64))
+                yield from wait(0x4000, 1)
+                yield write(bar + 0x4004, 1)
+                yield read(bar + 0x4000, 0)
+                self.assertEqual(stream.read(264), second)
+                conn.sendall(b"RSLT" + tag + result[:15])
+                yield read(bar + 0x4088, 0)
+                conn.sendall(result[15:])
+                yield from wait(0x4088, 1)
+                yield read(bar + 0x40b0, 4)
+                yield read(bar + 0x40a4, 4)
+                yield write(bar + 0x5204, 0)
+                yield read(bar + 0x5204, 0x12345678)
+                yield write(bar + 0x408c, 1)
+                yield read(bar + 0x4088, 0)
+                yield read(bar + 0x40b0, 0)
+                self.assertEqual(stream.read(264), b"RACK" + tag + result[:4] + bytes(252))
+                # Drain both commands and arm a single input sync. The
+                # result following VREQ serves as an ordering barrier.
+                conn.sendall((b"FREE" + tag + bytes(64)) * 2)
+                conn.sendall(b"VREQ" + tag + bytes(64))
+                conn.sendall(b"RSLT" + tag + result)
+                yield from wait(0x4088, 1)
+                yield write(bar + 0x408c, 1)
+                self.assertEqual(stream.read(264)[:8], b"RACK" + tag)
+                yield write(0xf340204c, 1)
+                yield ("clock_step 33367000", None)
+                self.assertEqual(stream.read(264), b"VSYN" + tag + bytes(256))
+                yield ("clock_step 33367000", None)
+                # Video DMA requires the matching ARM setup. A gap, a stale
+                # epoch and a write outside the first picture must be ignored.
+                def fragment(addr, length=4, epoch=tag):
+                    return b"VDMA" + epoch + struct.pack("<II", addr, length) + b"\x7b" * 56
+
+                video, info = 0x50E10000, 0x43EF96F0
+                conn.sendall(fragment(video) + b"RSLT" + tag + result)
+                yield from wait(0x4088, 1)
+                yield read(0x90E10000, 0)
+                yield write(bar + 0x408c, 1)
+                self.assertEqual(stream.read(264)[:8], b"RACK" + tag)
+                setup = (0x0A300000, 0, 0x10E10000, 32 << 20, 0x12E10000,
+                         512 << 10, 0x3EF96F0, 512, 0x3EF56D0, 512)
+                for i, word in enumerate(setup):
+                    yield write(bar + 0x5000 + i * 4, word)
+                yield write(bar + 0x4004, 1)
+                self.assertEqual(stream.read(264)[8:48], struct.pack("<10I", *setup))
+                conn.sendall(fragment(video + 4) + fragment(video, 57) + fragment(video, 4, bytes(4)))
+                conn.sendall(fragment(info) + fragment(video) + fragment(info, 56) +
+                             fragment(info + 56, 9) + fragment(info + 56, 8) + fragment(video + 4))
+                conn.sendall(b"RSLT" + tag + result)
+                yield from wait(0x4088, 1)
+                yield read(0x90E10000, 0x7b7b7b7b)
+                yield read(0x90E10004, 0)
+                yield read(0x83EF96F0, 0x7b7b7b7b)
+                yield read(0x83EF972C, 0x7b7b7b7b)
+                yield read(0x83EF9730, 0)
+                yield write(bar + 0x408c, 1)
+                self.assertEqual(stream.read(264)[:8], b"RACK" + tag)
+                if features == b"AVC2PCM1":
+                    def commit(data_end, index_end):
+                        ends = struct.pack("<II", data_end, index_end)
+                        conn.sendall(b"VEND" + tag + ends + bytes(56))
+                        self.assertEqual(stream.read(264), b"DACK" + tag + ends + bytes(248))
+
+                    commit(video + 4, info + 64)
+                    audio, ainfo = 0x52e10000, 0x43ef56d0
+                    for i in range(2):
+                        conn.sendall(fragment(ainfo, 32) + fragment(audio, 48) + fragment(ainfo, 32))
+                        commit(audio + 48, ainfo + 32)
+                        yield read(audio + 0x40000000 + 44, 0x7b7b7b7b)
+                        yield read(ainfo + 0x40000000 + 28, 0x7b7b7b7b)
+                        audio += 48
+                        ainfo += 32
+                    conn.sendall(fragment(video + 4) + fragment(info + 64, 32))
+                    commit(video + 8, info + 96)
+                    yield read(0x90e10004, 0x7b7b7b7b)
+                    # A partial index must not be acknowledged. RACK is a barrier.
+                    conn.sendall(fragment(audio) + fragment(ainfo, 28))
+                    ends = struct.pack("<II", audio + 4, ainfo + 28)
+                    conn.sendall(b"VEND" + tag + ends + bytes(56) + b"RSLT" + tag + result)
+                    yield from wait(0x4088, 1)
+                    yield write(bar + 0x408c, 1)
+                    self.assertEqual(stream.read(264)[:8], b"RACK" + tag)
+                yield write(cfg + 4, 0)
+                yield write(cfg + 4, 6)
+                yield read(bar + 0x5204, 0)
+                # A fresh boot drops in-flight commands. A legacy peer
+                # grants one slot using an all-zero FREE payload.
+                yield write(bar + 0x2000, 0)
+                boot = stream.read(264)
+                self.assertEqual(boot[:4], b"BOOT")
+                self.assertNotEqual(boot[4:8], tag)
+                conn.sendall(b"FREE" + tag + struct.pack("<I", 2) + bytes(60))
+                conn.sendall(b"FREE" + boot[4:8] + bytes(64))
+                yield from wait(0x4000, 1)
+                yield read(0x407f0000, 0)
+                yield write(0x407f0000, 0x456)
+                yield write(bar + 0x5000, 0x02000000)
+                yield write(bar + 0x4004, 1)
+                yield read(bar + 0x4000, 0)
+                self.assertEqual(stream.read(264), b"SEND" + boot[4:8] + result[:4] + bytes(252))
+
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            peer = str(Path(tmp) / "peer")
+            server.bind(peer)
+            server.listen(1)
+            server.settimeout(5)
+            self.run_bus(sequence(server), pcie=True, beaune=True, peer=peer, syshs=True)
+
+    def test_opd_live_grid(self):
+        base = 0xf3030000
+        desc, result = 0x9037e100, 0x9037e280
+        columns = list(range(0, 45, 4))
+        rows = [0, 3, 6, 9, 13, 17, 21, 24, 27, 30]
+
+        def sequence(enabled):
+            for offset in (0x108, 0x148, 0x308):
+                yield write(base + offset, 0xff)
+            yield write(base + 0x1098, desc & 0x3fffffff)
+            yield write(base + 0x109c, result & 0x3fffffff)
+            for i, edge in enumerate(columns + rows):
+                yield f"writeb {desc + 0x10 + i:#x} {edge}", None
+            yield write(result - 4, 0x11223344)
+            yield write(result + 0xf48, 0xfaceaecb)
+            yield write(base + 0xc, 2)
+            yield write(base + 0x1098, 0)
+            yield write(base + 0x109c, 0)
+            yield step(999999)
+            yield read(base + 0x104, 0)
+            yield read(result + 0xf48, 0xfaceaecb)
+            yield step(1)
+            yield read(base + 0x104, 1)
+            yield read(result - 4, 0x11223344)
+            yield read(result + 0xf48, 0xface1000 if enabled else 0xfaceaecb)
+            for y in range(9):
+                for x in range(11):
+                    p = result + (y * 11 + x) * 12
+                    count = (rows[y + 1] - rows[y]) * 256 if enabled else 0
+                    yield read(p, count)
+                    yield read(p + 4, 19 * count)
+                    yield read(p + 8, 19 * 853 if enabled else 0)
+
+        for enabled in (False, True):
+            self.run_bus(sequence(enabled), still=True, live_grid=enabled)
+
+    def test_opd_live_grid_rejects_invalid_jobs(self):
+        def sequence():
+            for offset in (0x108, 0x148, 0x308):
+                yield write(0xf3030000 + offset, 0xff)
+            for i in range(22):
+                yield f"writeb {0x90100010 + i:#x} {i}", None
+            for reg, value in [(0xf3031084, 0x1100), (0xf3030208, 0xff),
+                               (0xf3031098, 0), (0xf3031098, 0x3ffffff0),
+                               (0xf303109c, 0x3ffff100), (0x90100024, 25)]:
+                yield write(0xf3031084, 0)
+                yield write(0xf3030208, 0)
+                yield write(0xf3031098, 0x10100000)
+                yield write(0xf303109c, 0x10200000)
+                yield write(reg, value)
+                yield write(0xf303000c, 2)
+                yield step(1000000)
+                yield read(0x90200000, 0)
+                yield read(0x90200f48, 0)
+                yield read(0xbffff100, 0)
+
+        self.run_bus(sequence(), live_grid=True)
+
+    @staticmethod
+    def movie_job(side, base, overrides=None):
+        unit = 0xf3850000 + side * 0x100000
+        registers = {
+            0x24: 1984, 0x28: 2160, 0x2c: 1984, 0x30: 540,
+            0xa0: side, 0xf8: 1856 * side, 0x400: 0x64000000 + (side << 24),
+            0x420: 0x34800000 + 1920 * side, 0x46c: 7680,
+            0x4a4: base + 1920 * side, 0x4b0: 64 * (1 + side),
+            0x1c00: 1, 0x1c04: 2 - side, 0x1c30: side,
+        }
+        registers.update(overrides or {})
+        for offset, value in registers.items():
+            yield write(unit + offset, value)
+        yield write(unit + 0x500, 1)
+
+    def test_movie_luma_halves(self):
+        def sequence():
+            for base, first in [(0x1b7c6000, 1), (0x1bfaf000, 0)]:
+                start = 0x80000000 + base
+                end = start + 3840 * 2160
+                yield write(start - 4, 0x11223344)
+                yield write(end, 0x55667788)
+                for side in (first, 1 - first):
+                    unit = 0xf3850000 + side * 0x100000
+                    yield from self.movie_job(side, base)
+                    # The destination belongs to this kick even when the
+                    # guest prepares the next one before the timer fires.
+                    yield write(unit + 0x4a4, 0)
+                    yield step(999999)
+                    yield read(unit + 0x610, 0)
+                    yield read(start + 1920 * side, 0)
+                    yield step(1)
+                    yield read(unit + 0x610, 1)
+                    yield write(unit + 0x610, 1)
+                    if side == first:
+                        yield read(start + 1920 * (1 - side), 0)
+                        yield read(end - 3840 + 1920 * (1 - side), 0)
+                for y in (0, 1, 1080, 2159):
+                    for i, level in enumerate((191, 170, 134, 112, 79, 57, 22, 16)):
+                        addr = start + 3840 * y + 480 * i
+                        yield read(addr, level * 0x01010101)
+                        yield read(addr + 476, level * 0x01010101)
+                yield read(start - 4, 0x11223344)
+                yield read(end, 0x55667788)
+                yield write(end, 0)
+        self.run_bus(sequence(), still=True, movie_luma=True)
+
+    def test_movie_luma_disabled(self):
+        for still, enable in [(True, False), (False, True)]:
+            self.run_bus([*self.movie_job(0, 0x1b7c6000), step(1000000),
+                          read(0x9b7c6000, 0),
+                          read(0xb4800000, 0xbf80bf80 if still else 0)],
+                         still=still, movie_luma=enable)
+
+    def test_movie_luma_rejects_other_jobs(self):
+        def sequence():
+            for side in (0, 1):
+                for bad in ({0x24: 1920}, {0x30: 648}, {0xa0: 1 - side},
+                            {0x400: 0x62000000}, {0x46c: 3840}, {0xf8: 64},
+                            {0x1c30: 1 - side}, {0x1c04: 0}, {0x4b0: 0},
+                            {0x4a4: 0x60000000}, {0x4a4: 0x1b7c6004},
+                            {0x4a4: 0x1b7c6000 + 1920 * (1 - side)}):
+                    yield from self.movie_job(side, 0x1b7c6000, bad)
+                    yield step(1000000)
+                    for x in (0, 4, 1920):
+                        yield read(0x9b7c6000 + x, 0)
+        self.run_bus(sequence(), still=True, movie_luma=True)
+
+    @staticmethod
+    def zoom_start():
+        sa = 0xf35c0000
+        return [
+            write(0x83e81d2c, 0x40500200), write(0x83e81d30, 0x40399700),
+            write(sa, 1), write(sa + 8, 0x80000000), write(sa + 0x30, 0x105e8200),
+            write(sa + 0x110, 0x83e81a00), write(sa + 0x150, 0x03e81d00),
+            write(sa + 0x108, 0x80), write(sa + 0x208, 0x80), write(sa + 4, 1),
+        ]
+
+    def test_zoom_missing_images(self):
+        self.run_bus([*self.zoom_start(), step(100000), read(0xf35c0104, 0x80),
+                      read(0xf35c0204, 0), read(0xf35c0004, 0),
+                      step(16666667), read(0x83e81bcc, 0)], audio=True, zoom_idle=True)
+
+    def test_zoom_snapshot_validation(self):
+        from a7r2_zoom_replay import read_snapshot
+        raw = bytearray(0x340)
+        for invalid in (raw[:-4], raw, raw + bytes(4)):
+            with self.assertRaises(ValueError):
+                read_snapshot(invalid)
+        raw[0x32c:0x334] = bytes.fromhex("0002504000973940")
+        table, share = read_snapshot(raw)
+        self.assertEqual((len(table), len(share)), (56, 512))
+        for offset in (0x1c8, 0x1f8, 0x1fc, 0x32c, 0x330):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                bad = raw.copy()
+                bad[offset] = 1
+                read_snapshot(bad)
+        with self.assertRaises(ValueError):
+            read_snapshot(raw, stop=True)
+        raw[0x194] = raw[0x1c8] = 1
+        raw[0x1f8] = 2
+        for pos in (0x1d0, 0x1e8):
+            raw[pos:pos + 8] = bytes.fromhex("00082fbd00180300")
+        self.assertEqual(read_snapshot(raw, stop=True)[1], raw[:512])
+        for offset in (0x194, 0x1c4, 0x1c8, 0x1d0, 0x1ec, 0x1f8, 0x1fc):
+            bad = raw.copy()
+            bad[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                read_snapshot(bad, stop=True)
+
+    @unittest.skipUnless(os.environ.get("A7R2_SABIN"), "optional local 4.01 SABIN inputs")
+    def test_zoom_idle_with_local_images(self):
+        directory = Path(os.environ["A7R2_SABIN"])
+        bank, sa, period = 0x83e81bcc, 0xf35c0000, 16666667
+
+        def load():
+            for addr, name in [(0x905e8000, "sa_zima_startup_minna1"),
+                               (0xc0500000, "sa_integenc"), (0xc0399500, "sa_zoom_nr")]:
+                data = (directory / (name + ".bin")).read_bytes()
+                for i in range(0, len(data), 4096):
+                    chunk = data[i:i + 4096]
+                    yield f"write {addr+i:#x} {len(chunk):#x} 0x{chunk.hex()}", None
+
+        def sequence():
+            yield from load()
+            yield from self.zoom_start()
+            yield step(100000)
+            yield read(sa + 4, 1)
+            yield read(sa + 0x104, 0x80)
+            yield read(sa + 0x204, 0x80)
+            yield write(sa + 0x104, 0x80)
+            yield read(sa + 0x204, 0x80)
+            yield write(sa + 0x204, 0x80)
+            yield step(period - 1)
+            yield read(bank, 0)
+            yield step(1)
+            yield read(bank, 1)
+            yield step(period)
+            yield read(bank, 0)
+            yield read(sa + 0x104, 0)
+            yield read(sa + 0x204, 0)
+            yield read(0x83e81be0, 0)
+            yield read(0x83e81be4, 0)
+            for addr, value in [(0x83e81bc8, 1), (0x83e81bf8, 2), (0x83e81bfc, 1),
+                                (0x83e81d30, 0), (sa + 4, 0), (sa, 0)]:
+                yield from self.zoom_start()
+                yield step(100000)
+                yield read(sa + 4, 1)
+                yield read(sa + 0x204, 0x80)
+                yield write(sa + 0x204, 0x80)
+                yield write(addr, value)
+                yield step(period)
+                yield read(bank, 0)
+                yield read(addr, value)
+                yield write(addr, 0)
+                yield step(period)
+                yield read(bank, 0)
+            yield write(0xc0399500 + 1024, 0x12345678)
+            yield from self.zoom_start()
+            yield step(100000)
+            yield read(sa + 0x204, 0)
+            yield read(sa + 4, 0)
+            yield step(period)
+            yield read(bank, 0)
+        self.run_bus(sequence(), audio=True, zoom_idle=True)
+        self.run_bus([*load(), *self.zoom_start(), step(100000), read(sa + 4, 0),
+                      step(period), read(bank, 0)], audio=True)
+
+    def test_rc_mdma_two_frame_ring(self):
+        # Synthetic descriptor list with a sentinel in the following frame.
+        unit, ram = 0xf0103000, 0x81000000
+
+        def sequence():
+            for k, bank in [(0, 0xf3880000), (2, 0xf3980000)]:
+                ch = unit + 0x100 + 32 * k
+                payload = ram + 0x4000
+                strips = [(0xd024, 5), (0xe024, 5), (0x44, 1), (0xb000, 28)]
+                frame = [(0x6018, 1), (0x7010, 121)] + strips * 31
+                yield write(payload, 0x12345678)
+                yield write(payload + 0x14, 0x22803)
+                yield write(payload + 0x214, 0x20803)
+                yield write(payload + 0x400, 0xdeadbeef)
+                for i, (off, words) in enumerate(frame + [(0x6018, 1)]):
+                    item = ram + 16 * i if i else ch
+                    src = payload
+                    if i == len(frame) - 1:
+                        src += 0x200  # final strip
+                    elif i == len(frame):
+                        src += 0x400  # next frame
+                    link = ram + 16 * ((i + 1) % (len(frame) + 1))
+                    for j, val in enumerate([src, bank + off, link, 0xe489000 | words]):
+                        yield write(item + 4 * j, val)
+                yield write(ch + 16, 1)
+                yield read(unit, 1 << k)
+                yield read(unit + 12, 0)
+                yield read(ch + 16, 0)
+                yield read(ch + 4, bank + 0xb000)
+                yield read(ch + 8, ram + 16 * len(frame))
+                yield read(bank + 0x6018, 0x12345678)
+                yield read(bank + 0xb014, 0x20803)
+                yield write(unit + 8, 1 << k)
+                yield read(unit, 0)
+        self.run_bus(sequence(), still=True)
+
+    def test_rc_iib_frame_consumption(self):
+        # Small two-frame list. A second SPICA request must be needed
+        # to advance to frame 2, even with a valid tail link.
+        unit = 0xf0103000
+
+        def sequence():
+            for side in (0, 1):
+                bank = 0xf3880000 + side * 0x100000
+                chan = unit + 0x100 + side * 64
+                status = bank + 0x1000
+                spica = 0xf3811200 + side * 0x100000
+                ctrl = 0x20803 + (side << 16)
+                head = 0x81000000 + side * 0x10000
+                data = head + 0x1000
+                for frame in (0, 1):
+                    src = data + frame * 0x200
+                    yield write(src, 10 + frame)
+                    yield write(src + 0x14, ctrl)
+                    yield write(src + 0x18, 0x60000000 + 3712 * side)
+                    yield write(src + 0x1c, 3968)
+                    yield write(src + 0x20, 3712)
+                    yield write(src + 0x24, 2159)
+                    for i, (off, words) in enumerate([(0x6018, 1), (0x7010, 121),
+                                                      (0xd024, 5), (0xe024, 5),
+                                                      (0x44, 1), (0xb000, 28)]):
+                        index = 6 * frame + i
+                        item = head + index * 16 if index else chan
+                        link = head + 16 * (index + 1) if index < 11 else 0
+                        for j, val in enumerate([src, bank + off, link, words]):
+                            yield write(item + 4 * j, val)
+                yield write(chan + 16, 1)
+                yield read(bank + 0x6018, 10)
+                yield write(spica + 0x20, 0x60000000)
+                yield write(spica + 0x24, 3968 * 2160 - 4)
+                yield write(spica, ctrl)
+                yield step(2000000)
+                yield read(status, 0)
+                yield write(spica + 0x24, 3968 * 2160)
+                yield write(spica, ctrl ^ 0x10000)
+                yield step(2000000)
+                yield read(status, 0)
+                for expected, marker in [(0x1000, 10), (0x1000, 11), (0, 11)]:
+                    yield write(spica, ctrl)
+                    yield step(1999999)
+                    yield read(status, 0)
+                    yield step(1)
+                    yield read(status, expected)
+                    yield read(bank + 0x6018, marker)
+                    if marker == 10:
+                        # Do not coalesce an unacknowledged event with frame 2.
+                        yield write(spica, ctrl)
+                        yield step(2000000)
+                        yield read(bank + 0x6018, marker)
+                    yield write(status, 0x1000)
+                # A stop invalidates a fresh list before the consumer runs.
+                for j, val in enumerate([data, bank + 0x6018, head + 16, 1]):
+                    yield write(chan + j * 4, val)
+                yield write(chan + 16, 1)
+                yield write(chan + 16, 0)
+                yield write(spica, ctrl)
+                yield step(2000000)
+                yield read(status, 0)
+                # A valid transport with incomplete output geometry
+                # must not signal a complete RC image.
+                yield write(data + 0x1c, 3964)
+                yield write(data + 0x20, 3716)
+                for j, val in enumerate([data, bank + 0x6018, head + 16, 1]):
+                    yield write(chan + j * 4, val)
+                yield write(chan + 16, 1)
+                yield write(spica, ctrl)
+                yield step(2000000)
+                yield read(status, 0)
+                yield read(unit + 12, 0)
+        self.run_bus(sequence(), still=True)
+
+    def test_rc_mdma_missing_delimiter(self):
+        # A cyclic strip group with bit 13 stuck must stop with an error.
+        unit, ch = 0xf0103000, 0xf0103100
+        head, src = 0x81000000, 0x81001000
+        commands = [write(src + 0x14, 0x22803)]
+        for i, (off, words) in enumerate([(0x6018, 1), (0x7010, 121),
+                                         (0xd024, 5), (0xe024, 5),
+                                         (0x44, 1), (0xb000, 28)]):
+            item = head + i * 16 if i else ch
+            link = head + (i + 1 if i < 5 else 2) * 16
+            for j, val in enumerate([src, 0xf3880000 + off, link, words]):
+                commands.append(write(item + j * 4, val))
+        commands += [write(ch + 16, 1), read(unit + 12, 1), read(unit, 0),
+                     read(ch + 16, 0), read(0xf3881000, 0)]
+        self.run_bus(commands, still=True)
+
+    def test_rc_mdma_invalid_and_ordinary(self):
+        unit, ch, ram = 0xf0103000, 0xf0103100, 0x81000000
+        head = [write(ch, ram), write(ch + 4, 0xf3886018), write(ch + 12, 1)]
+        commands = [write(ram, 1234)]
+        for link in [ram + 1, 0xbffffff8, unit, ram + 16]:
+            # The aligned DDR link tries to direct the second item off-bank.
+            commands += [write(ram + 16, ram), write(ram + 20, 0xf3987010),
+                         write(ram + 28, 121)] + head + [
+                write(ch + 8, link), write(ch + 16, 1), read(ch + 16, 0),
+                read(unit, 0), read(unit + 12, 1), read(0xf3987010, 0),
+                write(unit + 16, 1), read(unit + 12, 0)]
+        commands += [write(ch, ram), write(ch + 4, ram + 4), write(ch + 8, ram + 16),
+                     write(ch + 12, 1),
+                     write(ch + 16, 1), read(ram + 4, 1234), read(unit, 1),
+                     read(unit + 12, 0), read(ch + 8, ram + 16)]
+        self.run_bus(commands, still=True)
+        self.run_bus(head + [write(ch + 8, unit), write(ch + 16, 1),
+                             read(unit, 1), read(unit + 12, 0)])
 
     def test_sd_uhs_switch(self):
         base = 0xf0300000
@@ -436,6 +1083,48 @@ class Board(unittest.TestCase):
                     data.clear()
                     yield (f"read {dst + 384 * 20:#x} 320", collect)
                     self.assertGreater(len(set(data)), 10)
+
+        self.run_bus(commands(), still=True)
+
+    def test_movie_preview_geometry(self):
+        # 4.01 sends both movie JPEG requests on SA1. Width is in MCUs.
+        sa, desc, report = 0xf34b0000, 0x8a000000, 0x8a001000
+        scan, capacity, offset = 0x8a002000, 0x40000, 0x6f
+
+        def commands():
+            yield write(sa, 1)
+            yield write(sa + 0x108, 0x80)
+            yield write(sa + 4, 1)
+            yield step(100000)
+            yield write(sa + 0x104, 0x80)
+            yield write(desc + 4, offset)
+            yield write(desc + 0x44, scan - 0x80000000)
+            yield write(desc + 0x48, capacity)
+            yield write(desc + 0x5c, report - 0x80000000)
+            for i in range(0x80, 0x100, 4):
+                yield write(desc + i, 0x10101010)
+            for cols, height, pitch, supported in [(80, 720, 1920, True),
+                                                    (10, 120, 160, True),
+                                                    (120, 720, 1920, False)]:
+                yield write(report + 4, 0)
+                yield write(report + 8, 0)
+                yield write(desc + 0x18, cols)
+                yield write(desc + 0x1c, height)
+                yield write(desc + 0x20, pitch)
+                yield write(sa + 0x150, 0x01001400)
+                yield write(sa + 0x154, desc)
+                yield write(sa + 12, 0x10000)
+                yield step(100000)
+                yield read(report + 4, int(supported))
+                if supported:
+                    data = bytearray()
+                    yield (f"read {report + 8:#x} 4",
+                           lambda v: data.extend(bytes.fromhex(v.removeprefix("0x"))))
+                    end = int.from_bytes(data, "little")
+                    self.assertTrue(offset + 2 < end <= capacity, end)
+                    yield (f"read {scan + end - 2:#x} 2",
+                           lambda v: self.assertEqual(v.removeprefix("0x").lower(), "ffd9"))
+                yield write(sa + 0x144, 1)
 
         self.run_bus(commands(), still=True)
 

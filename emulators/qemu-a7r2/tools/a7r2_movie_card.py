@@ -73,8 +73,11 @@ def publish(clip: Path, card: Path, sdma=False):
             "sha256": checksum.hexdigest()}
 
 
-def extract(card: Path, dest: Path):
+def extract(card: Path, dest: Path, *, clip_number=1):
     """Follow the on-disk chain and check both FATs before playback."""
+    if not 1 <= clip_number <= 9999:
+        raise ValueError("expected a clip number from 1 to 9999")
+    path = PATH[:-1] + (f"C{clip_number:04d}   MP4".encode("ascii"),)
     with card.open("rb") as src:
         def read(pos, size=SECTOR):
             src.seek(pos)
@@ -110,12 +113,12 @@ def extract(card: Path, dest: Path):
             return read(start + (n - 2) * CLUSTER, CLUSTER)
 
         k = u32(boot, 44)
-        for name in PATH:
+        for name in path:
             buf = cluster(k)
             i = next((p for p in range(0, len(buf), 32) if buf[p:p + 11] == name), None)
             if i is None:
                 raise ValueError("missing directory entry")
-            if buf[i + 11] != (0x20 if name == PATH[-1] else 0x10):
+            if buf[i + 11] != (0x20 if name == path[-1] else 0x10):
                 raise ValueError("wrong movie directory entry type")
             k = (struct.unpack_from("<H", buf, i + 20)[0] << 16 |
                  struct.unpack_from("<H", buf, i + 26)[0])

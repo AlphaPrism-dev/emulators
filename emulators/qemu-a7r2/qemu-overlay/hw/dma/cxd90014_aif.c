@@ -35,7 +35,8 @@
  * next frame end of its CamCore unit (GPIO in 0, from cxd90014-campig);
  * otherwise after delay-us (hypothesis: the trigger of the develop /
  * resize engines is not decoded). Only explicitly enabled test sources
- * and memory-to-memory jobs move pixels. IIB channels are excluded.
+ * and memory-to-memory jobs move pixels, plus the paired VDO IIB input
+ * when the board supplies a decoded playback surface.
  *
  * GPIO out "done" pulses once per completion (after the status nibbles
  * are set): the IDT develop block (cxd90014-idt) ends its frame on the
@@ -57,6 +58,7 @@
 #include "qemu/cutils.h"
 #include "hw/sysbus.h"
 #include "hw/dma/cxd90014_aif.h"
+#include "hw/dma/cxd90014_mdma.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qapi/error.h"
@@ -93,11 +95,17 @@ struct AifState {
     bool m2m;
     CxdRawFrameFn raw_frame;
     void *raw_opaque;
+    CxdVdoFrameFn vdo_frame;
+    void *vdo_opaque;
+    unsigned vdo_side;
     int lv_mode;                    /* LV_* */
     uint8_t *lv_img;                /* file: luma, lv_w x lv_h */
     uint32_t lv_w, lv_h;
     uint32_t lv_frame;
     bool lv_c_warned;
+    AifState *rc;
+    DeviceState *rc_mdma;
+    unsigned rc_side;
 };
 
 enum { LV_NONE, LV_BARS, LV_RAMP, LV_FILE };
@@ -235,6 +243,17 @@ static void aif_m2m(AifState *s)
         (uint64_t)oa + (uint64_t)ol * opitch > 0x40000000) {
         return;
     }
+    /* 4.01 UHD playback. Each scaler reads 64 extra bytes across
+     * the seam. Discard that margin on the inner edge of each half.
+     * Read only the active window, including on the final right row. */
+    bool split = (s->base == 0xf31a1000 || s->base == 0xf31b1000) &&
+                 R(CH(0)) == 0x2003 && R(CH(1)) == 3 &&
+                 ipitch == 3840 && ilb == 1984 && il == 2160 &&
+                 opitch == 2048 && olb == 1024 && ol == 576;
+    if (split) {
+        ia += s->base == 0xf31b1000 ? 64 : 0;
+        ilb = 1920;
+    }
     in = g_malloc(ipitch);
     out = g_malloc(opitch);
     for (uint32_t y = 0; y < ol; y++) {
@@ -244,7 +263,7 @@ static void aif_m2m(AifState *s)
                                (hwaddr)(ia | 0x80000000u) +
                                (uint64_t)sy * ipitch,
                                MEMTXATTRS_UNSPECIFIED, in,
-                               ipitch) != MEMTX_OK) {
+                               split ? ilb : ipitch) != MEMTX_OK) {
             return;
         }
         if (!(R(CH(1)) & 0x2000)) {
@@ -280,32 +299,52 @@ static void aif_m2m(AifState *s)
     }
 }
 
-/* 4.01 XAVC S 4K 25p: two APL units target the left and right halves
- * of one panel buffer. Synthetic UYVY is a display approximation. The
- * on-chip packing and the separate encoder input are still unknown. */
-void cxd90014_aif_movie_preview(DeviceState *dev, unsigned unit, uint32_t bus,
-                                uint32_t frame)
+/* APL +0x420 supplies a 1920x540 UYVY monitor. The optional +0x4a4
+ * model assumes 3840x2160 byte luma. Match both to the same scene and
+ * frame, with each unit writing only its own half of every row. */
+static void aif_movie_half(AifState *s, unsigned unit, uint32_t bus,
+                           uint32_t frame, bool monitor)
 {
-    AifState *s = CXD_AIF(dev);
-    enum { PITCH = 3840, ROWS = 540, HALF = PITCH / 2 };
+    enum { PITCH = 3840, HALF = PITCH / 2 };
+    const unsigned rows = monitor ? 540 : 2160;
     uint8_t row[HALF];
 
     if (unit > 1 || s->lv_mode == LV_NONE ||
         (s->lv_mode == LV_FILE && !s->lv_img) ||
         bus <= unit * HALF || (bus & 3) ||
-        (uint64_t)bus - unit * HALF + PITCH * ROWS > s->lv_ram_size) {
+        (uint64_t)bus - unit * HALF + PITCH * rows > s->lv_ram_size) {
         return;
     }
-    for (unsigned y = 0; y < ROWS; y++) {
-        for (unsigned x = 0; x < HALF; x += 2) {
-            row[x] = 128;
-            row[x + 1] = lv_sample(s, (unit * HALF + x) / 2, y,
-                                   PITCH / 2, ROWS, frame);
+    for (unsigned y = 0; y < rows; y++) {
+        if (monitor) {
+            for (unsigned x = 0; x < HALF; x += 2) {
+                row[x] = 128;
+                row[x + 1] = lv_sample(s, (unit * HALF + x) / 2, y,
+                                       PITCH / 2, rows, frame);
+            }
+        } else {
+            for (unsigned x = 0; x < HALF; x++) {
+                row[x] = lv_sample(s, unit * HALF + x, y, PITCH, rows, frame);
+            }
         }
-        address_space_write(&address_space_memory,
-                            0x80000000ull + bus + y * PITCH,
-                            MEMTXATTRS_UNSPECIFIED, row, HALF);
+        if (address_space_write(&address_space_memory,
+                                0x80000000ull + bus + y * PITCH,
+                                MEMTXATTRS_UNSPECIFIED, row, HALF) != MEMTX_OK) {
+            return;
+        }
     }
+}
+
+void cxd90014_aif_movie_preview(DeviceState *dev, unsigned unit, uint32_t bus,
+                                uint32_t frame)
+{
+    aif_movie_half(CXD_AIF(dev), unit, bus, frame, true);
+}
+
+void cxd90014_aif_movie_luma(DeviceState *dev, unsigned unit, uint32_t bus,
+                             uint32_t frame)
+{
+    aif_movie_half(CXD_AIF(dev), unit, bus, frame, false);
 }
 
 void cxd90014_aif_set_raw(DeviceState *dev, CxdRawFrameFn frame, void *opaque)
@@ -354,6 +393,87 @@ static void aif_raw_complete(AifState *s)
     }
 }
 
+void cxd90014_aif_set_rc(DeviceState *dev, DeviceState *rc,
+                         DeviceState *mdma, unsigned side)
+{
+    AifState *s = CXD_AIF(dev);
+
+    s->rc = CXD_AIF(rc);
+    s->rc_mdma = mdma;
+    s->rc_side = side;
+}
+
+/*
+ * 4.01's RC request objects for the IIB path wait on nibble 3. The
+ * separate DRAM path waits on nibble 1. Use completion of the matching
+ * SPICA input as the consumption boundary (timing hypothesis). Never
+ * start the old channel 3 DRAM descriptor or touch the live-view buffer.
+ */
+static void aif_rc_consume(AifState *s)
+{
+    AifState *rc = s->rc;
+
+    if (rc && (s->busy & 1) && !(rc->busy & 8) && !(rc->r[0] & 0x1000) &&
+        cxd90014_mdma_rc_consume(s->rc_mdma, s->rc_side, R(CH(0)),
+                                 R(CH(0) + 0x20), R(CH(0) + 0x24))) {
+        rc->r[0] |= 1u << 12;
+        trace_cxd_aif_done(rc->base, 8);
+        aif_update(rc);
+    }
+}
+
+void cxd90014_aif_set_vdo(DeviceState *dev, CxdVdoFrameFn frame, void *opaque,
+                          unsigned side)
+{
+    AifState *s = CXD_AIF(dev);
+
+    assert(side <= 1);
+    s->vdo_frame = frame;
+    s->vdo_opaque = opaque;
+    s->vdo_side = side;
+}
+
+/* The two VFX units consume the same VDO picture over IIB and each
+ * write half a line to the ARM-selected DDR slot. Model the observed
+ * 3840-byte pitch as 1920 packed UYVY pixels at full vertical resolution.
+ * The horizontal filter and chroma siting are approximations. */
+static void aif_vdo_complete(AifState *s)
+{
+    enum { PITCH = A7R2_VDO_WIDTH, HALF = PITCH / 2, H = A7R2_VDO_HEIGHT };
+    unsigned side = s->vdo_side;
+    uint32_t addr = R(CH(3) + 0x20);
+    uint32_t base = addr - side * HALF;
+    uint8_t row[HALF];
+
+    if ((s->busy & 9) != 9 || R(CH(0)) != (0x803 | side << 16) ||
+        R(CH(0) + 0x20) != 0x60000000 || R(CH(0) + 0x24) != PITCH ||
+        R(CH(0) + 0x28) || R(CH(0) + 0x2c) != H - 1 ||
+        R(CH(3)) != 3 || R(CH(3) + 0x24) != HALF ||
+        R(CH(3) + 0x28) != HALF || R(CH(3) + 0x2c) != H - 1 ||
+        R(CH(3) + 0x34) || R(CH(3) + 0x3c) || R(CH(3) + 0x44) ||
+        (base & 63) || base < 0x80000000u || base > 0xc0000000u - PITCH * H) {
+        return;
+    }
+    const uint8_t *nv12 = s->vdo_frame(s->vdo_opaque, side, base);
+    if (!nv12) {
+        return;
+    }
+    for (unsigned y = 0; y < H; y++) {
+        const uint8_t *luma = nv12 + y * PITCH + side * HALF;
+        const uint8_t *uv = nv12 + (H + y / 2) * PITCH + side * HALF;
+        for (unsigned x = 0; x < HALF; x += 4) {
+            row[x] = uv[x];
+            row[x + 1] = luma[x];
+            row[x + 2] = uv[x + 1];
+            row[x + 3] = luma[x + 2];
+        }
+        if (address_space_write(&address_space_memory, addr + y * PITCH,
+                                MEMTXATTRS_UNSPECIFIED, row, HALF) != MEMTX_OK) {
+            return;
+        }
+    }
+}
+
 static void aif_complete(AifState *s)
 {
     if (!s->busy) {
@@ -363,7 +483,11 @@ static void aif_complete(AifState *s)
     if (s->raw_frame && (s->busy & 1)) {
         aif_raw_complete(s);
     }
+    if (s->vdo_frame) {
+        aif_vdo_complete(s);
+    }
     aif_m2m(s);
+    aif_rc_consume(s);
     if (s->lv_mode != LV_NONE && s->lv_ch >= 0 && s->lv_ch < s->nch &&
         (s->busy & (1u << s->lv_ch))) {
         /* chroma is not invented: report a second write channel (ch25 =

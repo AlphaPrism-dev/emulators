@@ -60,6 +60,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/address-spaces.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -100,6 +101,8 @@ struct CxdSaState {
     bool running;
     uint32_t starts;
     QEMUTimer *cmd_done;
+    QEMUTimer *zoom_poll;
+    uint32_t zoom_bank;
     CxdSaCommandFn cmd_hle;
     void *cmd_opaque;
     uint32_t cmd_pending;
@@ -111,6 +114,7 @@ struct CxdSaState {
     char *core_id;
     uint32_t delay_us;
     bool audio_boot;
+    bool zoom_idle;
     uint8_t id[SA_IDLEN];
 };
 
@@ -165,9 +169,91 @@ void cxd90014_sa_set_command_hle(DeviceState *dev, CxdSaCommandFn fn,
     s->cmd_opaque = opaque;
 }
 
+/*
+ * 7RM2 4.01 PAL 4K25, SA3 Minna1 + integrated encoder + Zoom NR.
+ * See tools/a7r2_zoom_replay.py and AlphaPrism E3600028. The startup
+ * payload is in DDR. Both loader entries refer to IRAM at file +512.
+ * Require complete matching programs before offering idle service.
+ */
+#define ZOOM_SHARE 0x83e81a00u
+#define ZOOM_TABLE 0x83e81d00u
+#define ZOOM_NS    16666667
+
+static bool zoom_programs_match(void)
+{
+    static const struct {
+        uint32_t addr, bytes;
+        const char *sha256;
+    } programs[] = {
+        { 0x905e8000, 3204,
+          "bdfbebe617c6a6c3ae070ad7ed0c57af8ad64b749da36dc6cd031d995f0b7c38" },
+        { 0xc0500000, 393988,
+          "435d09bc99bb0e32b4a20248e480dd5b842ca42aa92cc52a3c510f2700d5ad01" },
+        { 0xc0399500, 94212,
+          "768a7744970941a1ae8e425ac16cf9a491d58e453c729d3f9123ec42a1644a1a" },
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(programs); i++) {
+        g_autofree uint8_t *data = g_malloc(programs[i].bytes);
+        g_autofree char *digest = NULL;
+
+        if (address_space_read(&address_space_memory, programs[i].addr,
+                               MEMTXATTRS_UNSPECIFIED, data,
+                               programs[i].bytes) != MEMTX_OK) {
+            return false;
+        }
+        digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data,
+                                             programs[i].bytes);
+        if (g_strcmp0(digest, programs[i].sha256)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool zoom_can_poll(CxdSaState *s)
+{
+    uint8_t table[8], control[0x38];
+
+    return (R(SA_RUN) & 1) && R(SA_ENTRY) == 0x105e8200 &&
+           R(SA_PROG) == 0x80000000 && R(SA_MBOX_A) == ZOOM_SHARE &&
+           R(0x150) == (ZOOM_TABLE & 0x7fffffff) &&
+           !R(0x210) && !R(0x214) &&
+           address_space_read(&address_space_memory, ZOOM_TABLE + 0x2c,
+                              MEMTXATTRS_UNSPECIFIED, table,
+                              sizeof(table)) == MEMTX_OK &&
+           ldl_le_p(table) == 0x40500200 && ldl_le_p(table + 4) == 0x40399700 &&
+           address_space_read(&address_space_memory, ZOOM_SHARE + 0x1c8,
+                              MEMTXATTRS_UNSPECIFIED, control,
+                              sizeof(control)) == MEMTX_OK &&
+           !ldl_le_p(control) && ldl_le_p(control + 4) == s->zoom_bank &&
+           !ldl_le_p(control + 0x30) && !ldl_le_p(control + 0x34);
+}
+
+static void zoom_idle_poll(void *opaque)
+{
+    CxdSaState *s = opaque;
+    uint8_t value[4];
+
+    /* A pending start, stop, error or changed owner ends this model.
+     * Only the bank selector is published. ARM owns the PCM cursors.
+     * The 60 Hz scheduling opportunity is a hypothesis from PR #23. */
+    if (!(R(SA_GO) & 1) || !zoom_can_poll(s)) {
+        return;
+    }
+    s->zoom_bank ^= 1;
+    stl_le_p(value, s->zoom_bank);
+    if (address_space_write(&address_space_memory, ZOOM_SHARE + 0x1cc,
+                            MEMTXATTRS_UNSPECIFIED, value,
+                            sizeof(value)) == MEMTX_OK) {
+        timer_mod(s->zoom_poll, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ZOOM_NS);
+    }
+}
+
 static void sa_done(void *opaque)
 {
     CxdSaState *s = opaque;
+    bool zoom_requested = s->zoom_idle && (R(SA_GO) & 1);
 
     s->running = false;
     R(SA_GO) &= ~1u;
@@ -180,12 +266,24 @@ static void sa_done(void *opaque)
     if (audio && s->mask[2] == 0x80 && R(0x150) && R(0x210) && R(0x214)) {
         s->factor[2] |= 0x80;
     }
+    if (audio && zoom_requested && s->mask[2] == 0x80 &&
+        zoom_can_poll(s) && zoom_programs_match()) {
+        /* 4.01 loads both programs from the B table with empty C words.
+         * Like the A5000 dual install, C also signals boot completion.
+         * This lets the stock Zoom NR driver deliver OpenConfigCb 0x15.
+         * The start / stop requests in shared RAM remain DSP work. */
+        s->factor[2] |= 0x80;
+        R(SA_GO) |= 1;
+        timer_mod(s->zoom_poll, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ZOOM_NS);
+    }
     trace_cxd_sa_done(s->index, s->factor[0], s->mask[0]);
     sa_update(s);
 }
 
 static void sa_start(CxdSaState *s)
 {
+    timer_del(s->zoom_poll);
+    s->zoom_bank = 0;
     s->starts++;
     trace_cxd_sa_start(s->index, s->starts, R(SA_ENTRY), R(SA_PROG),
                        R(SA_MBOX_A), R(SA_MBOX_A + 4), R(SA_MBOX_A + 8),
@@ -248,6 +346,9 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
     switch (w) {
     case SA_GO:
         R(w) = (R(w) & ~m) | (v & m);
+        if (!(R(w) & 1)) {
+            timer_del(s->zoom_poll);
+        }
         if ((m & 1) && (v & 1) && !s->running) {
             if (R(SA_RUN) & 1) {
                 sa_start(s);
@@ -281,6 +382,9 @@ static void sa_write_word(CxdSaState *s, hwaddr w, uint32_t v, uint32_t m)
     case 0x01C:
     case SA_ENTRY:
         R(w) = (R(w) & ~m) | (v & m);
+        if (w == SA_RUN && !(R(w) & 1)) {
+            timer_del(s->zoom_poll);
+        }
         return;
     }
     src = sa_src_reg(w, &reg);
@@ -335,6 +439,8 @@ static void sa_reset(DeviceState *dev)
 
     timer_del(s->done);
     timer_del(s->cmd_done);
+    timer_del(s->zoom_poll);
+    s->zoom_bank = 0;
     s->cmd_pending = 0;
     memset(s->r, 0, sizeof(s->r));
     memset(s->factor, 0, sizeof(s->factor));
@@ -366,10 +472,12 @@ static void sa_init(Object *obj)
     }
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_done, s);
     s->cmd_done = timer_new_ns(QEMU_CLOCK_VIRTUAL, sa_command_done, s);
+    s->zoom_poll = timer_new_ns(QEMU_CLOCK_VIRTUAL, zoom_idle_poll, s);
 }
 
 static const Property sa_props[] = {
     DEFINE_PROP_BOOL("audio-boot", CxdSaState, audio_boot, false),
+    DEFINE_PROP_BOOL("zoom-idle", CxdSaState, zoom_idle, false),
     DEFINE_PROP_UINT32("index", CxdSaState, index, 0),
     DEFINE_PROP_UINT64("base", CxdSaState, base, 0),    /* log only */
     DEFINE_PROP_STRING("core-id", CxdSaState, core_id),

@@ -28,6 +28,7 @@
  *               +0x17FC (FOPD output address 0x9EC00000 at +0x17C0,
  *               439739F0): read back as written.
  * With still-grid enabled, a still pass also writes synthetic statistics.
+ * live-grid separately enables synthetic 99-zone live metering on A7R II.
  */
 
 #include "qemu/osdep.h"
@@ -48,6 +49,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(CxdOpdState, CXD_OPD)
 #define OPD_CTRL    0x00C
 #define OPD_START   0x2u
 #define OPD_NUNIT   4
+#define OPD_MODE    0x1084
+#define OPD_LAYOUT  0x1098
+#define OPD_RESULT  0x109c
+#define OPD_KIND    0xf48
+#define OPD_COLS    11
+#define OPD_ROWS    9
 
 static const hwaddr opd_unit[OPD_NUNIT] = { 0x100, 0x140, 0x200, 0x300 };
 
@@ -58,6 +65,9 @@ struct CxdOpdState {
     uint64_t base;
     uint32_t start_us;
     bool still_grid;
+    bool live_grid;
+    uint32_t live_layout;
+    uint32_t live_result;
     QEMUTimer *done;
     qemu_irq irq[OPD_NUNIT];
 };
@@ -95,6 +105,50 @@ static void opd_grid(CxdOpdState *s)
                         MEMTXATTRS_UNSPECIFIED, cells, sizeof(cells));
 }
 
+/*
+ * Live metering uses a different destination from the still record.
+ * Compare Oein/a5000-emulator 05742f1, cxd90014_opd.c. On ILCE-7RM2
+ * 4.01 the reader at 43ac0668 selects the pass and 43ac04ec consumes
+ * the 0x4a4-byte grid. Both bus addresses are offsets into 1 GiB DDR.
+ */
+static void opd_live_grid(CxdOpdState *s)
+{
+    uint32_t layout = s->live_layout, result = s->live_result;
+    uint8_t edges[OPD_COLS + OPD_ROWS + 2];
+    const uint8_t *rows = edges + OPD_COLS + 1;
+    uint8_t data[OPD_KIND + 2] = { 0 };
+
+    if (!layout || layout > 0x40000000u - 0x10 - sizeof(edges) ||
+        !result || result > 0x40000000u - sizeof(data)) {
+        return;
+    }
+    if (address_space_read(&address_space_memory, 0x80000000u + layout + 0x10,
+                           MEMTXATTRS_UNSPECIFIED, edges,
+                           sizeof(edges)) != MEMTX_OK) {
+        return;
+    }
+    for (unsigned y = 0; y < OPD_ROWS; y++) {
+        for (unsigned x = 0; x < OPD_COLS; x++) {
+            int w = edges[x + 1] - edges[x];
+            int h = rows[y + 1] - rows[y];
+            uint8_t *cell = data + (y * OPD_COLS + x) * 12;
+            unsigned count;
+
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            /* Approximate each tile as 8x8 samples at a fixed grey level. */
+            count = MIN(w * h * 64, UINT16_MAX);
+            stw_le_p(cell, count);
+            stl_le_p(cell + 4, count * 19);
+            stl_le_p(cell + 8, 19 * 853);
+        }
+    }
+    stw_le_p(data + OPD_KIND, 0x1000);
+    address_space_write(&address_space_memory, 0x80000000u + result,
+                        MEMTXATTRS_UNSPECIFIED, data, sizeof(data));
+}
+
 static void opd_done(void *opaque)
 {
     CxdOpdState *s = opaque;
@@ -108,6 +162,8 @@ static void opd_done(void *opaque)
     }
     if (s->still_grid && units == 0xf) {
         opd_grid(s);
+    } else if (s->live_grid && units == 0xb && s->live_result) {
+        opd_live_grid(s);
     }
     R(OPD_CTRL) &= ~OPD_START;
     trace_cxd_opd_done(units);
@@ -173,6 +229,9 @@ static void opd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 
         R(w) = (R(w) & ~m) | (v & m);
         if (!was && (R(w) & OPD_START)) {
+            /* The next frame may use the other layout before completion. */
+            s->live_layout = R(OPD_LAYOUT);
+            s->live_result = R(OPD_MODE) == 0 ? R(OPD_RESULT) : 0;
             trace_cxd_opd_start(R(w), R(0x108), R(0x148), R(0x208),
                                 R(0x308));
             timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -200,6 +259,7 @@ static void opd_reset(DeviceState *dev)
     CxdOpdState *s = CXD_OPD(dev);
 
     memset(s->r, 0, sizeof(s->r));
+    s->live_layout = s->live_result = 0;
     timer_del(s->done);
     opd_update(s);
 }
@@ -219,6 +279,7 @@ static void opd_init(Object *obj)
 
 static const Property opd_props[] = {
     DEFINE_PROP_BOOL("still-grid", CxdOpdState, still_grid, false),
+    DEFINE_PROP_BOOL("live-grid", CxdOpdState, live_grid, false),
     DEFINE_PROP_UINT64("base", CxdOpdState, base, 0xF3030000), /* log */
     /* hypothesis: completion delay, see header */
     DEFINE_PROP_UINT32("start-us", CxdOpdState, start_us, 1000),

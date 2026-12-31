@@ -16,23 +16,30 @@
 
 </div>
 
-## What you can try
+## What's Working
 
-The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. An emulated boot environment starts Sony's stock 4.01 kernel and camera software. The firmware draws the menus, handles the shutter, manages a FAT32 card and writes the photo files.
+The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. Sony's 4.01 firmware runs the camera UI and writes photos to a virtual SD card. The emulator supplies the scene and models the hardware responses.
 
-- **Navigate the camera.** Open the menu, change settings and return to a grayscale live view.
-- **Shoot a local scene.** Supply an image or use color bars. Capture a 7952 × 5304 JPEG and a compressed ARW that LibRaw can decode.
-- **Check playback.** Reopen the same virtual card in a fresh process and browse photos with the camera's own controls.
-- **Record a test clip.** The [optional host recorder](docs/MOVIES.md) plays back 1080p and 4K H.264 samples from a separate virtual card on the QEMU panel.
+| Feature | Verified behavior and limits |
+| --- | --- |
+| **Boot and menus** | Boot from the official updater, navigate Sony's menus and change settings. The US and Simplified Chinese profiles both work. |
+| **Live view** | View a moving grayscale ramp or a local image in grayscale beneath the camera UI. |
+| **Shutter (SIO3)** | Half-press and full-press trigger the firmware's exposure and readout sequence with simulated sensor data. |
+| **In-body image stabilization (IBIS, SIO4)** | The emulator replies to startup and mode commands. It does not run the IBIS controller firmware or simulate sensor movement. |
+| **SD storage** | The firmware creates a media database on a 4 GiB FAT32 card. Optional UHS-I mode negotiates SDR50. The card advertises U3. Actual write speed is unverified. |
+| **JPEG and compressed RAW** | Capture a 7952 × 5304 JPEG and an ARW with an 8000 × 5320 mosaic verified in LibRaw. Both encoders use the same simulated scene. |
+| **Photo playback** | Restart QEMU with the same card and browse photos in Sony's gallery using the embedded previews. |
+| **[4K recording](docs/MOVIES.md#record-a-short-4k-clip)** | With the optional Beaune peer, Sony's recorder finalized two 1.44 s takes on one virtual card. A separate 24 s take returned to standby. Moving bars and silent audio only in these tests. |
+| **[4K playback](docs/MOVIES.md#beaune-playback)** | The stock player displayed all 36 frames of a 1.44 s clip in order. FFmpeg reconstructs the pixels. Exit can still fail. |
+| **[Optional host recorder](docs/MOVIES.md)** | FFmpeg records 1080p and 4K H.264 clips with silent audio on a separate virtual card. Clips play on the QEMU panel, outside Sony's gallery. |
 
-> [!IMPORTANT]
-> This is an experimental machine. The JPEG and RAW paths share a simulated scene. Sony's movie monitor can show REC, but the firmware still stalls on stop. The host recorder uses FFmpeg and silent audio. Native XAVC S recording remains open.
+[See test results, screenshots and hardware limitations](STATUS.md).
 
 ## Quick start
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Build and run the 42 tests | A development machine and QEMU sources | [Build without firmware](docs/BUILD.md) |
+| Build and run the suite | 91 tests discovered, some require private fixtures | [Build without firmware](docs/BUILD.md) |
 | Boot the camera | Your copy of the 4.01 Windows update | [Prepare a virtual camera](docs/RUN.md) |
 | Test RAW, JPEG and playback | The included card builder | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
 | Review the hardware models | Source, test cases and evidence | [Model boundaries](STATUS.md) · [Front end](docs/reference/RE_FRONTEND.md) |
@@ -72,7 +79,13 @@ Press **Enter** to create the media database. Open **M → Quality → RAW & JPE
 
 ## Movie experiments
 
-After preparing a profile, install Pillow and FFmpeg with libx264 and MP4 LPCM support. Try the following command with the same environment.
+**Sony recorder and player.** Follow the [PAL setup](docs/RUN.md#try-the-4k-recorder-and-player) to test the guest's own MP4 writer, gallery and player. The emulator runs slower than real time. The 100M menu setting does not measure the test pattern's bitrate.
+
+| Start of playback | After one second of video |
+| :---: | :---: |
+| ![Sony player showing moving bars at zero seconds](docs/images/a7r2-pal-play-start.png) | ![The same clip with shifted bars and the counter at one second](docs/images/a7r2-pal-play-end.png) |
+
+**Optional host recorder.** For a separate FFmpeg experiment, prepare a profile and install Pillow and FFmpeg with libx264 and MP4 LPCM support. This command uses its own card and player.
 
 ```sh
 python tools/a7r2_movie.py --preset uhd25-100 --pan --sdma docs/images/a7r2-raw-lake.png

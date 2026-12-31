@@ -75,11 +75,21 @@ python tools/verify_a7r2_still.py artifacts/DSC00001.ARW --png artifacts/preview
 
 Replace the sample number with the actual filename. `--jpeg` selects a different path. `--sha256` compares the compressed strip to a separately captured front-end buffer digest. The checker decodes the pixels with LibRaw, validates dimensions and compares downsampled RGB images. It refuses to overwrite an existing preview. See [the reference results](../STATUS.md).
 
+## Try the 4K recorder and player
+
+Use a disposable profile with PAL selected and a blank test card. Create the database and select **XAVC S 4K → 25p 100M** in Sony's menus. Shut down before restarting with the peer. The default still-photo command alone does not run the external codec.
+
+1. Follow [Record a short 4K clip](MOVIES.md#record-a-short-4k-clip) in two terminals. Use the short-take settings for the two-clip test.
+2. Press **R** to start and **R** again to stop. Wait for REC to clear and card activity to finish. [Verify both files](MOVIES.md#two-clips-on-one-card) only after QEMU exits.
+3. For [short playback](MOVIES.md#beaune-playback), restart with a copy of the recorded card, the paced peer and the QMP socket. Press **P**, select a clip and press **Enter**. The 36-frame test reached the end. Exiting the player may still fail.
+
+For a separate host-only movie, see [Run a host take](MOVIES.md#run-a-host-take). Its files live outside the Sony gallery.
+
 ## Other profiles and existing dumps
 
 To use the tested Simplified Chinese profile, run `python tools/prepare_a7r2.py --synthetic --region CX79501_CN2` and set `export A7R2_SYNTHETIC=CX79501_CN2` before launching. Older builds omitted required fonts from the work partition. With QEMU closed, back up and move the old `artifacts/state/synthetic/CX79501_CN2` directory before preparing a fresh one. Preparation preserves existing profiles, including their cards. Keep the old directory until you have recovered any photos.
 
-For movie controls, recording limits and the optional host codec, see [Movie experiments](MOVIES.md).
+The [movie experiments](MOVIES.md) use separate settings for the Sony recorder and the host recorder.
 
 For a dump-backed boot, use a matching 4.01 **logical** `/dev/nflasha` image (506,462,208 bytes) at `artifacts/dump/NAND.BIN`. Keep the updater tree and supply a writable copy of a FAT32 card image. This path has separate state under `artifacts/state/` and `artifacts/loader.cpio`.
 
