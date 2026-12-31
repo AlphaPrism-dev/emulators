@@ -14,8 +14,8 @@
 | JPEG | 7952 × 5304 file, valid preview, two consecutive captures | High-level codec generates a scan from a test scene. Strip timing and lengths are approximations |
 | Compressed RAW | LibRaw decodes an 8000 × 5320 mosaic with a 7952 × 5304 active area | Synthetic cRAW2, no uncompressed RAW or physical sensor readout |
 | Playback | A fresh process opens both photos and pages between them | Full-screen playback uses the embedded 1616 × 1080 preview. Zoom and index behavior need more testing |
-| Sony 4K recorder | Two consecutive clips on one virtual card and a separate 600-frame take, all closed with REC cleared | PAL 25p with the Beaune peer, synthetic bars, restricted AVC coding and silent LPCM. Longer runs can fail during shutdown |
-| Sony 4K player | 36/36 decoded pictures and 36/36 complete display surfaces matched in order. P returned to the gallery | One 1.44 s sample with FFmpeg reconstruction and QMP pacing. Seeking, speaker output and repeated playback remain open |
+| Sony 4K recorder | Five consecutive clips, a separate 600-frame take and two clips with stereo tones | PAL 25p with the optional Beaune peer. The bar encoder models a subset of AVC. Image sequences use libx264. Longer runs can fail during shutdown |
+| Sony 4K player | 192/192 UHD pictures matched in order. First-speed forward and reverse both closed cleanly and **P** restored live view | FFmpeg reconstructs pixels. QMP paces playback. Higher speeds, repeated playback and host speaker output remain open |
 | [Optional host movies](docs/MOVIES.md) | Repeated HD and UHD recording, FAT32 readback and playback in the QEMU panel | Host FFmpeg, silent LPCM and a separate test image. Sony XAVC S compatibility remains unverified |
 
 ## Updater-only validation
@@ -60,20 +60,27 @@ For each exposure the compressed strip matched the corresponding FE1 channel 0 b
 
 <img src="docs/images/a7r2-4k-lake.png" width="480" alt="Grayscale simulated movie monitor with the red REC overlay">
 
-The monitor above shows a simulated scene under the guest's REC overlay. The [Beaune experiment](docs/MOVIES.md#record-a-short-4k-clip) supplies moving bars separately. Sony's firmware writes the MP4, XML and JPEG preview. The preview uses the simulated still scene.
+The monitor above shows a simulated scene under the guest's REC overlay. In the [Beaune experiment](docs/MOVIES.md#record-a-short-4k-clip), Sony's firmware writes the MP4, XML and JPEG preview. Use `--shared-scene` to feed the same source to the monitor, recording and both thumbnail sizes. The tests below used separate runs.
 
 | Test | What was checked |
 | --- | --- |
 | [Record twice in one boot](docs/MOVIES.md#two-clips-on-one-card) | Each 1.44 s MP4 contained 36 matching UHD pictures, 288 coded slices and 69,120 silent stereo pairs. Both stops returned to standby. |
 | [Longer recording](docs/MOVIES.md#limits-and-earlier-controls) | The 24.00 s file passed all 600 picture and 4,800 slice checks. Its guest timer showed 29 s. A 25.44 s file passed validation but the controller failed during shutdown. |
-| [Short playback](docs/MOVIES.md#beaune-playback) | On a separate boot, the player advanced past one second. Channel 51 delivered all 36 matching 1024 × 576 surfaces and the panel showed 36 distinct picture interiors. After [48 audio blocks](docs/MOVIES.md#playback-audio-and-shutdown), P returned to gallery entry 2/2. Return to live view remains unverified. |
+| [Five consecutive recordings](docs/MOVIES.md#motion-costs-and-firmware-accounting) | Five 0.96 s clips closed in one session. All 120 decoded pictures and 960 coded slices matched. |
+| [Shared scene and stereo](docs/MOVIES.md#shared-scene-p-skip-and-stereo-audio) | Two recordings lasted 7.68 s and 1.44 s. All 228 pictures, 1,824 slices and timed metadata positions matched. The test pattern measured 12.34 Mbit/s with the 100M preset. |
+| [Photo sequence](docs/MOVIES.md#motion-compensated-image-sequences) | A 24-picture pan passed the card check with 192 matching slices. All six P pictures contained nonzero motion vectors. |
+| [Panel verification](docs/MOVIES.md#beaune-playback) | Channel 51 delivered all 36 matching 1024 × 576 surfaces and the panel showed 36 distinct picture interiors. After [48 silent audio blocks](docs/MOVIES.md#playback-audio-and-shutdown), **P** returned to gallery entry 2/2. |
+| [Streaming playback](docs/MOVIES.md#replaying-a-dma-refill) | On a cold boot, all 192 VDO pictures matched the source. The guest acknowledged 203 results, including clip end and close. All 256 PCM blocks drained. Audio matched outside the 10.67 ms fades at each end. |
+| [Playback controls](docs/MOVIES.md#first-speed-fast-forward-and-rewind) | Speed 1 selected frames 26 → 98 → 170 forward and 26 → 2 in reverse. Two independent boots acknowledged 45/45 and 161/161 results respectively. Both returned to live view after exit. |
 
-The playback check covers only the short clip. The current player accepts at most 64 pictures and a contiguous input of up to `0xad0000` bytes. The test does not establish real-time operation, microphone or speaker support, or general moving-scene encoding.
+The [startup mailbox regression](docs/MOVIES.md#replaying-a-dma-refill) reproduced a missed command during a burst of requests. The firmware now releases the pending slot after nine timer ticks in that trace. A separate 192-picture journal replay matched all outputs. The player streams 24-picture groups with bounded lookahead. Timing remains experimental. Stereo tests cover WAV input and the external PCM output port. Physical microphone and speaker support remain open.
+
+See the [cross-model comparison](docs/MOVIE_COMPARISON.md) for A5000 playback controls, A6400 recording formats and the limits of each test.
 
 The separate [host experiment](docs/MOVIES.md) completed six takes, including 1080p and UHD transfers through an isolated SDHCI controller. Its HOST HLE label appears only on the emulator surface. The native gallery cannot see those clips.
 
 ## Testing boundaries
 
-- [Test discovery](docs/BUILD.md#build-and-test) found 94 cases. With the public setup, 80 passed and 14 skipped. With the local firmware, replay fixtures and optional helper, all 94 passed. These checks are separate from the manual full-system runs above.
+- [Test discovery](docs/BUILD.md#build-and-test) found 117 cases. With the public setup, 101 passed and 16 skipped. All 117 passed with local firmware, replay fixtures and the rebuilt helper. The manual full-system runs above are separate.
 - End-to-end tests require a local 4.01 update. A logical NAND is optional. Runtime files stay local.
 - Long sessions, other firmware revisions, EVF, full control coverage and hardware accuracy remain open. This is an experimental target for a dedicated QEMU checkout.

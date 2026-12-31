@@ -81,7 +81,8 @@ Use a disposable profile with PAL selected and a blank test card. Create the dat
 
 1. Follow [Record a short 4K clip](MOVIES.md#record-a-short-4k-clip) in two terminals. Use the short-take settings for the two-clip test.
 2. Press **R** to start and **R** again to stop. Wait for REC to clear and card activity to finish. [Verify both files](MOVIES.md#two-clips-on-one-card) only after QEMU exits.
-3. For [short playback](MOVIES.md#beaune-playback), restart with a copy of the recorded card, the paced peer and the QMP socket. Keep `--pcm` enabled. Press **P**, select a clip and press **Enter**. After all 36 pictures and 48 silent audio blocks, **P** returned to the gallery in the tested run. [Check the close reply separately](MOVIES.md#playback-audio-and-shutdown).
+3. For [streaming playback](MOVIES.md#streaming-pal-playback), restart with a copy of the recorded card, the paced peer and the QMP socket. Keep `--pcm` enabled. Press **P**, select a clip and press **Enter**. The 7.68 s test delivered all 192 pictures and 256 stereo blocks. [Check the close reply separately](MOVIES.md#playback-audio-and-shutdown).
+4. For [fast forward and rewind](MOVIES.md#first-speed-fast-forward-and-rewind), enable `-global cxd90014-vph.field-bit=on` and test each direction on a fresh boot. Press **Right** once early in playback or **Left** once around 4 seconds. After the controller closes, **P** returns to live view.
 
 For a separate host-only movie, see [Run a host take](MOVIES.md#run-a-host-take). Its files live outside the Sony gallery.
 

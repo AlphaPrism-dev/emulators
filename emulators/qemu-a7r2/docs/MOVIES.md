@@ -6,8 +6,8 @@
 
 | Goal | Start here | Verified scope |
 | --- | --- | --- |
-| Use Sony's recorder | [Start the Beaune peer and QEMU](#record-a-short-4k-clip) | [Two takes on one card](#two-clips-on-one-card) and [one 24 s take](#limits-and-earlier-controls). The firmware muxed and saved the MP4s with synthetic bars and silent LPCM. |
-| Use Sony's player | [Set up paced playback](#beaune-playback) | One 36-frame clip reached the panel in order. After 48 silent audio blocks, P returned to the gallery. |
+| Use Sony's recorder | [Start the Beaune peer and QEMU](#record-a-short-4k-clip) | Separate tests covered [five short takes](#motion-costs-and-firmware-accounting), [two clips with stereo tones](#shared-scene-p-skip-and-stereo-audio), [a 24 s silent take](#limits-and-earlier-controls) and a [photo sequence](#motion-compensated-image-sequences). |
+| Use Sony's player | [Set up paced playback](#streaming-pal-playback) | [192 frames and 256 audio blocks](#replaying-a-dma-refill) played in order. [Fast forward and rewind](#first-speed-fast-forward-and-rewind) passed at speed 1. |
 | Try the host recorder | [Run a host take](#run-a-host-take) | Separate FFmpeg muxer, card and [host playback examples](#host-playback-results). |
 
 ## Sony 4K playback on the emulated panel
@@ -18,7 +18,7 @@
 
 These 640 × 480 panel captures show Sony's player opening a 1.44 s, 3840 × 2160 test clip from the virtual card. The player displayed all 36 pictures in order. FFmpeg reconstructed the pixels and QMP paced execution below real time. Once the [audio queue drained](#playback-audio-and-shutdown), **P** returned to the gallery.
 
-The [native recording observations](#native-recording-observations) include earlier failures and control runs.
+The [native recording observations](#native-recording-observations) include earlier failures and control runs. See the [cross-model comparison](MOVIE_COMPARISON.md) for the scope of the A5000, A6400 and other reference tests.
 
 ## Run a host take
 
@@ -351,7 +351,7 @@ The second R reached the media stop routine and the peer received `0x03130000`. 
 
 ### Record a short 4K clip
 
-Use a test copy of a card and the PAL XAVC S 4K 25p 100M settings from [native activation](#native-4k-activation). Rebuild QEMU with the current overlay. The moving pattern requires Unicorn. Install FFmpeg and ffprobe to check the closed card. Only the fixed photo mode also needs Pillow, libx264 and lavfi. Use a new private directory for each session. The peer refuses an existing H.264 output path.
+Use a test copy of a card and the PAL XAVC S 4K 25p 100M settings from [native activation](#native-4k-activation). Rebuild QEMU with the current overlay and rebuild the optional native helper if enabled. The moving pattern requires Unicorn. Install FFmpeg and ffprobe to check the closed card. For fixed photos or image sequences, install Pillow and use FFmpeg with libx264 and lavfi. Use a new private directory for each session. The peer refuses an existing H.264 output path.
 
 ```sh
 python3 -m pip install unicorn==2.1.4
@@ -410,11 +410,92 @@ The [A5000 encoder](https://github.com/Oein/a5000-emulator/blob/05742f1/packages
 
 The model measures the bit position after each block, counts emulation prevention bytes and assigns the length and slice header to the first block. The firmware checks the resulting 32,400-block total and the lengths of both banks. Prediction cost and activity registers remain approximations and MES returns an empty vector list. The fixed photo path still uses libx264 and divides the measured slice size among the blocks. Neither mode implements a general-purpose hardware encoder.
 
+#### Motion costs and firmware accounting
+
+The [A6400 geometry experiment](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc1882166d16a08a26a9eda201aefd6950e6be/docs/evidence/3600024-vcdcodec-avc-geometry.md) and [MBP length study](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc1882166d16a08a26a9eda201aefd6950e6be/docs/evidence/3600027-vcdcodec-mbp-lengths.md) guided the checks below. All offsets here refer to A7R II 4.01. The peer reads the original worker's results and rejects an inconsistent completion before forwarding it to the controller.
+
+| Stage | What the peer checks |
+| --- | --- |
+| VDI and MES | The controller selects shifts 3 and 1 above 128 macroblock columns. Each axis rounds up in pairs of groups. The UHD descriptors contain 240 × 135 macroblocks and 30 × 68 groups. The earlier 1440 × 544 configuration uses 24 × 10 groups. IMOLA's 60 × 34 UHD layout would fail this check. Only the PAL UHD buffers are supported for encoding. |
+| COD, reply `0x20` | MBP0 adds each `0x410` cost shifted right by two. It replaces a zero slice weight with one. Compare all eight words at job +0xab8 and their sum at +0xa78 against the independently accumulated rows. A flat luma-128 replay gave eight ones. |
+| CBE, reply `0x30` | The two 0x5c-byte slots start at +0xb80 and +0xbdc. Per-slot +0x24 holds four bit counts after completion. In this mode +0x4c excludes the four 4-byte NAL sizes. Both +0x54 and +0x58 include them. Check both copies of the lengths at job +0xad8 and +0xae0, and both picture totals at +0xa9c and +0xaac. |
+| BSIO, reply `0x40` | Check FIFO readback and both release interrupts before accepting the controller's DMA. Keep the single outstanding ARM result and its acknowledgement. The [grouped IMOLA notification](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc1882166d16a08a26a9eda201aefd6950e6be/docs/evidence/1300033-avcam-imola-irq.md) was measured on a different mailbox. |
+
+The peer models intra cost with a DC predictor and sixteen 4 × 4 Hadamard transforms per macroblock. This is an estimate. The register mapping for motion cost is experimental. To try it, install NumPy and OpenCV in the Python environment running the peer and add `--motion-costs` to the recording command above. **Rebuild the optional native helper** using the command above after updating. Its shared state layout changed.
+
+The switch uses the current preview as the search origin and the reference as the destination. Each 4 × 4 preview residual is scaled by 16 for a 16 × 16 block and fed to port `0x413` on P and B pictures. A repeated comparison replaces the previous result for that VDI frame. A new capture invalidates the reused slot. An unmatched picture stops the experiment. Activity, cost scaling and the physical motion engine's output format remain unverified. MES reports no vector candidates to the controller. The default bar pattern uses intra prediction. The optional inter pattern below adds P-skip.
+
+**Single take.** With the switch enabled, a full-system PAL run saved a 0.96 s clip and returned to standby. The independent card check matched 24 distinct UHD frames, 192 slices and 46,080 silent stereo pairs. The MP4 SHA-256 was `7118a0cd985f8fd478b5b406d3ffd2ddbe9e53051046f44516a837428d0456f9`.
+
+**Five takes in one QEMU boot.** We adapted AlphaPrism's [A6400 recording series](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc1882166d16a08a26a9eda201aefd6950e6be/docs/evidence/6400009-vph-24p-series.md) to the A7R II PAL 25p profile. Use the [short clip setup](#record-a-short-4k-clip) with the rebuilt helper, `--motion-costs` and a card with no prior movies. Keep the same peer, guest and card for all five takes. Press **R** to start and again to stop each take. Wait for REC to clear, `result acknowledged 00000202` and the end of card activity before starting the next take. The run used `-icount shift=0,sleep=off` without a plugin or `--pace-qmp`. The LCD showed the live-view ramp during recording. The files contain moving bars.
+
+After shutting down QEMU, run the following check in place of the single-file extraction above. Each take has a separate Annex B export.
+
+```sh
+for n in 1 2 3 4 5; do
+  id=$(printf '%04d' "$n")
+  stream="$run/stream-$id.h264"
+  if [ "$n" = 1 ]; then stream="$run/stream.h264"; fi
+  python3 -B tools/a7r2_beaune_check.py "$card" "$stream" "$run/C$id.MP4" \
+    --moving-bars --clip-number "$n" || break
+done
+```
+
+All five stops returned to standby. Each MP4 contained 24 distinct frames over 0.96 s. The five checks matched 120 NV12 frames, 960 AVC slices and 230,400 silent stereo sample pairs in total. The same pattern restarted on every take, so all five Annex B exports were identical. The MP4 SHA-256 prefixes in card order were `cc45cce3a6b9`, `9c87714d16a8`, `67fa14085228`, `d0d0c93ef68c` and `f63cdbc5554a`. This run tested short recording restarts. Sustained recording with motion costs remains unverified.
+
+**Offline controller regression.** Set `A7R2_BEAUNE` and the rebuilt `A7R2_MBP_LOOP` for the following command. This test supplies the ARM requests and uses one controller instance. It checks 9, 36, 12, 24 and 78 decoded pictures across five takes. Of those 159 pictures, 145 use measured inter-picture costs. Board-level MP4 and SD checks are separate.
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k five_takes_with_motion_costs
+```
+
+#### Shared scene, P-skip and stereo audio
+
+Use the Beaune peer from [Record a short 4K clip](#record-a-short-4k-clip) with the same QEMU options and the updated overlay. Set `input` to the path of a local stereo WAV in both terminals. Replace the peer's option list with the following arguments. Use a fresh directory for each run.
+
+```sh
+  --moving-bars --inter-bars --shared-scene --input-divider 2 \
+  --avc-probe "$run/stream.h264" --follow-parameters --pcm \
+  --wav-input "$input" --wav-output "$run/player.wav"
+```
+
+* `--shared-scene` samples 640 × 360 NV12 from the same source used for VDI. The first preview is available before the first capture DMA because SA can request the poster that early. AIF follows subsequent previews. ZIMA converts limited-range BT.709 to full-range JPEG YCbCr and encodes both the 1280 × 720 poster and the embedded 160 × 120 preview from that first image. This models the scaler. It cannot recover detail above the shared preview resolution. Without this option the original still-source fallback remains available.
+* `--inter-bars` holds the outer eight columns still. The encoder compares luma and both chroma components with the preceding I or P reference. Only unchanged P-picture columns use zero-vector skip. Changed columns and B pictures use intra macroblocks. This exercises mixed CABAC contexts with a controlled input. The [image sequence path](#motion-compensated-image-sequences) uses a host encoder for general motion.
+* `--wav-input` reads stereo 48 kHz signed PCM16 WAV from the beginning for each take and pads short input with silence. Without a file the PCM source remains silent. `--wav-output` saves samples consumed by the playback port to a new WAV, with numbered paths for subsequent player instances. It leaves the host speakers off. For cold playback add `--pace-qmp "$run/pace.sock"` and the matching QMP socket on the QEMU side.
+
+Check the closed card and compare the actual audio after the 240-pair startup ramp. This command expects a non-silent test input. The checker also compares RTMD timestamps when the track is present.
+
+```sh
+python3 -B tools/a7r2_beaune_check.py "$card" "$run/stream.h264" "$run/C0001.MP4" \
+  --moving-bars --inter-bars --wav-input "$input"
+python3 -B tools/a7r2_beaune_check.py "$card" "$run/stream-0002.h264" "$run/C0002.MP4" \
+  --clip-number 2 --moving-bars --inter-bars --wav-input "$input"
+```
+
+Two consecutive 4.01 recordings on one card used 400 Hz on the left and 750 Hz on the right. Both returned to standby. The repeating pattern yielded 124 distinct images in the first clip. Every decoded picture matched its expected position, including repeats. The checker measured about 12.34 Mbit/s of video in both clips.
+
+| Clip | Duration | NV12 and RTMD matches | Matched slices | Stereo pairs after ramp | SHA-256 prefix |
+| --- | ---: | ---: | ---: | ---: | --- |
+| C0001.MP4 | 7.68 s | 192 | 1,536 | 368,400 | `07bf4d0488a8` |
+| C0002.MP4 | 1.44 s | 36 | 288 | 68,880 | `2c0f7b5acacd` |
+
+The [A5000 movie notes](https://github.com/Oein/a5000-emulator/tree/05742f1/docs/RE/movie) and [A6400 IMOLA device](https://github.com/AlphaPrism-dev/emulators/blob/397cf29/emulators/qemu-a6400/qemu-overlay/hw/misc/cxd90045_imola.c) informed the shared source, skip decisions and queue checks. The implementation uses Beaune's descriptors and the 4.01 worker replies.
+
+#### Controller timing tests
+
+The controller accepts a whole-picture period in activation and half that value in the AVC setup, at a 240000 Hz timebase. The peer observes those requests and carries the fractional milliseconds between interrupts. With the private 4.01 controller and native loop available, run the following check.
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k fractional_uhd_profiles
+```
+
+The test sends constructed requests for 24000/1001 at 60M, 25 at 60M and 30000/1001 at 100M. It checks the firmware SPS timing, HRD field and decoded NV12 samples across a second IDR. The 60M and 100M fields are signalled budgets. The bar encoder does not fill them. The test covers AVC elementary streams only. Full-system recording tests here use PAL XAVC S UHD25. Other file formats and NTSC menu operation still need independent card tests.
+
 #### Moving pattern results
 
 The 4.01 ARM muxer wrote a 7,473,234-byte MP4 without QMP pacing. The SHA-256 of this run was `ff9ad73fb56755a24b3d016a71dfe166a4da8292e822fdcd38ef2697379b967a`. The card checker compared every coded slice with the independent Annex B export and every decoded NV12 frame with the active input pixels in presentation order. It verified 96 distinct frames, 768 slices, 40 ms spacing and 184,320 silent stereo pairs. Both tracks lasted 3.84 seconds. The measured file rate was 15.57 Mbit/s with the camera set to 100M.
 
-At audio record 91 the controller split 5,760 bytes across the 512 KiB ring into a 128-byte tail and a 5,632-byte head. The peer validates the second descriptor, metadata and relocated fences before accepting the wrapped cursor. The ARM reader must keep consuming data. The video buffer and index tables still have finite linear limits.
+At audio record 91 the controller split 5,760 bytes across the 512 KiB ring into a 128-byte tail and a 5,632-byte head. The peer validates the second descriptor, metadata and relocated fences before accepting the wrapped cursor. The ARM reader must keep consuming data so the producer can reuse the ring space.
 
 With the native helper and `A7R2_BEAUNE` set, run `python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k two_moving` to replay a 9-picture take followed by a 78-picture take on the same controller and workers. The second export has the suffix `-0002.h264`. This test supplies the ARM commands, checks the split DMA and strictly decodes both streams. For the optional card test, set `A7R2_MOVING_BARS=1` alongside `A7R2_MOVIE_CARD` and `A7R2_MOVIE_ES`.
 
@@ -498,7 +579,7 @@ For a regression check, set `A7R2_MOVIE_CARD` and `A7R2_MOVIE_ES` to the closed 
 
 The [A5000 thumbnail trace](https://github.com/Oein/a5000-emulator/blob/05742f1/docs/RE/movie/0009.%20final-gop-and-thm-thumbnail.md) identified an additional JPEG job at the end of a movie. In 7RM2 traces the mux and encoder had stopped but the recorder remained in state 6. The thumbnail completion was missing. SA1 now handles operation `0x14` for both measured descriptor shapes. The large preview has 80 MCUs across at a pitch of 1920 pixels. Using the pitch as the image width would give the wrong aspect ratio.
 
-In a 36-frame run the firmware completed all lines, returned to state 0, posted the stop notification and cleared REC. It created `PRIVATE/M4ROOT/THMBNL/C0001T01.JPG` alongside the clip. Both the 1280 × 720 JPEG and its 160 × 120 embedded thumbnail decoded independently. The preview currently uses the simulated still source. The smaller image has a 160 × 90 active area.
+In a 36-frame run the firmware completed all lines, returned to state 0, posted the stop notification and cleared REC. It created `PRIVATE/M4ROOT/THMBNL/C0001T01.JPG` alongside the clip. Both the 1280 × 720 JPEG and its 160 × 120 embedded thumbnail decoded independently. This run used the simulated still source. The smaller image has a 160 × 90 active area. Use [shared scene mode](#shared-scene-p-skip-and-stereo-audio) for a poster from the movie input.
 
 Press **P** after the stop completes. The native gallery displays the XAVC S 4K entry, 25p label, preview and play icon. **Enter** opens the playback controls. Use a private copy of a short PAL card and the same peer as for capture. The cold-boot playback experiment used `-icount shift=1,sleep=off`. Install ffprobe and FFmpeg for picture reconstruction.
 
@@ -530,7 +611,7 @@ The sync event uses bit 1 at `0x11000040`. The controller checks the output cloc
 
 In the isolated close test, 48 silent blocks accounted for 69,120 stereo pairs. The audio manager returned from state 3 to 1. Closing earlier in state 2 had triggered an assertion on event `0x8509` in `abb_mng.cxx`. The controller needs both the cyclic timer and the scheduler tick after `0x02040000`. Verify the firmware reply `0x02020000` separately from clip end `0x03220000`. An earlier timing experiment returned error `0x13` on a late `0x032b0000`.
 
-In a full-system cold boot, the first blank ch51 buffer was followed by 36 different complete surfaces matching decoded positions 0 through 35. The ARM acknowledged clip end, then **P** returned to gallery entry 2/2 with its play icon. The peer reported 48 output blocks, zero queued descriptors and the ARM acknowledgement of `0x02020000`. There were no audio clock reports in this run. Returning to live view, seeking, audible playback and repeated playback still need separate tests.
+In a full-system cold boot, the first blank ch51 buffer was followed by 36 different complete surfaces matching decoded positions 0 through 35. The ARM acknowledged clip end, then **P** returned to gallery entry 2/2 with its play icon. The peer reported 48 output blocks, zero queued descriptors and the ARM acknowledgement of `0x02020000`. There were no audio clock reports in this run. Later tests cover [first-speed playback controls and return to live view](#first-speed-fast-forward-and-rewind).
 
 #### Offline regression tests
 
@@ -538,7 +619,77 @@ Run `python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k player
 
 The current model stores the accelerator planes separately. Adding the capture RAM base to every plane address overwrote the third picture's compressed input. The VDO plane registers select addresses in units of 64 MBP steps. Linear NV12 is a model of the output. Its physical tiling is unknown.
 
-To reproduce the isolated test, set `A7R2_BEAUNE` to the private updater directory containing the Beaune images and `A7R2_PREROLL` to a directory with the seven initial 256-byte commands in `commands.bin`, both index rings in `indices.bin`, and the producer snapshots `video.bin` and `pcm.bin`. Run `python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k esp_preroll` with Unicorn and the optional native callback library configured. The test schedules the start and status commands without a subsequent ARM stop. It checks the assembled VDO pixels against independent display-order hashes and verifies the ESP bytes remain intact. The model accepts one contiguous input window up to 0xad0000 bytes and 64 pictures. Temporary decoded storage can reach 760 MiB. It does not stream long clips.
+To reproduce the isolated test, set `A7R2_BEAUNE` to the private updater directory containing the Beaune images and `A7R2_PREROLL` to a directory with the seven initial 256-byte commands in `commands.bin`, both index rings in `indices.bin`, and the producer snapshots `video.bin` and `pcm.bin`. Run `python3 -B -m unittest discover -s tests -p 'test_a7r2_beaune.py' -k esp_preroll` with Unicorn and the optional native callback library configured. The test schedules the start and status commands without a subsequent ARM stop. It checks the assembled VDO pixels against independent display-order hashes and verifies the ESP bytes remain intact.
+
+#### Streaming PAL playback
+
+For the 192-picture stereo test, close the recording session first. Use a disposable copy of that card. In a new private `run` directory, start this peer with the same firmware and helper as for recording.
+
+```sh
+python3 -B tools/a7r2_beaune_link.py "$A7R2_BEAUNE" "$run/beaune.sock" \
+  --moving-bars --input-divider 2 --pcm --avc-probe "$run/playback.h264" \
+  --pace-qmp "$run/pace.sock" --wav-output "$run/player.wav"
+```
+
+Keep the [recording command's QEMU options](#record-a-short-4k-clip), including `-icount shift=0,sleep=off`. Add `-qmp "unix:$run/pace.sock,server=on,wait=off"`. For the direction tests also add `-global cxd90014-vph.field-bit=on`. After boot, press **P**, select the clip and press **Enter**. Let normal playback finish before testing each direction on a fresh boot.
+
+The QEMU transport and player track published and consumed cursors independently for audio, video and both index rings. A refill can end at the local 16-entry index boundary and continue at entry zero. The peer checks both descriptors and the four fences before completing the operation. FFmpeg reconstructs at most one 24-picture IDR group at a time, retaining SPS and PPS across groups. Only the compressed input group needs temporary disk space. The peer caches each decoded surface separately in memory with lossless compression. MBP surfaces and compressed lookahead are separate. The supported ESP window is `0xad0000` bytes.
+
+An isolated 84-picture replay with the captured ARM requests delivered positions 0–83 and 112 PCM blocks. In a separate cold QEMU run the 24-picture clip with P-skip reached the gallery, played in order and returned to the gallery on **P**. All 32 audio blocks drained. The WAV captured from that output contained 46,080 stereo pairs with 400 Hz and 750 Hz peaks. The tests use `-icount shift=0,sleep=off` with QMP pacing for playback. Timing is experimental.
+
+The live transport batches up to 16 ordered 248-byte reads inside one descriptor. Before batching, one 84-picture cold boot closed at picture 76 with two PCM descriptors pending. With batching the player delivered all 84 positions in order, drained 112 blocks (161,280 stereo pairs) and acknowledged `0x02020000`. Both test frequencies survived. The screen returned to the gallery and **P** restored live view. This run did not acknowledge a separate `0x03220000` clip-end result. The card predated the shared poster change. A subsequent 192-picture test exposed the controller exception addressed below.
+
+The 192-picture card also passed a separate streaming decoder check. Eight consecutive groups of 24 pictures matched the generated NV12 frames in presentation order. The compressed frame cache held 3,280,341 to 3,386,769 bytes per group for these bars. Other images can require considerably more memory.
+
+### Replaying a DMA refill
+
+**Full-system result.** On a cold boot, the native player displayed the 7.68 s UHD25 clip in order from position 0 through 191. The link carried 193 ESP units, including the initial parameters. All 192 VDO surfaces matched the generated NV12 input. All 203 results had matching ARM acknowledgements, including clip end and close. The player returned to the gallery. Offline replay matched every outgoing journal entry and reproduced the WAV byte for byte.
+
+**Playback audio passed at the PCM output.** All 256 blocks drained, yielding 368,640 stereo pairs at 48 kHz with peaks at 400 and 750 Hz. The captured WAV matched the PCM decoded from the card MP4 byte for byte outside the first and last 512 stereo pairs (10.67 ms per end), including all 254 interior blocks. This test accepts the fade-in and fade-out. The right channel followed a linear ramp, while the left showed extra attenuation in the outermost 5 ms at each end. A physical camera comparison would be needed to confirm the exact gain curves. The test covers the firmware output port only.
+
+The payload ring wrapped at ESP unit 185. Firmware issued event 5 at PC `0xb58` with mask `0x80000052`. The model checks the producer PC and honors the mask independently of the completion interrupt.
+
+**Startup mailbox regression passed.** In the failing 4.01 trace, ARM sent a burst of ring publications before the next display edge. The MIPS handler masked the inbox at `0x5c004020` while retaining pending bit 2. The peer now keeps that command latched and advances the cyclic timer for at most one PAL frame. On tick 9 the firmware unmasked the line, took the pending interrupt and wrote `0x5c00400c` once. The peer sent one FREE and deducted those ticks from the next 40 ms interval. A stuck mask still fails. The failed journal ends at that command, so the regression checks the recorded prefix and the newly observed reply separately. The full 192-picture journal also passed unchanged.
+
+See the [cross-model comparison](MOVIE_COMPARISON.md) for other playback and recording tests.
+
+The 4.01 trace reached the controller stop loop at `0x8000c898`. Following [E3600026](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc188/docs/evidence/3600026-vcdcodec-diagnostic-replay.md), we captured the caller and all four arguments at `0x8000343c` before the stop. The assertion came from `MemMgr.h` line 73, with return address `0x80182b84`. The wait acquired semaphore 4. The signal attempted semaphore 0 and returned -18. At event 141 of the failing replay the stack pointer advanced from `0x8023e940` to `0x8023e980`, twice the 32-byte frame size. After an in-hook PC write Unicorn still entered the JR at `0x80179ed4`. The peer now verifies the three instructions and resumes the saved caller at a fresh emulation boundary. The identical DMA completion returned to HALT at `0x800005a4`. The semaphore check and diagnostic trap remain intact.
+
+The input side borrows the 30-picture lookahead from the [A5000 decoder](https://github.com/Oein/a5000-emulator/blob/05742f1/packages/emulator/qemu-overlay/hw/misc/cxd90014_sa_avcdec.c.inc). Six surface slots are initially empty. Only video payload reads wait when the window is full. PCM and index DMA can proceed. The 4.01 audio index refill at `0x43ee4e70` used a third list at `0x5f7240`. Replaying 128 events confirmed its four fences. A pending refill must share the display interval with the decode that releases space. Waiting another VSYN for each such refill led to an early stop at picture 102.
+
+For a private trace, add `--record-link "$run/link.bin"` to the peer. The journal records input data including media, actual RACK words and all result bytes. Other output records preserve type, epoch, byte count and SHA-256. Keep journals under ignored private storage. To check the observed schedule offline, use the same peer options, replace the socket path with `-`, use fresh output names and replace `--record-link` with `--replay-link`. The peer runs the controller again and checks every output in order. See [E3600035](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc188/docs/evidence/3600035-vcdcodec-observed-ring.md) and [E6400014](https://github.com/AlphaPrism-dev/prism-research/blob/0dbc188/docs/evidence/6400014-imola-result-cuts.md) for the original A6400 comparison method.
+
+### First-speed fast forward and rewind
+
+**Passed on the 192-picture UHD25 card.** Start a fresh QEMU instance for each direction. Use `-icount shift=0,sleep=off`, `-global cxd90014-vph.syshs-frame-pulse=on` and `-global cxd90014-vph.field-bit=on` with the PCM playback peer, QMP pacing and a private link journal. Press **P**, select C0001.MP4 and press **Enter**. Press **Right** once near the beginning or **Left** once near 4 seconds. Let the player finish, check the close result and press **P** to return to live view.
+
+| Direction | Normal pictures before the switch | Selected source frames, zero-based display order | PCM blocks drained | ARM result acknowledgements |
+| --- | ---: | --- | ---: | ---: |
+| Forward 1 | 22 | 26 → 98 → 170 | 30 | 45/45 |
+| Reverse 1 | 120 | 26 → 2 | 160 | 161/161 |
+
+Offline replay matched every outgoing entry for both runs. At CLOSE the controller completed three more periods in the forward run and four in reverse. In both cases the state changed from 14 to 3 and the pending flag and counter reached zero.
+
+![First-speed forward and reverse in the Sony player, followed by live view](images/a7r2-trick-play.png)
+
+The LCD showed the corresponding direction and speed. The forward counter advanced from 0 to 3 seconds and the reverse counter returned from 4 to 0 seconds in the sampled screens. The journal check matched each selected IDR to the exact card packet, then compared the VDO transfers with independently decoded NV12 pictures in presentation order. Each selected picture had a unique match. Both runs drained the PCM queue and received the firmware's `0x02020000` close result and its ARM acknowledgement. The two speed changes did not produce a separate `0x03220000` natural-end result. [A5000 playback 0004](https://github.com/Oein/a5000-emulator/blob/05742f1/docs/RE/playback/0004.%20end-of-stream-and-stop-contract.md) also tracks these events separately.
+
+The field switch follows [A5000 playback 0006](https://github.com/Oein/a5000-emulator/blob/05742f1/docs/RE/playback/0006.%20trick-play-field-bit.md). Bit 1 of SYSV +0x28 alternates opposite bit 0. Its physical polarity on 4.01 remains unconfirmed. Command `0x0a210000` with mode `0x01010000` republishes video and index data from the ring origins. Each selected IDR has its own parameter block. The bridge keeps the displayed picture until its replacement arrives and allows the MBP descriptors and stream context to rotate between three slots.
+
+During the manual transition the peer holds the display clock two periods after the scheduled stop and again at the ready result until ARM schedules the restart. At the final stop the guest can leave the display path before the controller finishes its countdown. In two failing traces, CLOSE arrived with five and four periods left respectively and returned error `0x14`. The peer now clocks at most eight remaining periods when the last picture has been delivered and the transport is idle. It reads the 4.01 stop state, pending flag and counter at `0x29cc90`, `0x29cdbc` and `0x29ce48`. Only firmware updates those words and returns the close result. This is an experimental timing model. Higher speeds, switching back to normal speed, slow motion and stepping remain unverified.
+
+### Motion-compensated image sequences
+
+Install Pillow and FFmpeg with libx264. In the UHD25 Beaune command, replace `--moving-bars` and `--inter-bars` with `--frames "$frames"`. Supply at least two JPEG, PNG or WebP images. Use zero-padded filenames in presentation order. The input loops and restarts on each take. The verified run used `--shared-scene --follow-parameters --input-divider 2 --pcm`, a stereo WAV and `--pace-qmp`. Allow extra wall time for encoding. After the guest closes the clip and QEMU exits, run the card check with a fresh MP4 destination.
+
+```sh
+python3 -B tools/a7r2_beaune_check.py "$card" "$run/stream.h264" "$run/C0001.MP4" \
+    --frames "$frames" --wav-input "$input"
+```
+
+Following the [A5000 scene encoder](https://github.com/Oein/a5000-emulator/blob/05742f1/packages/emulator/qemu-overlay/hw/misc/cxd90014_sa_avcenc.c.inc), FFmpeg/libx264 supplies coded slices. Each anchor re-encodes a bounded history of completed VDI captures at QP 23 with the 4.01 matrices. The first 16 macroblock rows and remaining seven groups of 17 rows use separate prediction histories. The two leading B pictures use identical intra references at an IDR. The bridge checks x264's PPS and each slice header before mapping frame numbers, POC and slice starts to the guest. Sony firmware supplies the parameter sets and access unit headers, handles the two FIFO banks and muxes the card file. The MES register model still returns no hardware vector candidates. Motion search and residual coding run on the host. Bit costs are apportioned within each slice. High-detail inputs can exceed the existing FIFO limits.
+
+The test pans a 1280 × 720 crop by 9 × 2 pixels per picture. The 4.01 card yielded 24 pictures, 192 identical VCL slices, 24 timed metadata samples and 46,080 stereo pairs. Strict FFmpeg decoding followed by comparison of every active NV12 sample gave a minimum PSNR of 51.45 dB. The checker requires 30 dB per picture. FFmpeg's exported motion vectors included the expected 81 × 18 UHD displacement across three frames in each of the six P pictures. The clip was 0.96 s at 4.91 Mbit/s. Rate control and real-time operation remain open.
 
 ### Comparing a new failure with other cameras
 

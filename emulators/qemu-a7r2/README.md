@@ -29,17 +29,17 @@ The `sony-a7r2` machine models the CXD90014 (BIONZ X) platform. Sony's 4.01 firm
 | **SD storage** | The firmware creates a media database on a 4 GiB FAT32 card. Optional UHS-I mode negotiates SDR50. The card advertises U3. Actual write speed is unverified. |
 | **JPEG and compressed RAW** | Capture a 7952 × 5304 JPEG and an ARW with an 8000 × 5320 mosaic verified in LibRaw. Both encoders use the same simulated scene. |
 | **Photo playback** | Restart QEMU with the same card and browse photos in Sony's gallery using the embedded previews. |
-| **[4K recording](docs/MOVIES.md#record-a-short-4k-clip)** | With the optional Beaune peer, Sony's recorder finalized two 1.44 s takes on one virtual card. A separate 24 s take returned to standby. Moving bars and silent audio only in these tests. |
-| **[4K playback](docs/MOVIES.md#beaune-playback)** | The stock player displayed all 36 frames of a 1.44 s clip in order. After 48 silent audio blocks, **P** returned to the gallery. FFmpeg reconstructs pixels and QMP paces playback. |
+| **[4K recording](docs/MOVIES.md#record-a-short-4k-clip)** | Sony’s recorder wrote five consecutive UHD25 clips with the optional Beaune peer. Separate tests covered a 24 s silent take and two clips with stereo test tones. |
+| **[4K playback](docs/MOVIES.md#replaying-a-dma-refill)** | The stock player displayed all 192 frames of a 7.68 s clip and drained 256 stereo blocks. First-speed fast forward and rewind both closed cleanly. FFmpeg reconstructs the pixels and QMP controls timing. |
 | **[Optional host recorder](docs/MOVIES.md)** | FFmpeg records 1080p and 4K H.264 clips with silent audio on a separate virtual card. Clips play on the QEMU panel, outside Sony's gallery. |
 
-[See test results, screenshots and hardware limitations](STATUS.md).
+[Test results and limits](STATUS.md) · [Compare movie support across camera models](docs/MOVIE_COMPARISON.md)
 
 ## Quick start
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
-| Build and run the suite | 94 tests discovered, some require private fixtures | [Build without firmware](docs/BUILD.md) |
+| Build and run the suite | 117 tests discovered, 16 require local inputs in the tested setup | [Build without firmware](docs/BUILD.md) |
 | Boot the camera | Your copy of the 4.01 Windows update | [Prepare a virtual camera](docs/RUN.md) |
 | Test RAW, JPEG and playback | The included card builder | [Capture and verify](docs/RUN.md#start-with-a-disposable-card) |
 | Review the hardware models | Source, test cases and evidence | [Model boundaries](STATUS.md) · [Front end](docs/reference/RE_FRONTEND.md) |
@@ -81,9 +81,11 @@ Press **Enter** to create the media database. Open **M → Quality → RAW & JPE
 
 **Sony recorder and player.** Follow the [PAL setup](docs/RUN.md#try-the-4k-recorder-and-player) to test the guest's own MP4 writer, gallery and player. The emulator runs slower than real time. The 100M menu setting does not measure the test pattern's bitrate.
 
-| Start of playback | After one second of video |
-| :---: | :---: |
-| ![Sony player showing moving bars at zero seconds](docs/images/a7r2-pal-play-start.png) | ![The same clip with shifted bars and the counter at one second](docs/images/a7r2-pal-play-end.png) |
+![The Sony player advances at speed one, rewinds at speed one and returns to live view after each test](docs/images/a7r2-trick-play.png)
+
+Press **Right** or **Left** once during playback to test [fast forward or rewind](docs/MOVIES.md#first-speed-fast-forward-and-rewind). Both runs used the same clip on separate boots. The right column shows live view after exit. Higher speeds and stepping still need testing.
+
+The [shared scene](docs/MOVIES.md#shared-scene-p-skip-and-stereo-audio) option feeds the monitor, recorder and both thumbnail sizes. Use a local WAV for stereo input or try an [image sequence](docs/MOVIES.md#motion-compensated-image-sequences) with host libx264. Playback can save PCM to WAV. The host speakers stay silent.
 
 **Optional host recorder.** For a separate FFmpeg experiment, prepare a profile and install Pillow and FFmpeg with libx264 and MP4 LPCM support. This command uses its own card and player.
 
