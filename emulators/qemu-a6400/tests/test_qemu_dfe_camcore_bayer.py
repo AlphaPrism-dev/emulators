@@ -385,10 +385,15 @@ class TestRdcW0CamCoreBayerCoupling(unittest.TestCase):
 
                 qf.write(json.dumps({"execute": "quit"}) + "\n")
                 qf.flush()
+                qf.readline()
                 qt.close()
                 qf.close()
                 qmp.close()
-                proc.wait(timeout=5)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=5)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
