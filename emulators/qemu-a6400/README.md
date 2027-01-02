@@ -313,6 +313,102 @@ replay receipts must separately prove it was the same card reopened
 in a fresh QEMU process. Current firmware playback and capture
 limits are in [E0650](../../docs/evidence/0650-qemu-virtual-media-gates.md).
 
+### ILCE-6400 SA1 Zoom NR release
+
+On the second or a later movie attempt the application can open an
+encoder channel and still lack the audio completion from the preceding
+preview transition. [E2400027](https://github.com/AlphaPrism-dev/prism-research/blob/b59771158150116934e1b895745ded71491a0cf9/docs/evidence/2400027-movie-start-readiness.md)
+traces that branch. [E3600028](https://github.com/AlphaPrism-dev/prism-research/blob/8c37c5f7c0e5cc1fefea1ef463aad2d8546cf0ca/docs/evidence/3600028-vcdcodec-sa-zoom.md)
+measures the shared-memory writes in both original scalar programs.
+
+With `MOVIE_CODEC_HLE=1`, append the following to the existing QEMU
+arguments to enable the experimental terminal iteration. It is off by
+default. Preserve any clock, monitor and media options in the launch.
+
+```bash
+export QEMU_EXTRA="${QEMU_EXTRA:-} -global cxd90014-sa.zoom-nr-release=on"
+```
+
+Only SA1 (index 3, `0xf35c0000`) can arm the timer. The observed RUN,
+GO, DRAM mode, entry, mailbox table, A/C masks and all three file
+identities must agree. The table selects `sa_integenc.bin` first and
+`sa_zoom_nr.bin` second, with `sa_zima_startup_minna1.bin` at
+`0x23fea000`. The model checks the three complete images at arm time
+and again before the terminal publication. It also checks the 16 KiB
+preset, mode 9, the two ring descriptors, both cursor bounds, the
+request and the previous bank. The controller retains its own bank
+across a re-arm. A new boot starts with bank 0.
+
+A virtual poll every 16,666,666 ns is a scheduling hypothesis. For the
+observed pending start and termination value 2 the model writes exactly
+three little-endian words in order. It publishes the alternate index
+at +0x1cc, consumes the start at +0x1c8 and publishes 3 at +0x1f8.
+The guest then runs its own close command and callback. No new IRQ,
+PCM, producer pointer or application event is supplied. Ordinary
+sample processing, command 1, the alternate parameter writeback mode
+and error reporting are outside this model. An unsupported terminal
+request cancels the poll without publishing a result.
+
+The optional `cxd90014-sa/zoom-nr-release` VMState subsection saves
+the share address, retained bank and absolute timer deadline. Use the
+same property on both ends of a migration. The subsection is absent
+while idle.
+
+#### Interior start positions
+
+The existing release policy requires all four start positions at the
+ring base. For the separate recorded interior case, add
+`-global cxd90014-sa.zoom-nr-interior-start=on` to the options
+above. It defaults off and requires both `movie-codec-hle` and
+`zoom-nr-release`. Keep all three properties unchanged on restore.
+
+[The original ARM queries and DSP replay](https://github.com/AlphaPrism-dev/prism-research/pull/1667)
+separate both ring bounds from the four initial positions. The
+additional path accepts only the observed share at `0x3e978400`,
+ring at `0x3e842400`, bank 0 and four equal, word-aligned positions
+strictly inside the ring. The unused producer must still point
+3,200 bytes beyond that position with a single wrap. All mode,
+start, request, program, preset and both producer checks still apply.
+The timer and terminal store sequence are unchanged.
+
+The [earlier control](https://github.com/AlphaPrism-dev/prism-research/blob/5723ddd22695eb641e9a11a3c34576a333231f11/docs/evidence/6400011-static-luma-series.md)
+retains a failed release on movie three of lu2-30. Two independent
+qtests load the corresponding 512-byte cuts and compare the entire
+result with the original DSP. The base-only policy leaves both
+requests pending. With the new property the digests match the
+original controller and worker. This tests the measured states.
+The order that produced those entries in that run remains unknown.
+
+Set `A6400_ZOOM_NR_TERMINAL` to the original private
+`lu2-30/zoom-nr` folder for the two byte comparisons. The other
+checks use locally constructed shares and the inputs below.
+
+#### Inputs and setup
+
+Run from the emulator repository root with `A6400_QEMU_DIR` set to
+the QEMU 11.1.3 tree built above. The default tests exercise refusal
+with no private inputs. The other tests use the three original files
+from `0700_part_image/dev/nflasha15_unpacked/sabin` and the preset
+from an offline ILCE-6400 2.00 HD session. For an existing QMP
+connection to that emulator, pause during recording, use
+`pmemsave` at PA `0x3e974400` for exactly 16,384 bytes and resume.
+The expected preset SHA-256 is
+`7c0863a9acb35523c9574763096e140d8f1ecea3180cf9ce02ba81c3c79de913`.
+Keep these files private.
+
+```bash
+python3 -m unittest emulators/qemu-a6400/tests/test_qemu_sa_zoom_nr.py -v
+A6400_SABIN_DIR="$dev/nflasha15_unpacked/sabin" \
+A6400_ZOOM_NR_PRESET="$work/preset.bin" \
+python3 -m unittest emulators/qemu-a6400/tests/test_qemu_sa_zoom_nr.py -v
+```
+
+The qtests check every byte of the share, re-arm, pointer bounds,
+image replacement, option defaults, reset and the one-nanosecond
+boundary around a restored deadline. The snapshot test uses one
+dummy CPU because four dummy threads can hang in `pause_all_vcpus`
+on macOS. Full firmware sessions keep the four original CPU cores.
+
 ### Movie codec limits: a measurement layer, not a gate
 
 `MOVIE_CODEC_HLE=1` replaces the IMOLA/ZIMA video encoder with a high-level model. By default it
