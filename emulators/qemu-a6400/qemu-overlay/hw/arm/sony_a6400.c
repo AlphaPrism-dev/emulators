@@ -8556,6 +8556,22 @@ static void sony_set_dfe_sensor(Object *obj, bool enabled, Error **errp)
     sony_a6400_dfe_sensor = enabled;
 }
 
+static bool sony_a6400_imola_static_luma;
+
+static bool sony_get_imola_static_luma(Object *obj, Error **errp)
+{
+    return sony_a6400_imola_static_luma;
+}
+
+static void sony_set_imola_static_luma(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "imola-static-luma is a startup option");
+        return;
+    }
+    sony_a6400_imola_static_luma = enabled;
+}
+
 static bool sony_get_sysv_cold(Object *obj, Error **errp)
 {
     return sony_a6400_sysv_cold;
@@ -8734,6 +8750,16 @@ static void sony_a6400_init(MachineState *machine)
     BlockBackend *sd2_blk;
     int i;
 
+    if (sony_a6400_imola_static_luma &&
+        (strcmp(mc->name, "sony-a6400") ||
+         strcmp(body->target_id, "ilce_6400") || !imola)) {
+        error_report("imola-static-luma=on requires ILCE-6400 "
+                     "and movie-codec-hle=on");
+        exit(1);
+    }
+    if (imola) {
+        qdev_prop_set_bit(imola, "static-luma", sony_a6400_imola_static_luma);
+    }
     sony_a6400_sd_bus = NULL;
     sony_a6400_pcie_sd_bus[0] = sony_a6400_pcie_sd_bus[1] = NULL;
     sony_a6400_hdmi_dev = NULL;
@@ -10498,6 +10524,12 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "sysv-cold",
         "Hold SYSV 0xF3402000 master V-clock stopped at cold reset until the "
         "guest writes non-zero to SYSV control (+0x010/+0x020/+0x02C/+0x030/+0x100)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "imola-static-luma",
+                                   sony_get_imola_static_luma,
+                                   sony_set_imola_static_luma);
+    object_class_property_set_description(OBJECT_CLASS(mc), "imola-static-luma",
+        "Encode a static ILCE-6400 test plane from the picture command "
+        "(requires movie-codec-hle, codec-limits and gop-fidelity)");
     object_class_property_add(OBJECT_CLASS(mc), "sg-clock-hz", "uint64",
                               sony_get_sg_clock_hz, sony_set_sg_clock_hz,
                               NULL, NULL);
