@@ -1,0 +1,36 @@
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 780e9f6..0f91206 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -162,6 +162,9 @@ struct SDState {
+     /* Static properties */
+ 
+     uint8_t spec_version;
++    uint8_t ssr_speed_class;   /* SD Status SPEED_CLASS code, 0 = class 0 */
++    uint8_t ssr_uhs_grade;     /* UHS_SPEED_GRADE: 0, 1 (U1) or 3 (U3) */
++    uint8_t ssr_video_class;   /* VIDEO_SPEED_CLASS: 0, 6, 10, 30, 60, 90 */
+     uint64_t boot_part_size;
+     uint64_t rpmb_part_size;
+     BlockBackend *blk;
+@@ -729,6 +732,11 @@ static void sd_set_cardstatus(SDState *sd)
+ static void sd_set_sdstatus(SDState *sd)
+ {
+     memset(sd->sd_status, 0, 64);
++    /* SD Physical Layer spec, SD Status (512 bits, MSB first): SPEED_CLASS [447:440],
++     * UHS_SPEED_GRADE [399:396], VIDEO_SPEED_CLASS [391:384]. All 0 by default. */
++    sd->sd_status[8] = sd->ssr_speed_class;
++    sd->sd_status[14] = sd->ssr_uhs_grade << 4;
++    sd->sd_status[15] = sd->ssr_video_class;
+ }
+ 
+ static const uint8_t sd_tuning_block_pattern4[64] = {
+@@ -3210,6 +3218,9 @@ static const Property sdmmc_common_properties[] = {
+ static const Property sd_properties[] = {
+     DEFINE_PROP_UINT8("spec_version", SDState,
+                       spec_version, SD_PHY_SPECv3_01_VERS),
++    DEFINE_PROP_UINT8("ssr-speed-class", SDState, ssr_speed_class, 0),
++    DEFINE_PROP_UINT8("ssr-uhs-grade", SDState, ssr_uhs_grade, 0),
++    DEFINE_PROP_UINT8("ssr-video-class", SDState, ssr_video_class, 0),
+ };
+ 
+ static const Property emmc_properties[] = {

@@ -1,0 +1,284 @@
+PL330 MFIFO improvements ported from AlphaPrism-dev/emulators PR #8 (qemu-fx2),
+with TRM-accurate MFIFO invalidation on non-contiguous register updates:
+- Per-channel MFIFO extraction (prevents one channel's load-ahead bytes from
+  blocking another channel's stores and tripping LOCKUP_ERR).
+- O(1) per-tag byte count (tag_cnt[256], rebuilt on vmstate post_load) +
+  head fast-path in pl330_fifo_get + wrap check in pl330_fifo_push.
+- Fix pl330_fifo_tagged_remove loop bound (save s->num before decrementing).
+- ARM CoreLink DMA-330 TRM ("Updating DMA channel control registers during a
+  DMA cycle"): updating DAR (DMAMOV DAR / DMAADDH / DMAADNH) or non-contiguous
+  CCR fields (src_inc, dst_inc, endian_swap_size, or dst_burst_size when
+  dst_inc == 0) waits for active channel AXI transactions to complete and
+  deletes the channel's old MFIFO entry. This faithfully models Sony dma330.ko's
+  segment epilogue (`DMAWMB; DMAMOV CCR, 0x00bc02f1` flipping dst_inc 1->0)
+  while keeping DMAWMB strictly write-barrier-only per the TRM.
+- Integrates cleanly with qemu-a6700's a6700_pl330_fifo_drop_tag and
+  pl330_fifo_has_tag.
+
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -166,12 +166,31 @@
+     uint32_t head;
+     uint32_t num;
+     uint32_t buf_size;
++    /*
++     * Bytes in the MFIFO per tag (speed only, not migrated: rebuilt from TAG
++     * in post_load). Lets tag_count and get skip scanning up to buf_size
++     * bytes for every 8/16-byte beat.
++     */
++    uint32_t tag_cnt[256];
+ } PL330Fifo;
++
++static int pl330_fifo_post_load(void *opaque, int version_id)
++{
++    PL330Fifo *s = opaque;
++    uint32_t i;
++
++    memset(s->tag_cnt, 0, sizeof(s->tag_cnt));
++    for (i = 0; i < s->num && i < s->buf_size; i++) {
++        s->tag_cnt[s->tag[(s->head + i) % s->buf_size]]++;
++    }
++    return 0;
++}
+ 
+ static const VMStateDescription vmstate_pl330_fifo = {
+     .name = "pl330_chan",
+     .version_id = 1,
+     .minimum_version_id = 1,
++    .post_load = pl330_fifo_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_VBUFFER_UINT32(buf, PL330Fifo, 1, NULL, buf_size),
+         VMSTATE_VBUFFER_UINT32(tag, PL330Fifo, 1, NULL, buf_size),
+@@ -371,12 +390,17 @@
+     if (s->buf_size - s->num < len) {
+         return PL330_FIFO_STALL;
+     }
++    int push_idx = (s->head + s->num) % s->buf_size;
++
+     for (i = 0; i < len; i++) {
+-        int push_idx = (s->head + s->num + i) % s->buf_size;
+         s->buf[push_idx] = buf[i];
+         s->tag[push_idx] = tag;
++        if (++push_idx == s->buf_size) {
++            push_idx = 0;
++        }
+     }
+     s->num += len;
++    s->tag_cnt[tag] += len;
+     return PL330_FIFO_OK;
+ }
+ 
+@@ -386,23 +410,45 @@
+  * unsuccessful no data is removed from MFIFO.
+  */
+ 
++static int pl330_fifo_tag_count(PL330Fifo *s, uint8_t tag);
++
++/*
++ * The MFIFO is shared, but each channel only sees its own data in order:
++ * take the first LEN bytes tagged TAG wherever they are and close the gap.
++ */
+ static int pl330_fifo_get(PL330Fifo *s, uint8_t *buf, int len, uint8_t tag)
+ {
+-    int i;
++    int i, t, n, got = 0, num = s->num;
+ 
+-    if (s->num < len) {
++    if (pl330_fifo_tag_count(s, tag) < len) {
+         return PL330_FIFO_STALL;
+     }
+-    for (i = 0; i < len; i++) {
+-        if (s->tag[s->head] == tag) {
+-            int get_idx = (s->head + i) % s->buf_size;
+-            buf[i] = s->buf[get_idx];
+-        } else { /* Tag mismatch - Rollback transaction */
+-            return PL330_FIFO_ERR;
++    s->tag_cnt[tag] -= len;
++    /*
++     * Fast path: when the first LEN bytes are all TAG nothing has to close up,
++     * so taking them is just moving the head.
++     */
++    for (n = 0, i = s->head; n < len && s->tag[i] == tag; n++) {
++        buf[n] = s->buf[i];
++        i = pl330_fifo_inc(s, i);
++    }
++    if (n == len) {
++        s->head = i;
++        s->num -= len;
++        return PL330_FIFO_OK;
++    }
++    t = i = s->head;
++    for (n = 0; n < num; n++) {
++        if (got < len && s->tag[i] == tag) {
++            buf[got++] = s->buf[i];
++            s->num--;
++        } else {
++            s->buf[t] = s->buf[i];
++            s->tag[t] = s->tag[i];
++            t = pl330_fifo_inc(s, t);
+         }
++        i = pl330_fifo_inc(s, i);
+     }
+-    s->head = (s->head + len) % s->buf_size;
+-    s->num -= len;
+     return PL330_FIFO_OK;
+ }
+ 
+@@ -412,15 +458,14 @@
+ {
+     s->head = 0;
+     s->num = 0;
++    memset(s->tag_cnt, 0, sizeof(s->tag_cnt));
+ }
+ 
+-/* Return tag of the first byte stored in MFIFO. If MFIFO is empty
+- * PL330_UNTAGGED is returned.
+- */
++/* Number of bytes tagged TAG in MFIFO */
+ 
+-static inline uint8_t pl330_fifo_tag(PL330Fifo *s)
++static int pl330_fifo_tag_count(PL330Fifo *s, uint8_t tag)
+ {
+-    return (!s->num) ? PL330_UNTAGGED : s->tag[s->head];
++    return s->tag_cnt[tag];
+ }
+ 
+ /* Returns non-zero if tag TAG is present in fifo or zero otherwise */
+@@ -440,30 +485,22 @@
+         i = pl330_fifo_inc(s, i);
+     }
+     s->num = kept;
++    s->tag_cnt[tag] = 0;
+ }
+ 
+ static int pl330_fifo_has_tag(PL330Fifo *s, uint8_t tag)
+ {
+-    int i, n;
+-
+-    i = s->head;
+-    for (n = 0; n < s->num; n++) {
+-        if (s->tag[i] == tag) {
+-            return 1;
+-        }
+-        i = pl330_fifo_inc(s, i);
+-    }
+-    return 0;
++    return pl330_fifo_tag_count(s, tag) != 0;
+ }
+ 
+ /* Remove all entry tagged with TAG from MFIFO */
+ 
+ static void pl330_fifo_tagged_remove(PL330Fifo *s, uint8_t tag)
+ {
+-    int i, t, n;
++    int i, t, n, num = s->num;
+ 
+     t = i = s->head;
+-    for (n = 0; n < s->num; n++) {
++    for (n = 0; n < num; n++) {
+         if (s->tag[i] != tag) {
+             s->buf[t] = s->buf[i];
+             s->tag[t] = s->tag[i];
+@@ -473,6 +510,7 @@
+         }
+         i = pl330_fifo_inc(s, i);
+     }
++    s->tag_cnt[tag] = 0;
+ }
+ 
+ /* Read-Write Queue implementation
+@@ -631,7 +669,45 @@
+  *   ARGS - array of 8-bit arguments
+  *   LEN - number of elements in ARGS array
+  */
++
++/*
++ * ARM CoreLink DMA-330 TRM ("Updating DMA channel control registers during a
++ * DMA cycle"): updating DAR or CCR fields that make the destination stream
++ * non-contiguous (src_inc, dst_inc, endian_swap_size, or dst_burst_size when
++ * dst_inc == 0) causes the DMAC to wait for active AXI transactions on this
++ * channel to complete, then delete the old MFIFO entry (making any remaining
++ * data associated with that entry inaccessible).
++ */
++static bool pl330_flush_mfifo_for_update(PL330Chan *ch)
++{
++    PL330State *s = ch->parent;
++
++    if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) ||
++        pl330_queue_find_insn(&s->write_queue, ch->tag, false)) {
++        ch->stall = 1;
++        return true;
++    }
++    if (pl330_fifo_has_tag(&s->fifo, ch->tag)) {
++        pl330_fifo_tagged_remove(&s->fifo, ch->tag);
++    }
++    return false;
++}
++
++static bool pl330_ccr_breaks_mfifo(uint32_t old_ccr, uint32_t new_ccr)
++{
++    /* src_inc (bit 0), dst_inc (bit 14), endian_swap_size (bits 30:28) */
++    const uint32_t non_contig_mask = (1u << 0) | (1u << 14) | (7u << 28);
+ 
++    if ((old_ccr ^ new_ccr) & non_contig_mask) {
++        return true;
++    }
++    /* dst_burst_size (bits 17:15) when dst_inc == 0 */
++    if (!(new_ccr & (1u << 14)) && ((old_ccr ^ new_ccr) & (7u << 15))) {
++        return true;
++    }
++    return false;
++}
++
+ static void pl330_dmaadxh(PL330Chan *ch, uint8_t *args, bool ra, bool neg)
+ {
+     uint32_t im = (args[1] << 8) | args[0];
+@@ -644,6 +720,9 @@
+         return;
+     }
+     if (ra) {
++        if (pl330_flush_mfifo_for_update(ch)) {
++            return;
++        }
+         ch->dst += im;
+     } else {
+         ch->src += im;
+@@ -870,9 +949,16 @@
+         ch->src = im;
+         break;
+     case 1:
++        if (pl330_ccr_breaks_mfifo(ch->control, im) &&
++            pl330_flush_mfifo_for_update(ch)) {
++            return;
++        }
+         ch->control = im;
+         break;
+     case 2:
++        if (pl330_flush_mfifo_for_update(ch)) {
++            return;
++        }
+         ch->dst = im;
+         break;
+     default:
+@@ -1231,8 +1317,19 @@
+         }
+     }
+ 
+-    /* Execute one instruction from write queue. */
+-    q = pl330_queue_find_insn(&s->write_queue, pl330_fifo_tag(&s->fifo), true);
++    /* Execute one instruction from write queue: the first one in order whose
++     * channel has enough data in the MFIFO (or a zero store). */
++    q = NULL;
++    for (i = 0; i < s->write_queue.queue_size; i++) {
++        PL330QueueEntry *e = &s->write_queue.queue[i];
++
++        if (e->tag != PL330_UNTAGGED && e->seqn == s->lo_seqn[e->tag] &&
++            (e->z || pl330_fifo_tag_count(&s->fifo, e->tag) >=
++                     (int)(e->len - (e->addr & (e->len - 1))))) {
++            q = e;
++            break;
++        }
++    }
+     if (q != NULL) {
+         int len = q->len - (q->addr & (q->len - 1));
+ 

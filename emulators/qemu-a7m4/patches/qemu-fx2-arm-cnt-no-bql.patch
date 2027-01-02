@@ -1,0 +1,105 @@
+target/arm: opt-in CPU property x-cnt-no-bql: counter reads without the BQL
+
+Speed only, off by default. Use with multi-threaded TCG:
+  -accel tcg,thread=multi -global cortex-a35-arm-cpu.x-cnt-no-bql=on
+
+Why: CNTPCT/CNTVCT (and the AArch32/SS forms) are ARM_CP_IO, so
+helper_get_cp_reg64 takes the BQL around every counter read. ARM_CP_IO is
+there for icount. With multi-threaded TCG the FX2 guest reads the counter
+so often that this BQL hand-off was the largest single source of BQL waits:
+measured (speed track, 2026-12-02, run sp3, `sample` 10 s during FHD 119.88p
+REC): 1312 of 3484 vCPU-thread samples blocked on a mutex were under
+helper_get_cp_reg64.
+
+What changes: ARMCPU gets the QOM property x-cnt-no-bql (bool, default
+false). When it is on and icount is off, helper_get_cp_reg64 calls the
+readfn of the counter registers (gt_cnt_read, gt_virt_cnt_read; new helper
+arm_gt_is_counter_read() in helper.c) without bql_lock. Those readfns only
+read QEMU_CLOCK_VIRTUAL (without icount: cpu_get_clock(), a seqlock read
+that is safe from any thread, the same call linux-user uses) and this CPU's
+own offset registers. The value returned is the same; only the
+serialization is gone. Translation (TB ends, can_do_io) is unchanged. All
+other ARM_CP_IO registers (timer CTL/CVAL/TVAL writes etc.) still take the
+BQL. With icount on, the property has no effect.
+
+Note on the build clone: target/arm/cpu.h and internals.h are not under
+include/, so a cloned build dir (whose -iquote points at the original
+tree's include/) still picks up these headers from the clone.
+
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1067,6 +1067,12 @@
+ 
+     /* QOM property to indicate we should use the back-compat QARMA5 default */
+     bool backcompat_pauth_default_use_qarma5;
++
++    /*
++     * QOM property x-cnt-no-bql (speed, opt-in): read CNTPCT/CNTVCT without
++     * taking the BQL when icount is off (see helper_get_cp_reg64).
++     */
++    bool cnt_no_bql;
+ 
+     /* Specify the number of cores in this CPU cluster. Used for the L2CTLR
+      * register.
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -2495,6 +2495,7 @@
+     DEFINE_PROP_BOOL("backcompat-cntfrq", ARMCPU, backcompat_cntfrq, false),
+     DEFINE_PROP_BOOL("backcompat-pauth-default-use-qarma5", ARMCPU,
+                       backcompat_pauth_default_use_qarma5, false),
++    DEFINE_PROP_BOOL("x-cnt-no-bql", ARMCPU, cnt_no_bql, false),
+ };
+ 
+ static const gchar *arm_gdb_arch_name(CPUState *cs)
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1581,6 +1581,17 @@
+     return gt_get_countervalue(env) - offset;
+ }
+ 
++/*
++ * True for the counter reads (CNTPCT*, CNTVCT*). Without icount they only
++ * read QEMU_CLOCK_VIRTUAL (cpu_get_clock: seqlock, safe from any thread)
++ * and this CPU's offsets, so they do not need the BQL that ARM_CP_IO
++ * makes helper_get_cp_reg64 take (ARM_CP_IO is there for icount).
++ */
++bool arm_gt_is_counter_read(const ARMCPRegInfo *ri)
++{
++    return ri->readfn == gt_cnt_read || ri->readfn == gt_virt_cnt_read;
++}
++
+ static void gt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           int timeridx,
+                           uint64_t value)
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1982,6 +1982,8 @@
+ 
+ /* Return the current value of the system counter in ticks */
+ uint64_t gt_get_countervalue(CPUARMState *env);
++struct ARMCPRegInfo;
++bool arm_gt_is_counter_read(const struct ARMCPRegInfo *ri);
+ /*
+  * Return the currently applicable offset between the system counter
+  * and the counter for the specified timer, as used for direct register
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -26,6 +26,7 @@
+ #include "accel/tcg/cpu-loop.h"
+ #include "accel/tcg/probe.h"
+ #include "cpregs.h"
++#include "exec/icount.h"
+ 
+ #define SIGNBIT (uint32_t)0x80000000
+ #define SIGNBIT64 ((uint64_t)1 << 63)
+@@ -1278,7 +1279,9 @@
+     const ARMCPRegInfo *ri = rip;
+     uint64_t res;
+ 
+-    if (ri->type & ARM_CP_IO) {
++    if ((ri->type & ARM_CP_IO) &&
++        !(env_archcpu(env)->cnt_no_bql && !icount_enabled() &&
++          arm_gt_is_counter_read(ri))) {
+         bql_lock();
+         res = ri->readfn(env, ri);
+         bql_unlock();

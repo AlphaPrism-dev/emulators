@@ -1,0 +1,439 @@
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -129,6 +129,8 @@
+ };
+ typedef struct SDHCIState SDHCIState;
+ 
++void sdhci_kick_dma_ready(SDHCIState *s);
++
+ /*
+  * Controller does not provide transfer-complete interrupt when not
+  * busy.
+--- a/hw/sd/sdhci-internal.h
++++ b/hw/sd/sdhci-internal.h
+@@ -44,9 +44,11 @@
+ #define SDHC_TRNS_BLK_CNT_EN           0x0002
+ #define SDHC_TRNS_ACMD12               0x0004
+ #define SDHC_TRNS_ACMD23               0x0008 /* since v3 */
++#define SDHC_TRNS_ACMD_MASK            (SDHC_TRNS_ACMD12 | SDHC_TRNS_ACMD23)
+ #define SDHC_TRNS_READ                 0x0010
+ #define SDHC_TRNS_MULTI                0x0020
+ #define SDHC_TRNMOD_MASK               0x0037
++#define SDHC_TRNMOD_V3_MASK            0x003f
+ 
+ /* R/W Command Register 0x0 */
+ #define SDHC_CMDREG                    0x0E
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -340,16 +340,67 @@
+ 
+ /*
+  * Virtual-time bound for a card-bound ADMA descriptor whose producer has
+- * not filled the crypt window yet.  The normal path is one 100 ns retry.
++ * not filled the crypt window yet.  Producer writes wake transfer_timer
++ * immediately via sdhci_kick_dma_ready(); this deadline only catches a
++ * genuinely stalled producer (below emmc.ko's 6.01 s software timeout).
+  */
+-#define SDHC_DMA_READY_TIMEOUT_NS (10 * SCALE_MS)
++#define SDHC_DMA_READY_TIMEOUT_NS (2000 * SCALE_MS)
++
++static inline bool sdhci_v4_enabled(const SDHCIState *s)
++{
++    return s->v4_blkcnt32 && (s->hostctl2 & R_SDHC_HOSTCTL2_VERSION4_MASK);
++}
+ 
++static inline bool sdhci_use_blkcnt32(const SDHCIState *s)
++{
++    return sdhci_v4_enabled(s) && s->blkcnt == 0;
++}
++
++static inline uint32_t sdhci_get_blkcnt(const SDHCIState *s)
++{
++    return sdhci_use_blkcnt32(s) ? s->sdmasysad : s->blkcnt;
++}
++
++static inline void sdhci_dec_blkcnt(SDHCIState *s)
++{
++    if (sdhci_use_blkcnt32(s)) {
++        s->sdmasysad--;
++    } else {
++        s->blkcnt--;
++    }
++}
++
++static inline uint16_t sdhci_auto_cmd_mode(const SDHCIState *s)
++{
++    uint16_t mode = s->trnmod & SDHC_TRNS_ACMD_MASK;
++
++    if (mode == SDHC_TRNS_ACMD_MASK) {
++        if (!sdhci_v4_enabled(s)) {
++            return 0; /* Reserved in SDHCI v3.00 */
++        }
++        return (s->hostctl2 & R_SDHC_HOSTCTL2_CMD23_ENA_MASK)
++               ? SDHC_TRNS_ACMD23 : SDHC_TRNS_ACMD12;
++    }
++    if (mode == SDHC_TRNS_ACMD23 && s->sd_spec_version < 3) {
++        return 0;
++    }
++    return mode;
++}
++
++void sdhci_kick_dma_ready(SDHCIState *s)
++{
++    if (s && s->dma_ready_deadline_ns && timer_pending(s->transfer_timer)) {
++        timer_mod(s->transfer_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    }
++}
++
+ static void sdhci_send_command(SDHCIState *s)
+ {
+     SDRequest request;
+     uint8_t response[16];
+     size_t rlen;
+     bool timeout = false;
++    bool acmd23_ok = false;
+ 
+     s->errintsts = 0;
+     s->acmd12errsts = 0;
+@@ -357,13 +408,57 @@
+     request.cmd = s->cmdreg >> 8;
+     request.arg = s->argument;
+ 
++    /*
++     * Auto-CMD23 (SDHCI v3/v4): issue CMD23 SET_BLOCK_COUNT before
++     * multi-block CMD18/CMD25; on error set ACMD12ERRSTS.TIMEOUT_ERR
++     * (bit 1; bits 0 & 7 clear per Table 2-25) and abort before CMD18/25.
++     */
++    if (sdhci_auto_cmd_mode(s) == SDHC_TRNS_ACMD23 &&
++        (s->cmdreg & SDHC_CMD_DATA_PRESENT) &&
++        (s->trnmod & SDHC_TRNS_MULTI) &&
++        (request.cmd == 18 || request.cmd == 25)) {
++        if (!sdhci_v4_enabled(s) && (s->trnmod & SDHC_TRNS_DMA) &&
++            SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "sdhci: Auto-CMD23 invalid with SDMA in v3 mode\n");
++            s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
++            if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
++                s->errintsts |= SDHC_EIS_CMD12ERR;
++                s->norintsts |= SDHC_NIS_ERR;
++            }
++            sdhci_update_irq(s);
++            return;
++        }
++        SDRequest req23 = {
++            .cmd = 23,
++            .arg = sdhci_v4_enabled(s) ? sdhci_get_blkcnt(s) : s->sdmasysad,
++        };
++        uint8_t rsp23[16];
++        if (sdbus_do_command(&s->sdbus, &req23, rsp23, sizeof(rsp23)) == 4) {
++            s->rspreg[3] = ldl_be_p(rsp23);
++            acmd23_ok = true;
++        } else {
++            trace_sdhci_error("timeout waiting for Auto CMD23 response");
++            s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
++            if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
++                s->errintsts |= SDHC_EIS_CMD12ERR;
++                s->norintsts |= SDHC_NIS_ERR;
++            }
++            sdhci_update_irq(s);
++            return;
++        }
++    }
++
+     trace_sdhci_send_command(request.cmd, request.arg);
+     rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
+ 
+     if (s->cmdreg & SDHC_CMD_RESPONSE) {
+         if (rlen == 4) {
+             s->rspreg[0] = ldl_be_p(response);
+-            s->rspreg[1] = s->rspreg[2] = s->rspreg[3] = 0;
++            s->rspreg[1] = s->rspreg[2] = 0;
++            if (!acmd23_ok) {
++                s->rspreg[3] = 0;
++            }
+             trace_sdhci_response4(s->rspreg[0]);
+         } else if (rlen == 16) {
+             s->rspreg[0] = ldl_be_p(&response[11]);
+@@ -415,7 +510,7 @@
+ {
+     s->dma_ready_deadline_ns = 0;
+     /* Automatically send CMD12 to stop transfer if AutoCMD12 enabled */
+-    if ((s->trnmod & SDHC_TRNS_ACMD12) != 0) {
++    if (sdhci_auto_cmd_mode(s) == SDHC_TRNS_ACMD12) {
+         SDRequest request;
+         uint8_t response[16];
+         size_t rlen;
+@@ -466,7 +561,7 @@
+     const uint16_t blk_size = s->blksize & BLOCK_SIZE_MASK;
+ 
+     if ((s->trnmod & SDHC_TRNS_MULTI) &&
+-            (s->trnmod & SDHC_TRNS_BLK_CNT_EN) && (s->blkcnt == 0)) {
++            (s->trnmod & SDHC_TRNS_BLK_CNT_EN) && (sdhci_get_blkcnt(s) == 0)) {
+         return;
+     }
+ 
+@@ -494,7 +589,7 @@
+ 
+     /* Clear DAT line active status if that was the last block */
+     if ((s->trnmod & SDHC_TRNS_MULTI) == 0 ||
+-            ((s->trnmod & SDHC_TRNS_MULTI) && s->blkcnt == 1)) {
++            ((s->trnmod & SDHC_TRNS_MULTI) && sdhci_get_blkcnt(s) == 1)) {
+         s->prnsts &= ~SDHC_DAT_LINE_ACTIVE;
+     }
+ 
+@@ -503,7 +598,7 @@
+      * data - generate Block Event interrupt
+      */
+     if (s->stopped_state == sdhc_gap_read && (s->trnmod & SDHC_TRNS_MULTI) &&
+-            s->blkcnt != 1)    {
++            sdhci_get_blkcnt(s) != 1)    {
+         s->prnsts &= ~SDHC_DAT_LINE_ACTIVE;
+         if (s->norintstsen & SDHC_EISEN_BLKGAP) {
+             s->norintsts |= SDHC_EIS_BLKGAP;
+@@ -537,12 +632,12 @@
+             s->data_count = 0;  /* next buff read must start at position [0] */
+ 
+             if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
+-                s->blkcnt--;
++                sdhci_dec_blkcnt(s);
+             }
+ 
+             /* if that was the last block of data */
+             if ((s->trnmod & SDHC_TRNS_MULTI) == 0 ||
+-                ((s->trnmod & SDHC_TRNS_BLK_CNT_EN) && (s->blkcnt == 0)) ||
++                ((s->trnmod & SDHC_TRNS_BLK_CNT_EN) && (sdhci_get_blkcnt(s) == 0)) ||
+                  /* stop at gap request */
+                 (s->stopped_state == sdhc_gap_read &&
+                  !(s->prnsts & SDHC_DAT_LINE_ACTIVE))) {
+@@ -569,10 +664,10 @@
+     }
+ 
+     if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
+-        if (s->blkcnt == 0) {
++        if (sdhci_get_blkcnt(s) == 0) {
+             return;
+         } else {
+-            s->blkcnt--;
++            sdhci_dec_blkcnt(s);
+         }
+     }
+ 
+@@ -584,7 +679,7 @@
+     /* Finish transfer if that was the last block of data */
+     if ((s->trnmod & SDHC_TRNS_MULTI) == 0 ||
+             ((s->trnmod & SDHC_TRNS_MULTI) &&
+-            (s->trnmod & SDHC_TRNS_BLK_CNT_EN) && (s->blkcnt == 0))) {
++            (s->trnmod & SDHC_TRNS_BLK_CNT_EN) && (sdhci_get_blkcnt(s) == 0))) {
+         sdhci_end_transfer(s);
+     } else if (s->norintstsen & SDHC_NISEN_WBUFRDY) {
+         s->norintsts |= SDHC_NIS_WBUFRDY;
+@@ -592,7 +687,7 @@
+ 
+     /* Generate Block Gap Event if requested and if not the last block */
+     if (s->stopped_state == sdhc_gap_write && (s->trnmod & SDHC_TRNS_MULTI) &&
+-            s->blkcnt > 0) {
++            sdhci_get_blkcnt(s) > 0) {
+         s->prnsts &= ~SDHC_DOING_WRITE;
+         if (s->norintstsen & SDHC_EISEN_BLKGAP) {
+             s->norintsts |= SDHC_EIS_BLKGAP;
+@@ -852,7 +947,7 @@
+     MemTxResult res = MEMTX_ERROR;
+     int i;
+ 
+-    if (s->trnmod & SDHC_TRNS_BLK_CNT_EN && !s->blkcnt) {
++    if (s->trnmod & SDHC_TRNS_BLK_CNT_EN && !sdhci_get_blkcnt(s)) {
+         /* Stop Multiple Transfer */
+         sdhci_end_transfer(s);
+         return;
+@@ -939,8 +1034,8 @@
+                     if (s->data_count == block_size) {
+                         s->data_count = 0;
+                         if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
+-                            s->blkcnt--;
+-                            if (s->blkcnt == 0) {
++                            sdhci_dec_blkcnt(s);
++                            if (sdhci_get_blkcnt(s) == 0) {
+                                 break;
+                             }
+                         }
+@@ -948,6 +1043,46 @@
+                 }
+             } else {
+                 s->prnsts |= SDHC_DOING_WRITE;
++                /*
++                 * Check producer readiness atomically for the whole descriptor
++                 * before touching sdbus_write_data/blkcnt so defer+retry never
++                 * replays partial blocks. Arm one deadline timer and let the
++                 * producer wake immediately via sdhci_kick_dma_ready().
++                 */
++                if (s->dma_ready &&
++                    !s->dma_ready(s->dma_ready_opaque, dscr.addr, length)) {
++                    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++                    if (!s->dma_ready_deadline_ns) {
++                        s->dma_ready_deadline_ns =
++                            now + SDHC_DMA_READY_TIMEOUT_NS;
++                        qemu_log_mask(LOG_UNIMP,
++                                      "sdhci: DMA source 0x%" HWADDR_PRIx
++                                      " len %u not ready; descriptor deferred\n",
++                                      (hwaddr)dscr.addr, length);
++                    } else if (now >= s->dma_ready_deadline_ns) {
++                        qemu_log_mask(LOG_GUEST_ERROR,
++                                      "sdhci: DMA source 0x%" HWADDR_PRIx
++                                      " not ready at timeout; ADMA error\n",
++                                      (hwaddr)dscr.addr);
++                        s->admaerr &= ~SDHC_ADMAERR_STATE_MASK;
++                        s->admaerr |= SDHC_ADMAERR_STATE_ST_TFR;
++                        if (s->errintstsen & SDHC_EISEN_ADMAERR) {
++                            s->errintsts |= SDHC_EIS_ADMAERR;
++                            s->norintsts |= SDHC_NIS_ERR;
++                        }
++                        s->prnsts &= ~(SDHC_DOING_READ |
++                                       SDHC_DOING_WRITE |
++                                       SDHC_DAT_LINE_ACTIVE |
++                                       SDHC_DATA_INHIBIT);
++                        s->dma_ready_deadline_ns = 0;
++                        sdhci_update_irq(s);
++                        return;
++                    }
++                    timer_mod(s->transfer_timer, s->dma_ready_deadline_ns);
++                    return;
++                }
++                s->dma_ready_deadline_ns = 0;
+                 while (length) {
+                     begin = s->data_count;
+                     if ((length + begin) < block_size) {
+@@ -957,44 +1092,6 @@
+                         s->data_count = block_size;
+                         length -= block_size - begin;
+                     }
+-                    if (s->dma_ready &&
+-                        !s->dma_ready(s->dma_ready_opaque, dscr.addr,
+-                                      s->data_count - begin)) {
+-                        /* Retry this element from its start next tick. */
+-                        s->data_count = begin;
+-                        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-
+-                        if (!s->dma_ready_deadline_ns) {
+-                            s->dma_ready_deadline_ns =
+-                                now + SDHC_DMA_READY_TIMEOUT_NS;
+-                            qemu_log_mask(LOG_UNIMP,
+-                                          "sdhci: DMA source 0x%" HWADDR_PRIx
+-                                          " not ready; descriptor deferred\n",
+-                                          (hwaddr)dscr.addr);
+-                        } else if (now >= s->dma_ready_deadline_ns) {
+-                            qemu_log_mask(LOG_GUEST_ERROR,
+-                                          "sdhci: DMA source 0x%" HWADDR_PRIx
+-                                          " not ready at timeout; ADMA error\n",
+-                                          (hwaddr)dscr.addr);
+-                            s->admaerr &= ~SDHC_ADMAERR_STATE_MASK;
+-                            s->admaerr |= SDHC_ADMAERR_STATE_ST_TFR;
+-                            if (s->errintstsen & SDHC_EISEN_ADMAERR) {
+-                                s->errintsts |= SDHC_EIS_ADMAERR;
+-                                s->norintsts |= SDHC_NIS_ERR;
+-                            }
+-                            s->prnsts &= ~(SDHC_DOING_READ |
+-                                           SDHC_DOING_WRITE |
+-                                           SDHC_DAT_LINE_ACTIVE |
+-                                           SDHC_DATA_INHIBIT);
+-                            s->dma_ready_deadline_ns = 0;
+-                            sdhci_update_irq(s);
+-                            return;
+-                        }
+-                        timer_mod(s->transfer_timer,
+-                                  now + SDHC_TRANSFER_DELAY);
+-                        return;
+-                    }
+-                    s->dma_ready_deadline_ns = 0;
+                     attrs = sdhci_dma_attrs(s, dscr.addr,
+                                              s->data_count - begin);
+                     res = dma_memory_read(s->dma_as, dscr.addr,
+@@ -1009,8 +1106,8 @@
+                         sdbus_write_data(&s->sdbus, s->fifo_buffer, block_size);
+                         s->data_count = 0;
+                         if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
+-                            s->blkcnt--;
+-                            if (s->blkcnt == 0) {
++                            sdhci_dec_blkcnt(s);
++                            if (sdhci_get_blkcnt(s) == 0) {
+                                 break;
+                             }
+                         }
+@@ -1052,11 +1149,11 @@
+ 
+         /* ADMA transfer terminates if blkcnt == 0 or by END attribute */
+         if (((s->trnmod & SDHC_TRNS_BLK_CNT_EN) &&
+-                    (s->blkcnt == 0)) || (dscr.attr & SDHC_ADMA_ATTR_END)) {
++                    (sdhci_get_blkcnt(s) == 0)) || (dscr.attr & SDHC_ADMA_ATTR_END)) {
+             trace_sdhci_adma_transfer_completed();
+             if (length || ((dscr.attr & SDHC_ADMA_ATTR_END) &&
+                 (s->trnmod & SDHC_TRNS_BLK_CNT_EN) &&
+-                s->blkcnt != 0)) {
++                sdhci_get_blkcnt(s) != 0)) {
+                 trace_sdhci_error("SD/MMC host ADMA length mismatch");
+                 s->admaerr |= SDHC_ADMAERR_LENGTH_MISMATCH |
+                         SDHC_ADMAERR_STATE_ST_TFR;
+@@ -1178,10 +1275,6 @@
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
+-        if (s->v4_blkcnt32 && (s->hostctl2 & (1 << 12))) {
+-            ret = s->blkcnt;
+-            break;
+-        }
+         ret = s->sdmasysad;
+         break;
+     case SDHC_BLKSIZE:
+@@ -1329,18 +1422,10 @@
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
+-        if (s->v4_blkcnt32 && (s->hostctl2 & (1 << 12))) {
+-            /* SD Host Controller v4: 32-bit Block Count register */
++        if (sdhci_v4_enabled(s)) {
++            /* SD Host Controller v4: 32-bit Block Count register (separate from 0x06) */
+             if (!TRANSFERRING_DATA(s->prnsts)) {
+-                uint32_t cnt = s->blkcnt;
+-
+-                MASKED_WRITE(cnt, mask, value);
+-                if (cnt > 0xFFFF) {
+-                    qemu_log_mask(LOG_GUEST_ERROR, "sdhci: v4 block count "
+-                                  "0x%x above 0xffff clamped\n", cnt);
+-                    cnt = 0xFFFF;
+-                }
+-                s->blkcnt = cnt;
++                MASKED_WRITE(s->sdmasysad, mask, value);
+             }
+             break;
+         }
+@@ -1404,7 +1489,11 @@
+             mask |= 0xffff;
+         }
+ 
+-        MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
++        {
++            uint16_t trnmod_mask = (s->sd_spec_version >= 3)
++                                   ? SDHC_TRNMOD_V3_MASK : SDHC_TRNMOD_MASK;
++            MASKED_WRITE(s->trnmod, mask, value & trnmod_mask);
++        }
+         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
+ 
+         /* Writing to the upper byte of CMDREG triggers SD command generation */
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2499,6 +2499,7 @@
+         case sd_transfer_state:
+ 
+             if (!address_in_range(sd, "READ_BLOCK", addr, sd_blk_len(sd))) {
++                sd->multi_blk_cnt = 0;
+                 return sd_r1;
+             }
+ 
+@@ -2520,6 +2521,7 @@
+ 
+             if (!address_in_range(sd, "WRITE_BLOCK", addr,
+                                   sd_blk_len(sd))) {
++                sd->multi_blk_cnt = 0;
+                 return sd_r1;
+             }
+ 

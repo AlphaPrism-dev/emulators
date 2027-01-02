@@ -1,0 +1,126 @@
+--- a/hw/sd/sd.c	2026-12-01 05:08:35
++++ b/hw/sd/sd.c	2026-12-01 05:08:35
+@@ -165,6 +165,7 @@
+     uint8_t ssr_speed_class;   /* SD Status SPEED_CLASS code, 0 = class 0 */
+     uint8_t ssr_uhs_grade;     /* UHS_SPEED_GRADE: 0, 1 (U1) or 3 (U3) */
+     uint8_t ssr_video_class;   /* VIDEO_SPEED_CLASS: 0, 6, 10, 30, 60, 90 */
++    bool uhs_i;                /* answer S18R, CMD11, SDR50/SDR104 like a UHS-I card */
+     uint64_t boot_part_size;
+     uint64_t rpmb_part_size;
+     BlockBackend *blk;
+@@ -341,6 +342,14 @@
+     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
+     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
+         break;
++    case 1650 ... 1950: /* SD_VOLTAGE_1_8V */
++        if (sd->uhs_i) {
++            /* end of the CMD11 switch: the card releases CMD/DAT high at 1.8 V */
++            sd->dat_lines = 0xf;
++            sd->cmd_line = true;
++            break;
++        }
++        /* fallthrough */
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "SD card voltage not supported: %.3fV",
+                       millivolts / 1000.f);
+@@ -448,6 +457,9 @@
+         sd->scr[2] |= 1 << 7;   /* Spec Version 3.0X */
+     }
+     sd->scr[3] = 0x00;
++    if (sd->uhs_i) {
++        sd->scr[3] |= 0x02;     /* CMD_SUPPORT: CMD23 (SCR bit 33), required for SDR104 */
++    }
+     /* reserved for manufacturer usage */
+     sd->scr[4] = 0x00;
+     sd->scr[5] = 0x00;
+@@ -1473,6 +1485,9 @@
+     sd->data[11] = 0x43;
+     sd->data[12] = 0x80;    /* Supported group 1 functions */
+     sd->data[13] = 0x03;
++    if (sd->uhs_i) {
++        sd->data[13] = 0x0f;    /* group 1: SDR12/SDR25/SDR50/SDR104 (no DDR50) */
++    }
+ 
+     memset(&sd->data[14], 0, 3);
+     for (i = 0; i < 6; i ++) {
+@@ -2304,6 +2319,13 @@
+         }
+     }
+ 
++    if (sd->uhs_i && FIELD_EX32(sd->ocr, OCR, CARD_POWER_UP)) {
++        /* S18A answers S18R; only SDHC/SDXC cards are UHS-I */
++        sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8,
++                             FIELD_EX32(req.arg, OCR, ACCEPT_SWITCH_1V8) &&
++                             FIELD_EX32(sd->ocr, OCR, CARD_CAPACITY));
++    }
++
+     if (sd_is_spi(sd)) {
+         sd->state = sd_ready_state;
+         return sd_r1;
+@@ -2318,7 +2340,23 @@
+             sd->state = sd_ready_state;
+         }
+         return sd_r3;
++    }
++}
++
++/* CMD11 */
++static sd_rsp_type_t sd_cmd_VOLTAGE_SWITCH(SDState *sd, SDRequest req)
++{
++    if (!sd->uhs_i) {
++        return sd_cmd_optional(sd, req);
++    }
++    if (sd->state != sd_ready_state ||
++        !FIELD_EX32(sd->ocr, OCR, ACCEPT_SWITCH_1V8)) {
++        return sd_invalid_state_for_cmd(sd, req);
+     }
++    /* the card drives CMD/DAT low until the host switches to 1.8 V */
++    sd->dat_lines = 0;
++    sd->cmd_line = false;
++    return sd_r1;
+ }
+ 
+ /* ACMD42 */
+@@ -2973,7 +3011,7 @@
+         [8]  = {0,  sd_bcr,  "SEND_IF_COND", sd_cmd_SEND_IF_COND},
+         [9]  = {0,  sd_ac,   "SEND_CSD", sd_cmd_SEND_CSD},
+         [10] = {0,  sd_ac,   "SEND_CID", sd_cmd_SEND_CID},
+-        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_optional},
++        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_VOLTAGE_SWITCH},
+         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
+         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
+         [15] = {0,  sd_ac,   "GO_INACTIVE_STATE", sd_cmd_GO_INACTIVE_STATE},
+@@ -3221,6 +3259,7 @@
+     DEFINE_PROP_UINT8("ssr-speed-class", SDState, ssr_speed_class, 0),
+     DEFINE_PROP_UINT8("ssr-uhs-grade", SDState, ssr_uhs_grade, 0),
+     DEFINE_PROP_UINT8("ssr-video-class", SDState, ssr_video_class, 0),
++    DEFINE_PROP_BOOL("uhs-i", SDState, uhs_i, false),
+ };
+ 
+ static const Property emmc_properties[] = {
+--- a/hw/sd/sdhci.c	2026-12-01 05:08:35
++++ b/hw/sd/sdhci.c	2026-12-01 05:08:35
+@@ -431,10 +431,8 @@
+         return;
+     }
+ 
+-    if (!FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+-        /* Device is not in tuning */
+-        sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+-    }
++    /* always drain the card: a tuning CMD19 must leave it in transfer state */
++    sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+ 
+     if (FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+         /* Device is in tuning */
+@@ -442,6 +440,10 @@
+         s->hostctl2 |= R_SDHC_HOSTCTL2_SAMPLING_CLKSEL_MASK;
+         s->prnsts &= ~(SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ |
+                        SDHC_DATA_INHIBIT);
++        /* spec: Buffer Read Ready for each tuning block; drivers wait for it */
++        if (s->norintstsen & SDHC_NISEN_RBUFRDY) {
++            s->norintsts |= SDHC_NIS_RBUFRDY;
++        }
+         goto read_done;
+     }
+ 
