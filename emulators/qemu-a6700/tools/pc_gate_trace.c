@@ -57,6 +57,9 @@
  *                  read "unreadable" on a QEMU without the patch and in AArch64 state (fail
  *                  closed). With the patch, an aarch64-core name read while the vCPU is in AArch32
  *                  state logs "<name>=stale(aa32)" instead of a value.
+ *                  M-profile vCPUs (Darwin, Cortex-M3): regs= and deref= take r0..r12, sp, lr, pc, xpsr
+ *                  (and msp, psp, primask, control, basepri, faultmask); they need no AArch32 view.
+ *                  PC-only gates work on every machine.
  *   out=<path>     output file (default stderr)
  *   icount=on|off  count executed instructions per vCPU with one inline add per translation
  *                  block (default on); counts are exact at TB start, so a hit is accurate to

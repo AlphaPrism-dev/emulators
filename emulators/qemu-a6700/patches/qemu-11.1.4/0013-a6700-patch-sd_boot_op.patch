@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 13/19] a6700 patch sd_boot_op
+
+---
+ hw/sd/sd.c            | 83 ++++++++++++++++++++++++++++++++++++++++++-
+ hw/sd/sdhci.c         | 37 ++++++++++++++++++-
+ include/hw/sd/sdhci.h |  5 +++
+ 3 files changed, 123 insertions(+), 2 deletions(-)
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 3683b08..a2c12d7 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -167,6 +167,12 @@ struct SDState {
+     BlockBackend *blk;
+     uint8_t boot_config;
+     uint8_t ext_csd_rev;
++    /* a6700 (patch_sd_boot_op.py, E6700010): opt-in boot operation and Sleep fixes */
++    bool a6700_boot_op;
++    bool a6700_sleep_fix;
++    bool a6700_boot_active;
++    uint64_t a6700_boot_pos;
++    uint64_t a6700_boot_end;
+     bool a6700_real_geometry;   /* a6700-real-geometry: live Samsung eMMC CID/CSD/EXT_CSD (plan C) */
+ 
+     const SDProto *proto;
+@@ -365,6 +371,13 @@ static enum SDCardModes sd_mode(SDState *sd)
+     case sd_programming_state:
+     case sd_disconnect_state:
+         return sd_data_transfer_mode;
++    case sd_bus_test_state:
++    case sd_sleep_state:
++        /* a6700 (patch_sd_boot_op.py): eMMC data transfer mode states, opt-in */
++        if (sd->a6700_sleep_fix) {
++            return sd_data_transfer_mode;
++        }
++        g_assert_not_reached();
+     default:
+         g_assert_not_reached();
+     }
+@@ -974,6 +987,7 @@ static void sd_reset(DeviceState *dev)
+     sect = sd_addr_to_wpnum(size) + 1;
+ 
+     sd->state = sd_idle_state;
++    sd->a6700_boot_active = false;   /* a6700 (patch_sd_boot_op.py) */
+ 
+     /* card registers */
+     sd->rca = sd_is_emmc(sd) ? 0x0001 : 0x0000;
+@@ -1702,6 +1716,45 @@ static sd_rsp_type_t sd_cmd_to_sendingdata(SDState *sd, SDRequest req,
+     return sd_r1;
+ }
+ 
++/*
++ * a6700 (patch_sd_boot_op.py, E6700010): eMMC boot operation. CMD0 0xFFFFFFFA streams the
++ * boot area enabled by PARTITION_CONFIG[5:3] from its first byte until the next CMD0.
++ */
++static void a6700_emmc_boot_start(SDState *sd)
++{
++    unsigned part = (sd->ext_csd[EXT_CSD_PART_CONFIG] >> 3) & 7;
++    uint64_t base;
++
++    switch (part) {
++    case 1:
++        base = 0;
++        sd->a6700_boot_end = sd->boot_part_size;
++        break;
++    case 2:
++        base = sd->boot_part_size;
++        sd->a6700_boot_end = sd->boot_part_size * 2;
++        break;
++    case 7:
++        base = sd->boot_part_size * 2 + sd->rpmb_part_size;
++        sd->a6700_boot_end = base + sd->size;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "SD: boot operation with BOOT_PARTITION_ENABLE %u:"
++                      " no boot data\n", part);
++        return;
++    }
++    if (sd->a6700_boot_end <= base) {
++        qemu_log_mask(LOG_GUEST_ERROR, "SD: boot operation: boot area %u is empty\n", part);
++        return;
++    }
++    sd->a6700_boot_pos = base;
++    sd->a6700_boot_active = true;
++    sd->data_offset = 0;
++    sd->state = sd_sendingdata_state;
++    qemu_log_mask(LOG_UNIMP, "SD: boot operation: streaming boot area %u, drive bytes "
++                  "0x%" PRIx64 "..0x%" PRIx64 "\n", part, base, sd->a6700_boot_end);
++}
++
+ /* CMD0 */
+ static sd_rsp_type_t sd_cmd_GO_IDLE_STATE(SDState *sd, SDRequest req)
+ {
+@@ -1718,6 +1771,10 @@ static sd_rsp_type_t sd_cmd_GO_IDLE_STATE(SDState *sd, SDRequest req)
+         sd->state = sd_idle_state;
+         sd_reset(DEVICE(sd));
+     }
++    if (sd->a6700_boot_op && sd_is_emmc(sd) && req.arg == 0xFFFFFFFAu &&
++        sd->state == sd_idle_state) {
++        a6700_emmc_boot_start(sd);   /* a6700 (patch_sd_boot_op.py) */
++    }
+ 
+     return sd_is_spi(sd) ? sd_r1 : sd_r0;
+ }
+@@ -2601,7 +2658,8 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
+         req->cmd &= 0x3f;
+     }
+ 
+-    if (sd->state == sd_sleep_state && req->cmd) {
++    if (sd->state == sd_sleep_state && req->cmd &&
++        !(sd->a6700_sleep_fix && req->cmd == 5)) {   /* a6700: CMD5 awake */
+         qemu_log_mask(LOG_GUEST_ERROR, "SD: Card is sleeping\n");
+         rtype = sd_r0;
+         goto send_response;
+@@ -2927,6 +2985,27 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+         return length;
+     }
+ 
++    if (sd->a6700_boot_active) {
++        /* a6700 (patch_sd_boot_op.py): boot operation stream, one byte per call */
++        if (sd->a6700_boot_pos >= sd->a6700_boot_end) {
++            qemu_log_mask(LOG_GUEST_ERROR, "SD: boot operation read past the boot area\n");
++            *value = dummy_byte;
++            return 1;
++        }
++        if (sd->data_offset == 0) {
++            trace_sdcard_read_block(sd->a6700_boot_pos, 512);
++            if (blk_pread(sd->blk, sd->a6700_boot_pos, 512, sd->data, 0) < 0) {
++                fprintf(stderr, "sd_read_data: boot operation read error on host side\n");
++            }
++        }
++        *value = sd->data[sd->data_offset++];
++        if (sd->data_offset >= 512) {
++            sd->a6700_boot_pos += 512;
++            sd->data_offset = 0;
++        }
++        return 1;
++    }
++
+     blk_len = sd_blk_len(sd);
+ 
+     trace_sdcard_read_data(sd->proto->name,
+@@ -3324,6 +3403,8 @@ static const Property emmc_properties[] = {
+     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
+     DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 0),
++    DEFINE_PROP_BOOL("a6700-boot-op", SDState, a6700_boot_op, false),
++    DEFINE_PROP_BOOL("a6700-sleep-fix", SDState, a6700_sleep_fix, false),
+     DEFINE_PROP_BOOL("a6700-real-geometry", SDState, a6700_real_geometry, false),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
+     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 1ba32c3..61b5160 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -308,6 +308,9 @@ static void sdhci_reset(SDHCIState *s)
+     s->stopped_state = sdhc_not_stopped;
+     s->dma_ready_deadline_ns = 0;
+     s->pending_insert_state = false;
++    s->a6700_boot_active = false;   /* a6700 (patch_sd_boot_op.py) */
++    s->a6700_boot_paused = false;
++    s->a6700_bootctl = 0;
+     if (object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_BE) ||
+             object_dynamic_cast(OBJECT(s), TYPE_FSL_ESDHC_LE)) {
+         s->norintstsen = 0x013f;
+@@ -397,6 +400,15 @@ static void sdhci_send_command(SDHCIState *s)
+         s->data_count = 0;
+         sdhci_data_transfer(s);
+     }
++    /* a6700 (patch_sd_boot_op.py, E6700010): boot data follows CMD0 0xFFFFFFFA */
++    if (s->a6700_boot_op && request.cmd == 0 && request.arg == 0xFFFFFFFAu &&
++        (s->a6700_bootctl & 0x40) && (s->blksize & BLOCK_SIZE_MASK) &&
++        (s->trnmod & SDHC_TRNS_DMA) && (s->trnmod & SDHC_TRNS_READ)) {
++        s->a6700_boot_active = true;
++        s->a6700_boot_paused = false;
++        s->data_count = 0;
++        sdhci_data_transfer(s);
++    }
+ }
+ 
+ static void sdhci_end_transfer(SDHCIState *s)
+@@ -433,6 +445,13 @@ static void sdhci_end_transfer(SDHCIState *s)
+     if (s->norintstsen & SDHC_NISEN_TRSCMP) {
+         s->norintsts |= SDHC_NIS_TRSCMP;
+     }
++    if (s->a6700_boot_active) {
++        /* a6700 (patch_sd_boot_op.py): boot chunk done, status bit 14, stream paused */
++        if (s->norintstsen & 0x4000) {
++            s->norintsts |= 0x4000;
++        }
++        s->a6700_boot_paused = true;
++    }
+ 
+     sdhci_update_irq(s);
+ }
+@@ -1191,7 +1210,7 @@ static uint64_t sdhci_read(void *opaque, hwaddr offset, unsigned size)
+         break;
+     case SDHC_HOSTCTL:
+         ret = s->hostctl1 | (s->pwrcon << 8) | (s->blkgap << 16) |
+-              (s->wakcon << 24);
++              ((uint32_t)s->a6700_bootctl << 16) | (s->wakcon << 24);
+         break;
+     case SDHC_CLKCON:
+         ret = s->clkcon | (s->timeoutcon << 16);
+@@ -1401,6 +1420,14 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+     case SDHC_HOSTCTL:
+         if (!(mask & 0xFF0000)) {
+             sdhci_blkgap_write(s, value >> 16);
++            if (s->a6700_boot_op) {
++                /* a6700 (patch_sd_boot_op.py): +0x2A bits 7:5, boot control */
++                s->a6700_bootctl = (value >> 16) & 0xE0;
++                if (!(s->a6700_bootctl & 0x40)) {
++                    s->a6700_boot_active = false;
++                    s->a6700_boot_paused = false;
++                }
++            }
+         }
+         MASKED_WRITE(s->hostctl1, mask, value);
+         MASKED_WRITE(s->pwrcon, mask >> 8, value >> 8);
+@@ -1421,6 +1448,13 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+         } else {
+             s->clkcon &= ~SDHC_CLOCK_INT_STABLE;
+         }
++        if (s->a6700_boot_active && s->a6700_boot_paused && !(mask & 0xFF) &&
++            (s->clkcon & SDHC_CLOCK_SDCLK_EN)) {
++            /* a6700 (patch_sd_boot_op.py): CLKCON write with SD clock enable resumes */
++            s->a6700_boot_paused = false;
++            s->data_count = 0;
++            sdhci_data_transfer(s);
++        }
+         break;
+     case SDHC_NORINTSTS:
+         if (s->norintstsen & SDHC_NISEN_CARDINT) {
+@@ -1696,6 +1730,7 @@ static const Property sdhci_sysbus_properties[] = {
+                      wp_inverted, false),
+     DEFINE_PROP_BOOL("adma64-16byte", SDHCIState,
+                      adma64_16byte, false),
++    DEFINE_PROP_BOOL("a6700-boot-op", SDHCIState, a6700_boot_op, false),
+     DEFINE_PROP_BOOL("v4-blkcnt32", SDHCIState, v4_blkcnt32, false),
+ };
+ 
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index e7c7241..b935ca4 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -99,6 +99,11 @@ struct SDHCIState {
+     uint8_t sd_spec_version;
+     uint8_t uhs_mode;
+     bool adma64_16byte;    /* Sony CXD90057: 16-byte ADMA2-64 stride */
++    /* a6700 (patch_sd_boot_op.py, E6700010): opt-in eMMC boot operation */
++    bool a6700_boot_op;
++    bool a6700_boot_active;
++    bool a6700_boot_paused;
++    uint8_t a6700_bootctl;     /* +0x2A bits 7:5 as written */
+     bool v4_blkcnt32;      /* opt-in: v4 32-bit block count at 0x00 */
+     /*
+      * Optional producer-readiness gate for card-bound ADMA descriptors

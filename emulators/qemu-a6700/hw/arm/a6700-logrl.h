@@ -40,8 +40,16 @@ typedef struct A6700LogRL {
 } A6700LogRL;
 
 static bool a6700_logrl_full;           /* log-level=full */
+
+/*
+ * The DMA330 exec-line limit of hw/dma/pl330.c (patch_pl330_exec_limit.py) is per process: each machine's
+ * log-level setter copies its level there, so log-level=full also writes every `pl330-reg: exec` line.
+ */
+extern bool a6700_pl330_log_full;
 static A6700LogRL *a6700_logrl_head;
-static bool a6700_logrl_registered;
+A6700_STATE_END
+static bool a6700_logrl_registered;     /* of this process: a loaded boot checkpoint leaves it */
+A6700_STATE_BEGIN
 
 static inline bool a6700_logrl_parse(const char *v, bool *full)
 {
@@ -103,10 +111,6 @@ static inline void a6700_logrl_register(A6700LogRL *rl)
 {
     rl->next = a6700_logrl_head;
     a6700_logrl_head = rl;
-    if (!a6700_logrl_registered) {
-        a6700_logrl_registered = true;
-        atexit(a6700_logrl_flush);
-    }
 }
 
 /*
@@ -127,6 +131,10 @@ static inline bool a6700_logrl_allow(A6700LogRL *rl, bool keyed, uint64_t k0, ui
     }
     if (!rl->total && !rl->shown) {
         a6700_logrl_register(rl);
+    }
+    if (!a6700_logrl_registered) {
+        a6700_logrl_registered = true;
+        atexit(a6700_logrl_flush);
     }
     rl->total++;
     if (!keyed) {

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 17 Dec 2026 00:00:00 +0000
+Subject: [PATCH 24/25] a6700 patch gic_eoir_idle
+
+Plan AQ: the Adam app's tick init (0xFE45F10..0xFE45F8C) sets the tick's Active bit through
+GICD_ISACTIVER, clears its pending state, enables INTID 27 and then writes GICC_EOIR = 27 while no
+interrupt is in service. A GIC-400 with EOImode 0 deactivates the ID on that write, so the tick then
+runs. QEMU's gic_complete_irq returned at once when nothing was running, so INTID 27 stayed Active
+and was never delivered. New GIC property "a6700-eoir-idle-deactivates" (bool, default false): when
+set, nothing is running and EOImode is 0, an EOIR write of an ID that is Active (GICD_ISACTIVER view)
+clears its Active bit and updates the GIC. The branch sits after the non-secure/group check, so a
+non-secure write of a Group 0 ID stays ignored, and returns before gic_drop_prio. With the property
+false nothing changes (the CP and AP GICs stay bit-identical). No vmstate field is added.
+
+Patch 0024 is applied after 0023 and before the build integration (0025).
+---
+ hw/intc/arm_gic.c                | 19 ++++++++++++++++++-
+ hw/intc/arm_gic_common.c         |  3 +++
+ include/hw/intc/arm_gic_common.h |  1 +
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/hw/intc/arm_gic.c b/hw/intc/arm_gic.c
+index a5c076a..dddf9db 100644
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -931,7 +931,7 @@ static void gic_complete_irq(GICState *s, int cpu, int irq, MemTxAttrs attrs)
+          */
+         return;
+     }
+-    if (s->running_priority[cpu] == 0x100) {
++    if (s->running_priority[cpu] == 0x100 && !s->a6700_eoir_idle_deactivates) {
+         return; /* No active IRQ.  */
+     }
+ 
+@@ -953,6 +953,23 @@ static void gic_complete_irq(GICState *s, int cpu, int irq, MemTxAttrs attrs)
+         return;
+     }
+ 
++    if (s->running_priority[cpu] == 0x100) {
++        /*
++         * a6700-eoir-idle-deactivates: an EOIR write while no interrupt is
++         * running.  With EOImode 0 a GIC-400 deactivates the written ID, which
++         * the Adam app's tick init relies on (it sets the tick's Active bit
++         * through GICD_ISACTIVER and then writes GICC_EOIR).  The ID must be
++         * Active as GICD_ISACTIVER reports it; any other write is ignored as
++         * before.  No priority is running, so nothing is dropped.
++         */
++        if (!gic_eoi_split(s, cpu, attrs) &&
++            GIC_DIST_TEST_ACTIVE(irq, irq < GIC_INTERNAL ? cm : ALL_CPU_MASK)) {
++            gic_clear_active(s, irq, cpu);
++            gic_update(s);
++        }
++        return;
++    }
++
+     /* Secure EOI with GICC_CTLR.AckCtl == 0 when the IRQ is a Group 1
+      * interrupt is UNPREDICTABLE. We choose to handle it as if AckCtl == 1,
+      * i.e. go ahead and complete the irq anyway.
+diff --git a/hw/intc/arm_gic_common.c b/hw/intc/arm_gic_common.c
+index fec5662..16efabb 100644
+--- a/hw/intc/arm_gic_common.c
++++ b/hw/intc/arm_gic_common.c
+@@ -371,6 +371,9 @@ static const Property arm_gic_common_properties[] = {
+     /* True if the GIC should implement the virtualization extensions */
+     DEFINE_PROP_BOOL("has-virtualization-extensions", GICState, virt_extn, 0),
+     DEFINE_PROP_UINT32("num-priority-bits", GICState, n_prio_bits, 8),
++    /* a6700: an EOIR write with nothing running deactivates an Active ID */
++    DEFINE_PROP_BOOL("a6700-eoir-idle-deactivates", GICState,
++                     a6700_eoir_idle_deactivates, false),
+ };
+ 
+ static void arm_gic_common_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/intc/arm_gic_common.h b/include/hw/intc/arm_gic_common.h
+index db7370a..791c21d 100644
+--- a/include/hw/intc/arm_gic_common.h
++++ b/include/hw/intc/arm_gic_common.h
+@@ -146,6 +146,7 @@ struct GICState {
+     bool security_extn;
+     bool virt_extn;
+     bool irq_reset_nonsecure; /* configure IRQs as group 1 (NS) on reset? */
++    bool a6700_eoir_idle_deactivates; /* a6700-eoir-idle-deactivates (arm_gic.c) */
+     int dev_fd; /* kvm device fd if backed by kvm vgic support */
+     Error *migration_blocker;
+ };

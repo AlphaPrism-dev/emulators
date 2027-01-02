@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 16/19] a6700 patch gdb_aa32_view
+
+---
+ target/arm/gdbstub.c | 48 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/target/arm/gdbstub.c b/target/arm/gdbstub.c
+index d6e29c4..ed364f8 100644
+--- a/target/arm/gdbstub.c
++++ b/target/arm/gdbstub.c
+@@ -520,6 +520,49 @@ void arm_cpu_register_gdb_commands(ARMCPU *cpu)
+     }
+ }
+ 
++/*
++ * a6700 (patch_gdb_aa32_view.py, E9517): AArch32 view of an AArch64-capable CPU. The aarch64-core
++ * feature serves env->xregs[], which are stale while the vCPU runs in AArch32 state. r0..r15 and
++ * aa32_cpsr are served only in AArch32 state; in AArch64 state they return no bytes (fail closed).
++ */
++#define A6700_AA32_VIEW_REGS 17
++
++static int a6700_aa32_view_get(CPUState *cs, GByteArray *buf, int reg)
++{
++    CPUARMState *env = cpu_env(cs);
++
++    if (is_a64(env) || reg < 0 || reg >= A6700_AA32_VIEW_REGS) {
++        return 0;
++    }
++    if (reg < 16) {
++        return gdb_get_reg32(buf, env->regs[reg]);
++    }
++    return gdb_get_reg32(buf, cpsr_read(env));
++}
++
++static int a6700_aa32_view_set(CPUState *cs, uint8_t *buf, int reg)
++{
++    return 0;   /* read-only view */
++}
++
++static GDBFeature *a6700_aa32_view_feature(int base_reg)
++{
++    static const char *const names[A6700_AA32_VIEW_REGS] = {
++        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
++        "r13", "r14", "r15", "aa32_cpsr",
++    };
++    GDBFeature *feature = g_new0(GDBFeature, 1);
++    GDBFeatureBuilder builder;
++
++    gdb_feature_builder_init(&builder, feature, "org.qemu.a6700.aarch32-view",
++                             "a6700-aarch32-view.xml", base_reg);
++    for (int i = 0; i < A6700_AA32_VIEW_REGS; i++) {
++        gdb_feature_builder_append_reg(&builder, names[i], 32, i, "uint32", NULL);
++    }
++    gdb_feature_builder_end(&builder);
++    return feature;
++}
++
+ void arm_cpu_register_gdb_regs_for_features(ARMCPU *cpu)
+ {
+     CPUState *cs = CPU(cpu);
+@@ -557,6 +600,11 @@ void arm_cpu_register_gdb_regs_for_features(ARMCPU *cpu)
+     }
+     gdb_register_coprocessor(cs, arm_gdb_get_sysreg, arm_gdb_set_sysreg,
+                              arm_gen_dynamic_sysreg_feature(cs, cs->gdb_num_regs));
++    if (arm_feature(env, ARM_FEATURE_AARCH64)) {
++        /* a6700 (patch_gdb_aa32_view.py): registered last, existing numbers unchanged */
++        gdb_register_coprocessor(cs, a6700_aa32_view_get, a6700_aa32_view_set,
++                                 a6700_aa32_view_feature(cs->gdb_num_regs));
++    }
+ 
+ #ifdef CONFIG_TCG
+     if (arm_feature(env, ARM_FEATURE_M) && tcg_enabled()) {

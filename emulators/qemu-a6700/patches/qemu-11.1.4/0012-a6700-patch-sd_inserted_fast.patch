@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 12/19] a6700 patch sd_inserted_fast
+
+---
+ hw/sd/sd.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 3f35712..3683b08 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -2757,7 +2757,8 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
+     int i;
+     const uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    /* a6700 (patch_sd_inserted_fast.py, E9490): media check at block starts only */
++    if (!sd->blk || (sd->data_offset == 0 && !blk_is_inserted(sd->blk))) {
+         return length;
+     }
+ 
+@@ -2908,7 +2909,8 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
+     uint32_t blk_len;
+     uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    /* a6700 (patch_sd_inserted_fast.py, E9490): media check at block starts only */
++    if (!sd->blk || (sd->data_offset == 0 && !blk_is_inserted(sd->blk))) {
+         memset(buf, dummy_byte, length);
+         return length;
+     }

@@ -1,0 +1,1041 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Tue, 15 Dec 2026 00:00:00 +0000
+Subject: [PATCH 19/20] a6700 patch cp_tlb_retention
+
+Plan V: CP cores keep stage-1 translations until a TLBI covers them (target/arm: ptw.c retained table,
+tcg/tlb-insns.c TLBI hooks, internals.h, cpu.c reset, machine.c vmstate subsection). Generated from
+emulators/qemu-a6700/patch_cp_tlb_retention.py on the tree with patches 0001-0019 applied.
+---
+ target/arm/cpu.c           |   1 +
+ target/arm/internals.h     |  15 +
+ target/arm/machine.c       |   4 +
+ target/arm/ptw.c           | 594 ++++++++++++++++++++++++++++++++++++-
+ target/arm/tcg/tlb-insns.c |  64 +++-
+ 5 files changed, 666 insertions(+), 12 deletions(-)
+
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 787e4dc..02911ce 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -342,6 +342,7 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
+     }
+ 
+     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
++    a6700_tlbret_reset(cpu);   /* a6700 cp-tlb-retention (plan V) */
+ 
+     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
+     g_hash_table_foreach(cpu->cp_regs, cp_reg_check_reset, cpu);
+diff --git a/target/arm/internals.h b/target/arm/internals.h
+index 4026f67..ab33e6f 100644
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1548,6 +1548,21 @@ typedef struct GetPhysAddrResult {
+  *  * for PSMAv5 based systems we don't bother to return a full FSR format
+  *    value.
+  */
++/* a6700 cp-tlb-retention (plan V, patch_cp_tlb_retention.py): retained stage-1 translations of the CP */
++enum {
++    A6700_TLBRET_ALL,
++    A6700_TLBRET_ASID,
++    A6700_TLBRET_VA_ASID,
++    A6700_TLBRET_VA_ANY,
++    A6700_TLBRET_RANGE_ASID,
++    A6700_TLBRET_RANGE_ANY,
++};
++void a6700_tlbret_enable(ARMCPU *cpu);
++void a6700_tlbret_reset(ARMCPU *cpu);
++void a6700_tlbret_tlbi(CPUARMState *env, unsigned idxmap, int scope, uint64_t va, uint64_t len,
++                       uint16_t asid, bool broadcast);
++unsigned a6700_tlbret_peak(void);
++
+ bool get_phys_addr(CPUARMState *env, vaddr address,
+                    MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
+                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+diff --git a/target/arm/machine.c b/target/arm/machine.c
+index 89127e5..b015431 100644
+--- a/target/arm/machine.c
++++ b/target/arm/machine.c
+@@ -1245,6 +1245,9 @@ static int cpu_post_load(void *opaque, int version_id)
+     return 0;
+ }
+ 
++/* a6700 cp-tlb-retention (plan V): retained translations, ptw.c */
++extern const VMStateDescription vmstate_a6700_tlbret;
++
+ const VMStateDescription vmstate_arm_cpu = {
+     .name = "cpu",
+     .version_id = 22,
+@@ -1324,6 +1327,7 @@ const VMStateDescription vmstate_arm_cpu = {
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_vfp,
+         &vmstate_m,
++        &vmstate_a6700_tlbret,
+         &vmstate_thumb2ee,
+         /* pmsav7_rnr must come before pmsav7 so that we have the
+          * region number before we test it in the VMSTATE_VALIDATE
+diff --git a/target/arm/ptw.c b/target/arm/ptw.c
+index 6671aba..1a527c6 100644
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -20,6 +20,23 @@
+ #include "cpu.h"
+ #include "internals.h"
+ #include "cpu-features.h"
++#include "migration/qemu-file-types.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++
++/*
++ * a6700 cp-tlb-retention (plan V): the leaf fields of the last successful AArch64 VMSAv8 stage-1 walk, for
++ * a6700_tlbret_alloc. ok is false for walks the retained entry does not model (PIE, DS, nested descriptor
++ * rules, GCS, not AArch64).
++ */
++typedef struct A6700Leaf {
++    bool ok;
++    uint64_t attrs;
++    int in_pa;
++    int out_space;
++    int level;
++} A6700Leaf;
+ 
+ typedef struct S1Translate {
+     /*
+@@ -89,6 +106,7 @@ typedef struct S1Translate {
+     hwaddr out_virt;
+     hwaddr out_phys;
+     void *out_host;
++    A6700Leaf a6700_leaf;   /* a6700 cp-tlb-retention (plan V) */
+ } S1Translate;
+ 
+ static bool get_phys_addr_nogpc(CPUARMState *env, S1Translate *ptw,
+@@ -2526,6 +2544,14 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
+         result->cacheattrs.shareability = extract32(attrs, 8, 2);
+     }
+ 
++    /* a6700 cp-tlb-retention (plan V): leaf fields for a6700_tlbret_alloc */
++    ptw->a6700_leaf = (A6700Leaf){
++        .ok = aarch64 && !param.pie && !param.ds && !ptw->in_nv1 && !regime_is_gcs(mmu_idx),
++        .attrs = attrs,
++        .in_pa = ptw->in_space,
++        .out_space = out_space,
++        .level = level,
++    };
+     result->f.phys_addr = descaddr;
+     result->f.lg_page_size = ctz64(page_size);
+     return true;
+@@ -4077,6 +4103,563 @@ arm_mmu_idx_to_security_space(CPUARMState *env, ARMMMUIdx mmu_idx)
+     return ss;
+ }
+ 
++/*
++ * a6700 cp-tlb-retention (plan V, patch_cp_tlb_retention.py): translations made with the MMU on stay valid
++ * until a TLBI covers them, on the CP cores (Cortex-A53) only. The table is per CPU, keyed by regime,
++ * security space, leaf size, VA and (nG entries) ASID; it is separate from QEMU's softmmu TLB, which the
++ * register writes and resizes still flush. Not evicted [A]. See the header of patch_cp_tlb_retention.py.
++ */
++enum {
++    A6700_TLBRET_R_EL10 = 1,    /* EL1&0 (ASID from TCR_EL1.A1) */
++    A6700_TLBRET_R_EL2,         /* EL2 (no ASID) */
++    A6700_TLBRET_R_E20,         /* EL2&0 (VHE, ASID from TCR_EL2.A1) */
++    A6700_TLBRET_R_EL3,         /* EL3 (no ASID) */
++};
++enum {
++    A6700_TLBRET_MISS,
++    A6700_TLBRET_HIT,
++    A6700_TLBRET_FAULT,
++};
++#define A6700_TCR_AS  (1ULL << 36)   /* TCR_ELx.AS: 16-bit ASID */
++
++typedef struct A6700TlbRetEntry {
++    uint64_t va;        /* leaf VA, aligned to the leaf size */
++    uint64_t pa;        /* output address as the walk returned it (leaf offset bits included) */
++    uint64_t attrs;     /* descriptor attribute bits, table attributes merged at walk time */
++    uint16_t asid;      /* ASID of the walk (nG entries of ASID regimes only) */
++    uint8_t regime;     /* A6700_TLBRET_R_* */
++    uint8_t space;      /* security space of the regime */
++    uint8_t in_pa;      /* security space the permission check uses (after NSTable) */
++    uint8_t out_space;  /* output physical address space */
++    uint8_t lg;         /* log2 of the leaf size */
++    uint8_t level;      /* leaf level */
++    uint8_t mair;       /* resolved cache attribute (MAIR byte) */
++    bool ng;            /* nG bit: entry matches its ASID only */
++    bool diag;          /* first-use divergence check done */
++} A6700TlbRetEntry;
++
++typedef struct A6700TlbRet {
++    GHashTable *ents;   /* A6700TlbRetEntry * (key and value) */
++    uint64_t lgmask;    /* leaf sizes present: bit lg */
++} A6700TlbRet;
++
++/* ARMCPU * -> A6700TlbRet *; NULL until a CP core is enabled, so every other CPU takes one test. */
++static GHashTable *a6700_tlbret_cpus;
++static unsigned a6700_tlbret_peak_count;
++
++static const char *const a6700_tlbret_regime_name[] = {
++    "-", "EL1&0", "EL2", "EL2&0", "EL3",
++};
++
++static guint a6700_tlbret_hash(gconstpointer p)
++{
++    const A6700TlbRetEntry *e = p;
++
++    return (guint)(e->va >> e->lg) * 31u + (guint)e->lg * 7u + (guint)e->regime * 3u + e->space
++           + (e->ng ? (guint)e->asid * 1000003u : 0u);
++}
++
++static gboolean a6700_tlbret_equal(gconstpointer a, gconstpointer b)
++{
++    const A6700TlbRetEntry *x = a;
++    const A6700TlbRetEntry *y = b;
++
++    return x->va == y->va && x->lg == y->lg && x->regime == y->regime && x->space == y->space
++           && x->ng == y->ng && (!x->ng || x->asid == y->asid);
++}
++
++static A6700TlbRet *a6700_tlbret_get(ARMCPU *cpu)
++{
++    return a6700_tlbret_cpus ? g_hash_table_lookup(a6700_tlbret_cpus, cpu) : NULL;
++}
++
++void a6700_tlbret_enable(ARMCPU *cpu)
++{
++    A6700TlbRet *rt;
++
++    if (!a6700_tlbret_cpus) {
++        a6700_tlbret_cpus = g_hash_table_new(g_direct_hash, g_direct_equal);
++    }
++    if (g_hash_table_lookup(a6700_tlbret_cpus, cpu)) {
++        return;
++    }
++    rt = g_new0(A6700TlbRet, 1);
++    rt->ents = g_hash_table_new_full(a6700_tlbret_hash, a6700_tlbret_equal, g_free, NULL);
++    g_hash_table_insert(a6700_tlbret_cpus, cpu, rt);
++}
++
++void a6700_tlbret_reset(ARMCPU *cpu)
++{
++    A6700TlbRet *rt = a6700_tlbret_get(cpu);
++
++    if (rt) {
++        g_hash_table_remove_all(rt->ents);
++        rt->lgmask = 0;
++    }
++}
++
++unsigned a6700_tlbret_peak(void)
++{
++    return a6700_tlbret_peak_count;
++}
++
++/* Regime of an MMU index: EL1&0, EL2&0 (E20 family), EL2 or EL3. */
++static int a6700_tlbret_regime(ARMMMUIdx mmu_idx)
++{
++    switch (regime_el(mmu_idx)) {
++    case 1:
++        return A6700_TLBRET_R_EL10;
++    case 2:
++        if (mmu_idx == ARMMMUIdx_E2 || mmu_idx == ARMMMUIdx_E2_GCS) {
++            return A6700_TLBRET_R_EL2;
++        }
++        return A6700_TLBRET_R_E20;
++    default:
++        return A6700_TLBRET_R_EL3;
++    }
++}
++
++static bool a6700_tlbret_has_asid(int regime)
++{
++    return regime == A6700_TLBRET_R_EL10 || regime == A6700_TLBRET_R_E20;
++}
++
++/* The retained entries model the single-stage regimes: EL1&0 with stage 2 off, and EL2, EL2&0, EL3. */
++static bool a6700_tlbret_single_stage(CPUARMState *env, ARMMMUIdx mmu_idx)
++{
++    return regime_el(mmu_idx) != 1 || !arm_feature(env, ARM_FEATURE_EL2)
++           || !(arm_hcr_el2_eff(env) & HCR_VM);
++}
++
++/* ASID of the regime's current tables (the TTBR that TCR.A1 selects); 0 for regimes without ASIDs. */
++static uint16_t a6700_tlbret_cur_asid(CPUARMState *env, ARMMMUIdx mmu_idx, int regime)
++{
++    uint64_t tcr;
++    uint64_t ttbr;
++
++    if (!a6700_tlbret_has_asid(regime)) {
++        return 0;
++    }
++    tcr = regime_tcr(env, mmu_idx);
++    ttbr = regime_ttbr(env, mmu_idx, (tcr & TTBCR_A1) ? 1 : 0);
++    return (tcr & A6700_TCR_AS) ? ttbr >> 48 : (ttbr >> 48) & 0xff;
++}
++
++static A6700TlbRetEntry *a6700_tlbret_find(A6700TlbRet *rt, int regime, int space, vaddr addr,
++                                           uint16_t asid)
++{
++    A6700TlbRetEntry key = { .regime = regime, .space = space };
++    A6700TlbRetEntry *e = NULL;
++    uint64_t lgs = rt->lgmask;
++
++    /* Ascending leaf size: the same order for every table, so a lookup does not depend on hashing. */
++    while (lgs && !e) {
++        int lg = ctz64(lgs);
++
++        lgs &= lgs - 1;
++        key.lg = lg;
++        key.va = addr & ~((1ULL << lg) - 1);
++        key.ng = true;
++        key.asid = asid;
++        e = g_hash_table_lookup(rt->ents, &key);
++        if (!e) {
++            key.ng = false;
++            key.asid = 0;
++            e = g_hash_table_lookup(rt->ents, &key);
++        }
++    }
++    return e;
++}
++
++/* Permissions of the access are computed here from the stored fields (PAN, EL and access type by mmu_idx). */
++static int a6700_tlbret_prot(CPUARMState *env, ARMMMUIdx mmu_idx, const A6700TlbRetEntry *e)
++{
++    int ap = extract32(e->attrs, 6, 2);
++    int xn = extract64(e->attrs, 54, 1);
++    int pxn = extract64(e->attrs, 53, 1);
++    int user_rw = simple_ap_to_rw_prot_is_user(ap, true);
++    int prot_rw = simple_ap_to_rw_prot_is_user(ap, false);
++
++    return get_S1prot(env, mmu_idx, true, user_rw, prot_rw, xn, pxn, e->in_pa, e->out_space);
++}
++
++/*
++ * Divergence diagnostic (first use of an entry). The walk is side-effect free: in_debug and in_at (no
++ * access-flag or dirty update, no softmmu use), in_prot_check 0, a local fault record that is dropped.
++ */
++static void a6700_tlbret_diag(CPUARMState *env, ARMMMUIdx mmu_idx, int space,
++                              const A6700TlbRetEntry *e, vaddr address, int prot)
++{
++    S1Translate ptw = {
++        .in_mmu_idx = mmu_idx,
++        .in_space = space,
++        .in_debug = true,
++        .in_at = true,
++        .in_prot_check = 0,
++    };
++    GetPhysAddrResult res = { };
++    ARMMMUFaultInfo fi = { };
++    uint64_t size_mask = (1ULL << e->lg) - 1;
++    uint64_t pa = (e->pa & ~size_mask) | (address & size_mask);
++    const char *regime = a6700_tlbret_regime_name[e->regime];
++
++    if (!get_phys_addr_gpc(env, &ptw, address, MMU_DATA_LOAD, 0, &res, &fi)) {
++        error_printf("cp-tlb-retention: VA 0x%" PRIx64 " served by a retained translation (%s, PA 0x%"
++                     PRIx64 "): unmapped in the current tables (fault type %d, level %d)\n",
++                     (uint64_t)address, regime, pa, fi.type, fi.level);
++        return;
++    }
++    if (res.f.phys_addr == pa && res.cacheattrs.attrs == e->mair && res.f.prot == prot) {
++        return;
++    }
++    error_printf("cp-tlb-retention: VA 0x%" PRIx64 " served by a retained translation (%s, PA 0x%" PRIx64
++                 "): the current tables differ: PA 0x%" PRIx64 ", attrs 0x%02x (retained 0x%02x, %s), "
++                 "prot 0x%x (retained 0x%x)\n",
++                 (uint64_t)address, regime, pa, (uint64_t)res.f.phys_addr, res.cacheattrs.attrs, e->mair,
++                 S1_attrs_are_device(res.cacheattrs.attrs) != S1_attrs_are_device(e->mair)
++                 ? "Device/Normal change" : "same memory type",
++                 res.f.prot, prot);
++}
++
++/* Retained translation for an access with the MMU on (fill path only: AT and debug never get here). */
++static int a6700_tlbret_fill(CPUARMState *env, S1Translate *ptw, vaddr address,
++                             MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
++                             GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
++{
++    ARMCPU *cpu = env_archcpu(env);
++    A6700TlbRet *rt = a6700_tlbret_get(cpu);
++    int regime;
++    int space;
++    uint16_t asid;
++    A6700TlbRetEntry *e;
++    uint64_t size_mask;
++    int prot;
++    bool device;
++
++    if (!rt || regime_is_gcs(mmu_idx) || !a6700_tlbret_single_stage(env, mmu_idx)) {
++        return A6700_TLBRET_MISS;
++    }
++    space = arm_mmu_idx_to_security_space(env, mmu_idx);
++    if (regime_translation_disabled(env, mmu_idx, space)) {
++        return A6700_TLBRET_MISS;
++    }
++    regime = a6700_tlbret_regime(mmu_idx);
++    asid = a6700_tlbret_cur_asid(env, mmu_idx, regime);
++    e = a6700_tlbret_find(rt, regime, space, address, asid);
++    if (!e) {
++        return A6700_TLBRET_MISS;
++    }
++
++    size_mask = (1ULL << e->lg) - 1;
++    device = S1_attrs_are_device(e->mair);
++    if (device && (address & ((1ULL << memop_tlb_alignment_bits(memop, true)) - 1))) {
++        fi->type = ARMFault_Alignment;
++        fi->level = e->level;
++        fi->stage2 = false;
++        fi->s1ns = fault_s1ns(space, mmu_idx);
++        return A6700_TLBRET_FAULT;
++    }
++    prot = a6700_tlbret_prot(env, mmu_idx, e);
++    if (ptw->in_prot_check & ~prot) {
++        fi->type = ARMFault_Permission;
++        fi->level = e->level;
++        fi->stage2 = false;
++        fi->s1ns = fault_s1ns(space, mmu_idx);
++        return A6700_TLBRET_FAULT;
++    }
++
++    result->f.prot = prot;
++    result->f.phys_addr = (e->pa & ~size_mask) | (address & size_mask);
++    result->f.lg_page_size = e->lg;
++    result->f.attrs.space = e->out_space;
++    result->f.attrs.secure = arm_space_is_secure(e->out_space);
++    result->f.tlb_fill_flags = device ? TLB_CHECK_ALIGNED : 0;
++    result->cacheattrs.is_s2_format = false;
++    result->cacheattrs.attrs = e->mair;
++    result->cacheattrs.shareability = extract32(e->attrs, 8, 2);
++    if (cpu_isar_feature(aa64_bti, cpu)) {
++        result->f.extra.arm.guarded = extract64(e->attrs, 50, 1);
++    }
++    if (!e->diag) {
++        e->diag = true;
++        a6700_tlbret_diag(env, mmu_idx, space, e, address, prot);
++    }
++    return A6700_TLBRET_HIT;
++}
++
++/* Retain the walk that just succeeded (MMU on, single stage, AArch64 VMSAv8 leaf). */
++static void a6700_tlbret_alloc(CPUARMState *env, S1Translate *ptw, vaddr address, ARMMMUIdx mmu_idx,
++                               GetPhysAddrResult *result)
++{
++    A6700TlbRet *rt = a6700_tlbret_get(env_archcpu(env));
++    A6700Leaf *lf = &ptw->a6700_leaf;
++    A6700TlbRetEntry key = { };
++    A6700TlbRetEntry *e;
++    int space = arm_mmu_idx_to_security_space(env, mmu_idx);
++
++    if (!rt || !lf->ok || !a6700_tlbret_single_stage(env, mmu_idx)
++        || regime_translation_disabled(env, mmu_idx, space)) {
++        return;
++    }
++    key.regime = a6700_tlbret_regime(mmu_idx);
++    key.space = space;
++    key.lg = result->f.lg_page_size;
++    key.va = address & ~((1ULL << key.lg) - 1);
++    key.ng = extract64(lf->attrs, 11, 1) && a6700_tlbret_has_asid(key.regime);
++    key.asid = key.ng ? a6700_tlbret_cur_asid(env, mmu_idx, key.regime) : 0;
++
++    e = g_hash_table_lookup(rt->ents, &key);
++    if (!e) {
++        e = g_new0(A6700TlbRetEntry, 1);
++        *e = key;
++        g_hash_table_insert(rt->ents, e, e);
++        rt->lgmask |= 1ULL << key.lg;
++        if (g_hash_table_size(rt->ents) > a6700_tlbret_peak_count) {
++            a6700_tlbret_peak_count = g_hash_table_size(rt->ents);
++        }
++    }
++    e->pa = result->f.phys_addr;
++    e->attrs = lf->attrs;
++    e->in_pa = lf->in_pa;
++    e->out_space = lf->out_space;
++    e->level = lf->level;
++    e->mair = result->cacheattrs.attrs;
++    e->diag = false;
++}
++
++/* Regimes (A6700_TLBRET_R_*) of a QEMU MMU-index mask, the mask the TLBI helpers pass. */
++static unsigned a6700_tlbret_regimes(unsigned idxmap)
++{
++    unsigned regs = 0;
++
++    if (idxmap & (ARMMMUIdxBit_E10_0 | ARMMMUIdxBit_E10_0_GCS | ARMMMUIdxBit_E10_1 |
++                  ARMMMUIdxBit_E10_1_PAN | ARMMMUIdxBit_E10_1_GCS)) {
++        regs |= 1u << A6700_TLBRET_R_EL10;
++    }
++    if (idxmap & (ARMMMUIdxBit_E20_0 | ARMMMUIdxBit_E20_0_GCS | ARMMMUIdxBit_E20_2 |
++                  ARMMMUIdxBit_E20_2_PAN | ARMMMUIdxBit_E20_2_GCS)) {
++        regs |= 1u << A6700_TLBRET_R_E20;
++    }
++    if (idxmap & (ARMMMUIdxBit_E2 | ARMMMUIdxBit_E2_GCS)) {
++        regs |= 1u << A6700_TLBRET_R_EL2;
++    }
++    if (idxmap & (ARMMMUIdxBit_E3 | ARMMMUIdxBit_E3_GCS)) {
++        regs |= 1u << A6700_TLBRET_R_EL3;
++    }
++    return regs;
++}
++
++typedef struct A6700TlbRetKill {
++    unsigned regs;
++    int scope;
++    uint64_t va;
++    uint64_t len;
++    uint16_t asid;
++} A6700TlbRetKill;
++
++/* Does a TLBI of this scope cover the entry? nG entries carry an ASID; global entries do not. */
++static gboolean a6700_tlbret_kill(gpointer key, gpointer value, gpointer data)
++{
++    const A6700TlbRetKill *k = data;
++    const A6700TlbRetEntry *e = value;
++    uint64_t base = e->va;
++    uint64_t end = base + (1ULL << e->lg);
++
++    if (!((k->regs >> e->regime) & 1)) {
++        return false;
++    }
++    switch (k->scope) {
++    case A6700_TLBRET_ALL:
++        return true;
++    case A6700_TLBRET_ASID:
++        return e->ng && e->asid == k->asid;
++    case A6700_TLBRET_VA_ASID:
++    case A6700_TLBRET_VA_ANY:
++        if (k->scope == A6700_TLBRET_VA_ASID && e->ng && e->asid != k->asid) {
++            return false;
++        }
++        return k->va >= base && k->va < end;
++    default:
++        if (k->scope == A6700_TLBRET_RANGE_ASID && e->ng && e->asid != k->asid) {
++            return false;
++        }
++        return k->len && base < k->va + k->len && k->va < end;
++    }
++}
++
++static void a6700_tlbret_flush_table(A6700TlbRet *rt, const A6700TlbRetKill *k)
++{
++    g_hash_table_foreach_remove(rt->ents, a6700_tlbret_kill, (gpointer)k);
++}
++
++static void a6700_tlbret_flush_cpu(gpointer key, gpointer value, gpointer data)
++{
++    a6700_tlbret_flush_table(value, data);
++}
++
++/*
++ * TLBI hook (tlb-insns.c calls it before QEMU's own flush; QEMU's flush never reaches here). idxmap is the
++ * MMU-index mask of the TLBI, broadcast is the IS/OS or force-broadcast case (every enabled CPU).
++ */
++void a6700_tlbret_tlbi(CPUARMState *env, unsigned idxmap, int scope, uint64_t va, uint64_t len,
++                       uint16_t asid, bool broadcast)
++{
++    A6700TlbRetKill k = {
++        .regs = a6700_tlbret_regimes(idxmap),
++        .scope = scope,
++        .va = va,
++        .len = len,
++        .asid = asid,
++    };
++    A6700TlbRet *rt;
++
++    if (!a6700_tlbret_cpus) {
++        return;
++    }
++    if (broadcast) {
++        g_hash_table_foreach(a6700_tlbret_cpus, a6700_tlbret_flush_cpu, &k);
++        return;
++    }
++    rt = a6700_tlbret_get(env_archcpu(env));
++    if (rt) {
++        a6700_tlbret_flush_table(rt, &k);
++    }
++}
++
++static bool a6700_tlbret_needed(void *opaque)
++{
++    A6700TlbRet *rt = a6700_tlbret_get(opaque);
++
++    return rt && g_hash_table_size(rt->ents) > 0;
++}
++
++static void a6700_tlbret_collect(gpointer key, gpointer value, gpointer data)
++{
++    g_ptr_array_add(data, value);
++}
++
++/* Saved in a canonical order, so equal states give equal bytes. */
++static gint a6700_tlbret_order(gconstpointer a, gconstpointer b)
++{
++    const A6700TlbRetEntry *x = *(A6700TlbRetEntry *const *)a;
++    const A6700TlbRetEntry *y = *(A6700TlbRetEntry *const *)b;
++
++    if (x->regime != y->regime) {
++        return x->regime < y->regime ? -1 : 1;
++    }
++    if (x->space != y->space) {
++        return x->space < y->space ? -1 : 1;
++    }
++    if (x->lg != y->lg) {
++        return x->lg < y->lg ? -1 : 1;
++    }
++    if (x->ng != y->ng) {
++        return x->ng < y->ng ? -1 : 1;
++    }
++    if (x->asid != y->asid) {
++        return x->asid < y->asid ? -1 : 1;
++    }
++    return x->va < y->va ? -1 : (x->va > y->va);
++}
++
++static bool a6700_tlbret_save(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
++                              JSONWriter *vmdesc, Error **errp)
++{
++    ARMCPU *cpu = pv;
++    A6700TlbRet *rt = a6700_tlbret_get(cpu);
++    GPtrArray *list = g_ptr_array_new();
++    unsigned i;
++
++    if (rt) {
++        g_hash_table_foreach(rt->ents, a6700_tlbret_collect, list);
++    }
++    g_ptr_array_sort(list, a6700_tlbret_order);
++    qemu_put_be32(f, list->len);
++    for (i = 0; i < list->len; i++) {
++        const A6700TlbRetEntry *e = g_ptr_array_index(list, i);
++
++        qemu_put_be64(f, e->va);
++        qemu_put_be64(f, e->pa);
++        qemu_put_be64(f, e->attrs);
++        qemu_put_be16(f, e->asid);
++        qemu_put_byte(f, e->regime);
++        qemu_put_byte(f, e->space);
++        qemu_put_byte(f, e->in_pa);
++        qemu_put_byte(f, e->out_space);
++        qemu_put_byte(f, e->lg);
++        qemu_put_byte(f, e->level);
++        qemu_put_byte(f, e->mair);
++        qemu_put_byte(f, e->ng);
++    }
++    g_ptr_array_free(list, true);
++    return true;
++}
++
++static bool a6700_tlbret_load(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
++                              Error **errp)
++{
++    ARMCPU *cpu = pv;
++    A6700TlbRet *rt;
++    uint32_t n;
++    uint32_t i;
++
++    a6700_tlbret_enable(cpu);
++    rt = a6700_tlbret_get(cpu);
++    g_hash_table_remove_all(rt->ents);
++    rt->lgmask = 0;
++    n = qemu_get_be32(f);
++    for (i = 0; i < n && !qemu_file_get_error(f); i++) {
++        A6700TlbRetEntry *e = g_new0(A6700TlbRetEntry, 1);
++
++        e->va = qemu_get_be64(f);
++        e->pa = qemu_get_be64(f);
++        e->attrs = qemu_get_be64(f);
++        e->asid = qemu_get_be16(f);
++        e->regime = qemu_get_byte(f);
++        e->space = qemu_get_byte(f);
++        e->in_pa = qemu_get_byte(f);
++        e->out_space = qemu_get_byte(f);
++        e->lg = qemu_get_byte(f);
++        e->level = qemu_get_byte(f);
++        e->mair = qemu_get_byte(f);
++        e->ng = qemu_get_byte(f);
++        if (e->lg >= 64 || e->regime < A6700_TLBRET_R_EL10 || e->regime > A6700_TLBRET_R_EL3
++            || g_hash_table_lookup(rt->ents, e)) {
++            error_setg(errp, "a6700 cp-tlb-retention: bad or duplicate retained entry");
++            g_free(e);
++            return false;
++        }
++        g_hash_table_insert(rt->ents, e, e);
++        rt->lgmask |= 1ULL << e->lg;
++    }
++    if (g_hash_table_size(rt->ents) > a6700_tlbret_peak_count) {
++        a6700_tlbret_peak_count = g_hash_table_size(rt->ents);
++    }
++    return !qemu_file_get_error(f);
++}
++
++static const VMStateInfo vmstate_info_a6700_tlbret = {
++    .name = "a6700-tlbret",
++    .load = a6700_tlbret_load,
++    .save = a6700_tlbret_save,
++};
++
++const VMStateDescription vmstate_a6700_tlbret = {
++    .name = "cpu/a6700-tlbret",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = a6700_tlbret_needed,
++    .fields = (const VMStateField[]) {
++        {
++            .name = "entries",
++            .info = &vmstate_info_a6700_tlbret,
++            .size = 1,
++            .flags = VMS_SINGLE,
++        },
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ bool get_phys_addr(CPUARMState *env, vaddr address,
+                    MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
+                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+@@ -4086,9 +4669,16 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
+         .in_space = arm_mmu_idx_to_security_space(env, mmu_idx),
+         .in_prot_check = 1 << access_type,
+     };
++    int hit = a6700_tlbret_fill(env, &ptw, address, access_type, memop, mmu_idx, result, fi);
+ 
+-    return get_phys_addr_gpc(env, &ptw, address, access_type,
+-                             memop, result, fi);
++    if (hit != A6700_TLBRET_MISS) {
++        return hit == A6700_TLBRET_HIT;
++    }
++    if (!get_phys_addr_gpc(env, &ptw, address, access_type, memop, result, fi)) {
++        return false;
++    }
++    a6700_tlbret_alloc(env, &ptw, address, mmu_idx, result);
++    return true;
+ }
+ 
+ static bool arm_cpu_get_phys_addr(CPUARMState *env, vaddr addr,
+diff --git a/target/arm/tcg/tlb-insns.c b/target/arm/tcg/tlb-insns.c
+index b24eb57..5502624 100644
+--- a/target/arm/tcg/tlb-insns.c
++++ b/target/arm/tcg/tlb-insns.c
+@@ -51,6 +51,7 @@ static void tlbiall_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_ALL, 0, 0, 0, true);
+ 
+     tlb_flush_all_cpus_synced(cs);
+ }
+@@ -59,6 +60,8 @@ static void tlbiasid_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_ASID, 0, 0,
++        (ri->state == ARM_CP_STATE_AA64 ? value >> 48 : value & 0xff), true);
+ 
+     tlb_flush_all_cpus_synced(cs);
+ }
+@@ -67,6 +70,7 @@ static void tlbimva_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_VA_ANY, value & TARGET_PAGE_MASK, 0, 0, true);
+ 
+     tlb_flush_page_all_cpus_synced(cs, value & TARGET_PAGE_MASK);
+ }
+@@ -75,6 +79,7 @@ static void tlbimvaa_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_VA_ANY, value & TARGET_PAGE_MASK, 0, 0, true);
+ 
+     tlb_flush_page_all_cpus_synced(cs, value & TARGET_PAGE_MASK);
+ }
+@@ -94,6 +99,7 @@ static void tlbiall_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     /* Invalidate all (TLBIALL) */
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_ALL, 0, 0, 0, tlb_force_broadcast(env));
+ 
+     if (tlb_force_broadcast(env)) {
+         tlb_flush_all_cpus_synced(cs);
+@@ -107,6 +113,8 @@ static void tlbimva_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     /* Invalidate single TLB entry by MVA and ASID (TLBIMVA) */
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_VA_ANY, value & TARGET_PAGE_MASK, 0, 0,
++        tlb_force_broadcast(env));
+ 
+     value &= TARGET_PAGE_MASK;
+     if (tlb_force_broadcast(env)) {
+@@ -121,6 +129,8 @@ static void tlbiasid_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     /* Invalidate by ASID (TLBIASID) */
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_ASID, 0, 0,
++        (ri->state == ARM_CP_STATE_AA64 ? value >> 48 : value & 0xff), tlb_force_broadcast(env));
+ 
+     if (tlb_force_broadcast(env)) {
+         tlb_flush_all_cpus_synced(cs);
+@@ -134,6 +144,8 @@ static void tlbimvaa_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     /* Invalidate single entry by MVA, all ASIDs (TLBIMVAA) */
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, 0xffff, A6700_TLBRET_VA_ANY, value & TARGET_PAGE_MASK, 0, 0,
++        tlb_force_broadcast(env));
+ 
+     value &= TARGET_PAGE_MASK;
+     if (tlb_force_broadcast(env)) {
+@@ -147,6 +159,8 @@ static void tlbimva_hyp_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                               uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, ARMMMUIdxBit_E2 | ARMMMUIdxBit_E2_GCS, A6700_TLBRET_VA_ANY,
++        value & ~MAKE_64BIT_MASK(0, 12), 0, 0, false);
+     uint64_t pageaddr = value & ~MAKE_64BIT_MASK(0, 12);
+ 
+     tlb_flush_page_by_mmuidx(cs, pageaddr,
+@@ -157,6 +171,8 @@ static void tlbimva_hyp_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                  uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, ARMMMUIdxBit_E2 | ARMMMUIdxBit_E2_GCS, A6700_TLBRET_VA_ANY,
++        value & ~MAKE_64BIT_MASK(0, 12), 0, 0, true);
+     uint64_t pageaddr = value & ~MAKE_64BIT_MASK(0, 12);
+ 
+     tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr,
+@@ -186,6 +202,7 @@ static void tlbiall_nsnh_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, alle1_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, false);
+ 
+     tlb_flush_by_mmuidx(cs, alle1_tlbmask(env));
+ }
+@@ -194,6 +211,7 @@ static void tlbiall_nsnh_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                   uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, alle1_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, true);
+ 
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, alle1_tlbmask(env));
+ }
+@@ -203,6 +221,7 @@ static void tlbiall_hyp_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                               uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, ARMMMUIdxBit_E2 | ARMMMUIdxBit_E2_GCS, A6700_TLBRET_ALL, 0, 0, 0, false);
+ 
+     tlb_flush_by_mmuidx(cs, ARMMMUIdxBit_E2 | ARMMMUIdxBit_E2_GCS);
+ }
+@@ -211,6 +230,7 @@ static void tlbiall_hyp_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                  uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, ARMMMUIdxBit_E2 | ARMMMUIdxBit_E2_GCS, A6700_TLBRET_ALL, 0, 0, 0, true);
+ 
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, ARMMMUIdxBit_E2 |
+                                             ARMMMUIdxBit_E2_GCS);
+@@ -318,6 +338,7 @@ static void tlbi_aa64_vmalle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                       uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae1_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, true);
+     int mask = vae1_tlbmask(env);
+ 
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+@@ -327,6 +348,7 @@ static void tlbi_aa64_vmalle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                     uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae1_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, tlb_force_broadcast(env));
+     int mask = vae1_tlbmask(env);
+ 
+     if (tlb_force_broadcast(env)) {
+@@ -351,6 +373,7 @@ static void tlbi_aa64_alle1_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                   uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, alle1_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, false);
+     int mask = alle1_tlbmask(env);
+ 
+     tlb_flush_by_mmuidx(cs, mask);
+@@ -360,6 +383,7 @@ static void tlbi_aa64_alle2_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                   uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, e2_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, false);
+     int mask = e2_tlbmask(env);
+ 
+     tlb_flush_by_mmuidx(cs, mask);
+@@ -370,6 +394,7 @@ static void tlbi_aa64_alle3_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     ARMCPU *cpu = env_archcpu(env);
+     CPUState *cs = CPU(cpu);
++    a6700_tlbret_tlbi(env, vae3_tlbmask(), A6700_TLBRET_ALL, 0, 0, 0, false);
+ 
+     tlb_flush_by_mmuidx(cs, vae3_tlbmask());
+ }
+@@ -378,6 +403,7 @@ static void tlbi_aa64_alle1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                     uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, alle1_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, true);
+     int mask = alle1_tlbmask(env);
+ 
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+@@ -387,6 +413,7 @@ static void tlbi_aa64_alle2is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                     uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, e2_tlbmask(env), A6700_TLBRET_ALL, 0, 0, 0, true);
+     int mask = e2_tlbmask(env);
+ 
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+@@ -396,6 +423,7 @@ static void tlbi_aa64_alle3is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                     uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae3_tlbmask(), A6700_TLBRET_ALL, 0, 0, 0, true);
+ 
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, vae3_tlbmask());
+ }
+@@ -409,6 +437,8 @@ static void tlbi_aa64_vae2_write(CPUARMState *env, const ARMCPRegInfo *ri,
+      * flush-last-level-only.
+      */
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae2_tlbmask(env), A6700_TLBRET_VA_ANY, sextract64(value << 12, 0, 56),
++        0, 0, false);
+     int mask = vae2_tlbmask(env);
+     uint64_t pageaddr = sextract64(value << 12, 0, 56);
+     int bits = vae2_tlbbits(env, pageaddr);
+@@ -426,6 +456,8 @@ static void tlbi_aa64_vae3_write(CPUARMState *env, const ARMCPRegInfo *ri,
+      */
+     ARMCPU *cpu = env_archcpu(env);
+     CPUState *cs = CPU(cpu);
++    a6700_tlbret_tlbi(env, vae3_tlbmask(), A6700_TLBRET_VA_ANY, sextract64(value << 12, 0, 56), 0,
++        0, false);
+     uint64_t pageaddr = sextract64(value << 12, 0, 56);
+ 
+     tlb_flush_page_by_mmuidx(cs, pageaddr, vae3_tlbmask());
+@@ -435,6 +467,9 @@ static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                    uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae1_tlbmask(env), (strstr(ri->name,
++        "VAA") ? A6700_TLBRET_VA_ANY : A6700_TLBRET_VA_ASID), sextract64(value << 12, 0, 56),
++        value >> 48, 0, true);
+     int mask = vae1_tlbmask(env);
+     uint64_t pageaddr = sextract64(value << 12, 0, 56);
+     int bits = vae1_tlbbits(env, pageaddr);
+@@ -452,6 +487,9 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
+      * flush-last-level-only.
+      */
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae1_tlbmask(env), (strstr(ri->name,
++        "VAA") ? A6700_TLBRET_VA_ANY : A6700_TLBRET_VA_ASID), sextract64(value << 12, 0, 56),
++        value >> 48, 0, tlb_force_broadcast(env));
+     int mask = vae1_tlbmask(env);
+     uint64_t pageaddr = sextract64(value << 12, 0, 56);
+     int bits = vae1_tlbbits(env, pageaddr);
+@@ -467,6 +505,8 @@ static void tlbi_aa64_vae2is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                    uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae2_tlbmask(env), A6700_TLBRET_VA_ANY, sextract64(value << 12, 0, 56),
++        0, 0, true);
+     int mask = vae2_tlbmask(env);
+     uint64_t pageaddr = sextract64(value << 12, 0, 56);
+     int bits = vae2_tlbbits(env, pageaddr);
+@@ -478,6 +518,8 @@ static void tlbi_aa64_vae3is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                    uint64_t value)
+ {
+     CPUState *cs = env_cpu(env);
++    a6700_tlbret_tlbi(env, vae3_tlbmask(), A6700_TLBRET_VA_ANY, sextract64(value << 12, 0, 56), 0,
++        0, true);
+     uint64_t pageaddr = sextract64(value << 12, 0, 56);
+     int bits = tlbbits_for_regime(env, ARMMMUIdx_E3, pageaddr);
+ 
+@@ -885,14 +927,16 @@ static TLBIRange tlbi_aa64_get_range(CPUARMState *env, ARMMMUIdx mmuidx,
+     return ret;
+ }
+ 
+-static void do_rvae_write(CPUARMState *env, uint64_t value,
+-                          int idxmap, bool synced)
++static void do_rvae_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                          uint64_t value, int idxmap, bool synced)
+ {
+     ARMMMUIdx one_idx = ARM_MMU_IDX_A | ctz32(idxmap);
+     TLBIRange range;
+     int bits;
+ 
+     range = tlbi_aa64_get_range(env, one_idx, value);
++    /* a6700 cp-tlb-retention (plan V) */
++    a6700_tlbret_tlbi(env, idxmap, strstr(ri->name, "RVAA") ? A6700_TLBRET_RANGE_ANY : A6700_TLBRET_RANGE_ASID, range.base, range.length, value >> 48, synced);
+     bits = tlbbits_for_regime(env, one_idx, range.base);
+ 
+     if (synced) {
+@@ -918,7 +962,7 @@ static void tlbi_aa64_rvae1_write(CPUARMState *env,
+      * flush-last-level-only.
+      */
+ 
+-    do_rvae_write(env, value, vae1_tlbmask(env),
++    do_rvae_write(env, ri, value, vae1_tlbmask(env),
+                   tlb_force_broadcast(env));
+ }
+ 
+@@ -934,7 +978,7 @@ static void tlbi_aa64_rvae1is_write(CPUARMState *env,
+      * shareable specific flushes.
+      */
+ 
+-    do_rvae_write(env, value, vae1_tlbmask(env), true);
++    do_rvae_write(env, ri, value, vae1_tlbmask(env), true);
+ }
+ 
+ static void tlbi_aa64_rvae2_write(CPUARMState *env,
+@@ -948,7 +992,7 @@ static void tlbi_aa64_rvae2_write(CPUARMState *env,
+      * flush-last-level-only.
+      */
+ 
+-    do_rvae_write(env, value, vae2_tlbmask(env),
++    do_rvae_write(env, ri, value, vae2_tlbmask(env),
+                   tlb_force_broadcast(env));
+ 
+ 
+@@ -965,7 +1009,7 @@ static void tlbi_aa64_rvae2is_write(CPUARMState *env,
+      * flush-last-level-only or inner/outer shareable specific flushes.
+      */
+ 
+-    do_rvae_write(env, value, vae2_tlbmask(env), true);
++    do_rvae_write(env, ri, value, vae2_tlbmask(env), true);
+ 
+ }
+ 
+@@ -980,7 +1024,7 @@ static void tlbi_aa64_rvae3_write(CPUARMState *env,
+      * flush-last-level-only.
+      */
+ 
+-    do_rvae_write(env, value, vae3_tlbmask(), tlb_force_broadcast(env));
++    do_rvae_write(env, ri, value, vae3_tlbmask(), tlb_force_broadcast(env));
+ }
+ 
+ static void tlbi_aa64_rvae3is_write(CPUARMState *env,
+@@ -994,13 +1038,13 @@ static void tlbi_aa64_rvae3is_write(CPUARMState *env,
+      * flush-last-level-only or inner/outer specific flushes.
+      */
+ 
+-    do_rvae_write(env, value, vae3_tlbmask(), true);
++    do_rvae_write(env, ri, value, vae3_tlbmask(), true);
+ }
+ 
+ static void tlbi_aa64_ripas2e1_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                      uint64_t value)
+ {
+-    do_rvae_write(env, value, ipas2e1_tlbmask(env, value),
++    do_rvae_write(env, ri, value, ipas2e1_tlbmask(env, value),
+                   tlb_force_broadcast(env));
+ }
+ 
+@@ -1008,7 +1052,7 @@ static void tlbi_aa64_ripas2e1is_write(CPUARMState *env,
+                                        const ARMCPRegInfo *ri,
+                                        uint64_t value)
+ {
+-    do_rvae_write(env, value, ipas2e1_tlbmask(env, value), true);
++    do_rvae_write(env, ri, value, ipas2e1_tlbmask(env, value), true);
+ }
+ 
+ static const ARMCPRegInfo tlbirange_reginfo[] = {

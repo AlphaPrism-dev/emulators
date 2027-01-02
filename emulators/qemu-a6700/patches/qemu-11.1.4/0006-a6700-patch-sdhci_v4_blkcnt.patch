@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 06/19] a6700 patch sdhci_v4_blkcnt
+
+---
+ hw/sd/sdhci.c         | 44 +++++++++++++++++++++++++++++++++++++++++--
+ include/hw/sd/sdhci.h |  1 +
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index ff36a5a..1ba32c3 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -744,12 +744,25 @@ typedef struct ADMADescr {
+     uint8_t incr;
+ } ADMADescr;
+ 
++/* DMA type; v4 mode with 64-bit addressing (Host Control 2 bits 12, 13) turns ADMA2 into
++ * ADMA2-64 (opt-in v4-blkcnt32, sony-a6700 SD slot). */
++static unsigned sdhci_v4_dma_type(SDHCIState *s)
++{
++    unsigned type = SDHC_DMA_TYPE(s->hostctl1);
++
++    if (s->v4_blkcnt32 && type == SDHC_CTRL_ADMA2_32 &&
++        (s->hostctl2 & 0x3000) == 0x3000) {
++        type = SDHC_CTRL_ADMA2_64;
++    }
++    return type;
++}
++
+ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
+ {
+     uint32_t adma1 = 0;
+     uint64_t adma2 = 0;
+     hwaddr entry_addr = (hwaddr)s->admasysaddr;
+-    switch (SDHC_DMA_TYPE(s->hostctl1)) {
++    switch (sdhci_v4_dma_type(s)) {
+     case SDHC_CTRL_ADMA2_32:
+         dma_memory_read(s->dma_as, entry_addr, &adma2, sizeof(adma2),
+                         MEMTXATTRS_UNSPECIFIED);
+@@ -1052,7 +1065,7 @@ static void sdhci_data_transfer(void *opaque)
+     SDHCIState *s = (SDHCIState *)opaque;
+ 
+     if (s->trnmod & SDHC_TRNS_DMA) {
+-        switch (SDHC_DMA_TYPE(s->hostctl1)) {
++        switch (sdhci_v4_dma_type(s)) {
+         case SDHC_CTRL_SDMA:
+             sdhci_sdma_transfer(s);
+             break;
+@@ -1144,6 +1157,10 @@ static uint64_t sdhci_read(void *opaque, hwaddr offset, unsigned size)
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
++        if (s->v4_blkcnt32 && (s->hostctl2 & (1 << 12))) {
++            ret = s->blkcnt;
++            break;
++        }
+         ret = s->sdmasysad;
+         break;
+     case SDHC_BLKSIZE:
+@@ -1291,6 +1308,21 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+ 
+     switch (offset & ~0x3) {
+     case SDHC_SYSAD:
++        if (s->v4_blkcnt32 && (s->hostctl2 & (1 << 12))) {
++            /* SD Host Controller v4: 32-bit Block Count register */
++            if (!TRANSFERRING_DATA(s->prnsts)) {
++                uint32_t cnt = s->blkcnt;
++
++                MASKED_WRITE(cnt, mask, value);
++                if (cnt > 0xFFFF) {
++                    qemu_log_mask(LOG_GUEST_ERROR, "sdhci: v4 block count "
++                                  "0x%x above 0xffff clamped\n", cnt);
++                    cnt = 0xFFFF;
++                }
++                s->blkcnt = cnt;
++            }
++            break;
++        }
+         if (!TRANSFERRING_DATA(s->prnsts)) {
+             s->sdmasysad = (s->sdmasysad & mask) | value;
+             MASKED_WRITE(s->sdmasysad, mask, value);
+@@ -1456,6 +1488,13 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+         uint16_t hostctl2_value = value >> 16;
+ 
+         MASKED_WRITE(s->acmd12errsts, mask, value & UINT16_MAX);
++        if (s->v4_blkcnt32 && s->uhs_mode < UHS_I) {
++            /* v4 enable latch: only Host Control 2 bit 12 */
++            uint16_t h = s->hostctl2;
++
++            MASKED_WRITE(h, mask >> 16, value >> 16);
++            s->hostctl2 = (s->hostctl2 & ~0x3000) | (h & 0x3000);
++        }
+         if (s->uhs_mode < UHS_I) {
+             /*
+              * VERSION4 is writable even without UHS-I. Preserve all other
+@@ -1657,6 +1696,7 @@ static const Property sdhci_sysbus_properties[] = {
+                      wp_inverted, false),
+     DEFINE_PROP_BOOL("adma64-16byte", SDHCIState,
+                      adma64_16byte, false),
++    DEFINE_PROP_BOOL("v4-blkcnt32", SDHCIState, v4_blkcnt32, false),
+ };
+ 
+ static void sdhci_sysbus_init(Object *obj)
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+index 0ea8994..e7c7241 100644
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -99,6 +99,7 @@ struct SDHCIState {
+     uint8_t sd_spec_version;
+     uint8_t uhs_mode;
+     bool adma64_16byte;    /* Sony CXD90057: 16-byte ADMA2-64 stride */
++    bool v4_blkcnt32;      /* opt-in: v4 32-bit block count at 0x00 */
+     /*
+      * Optional producer-readiness gate for card-bound ADMA descriptors
+      * (sony-a6700 crypt-window-wait).  The callback returns true when the

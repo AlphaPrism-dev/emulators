@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 09/19] a6700 patch icount_det
+
+---
+ accel/tcg/icount-common.c        | 52 ++++++++++++++++++++++++++++++++
+ accel/tcg/tcg-accel-ops-icount.c | 14 ++++++---
+ accel/tcg/tcg-accel-ops-rr.c     |  8 +++++
+ include/exec/icount.h            |  3 ++
+ 4 files changed, 73 insertions(+), 4 deletions(-)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index b1b6c00..26a2078 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -289,6 +289,54 @@ static void icount_timer_cb(void *opaque)
+     icount_warp_rt();
+ }
+ 
++/*
++ * a6700 (patch_icount_det.py, E9463): in a non-replay -icount sleep=off run the idle warp is
++ * done by the round-robin vCPU thread (icount_det_warp), never by the main loop, whose wake-ups
++ * are host-timed and race with the vCPU thread's unlocked halt and icount updates.
++ * A6700_ICOUNT_MAINLOOP_WARP=1 restores the upstream main-loop warp.
++ */
++bool icount_det_active(void)
++{
++    static int mainloop_warp = -1;
++
++    if (mainloop_warp < 0) {
++        const char *env = getenv("A6700_ICOUNT_MAINLOOP_WARP");
++
++        mainloop_warp = env && !strcmp(env, "1");
++    }
++    return icount_enabled() && !icount_sleep && replay_mode == REPLAY_MODE_NONE &&
++           !mainloop_warp;
++}
++
++/*
++ * Round-robin thread, BQL held, every vCPU idle and every slice accounted.  Warp
++ * QEMU_CLOCK_VIRTUAL to the earliest non-external virtual deadline (as upstream
++ * icount_start_warp_timer with sleep=off).  true: the clock is now at a due deadline and the
++ * caller must run the timers (icount_handle_deadline); false: nothing to warp to, wait.
++ */
++bool icount_det_warp(void)
++{
++    int64_t deadline;
++
++    if (!icount_det_active() || !runstate_is_running()) {
++        return false;
++    }
++    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                          ~QEMU_TIMER_ATTR_EXTERNAL);
++    if (deadline < 0) {
++        return false;
++    }
++    if (deadline > 0) {
++        seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                           &timers_state.vm_clock_lock);
++        qatomic_set(&timers_state.qemu_icount_bias,
++                    timers_state.qemu_icount_bias + deadline);
++        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                             &timers_state.vm_clock_lock);
++    }
++    return true;
++}
++
+ void icount_start_warp_timer(void)
+ {
+     int64_t clock;
+@@ -296,6 +344,10 @@ void icount_start_warp_timer(void)
+ 
+     assert(icount_enabled());
+ 
++    if (icount_det_active()) {
++        return;   /* a6700: the round-robin thread warps (icount_det_warp) */
++    }
++
+     /*
+      * Nothing to do if the VM is stopped: QEMU_CLOCK_VIRTUAL timers
+      * do not fire, so computing the deadline does not make sense.
+diff --git a/accel/tcg/tcg-accel-ops-icount.c b/accel/tcg/tcg-accel-ops-icount.c
+index d0f7b41..5154200 100644
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -45,10 +45,16 @@ static int64_t icount_get_limit(void)
+          */
+         deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                               QEMU_TIMER_ATTR_ALL);
+-        /* Check realtime timers, because they help with input processing */
+-        deadline = qemu_soonest_timeout(deadline,
+-                qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
+-                                           QEMU_TIMER_ATTR_ALL));
++        /*
++         * Check realtime timers, because they help with input processing.
++         * a6700 (patch_icount_det.py, E9463): not in a deterministic sleep=off run, where a
++         * host-time deadline would cut slices at host-timed instruction counts.
++         */
++        if (!icount_det_active()) {
++            deadline = qemu_soonest_timeout(deadline,
++                    qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
++                                               QEMU_TIMER_ATTR_ALL));
++        }
+ 
+         /*
+          * Maintain prior (possibly buggy) behaviour where if no deadline
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 9814f7d..d8d4131 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -256,6 +256,14 @@ static void rr_wait_io_event(void)
+     while (all_cpu_threads_idle()) {
+         if (!rr_any_vcpu_stopped()) {
+             rr_stop_kick_timer();   /* a6700: a stop keeps the kick phase */
++            /*
++             * a6700 (patch_icount_det.py, E9463): -icount sleep=off warp here, with every
++             * slice accounted, instead of in the main loop; the caller's
++             * icount_handle_deadline() then runs the due timers in this thread.
++             */
++            if (icount_det_warp()) {
++                break;
++            }
+         }
+         qemu_cond_wait_bql(first_cpu->halt_cond);
+     }
+diff --git a/include/exec/icount.h b/include/exec/icount.h
+index 7a26b40..9da4379 100644
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -70,6 +70,9 @@ int64_t icount_round(int64_t count);
+ 
+ /* if the CPUs are idle, start accounting real time to virtual clock. */
+ void icount_start_warp_timer(void);
++/* a6700 (patch_icount_det.py, E9463): -icount sleep=off warp in the round-robin thread */
++bool icount_det_active(void);
++bool icount_det_warp(void);
+ void icount_account_warp_timer(void);
+ void icount_notify_exit(void);
+ 

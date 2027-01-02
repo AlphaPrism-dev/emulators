@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH 26/28] a6700 patch gic_scan
+
+gic_update_internal() walked all num_irq interrupts once for every CPU at every
+GIC register write and line change (21 % of the busy time of the CP vCPU thread
+in a profile of the live view). It now walks them once, collects those that are
+enabled and pending or level-high for any CPU, and each CPU selects among these.
+Same order, same tests, same result; no state, no vmstate field.
+---
+diff --git a/hw/intc/arm_gic.c b/hw/intc/arm_gic.c
+index dddf9db..d5b1730 100644
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -93,16 +93,38 @@ static inline bool gic_cpu_ns_access(GICState *s, int cpu, MemTxAttrs attrs)
+     return !gic_is_vcpu(cpu) && s->security_extn && !attrs.secure;
+ }
+ 
++/*
++ * The IRQs that some CPU can see as pending and enabled, in ascending order:
++ * a superset of what gic_get_best_irq() accepts for any one CPU. One pass over
++ * the distributor per update, so that the per-CPU selection does not walk all
++ * num_irq again for each CPU.
++ */
++static inline int gic_collect_candidates(GICState *s, uint16_t *cand)
++{
++    int irq, n = 0;
++
++    for (irq = 0; irq < s->num_irq; irq++) {
++        const gic_irq_state *st = &s->irq_state[irq];
++
++        if (st->enabled && (st->pending | st->level)) {
++            cand[n++] = irq;
++        }
++    }
++    return n;
++}
++
+ static inline void gic_get_best_irq(GICState *s, int cpu,
++                                    const uint16_t *cand, int ncand,
+                                     int *best_irq, int *best_prio, int *group)
+ {
+-    int irq;
++    int i, irq;
+     int cm = 1 << cpu;
+ 
+     *best_irq = 1023;
+     *best_prio = 0x100;
+ 
+-    for (irq = 0; irq < s->num_irq; irq++) {
++    for (i = 0; i < ncand; i++) {
++        irq = cand[i];
+         if (GIC_DIST_TEST_ENABLED(irq, cm) && gic_test_pending(s, irq, cm) &&
+             (!GIC_DIST_TEST_ACTIVE(irq, cm)) &&
+             (irq < GIC_INTERNAL || GIC_DIST_TARGET(irq) & cm)) {
+@@ -181,6 +203,8 @@ static inline void gic_update_internal(GICState *s, bool virt)
+     int group = 0;
+     qemu_irq *irq_lines = virt ? s->parent_virq : s->parent_irq;
+     qemu_irq *fiq_lines = virt ? s->parent_vfiq : s->parent_fiq;
++    uint16_t cand[GIC_MAXIRQ];
++    int ncand = virt ? 0 : gic_collect_candidates(s, cand);
+ 
+     for (cpu = 0; cpu < s->num_cpu; cpu++) {
+         cpu_iface = virt ? (cpu + GIC_NCPU) : cpu;
+@@ -196,7 +220,8 @@ static inline void gic_update_internal(GICState *s, bool virt)
+         if (virt) {
+             gic_get_best_virq(s, cpu, &best_irq, &best_prio, &group);
+         } else {
+-            gic_get_best_irq(s, cpu, &best_irq, &best_prio, &group);
++            gic_get_best_irq(s, cpu, cand, ncand,
++                             &best_irq, &best_prio, &group);
+         }
+ 
+         if (best_irq != 1023) {

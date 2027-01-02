@@ -43,7 +43,7 @@ int main(int argc, char **argv)
     FILE *o;
 
     fclose(f);
-    if (cpjpeg_decode(buf, n, &img, err, sizeof(err))) {
+    if (cpjpeg_decode(buf, n, atoi(argv[3]), &img, err, sizeof(err))) {
         printf("ERR %s\n", err);
         return 0;
     }
@@ -100,11 +100,11 @@ class CpJpegDecoderTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def decode(self, data):
+    def decode(self, data, rate=1):
         tdir = Path(self.tmp.name)
         src, out = tdir / "in.jpg", tdir / "out.bin"
         src.write_bytes(data)
-        res = subprocess.run([str(self.exe), str(src), str(out)], check=True,
+        res = subprocess.run([str(self.exe), str(src), str(out), str(rate)], check=True,
                              capture_output=True, text=True).stdout.split()
         if res[0] != "OK":
             return None, " ".join(res[1:])
@@ -154,6 +154,21 @@ class CpJpegDecoderTest(unittest.TestCase):
         _picture(80, 48, 7).save(buf, "JPEG", quality=90, subsampling=2, restart_marker_blocks=1)
         self.assertIn(b"\xff\xdd", buf.getvalue())
         self.check_against_pillow(buf.getvalue(), 2)
+
+    def test_scaled_decode(self):
+        buf = io.BytesIO()
+        _smooth(64, 64).save(buf, "JPEG", quality=95, subsampling=1)
+        data = buf.getvalue()
+        for rate in (2, 4, 8):
+            with self.subTest(rate=rate):
+                got, err = self.decode(data, rate)
+                self.assertIsNone(err)
+                self.assertEqual((got["pw"], got["ph"], got["cw"]), (64 // rate, 64 // rate, 32 // rate))
+                ref = Image.open(io.BytesIO(data))
+                ref.draft("YCbCr", (64 // rate, 64 // rate))
+                ry = ref.split()[0].tobytes()
+                self.assertEqual(len(ry), len(got["y"]))
+                self.assertLess(sum(abs(a - b) for a, b in zip(ry, got["y"])) / len(ry), 2.0)
 
     def test_rejected_streams(self):
         pic = _picture(32, 32, 3)

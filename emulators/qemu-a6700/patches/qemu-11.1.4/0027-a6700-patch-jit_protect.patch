@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH 27/28] a6700 patch jit_protect
+
+macOS: cpu_tb_exec() switches the thread to JIT execute mode before every TB
+entry (6 % of the busy time of the CP vCPU thread in the live view profile),
+almost always with nothing written since the last switch. The mode is now kept
+per thread and the execute switch is made only after a write switch. Host only.
+---
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index 1ec5b42..3d9993f 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -845,14 +845,25 @@ size_t qemu_get_host_physmem(void);
+  * for the current thread.
+  */
+ #ifdef __APPLE__
++/*
++ * This thread is known to be in execute mode. Set and cleared only by the two
++ * functions below, the only users of pthread_jit_write_protect_np(), so that
++ * the execute switch before every TB entry is skipped when nothing was written.
++ */
++extern __thread bool qemu_thread_jit_executing;
++
+ static inline void qemu_thread_jit_execute(void)
+ {
+-    pthread_jit_write_protect_np(true);
++    if (!qemu_thread_jit_executing) {
++        pthread_jit_write_protect_np(true);
++        qemu_thread_jit_executing = true;
++    }
+ }
+ 
+ static inline void qemu_thread_jit_write(void)
+ {
+     pthread_jit_write_protect_np(false);
++    qemu_thread_jit_executing = false;
+ }
+ #else
+ static inline void qemu_thread_jit_write(void) {}
+diff --git a/util/osdep.c b/util/osdep.c
+index 4a8b8b5..061811f 100644
+--- a/util/osdep.c
++++ b/util/osdep.c
+@@ -31,6 +31,10 @@
+ #include "qemu/hw-version.h"
+ #include "monitor/monitor.h"
+ 
++#ifdef __APPLE__
++__thread bool qemu_thread_jit_executing;
++#endif
++
+ int socket_set_cork(int fd, int v)
+ {
+ #if defined(SOL_TCP) && defined(TCP_CORK)

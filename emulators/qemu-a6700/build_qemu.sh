@@ -1,4 +1,5 @@
 #!/bin/sh
+# Preferred: a6700-build (single build); this script stays for older rungs until step 7.
 # Build qemu-system-aarch64 with the sony-a6700 machine (Debian packages: build-essential
 # ninja-build pkg-config libglib2.0-dev libpixman-1-dev python3-venv flex bison zlib1g-dev libslirp-dev).
 # usage: build_qemu.sh /path/to/qemu-<version> [PRIVATE_DIR]   (env PLUGIN_OUT overrides the plugin output dir)

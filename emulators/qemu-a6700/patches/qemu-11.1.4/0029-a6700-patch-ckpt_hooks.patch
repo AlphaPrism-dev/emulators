@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH 29/30] a6700 patch ckpt_hooks
+
+Hooks for the boot checkpoint (hw/arm/a6700-ckpt.c). Without a sony-a6700 machine all
+of them are NULL and nothing changes.
+- util/mmap-alloc.c: guest RAM blocks at fixed addresses, in creation order;
+- qom/object.c: device objects of the machine sources in the machine's arena;
+- system/memory.c, util/qemu-timer.c: the machine sees every memory region, address
+  space and timer that is made; the head of the armed virtual-clock timers is readable;
+- accel/tcg/tcg-accel-ops-rr.c: its kick timer is readable; the state
+  of a loaded, not yet started machine can be saved again unchanged;
+- hw/dma/pl330.c: the counters of the log limit are part of the checkpoint;
+- migration/savevm.c: a section can be left out of qemu_save_device_state().
+---
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index b998fc4..7c3c283 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -34,6 +34,7 @@
+ #include "exec/cpu-common.h"
+ #include "accel/tcg/cpu-loop.h"
+ #include "tcg/startup.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ #include "tcg-accel-ops.h"
+ #include "tcg-accel-ops-rr.h"
+ #include "tcg-accel-ops-icount.h"
+@@ -203,6 +204,12 @@ static bool rr_resume_due(void)
+     return true;
+ }
+ 
++/* a6700 (hw/arm/a6700-ckpt.c): the only timer of the core that is made after machine init; its vmstate is here */
++QEMUTimer *a6700_ckpt_kick_timer(void)
++{
++    return rr_kick_vcpu_timer;
++}
++
+ static int rr_resume_pre_save(void *opaque)
+ {
+     CPUState *cpu;
+@@ -217,7 +224,9 @@ static int rr_resume_pre_save(void *opaque)
+         }
+     }
+     rr_resume.has_cursor = true;
+-    rr_resume.cursor = rr_cursor_now;
++    if (rr_cursor_restore < 0) {    /* else: loaded and not run yet, the loaded cursor stands */
++        rr_resume.cursor = rr_cursor_now;
++    }
+     rr_resume.flags = mask;
+     return 0;
+ }
+diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
+index 5d30e40..ed02bc6 100644
+--- a/hw/dma/pl330.c
++++ b/hw/dma/pl330.c
+@@ -27,6 +27,7 @@
+ #include "qemu/module.h"
+ #include "trace.h"
+ #include "qom/object.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ 
+ #ifndef PL330_ERR_DEBUG
+ #define PL330_ERR_DEBUG 0
+@@ -1153,8 +1154,8 @@ typedef struct A6700Pl330ExecKey {
+     uint64_t count;
+ } A6700Pl330ExecKey;
+ 
+-static A6700Pl330ExecKey a6700_pl330_exec_tab[A6700_PL330_EXEC_SLOTS];
+-static uint64_t a6700_pl330_exec_total, a6700_pl330_exec_shown_n;
++static A6700Pl330ExecKey a6700_pl330_exec_tab[A6700_PL330_EXEC_SLOTS] A6700_STATE_VAR;
++static uint64_t a6700_pl330_exec_total A6700_STATE_VAR, a6700_pl330_exec_shown_n A6700_STATE_VAR;
+ static bool a6700_pl330_exec_registered;
+ 
+ static void a6700_pl330_exec_summary(void)
+diff --git a/include/qemu/a6700-ckpt-hooks.h b/include/qemu/a6700-ckpt-hooks.h
+new file mode 100644
+index 0000000..6a5ee49
+--- /dev/null
++++ b/include/qemu/a6700-ckpt-hooks.h
+@@ -0,0 +1,37 @@
++/*
++ * ILCE-6700 boot checkpoint: what hw/arm/a6700-ckpt.c needs to see of QEMU's core.  All hooks are NULL (and ram_hint 0)
++ * unless a sony-a6700 machine is started; then nothing changes for any other machine.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef QEMU_A6700_CKPT_HOOKS_H
++#define QEMU_A6700_CKPT_HOOKS_H
++
++struct MemoryRegion;
++struct AddressSpace;
++struct QEMUTimer;
++
++typedef struct A6700CkptHooks {
++    uintptr_t ram_hint;                                     /* where the next guest RAM block is mapped; 0: anywhere */
++    void *(*object_alloc)(const char *type, size_t size);   /* memory for a new QOM object; NULL: the default */
++    void (*mr_init)(struct MemoryRegion *mr);
++    void (*mr_fini)(struct MemoryRegion *mr);
++    void (*as_init)(struct AddressSpace *as);
++    void (*timer_init)(struct QEMUTimer *ts);
++    bool (*skip_section)(const char *idstr, void *opaque);  /* true: leave this section out of the device state */
++} A6700CkptHooks;
++
++extern A6700CkptHooks a6700_ckpt_hooks;                     /* util/qemu-timer.c */
++
++/* The first armed timer of the main loop's virtual clock (the list is in deadline order). */
++struct QEMUTimer *a6700_ckpt_timer_head(void);
++/* A counter of core code that goes on in a resumed boot (the machine sources: a6700-ckpt.h). */
++#ifdef __APPLE__
++#define A6700_STATE_VAR __attribute__((section("__DATA,__a67bss,zerofill")))
++#else
++#define A6700_STATE_VAR
++#endif
++
++/* The round-robin thread's kick timer (accel/tcg/tcg-accel-ops-rr.c); NULL before the first start. */
++struct QEMUTimer *a6700_ckpt_kick_timer(void);
++
++#endif
+diff --git a/migration/savevm.c b/migration/savevm.c
+index e1b707d..75494c4 100644
+--- a/migration/savevm.c
++++ b/migration/savevm.c
+@@ -71,6 +71,7 @@
+ #include "yank_functions.h"
+ #include "system/qtest.h"
+ #include "options.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ 
+ const unsigned int postcopy_ram_discard_version;
+ 
+@@ -1069,6 +1070,9 @@ static int vmstate_save(QEMUFile *f, SaveStateEntry *se, JSONWriter *vmdesc,
+     if ((!se->ops || !se->ops->save_state) && !se->vmsd) {
+         return 0;
+     }
++    if (a6700_ckpt_hooks.skip_section && a6700_ckpt_hooks.skip_section(se->idstr, se->opaque)) {
++        return 0;
++    }
+     if (se->vmsd && !vmstate_section_needed(se->vmsd, se->opaque)) {
+         trace_savevm_section_skip(se->idstr, se->section_id);
+         return 0;
+diff --git a/qom/object.c b/qom/object.c
+index f79b2cf..cb511ba 100644
+--- a/qom/object.c
++++ b/qom/object.c
+@@ -37,6 +37,7 @@
+ #include "qobject/qnum.h"
+ #include "qobject/qstring.h"
+ #include "qemu/error-report.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ 
+ #define MAX_INTERFACES 32
+ 
+@@ -691,7 +692,10 @@ static Object *object_new_with_type(Type type)
+      * Do not use qemu_memalign unless required.  Depending on the
+      * implementation, extra alignment implies extra overhead.
+      */
+-    if (likely(align <= __alignof__(max_align_t))) {
++    obj = a6700_ckpt_hooks.object_alloc && align <= 64 ? a6700_ckpt_hooks.object_alloc(type->name, size) : NULL;
++    if (obj) {
++        obj_free = NULL;                    /* a6700: device objects live as long as the machine */
++    } else if (likely(align <= __alignof__(max_align_t))) {
+         obj = g_malloc(size);
+         obj_free = g_free;
+     } else {
+diff --git a/system/memory.c b/system/memory.c
+index 5fc3670..00a8ad8 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -37,6 +37,7 @@
+ #include "system/address-spaces.h"
+ 
+ #include "memory-internal.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ 
+ //#define DEBUG_UNASSIGNED
+ 
+@@ -1229,6 +1230,9 @@ static void memory_region_do_init(MemoryRegion *mr,
+     mr->owner = owner;
+     mr->dev = (DeviceState *) object_dynamic_cast(mr->owner, TYPE_DEVICE);
+     mr->ram_block = NULL;
++    if (a6700_ckpt_hooks.mr_init) {
++        a6700_ckpt_hooks.mr_init(mr);
++    }
+ 
+     if (name) {
+         char *escaped_name = memory_region_escape_name(name);
+@@ -1767,6 +1771,9 @@ static void memory_region_finalize(Object *obj)
+     }
+     memory_region_transaction_commit();
+ 
++    if (a6700_ckpt_hooks.mr_fini) {
++        a6700_ckpt_hooks.mr_fini(mr);
++    }
+     mr->destructor(mr);
+     memory_region_clear_coalescing(mr);
+     g_free((char *)mr->name);
+@@ -3159,6 +3166,9 @@ void address_space_init(AddressSpace *as, MemoryRegion *root, const char *name)
+     qemu_mutex_init(&as->map_client_list_lock);
+     QLIST_INIT(&as->map_client_list);
+     as->name = g_strdup(name ? name : "anonymous");
++    if (a6700_ckpt_hooks.as_init) {
++        a6700_ckpt_hooks.as_init(as);
++    }
+     address_space_update_topology(as);
+     address_space_update_ioeventfds(as);
+ }
+diff --git a/util/mmap-alloc.c b/util/mmap-alloc.c
+index ed14f9c..b96d569 100644
+--- a/util/mmap-alloc.c
++++ b/util/mmap-alloc.c
+@@ -18,6 +18,7 @@
+ #endif /* CONFIG_LINUX */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ #include "qemu/mmap-alloc.h"
+ #include "qemu/host-utils.h"
+ #include "qemu/cutils.h"
+@@ -174,6 +175,12 @@ static void *mmap_reserve(size_t size, int fd)
+     flags |= MAP_ANONYMOUS;
+ #endif
+ 
++    if (a6700_ckpt_hooks.ram_hint) {        /* a6700: the same addresses in every process */
++        void *hint = (void *)a6700_ckpt_hooks.ram_hint;
++
++        a6700_ckpt_hooks.ram_hint += ROUND_UP(size, 1 << 30);
++        return mmap(hint, size, PROT_NONE, flags, fd, 0);
++    }
+     return mmap(0, size, PROT_NONE, flags, fd, 0);
+ }
+ 
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index d93a020..c8794ae 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -25,6 +25,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/timer.h"
++#include "qemu/a6700-ckpt-hooks.h"
+ #include "qemu/lockable.h"
+ #include "system/cpu-timers.h"
+ #include "exec/icount.h"
+@@ -362,6 +363,16 @@ void timer_init_full(QEMUTimer *ts,
+     ts->scale = scale;
+     ts->attributes = attributes;
+     ts->expire_time = -1;
++    if (a6700_ckpt_hooks.timer_init) {
++        a6700_ckpt_hooks.timer_init(ts);
++    }
++}
++
++A6700CkptHooks a6700_ckpt_hooks;
++
++QEMUTimer *a6700_ckpt_timer_head(void)
++{
++    return qatomic_read(&main_loop_tlg.tl[QEMU_CLOCK_VIRTUAL]->active_timers);
+ }
+ 
+ void timer_deinit(QEMUTimer *ts)
+-- 
+2.54.0

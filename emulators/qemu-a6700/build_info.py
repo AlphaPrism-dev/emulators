@@ -147,9 +147,11 @@ def core_tree_sha(hashes: dict[str, str]) -> str:
 
 
 def _commit() -> str | None:
+    """The last commit that changed more than text or tests here: a commit of those gives the same binary, so the boot
+    checkpoints made with it stay valid."""
     try:
-        rev = subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], capture_output=True,
-                             text=True, check=True).stdout.strip()
+        rev = subprocess.run(["git", "-C", str(HERE), "log", "-1", "--format=%H", "HEAD", "--", ".",
+                              ":(exclude)*.md", ":(exclude)tests"], capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(["git", "-C", str(HERE), "status", "--porcelain", "--", "."],
                                capture_output=True, text=True).stdout.strip()
         return rev + ("-dirty" if dirty else "")
