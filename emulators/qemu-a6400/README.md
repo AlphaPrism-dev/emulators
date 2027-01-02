@@ -1094,6 +1094,42 @@ on the virtual clock, using a 36 MHz source inferred in E0568. Event A
 latches status bit 0 and, when enabled, raises IRQ 35. The experiment
 covers the input event and leaves CamPig IRQ 36 and Ydet data unmodelled.
 
+### ILCE-6400 movie stripes
+
+On ILCE-6400 v2.00, a 4K movie programs both CCNR units. Each local
+working width is 1984, with a second output base 1920 bytes above the
+first. The default local test-image fills overlap. The original guest
+observations and a byte comparison are in
+[E1300028](https://github.com/AlphaPrism-dev/prism-research/pull/1670).
+
+Add `-M ccnr-movie-stripes=on` to an existing `sony-a6400` invocation
+with the ILCE-6400 profile, `movie-codec-hle=on` and an explicit
+live-view source. For each matching rising edge, that CCNR unit writes
+just its 1920 columns with a row distance of 3840. Both units sample
+the same 3840×2160 scene. There is no wait for the other unit and no
+change to the interrupt or completion timer. The option defaults off.
+It is a startup setting. Use the same setting and source when restoring
+a saved VM.
+
+The match requires both active width banks, local geometry, the side,
+origin, size and shift controls, and the six observed plane addresses
+starting at `0x27000000`. Other layouts retain the existing model.
+With no source there is no image write. The row spacing is an
+experimental interpretation of these measurements. Physical pixel
+packing, chroma and overlap filtering remain unverified. This change
+does not make the IMOLA HLE encode these pixels.
+
+#### Inputs and setup
+
+Build the ARM system emulator using the instructions above. Include
+`qemu-io` for full-system tests that use the F01 settings overlay.
+The qtests require only the built emulator and generated test data.
+
+```sh
+export A6400_QEMU_DIR=/path/to/the/built/qemu
+python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_ccnr_stripes.py -v
+```
+
 ### Experimental live-view input
 
 Set `LIVEVIEW_SOURCE=bars` to enable Sgc1 raster completion, CamPig/Ydet, and
