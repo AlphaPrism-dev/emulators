@@ -71,6 +71,8 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/cxd90045_cam.h"
+#include "hw/misc/cxd90045_movie_clock.h"
+#include "hw/misc/cxd90045_peripherals.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -80,6 +82,7 @@
 #include "qemu/rcu.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "system/address-spaces.h"
 #include "qom/object.h"
@@ -155,7 +158,10 @@ struct CxdSaState {
     uint32_t venc_es_wp;
     uint32_t venc_frames;
     DeviceState *movie_clock;
+    DeviceState *movie_audio;
     QEMUTimer *aud_enc_timer;
+    bool movie_60p_clock;
+    int64_t aud_due_ns; /* Derived from aud_enc_timer after load. */
     bool aud_enc_active;
     bool aud_lpcm_be;
     uint64_t aud_stop_sample;
@@ -1094,6 +1100,16 @@ static int64_t sa_aud_tick_ns(CxdSaState *s)
            cxd90045_movie_pcm_rate(s->movie_clock);
 }
 
+static void sa_arm_audio(CxdSaState *s, bool continuing)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t due = continuing && s->movie_60p_clock && s->aud_enc_active
+                  ? s->aud_due_ns : 0;
+
+    s->aud_due_ns = cxd90045_movie_deadline(now, due, sa_aud_tick_ns(s), 0);
+    timer_mod(s->aud_enc_timer, s->aud_due_ns);
+}
+
 static void sa_aud_post_report(CxdSaState *s, uint32_t report_id)
 {
     uint8_t slot[32] = {0};
@@ -1128,8 +1144,56 @@ static void sa_aud_write_sa_info(CxdSaState *s)
                         MEMTXATTRS_UNSPECIFIED, buf, 4);
 }
 
-static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa);
+static bool sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa);
 static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf, uint32_t bytes);
+
+static void sa_aud_drain(CxdSaState *s)
+{
+    s->aud_stop_sample = 0;
+    s->aud_enc_active = false;
+    s->aud_stop_pending = true;
+    s->aud_stop_ticks = 0;
+}
+
+static bool sa_aud_buffers_ready(CxdSaState *s)
+{
+    return s->aud_es_base && s->aud_es_size >= SA_AUD_AU_BYTES &&
+           s->aud_es_size <= (64u << 20) &&
+           s->aud_aaug_base && s->aud_aaug_size >= 0x40u &&
+           s->aud_aaug_size <= (64u << 20) && !(s->aud_aaug_size & 0x1fu);
+}
+
+static void sa_movie_stop(CxdSaState *s, const uint8_t *cmd, uint32_t len)
+{
+    uint64_t stop;
+
+    if (s->aud_stop_pending) {
+        return;
+    }
+    if (!s->aud_enc_active || !sa_aud_buffers_ready(s) ||
+        !s->aud_lpcm_be || len < 16) {
+        error_report("ILCE-6400 movie clock: STOP requires an active LPCM "
+                     "stream, output buffers and a 64-bit sample position");
+        s->aud_enc_active = false;
+        s->aud_stop_sample = 0;
+        return;
+    }
+    stop = ldq_le_p(cmd + 8);
+    if (stop == s->aud_pts_48k) {
+        /* At the exclusive end. Appending another descriptor can wrap
+         * WP onto an unread RP. Wait for the existing queue to drain. */
+        sa_aud_drain(s);
+    } else if (stop > s->aud_pts_48k &&
+               stop - s->aud_pts_48k <= s->aud_pcm_size / 4) {
+        s->aud_stop_sample = stop;
+    } else {
+        error_report("ILCE-6400 movie clock: cannot drain from %" PRIu64
+                     " to %" PRIu64 " with a %u-byte PCM ring",
+                     s->aud_pts_48k, stop, s->aud_pcm_size);
+        s->aud_enc_active = false;
+        s->aud_stop_sample = 0;
+    }
+}
 
 static void sa_aud_enc_tick(void *opaque)
 {
@@ -1141,14 +1205,20 @@ static void sa_aud_enc_tick(void *opaque)
     if (!s->aud_shm_pa || !sa_ram_range(s->aud_shm_pa, 0x500, true)) {
         return;
     }
-    sa_aud_process_shm_cmds(s, s->aud_shm_pa);
+    if (sa_aud_process_shm_cmds(s, s->aud_shm_pa) && s->movie_60p_clock) {
+        /* A polled START has armed its own first full interval. */
+        return;
+    }
     if (s->aud_stop_pending) {
         uint8_t rp[4];
         address_space_read(&address_space_memory, s->aud_shm_pa + 0x10u,
                            MEMTXATTRS_UNSPECIFIED, rp, 4);
         avcon_aaug_rp = ldl_le_p(rp);
-        s->aud_stop_ticks++;
-        if (avcon_aaug_rp == s->aud_aaug_wp || s->aud_stop_ticks >= 10u) {
+        if (!s->movie_60p_clock) {
+            s->aud_stop_ticks++;
+        }
+        if (avcon_aaug_rp == s->aud_aaug_wp ||
+            (!s->movie_60p_clock && s->aud_stop_ticks >= 10u)) {
             s->aud_stop_pending = false;
             sa_aud_post_report(s, 0x44u);
         }
@@ -1156,10 +1226,7 @@ static void sa_aud_enc_tick(void *opaque)
     if (!s->aud_enc_active) {
         goto rearm;
     }
-    if (!s->aud_es_base || s->aud_es_size < SA_AUD_AU_BYTES ||
-        s->aud_es_size > (64u << 20) ||
-        !s->aud_aaug_base || s->aud_aaug_size < 0x40u ||
-        s->aud_aaug_size > (64u << 20) || (s->aud_aaug_size & 0x1Fu) != 0u) {
+    if (!sa_aud_buffers_ready(s)) {
         goto rearm;
     }
 
@@ -1203,6 +1270,18 @@ static void sa_aud_enc_tick(void *opaque)
             uint32_t pcm_off = (s->aud_pcm_rp - s->aud_pcm_base) %
                                s->aud_pcm_size;
             uint32_t first = MIN(bytes, s->aud_pcm_size - pcm_off);
+            if (s->movie_60p_clock && s->movie_audio) {
+                /* With live capture, keep the newest AU in the PCM ring
+                 * until its successor is available or STOP sets the
+                 * exclusive end. The guest can stop inside that AU. */
+                uint32_t keep = s->aud_stop_sample ? 0 : SA_AUD_AU_BYTES;
+
+                if (!cxd90045_audio_ring_ready(s->movie_audio, s->aud_pcm_base,
+                                               s->aud_pcm_size, pcm_off,
+                                               bytes + keep)) {
+                    goto rearm;
+                }
+            }
             address_space_read(&address_space_memory,
                                s->aud_pcm_base + pcm_off,
                                MEMTXATTRS_UNSPECIFIED, au_buf, first);
@@ -1238,17 +1317,13 @@ static void sa_aud_enc_tick(void *opaque)
         s->aud_aaug_wp = next_aaug;
         s->aud_pts_48k += samples;
         if (eos) {
-            s->aud_stop_sample = 0;
-            s->aud_enc_active = false;
-            s->aud_stop_pending = true;
-            s->aud_stop_ticks = 0;
+            sa_aud_drain(s);
         }
         sa_aud_write_sa_info(s);
     }
 
 rearm:
-    timer_mod(s->aud_enc_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sa_aud_tick_ns(s));
+    sa_arm_audio(s, true);
 }
 
 static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf, uint32_t bytes)
@@ -1267,16 +1342,20 @@ static void sa_aud_write_es_au(CxdSaState *s, const uint8_t *au_buf, uint32_t by
     }
 }
 
-static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
+/* Return true when this poll accepted an encoder START. */
+static bool sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
 {
     uint8_t qbuf[0x300];
     uint32_t flag, cmd_count, off;
+    bool started = false;
 
     if (!shm_pa || !sa_ram_range(shm_pa, 0x500, true)) {
-        return;
+        return false;
     }
     s->aud_shm_pa = shm_pa;
     if (!timer_pending(s->aud_enc_timer)) {
+        /* This poll also runs inside the callback, when its timer has
+         * just been dequeued. Preserve the previous encoder deadline. */
         timer_mod(s->aud_enc_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sa_aud_tick_ns(s));
     }
@@ -1284,7 +1363,7 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                        MEMTXATTRS_UNSPECIFIED, qbuf, sizeof(qbuf));
     flag = ldl_le_p(qbuf + 0);
     if (flag == 0u) {
-        return;
+        return false;
     }
     cmd_count = ldl_le_p(qbuf + 8);
     if (cmd_count > 32u) {
@@ -1300,6 +1379,15 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
         qemu_log_mask(LOG_UNIMP,
                       "cxd90014-sa3: aud_shm cmd id=0x%02x len=0x%x\n",
                       id, len);
+        if (s->movie_60p_clock && (s->aud_enc_active || s->aud_stop_pending) &&
+            (id == 1 || id == 3 || id == 5)) {
+            /* A rebind must not move WP onto an unread descriptor and
+             * turn an outstanding STOP into a false drain report. */
+            error_report("ILCE-6400 movie clock: refusing ring change 0x%x "
+                         "during encode or drain", id);
+            off += len;
+            continue;
+        }
         switch (id) {
         case 0x01: /* SET_PCM_BUFF */
             if (len >= 0x10u) {
@@ -1332,10 +1420,24 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
             sa_aud_post_report(s, 0x36u);
             break;
         case 0x41: /* COMMAND_START_ENCODE */
+            if (s->movie_60p_clock &&
+                (len < 0x18 || ldl_le_p(qbuf + off + 20) != 6 ||
+                 !s->aud_pcm_base || s->aud_pcm_size <= 2 * SA_AUD_AU_BYTES ||
+                 (s->aud_pcm_size & 3u) ||
+                 (uint32_t)ldl_le_p(qbuf + off + 8) - s->aud_pcm_base >=
+                     s->aud_pcm_size ||
+                 (ldl_le_p(qbuf + off + 8) & 3u) ||
+                 !sa_ram_range(s->aud_pcm_base, s->aud_pcm_size, false) ||
+                 !sa_aud_buffers_ready(s) || s->aud_es_size <= SA_AUD_AU_BYTES ||
+                 !sa_ram_range(s->aud_es_base, s->aud_es_size, true) ||
+                 !sa_ram_range(s->aud_aaug_base, s->aud_aaug_size, true))) {
+                error_report("ILCE-6400 movie clock: START requires type 6 "
+                             "LPCM with valid PCM, ES and AAUG rings");
+                break;
+            }
             if (len >= 0x14u) {
                 uint32_t start_addr = ldl_le_p(qbuf + off + 8);
-                uint64_t start_smp = (uint64_t)ldl_le_p(qbuf + off + 12) |
-                                     ((uint64_t)ldl_le_p(qbuf + off + 16) << 32);
+                uint64_t start_smp = ldq_le_p(qbuf + off + 12);
                 if (s->aud_pcm_base && start_addr >= s->aud_pcm_base &&
                     (start_addr - s->aud_pcm_base) < s->aud_pcm_size) {
                     s->aud_pcm_rp = start_addr;
@@ -1348,18 +1450,16 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
                 s->aud_stop_ticks = 0;
                 sa_aud_write_sa_info(s);
                 sa_aud_post_report(s, 0x42u);
-                timer_mod(s->aud_enc_timer,
-                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                          sa_aud_tick_ns(s));
+                sa_arm_audio(s, false);
+                started = true;
             }
             break;
         case 0x43: /* COMMAND_STOP_ENCODE */
-            if (s->aud_enc_active && s->aud_es_base &&
-                s->aud_es_size >= SA_AUD_AU_BYTES &&
-                s->aud_es_size <= (64u << 20) &&
-                s->aud_aaug_base && s->aud_aaug_size >= 0x40u &&
-                s->aud_aaug_size <= (64u << 20) &&
-                (s->aud_aaug_size & 0x1Fu) == 0u) {
+            if (s->movie_60p_clock) {
+                sa_movie_stop(s, qbuf + off, len);
+                break;
+            }
+            if (s->aud_enc_active && sa_aud_buffers_ready(s)) {
                 /* A7C XAVC S supplies the exclusive PCM stop position. Drain
                  * captured samples to it, including the final partial AU. */
                 if (s->movie_clock && s->aud_lpcm_be && len >= 16) {
@@ -1421,6 +1521,7 @@ static void sa_aud_process_shm_cmds(CxdSaState *s, uint32_t shm_pa)
     uint32_t zero = 0;
     address_space_write(&address_space_memory, shm_pa + 0x100u,
                         MEMTXATTRS_UNSPECIFIED, &zero, 4);
+    return started;
 }
 
 static bool sa_is_dgi_jpeg_op(uint32_t op)
@@ -1893,6 +1994,7 @@ static void sa_reset(DeviceState *dev)
     s->venc_es_wp = 0;
     s->venc_frames = 0;
     s->aud_enc_active = false;
+    s->aud_due_ns = 0;
     s->aud_stop_pending = false;
     s->aud_stop_ticks = 0;
     s->aud_shm_pa = 0;
@@ -1956,6 +2058,9 @@ static void sa_init(Object *obj)
 static const Property sa_props[] = {
     DEFINE_PROP_LINK("movie-clock", CxdSaState, movie_clock,
                      "cxd90045-imola", DeviceState *),
+    DEFINE_PROP_LINK("movie-audio", CxdSaState, movie_audio,
+                     "cxd90045-audio", DeviceState *),
+    DEFINE_PROP_BOOL("movie-60p-clock", CxdSaState, movie_60p_clock, false),
     DEFINE_PROP_UINT32("index", CxdSaState, index, 0),
     DEFINE_PROP_UINT64("base", CxdSaState, base, 0),    /* log only */
     DEFINE_PROP_STRING("core-id", CxdSaState, core_id),
@@ -2016,11 +2121,21 @@ static bool sa_aud_enc_needed(void *opaque)
     return s->aud_enc_active || s->aud_stop_pending || s->aud_shm_pa != 0;
 }
 
+static int sa_aud_post_load(void *opaque, int version_id)
+{
+    CxdSaState *s = opaque;
+
+    s->aud_due_ns = timer_pending(s->aud_enc_timer)
+                    ? timer_expire_time_ns(s->aud_enc_timer) : 0;
+    return 0;
+}
+
 static const VMStateDescription vmstate_cxd_sa_aud_enc = {
     .name = "cxd90014-sa/aud-enc",
     .version_id = 2,
     .minimum_version_id = 1,
     .needed = sa_aud_enc_needed,
+    .post_load = sa_aud_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(aud_enc_active, CxdSaState),
         VMSTATE_BOOL(aud_stop_pending, CxdSaState),

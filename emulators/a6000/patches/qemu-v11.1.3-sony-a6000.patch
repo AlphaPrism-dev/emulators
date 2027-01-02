@@ -1622,10 +1622,13 @@ index 8d81f3d..0f1870f 100644
          uint32_t keep = R(0x140) & VPH_140_STICKY;
          uint32_t next = keep | (uint32_t)v;
          if (next != (uint32_t)v) {
-@@ -661,7 +699,9 @@ static const VMStateDescription vmstate_cxd_vph = {
+@@ -786,10 +824,12 @@ static const VMStateDescription vmstate_cxd_vph = {
  
  static const Property vph_props[] = {
      DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
+     DEFINE_PROP_BOOL("movie-60p-clock", VphState, movie_60p_clock, false),
+     DEFINE_PROP_BOOL("movie-24p-cadence", VphState, movie_24p_cadence, false),
+     DEFINE_PROP_UINT8("sysv-field-phase", VphState, sysv_field_phase, 0),
      DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 0),
 +    DEFINE_PROP_BOOL("scan-without-arm", VphState, scan_without_arm, false),
 +    DEFINE_PROP_BOOL("uyvy-by-shape", VphState, uyvy_by_shape, false),

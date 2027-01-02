@@ -112,6 +112,10 @@
 # SD_SLOT=empty (opt-in removable slot with no card and no block node, so savevm/loadvm keep
 #   working; attach the checked card later with `python -m tools.research.qemu_media sd-attach`).
 # SD_UHS_U3=1 (opt-in virtual UHS-I U3 / Class 10 / V30 speed-class advertising on mmc0/mmc2).
+# MOVIE_60P_CLOCK=1 selects the ILCE-6400 HD 60p clock experiment.
+# It requires MOVIE_CODEC_HLE=1 and AUDIO_IO=1 or PERIPHERALS=1.
+# MOVIE_4K30_CLOCK=1 also selects the stock ILCE-6400 4K 30p 100M
+# timing block. It needs CODEC_LIMITS=1 and includes MOVIE_60P_CLOCK.
 # CODEC_LIMITS=1 (with MOVIE_CODEC_HLE=1: opt-in IMOLA codec-limits measurement layer; access
 # units follow the requested bit rate, SPS follows the start message, report-only headroom vs
 # class B/C references). CODEC_REPORT=PATH appends its JSON report; CODEC_REF_CARD_BPS and
@@ -904,6 +908,16 @@ fi
 if [ "${MOVIE_CODEC_HLE:-0}" = 1 ]; then
     MACHINE="$MACHINE,movie-codec-hle=on"
     SA+=(-global cxd90014-sa.movie-codec-hle=on)
+fi
+if [ "${MOVIE_60P_CLOCK:-0}" = 1 ] || [ "${MOVIE_4K30_CLOCK:-0}" = 1 ]; then
+    MACHINE="$MACHINE,movie-60p-clock=on"
+fi
+if [ "${MOVIE_4K30_CLOCK:-0}" = 1 ]; then
+    if [ "${CODEC_LIMITS:-0}" != 1 ]; then
+        echo "MOVIE_4K30_CLOCK=1 needs CODEC_LIMITS=1" >&2
+        exit 2
+    fi
+    SA+=(-global cxd90045-imola.movie-4k30-clock=on)
 fi
 if [ "${CODEC_LIMITS:-0}" = 1 ]; then
     if [ "${MOVIE_CODEC_HLE:-0}" != 1 ]; then

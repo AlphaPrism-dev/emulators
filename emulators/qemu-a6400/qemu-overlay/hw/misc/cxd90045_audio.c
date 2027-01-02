@@ -228,6 +228,32 @@ static void audio_ch_advance(Cxd90045AudioState *s, unsigned ch, int64_t now)
         base + (uint32_t)(((uint64_t)cur + size - 4u) % size);
 }
 
+/* The movie encoder can run before the last 10 ms DMA tick at the same
+ * virtual instant. Synchronize only the ring it is about to consume, as
+ * for a guest read of that channel's write pointer. */
+bool cxd90045_audio_ring_ready(DeviceState *dev, uint32_t base, uint32_t size,
+                               uint32_t read_pos, uint32_t bytes)
+{
+    Cxd90045AudioState *s = CXD90045_AUDIO(dev);
+
+    for (unsigned ch = 0; ch < AUDIO_DMA_CH_COUNT; ch++) {
+        uint32_t cb = AUDIO_DMA_CH_BASE + ch * AUDIO_DMA_CH_STRIDE;
+
+        if (s->ch_active[ch] &&
+            s->regs[(cb + AUDIO_CH_REG_BASE) >> 2] == base &&
+            s->regs[(cb + AUDIO_CH_REG_SIZE) >> 2] == size) {
+            uint32_t available;
+
+            audio_ch_advance(s, ch, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            available = (s->ch_pos[ch] + size - read_pos) % size;
+            /* Do not interpret reads ahead of the first write as a wrap. */
+            return available >= bytes && available / 4u <= s->ch_done[ch];
+        }
+    }
+    /* A stopped channel may still have pre-recorded samples in RAM. */
+    return true;
+}
+
 static void audio_dma_tick(void *opaque)
 {
     Cxd90045AudioState *s = opaque;
