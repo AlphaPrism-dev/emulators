@@ -1,0 +1,662 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -48,7 +48,10 @@
+ #include "qemu/rcu.h"
+ #include "hw/char/pl011.h"
+ #include "hw/intc/arm_gic.h"
++#include "hw/intc/arm_gic_common.h"
+ #include "hw/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/unimp.h"
+ #include "target/arm/cpu.h"
+ #include "target/arm/gtimer.h"
+ #include "target/arm/cpregs.h"
+@@ -3377,6 +3380,9 @@
+                  p->cmd_frames, p->frames[3], p->naks, p->sum & 0xFFFF, p->last_w);
+ }
+ 
++static bool a7m4_cp_sio_peer_exchange(unsigned ch, uint8_t *w, unsigned len);
++static uint64_t a7m4_cp_sio_clk_hz(void);
++
+ static void cp_siox_fire(void *opaque)
+ {
+     CpSioX *m = opaque;
+@@ -3394,7 +3400,8 @@
+         m->busy[ch] = 0;
+         len = (b[0x0C >> 2] >> 24) + 1;                 /* 1..256 bytes, window B+0x100..0x1FF */
+         if (!(cp_siop && ch == CP_SIOP_CH &&
+-              cp_siop_exchange(cp_siop, (uint8_t *)&b[0x100 >> 2], len, m->idle))) {
++              cp_siop_exchange(cp_siop, (uint8_t *)&b[0x100 >> 2], len, m->idle)) &&
++            !a7m4_cp_sio_peer_exchange(ch, (uint8_t *)&b[0x100 >> 2], len)) {
+             memset((uint8_t *)&b[0x100 >> 2], m->idle, len);
+         }
+         /* B+0 bit 25 and B+4 bit 31 are not touched: both read 0 as the firmware left them */
+@@ -3480,7 +3487,8 @@
+         bool fallback = b[0x14 >> 2] == 0;
+ 
+         if (!fallback) {
+-            ns = muldiv64(8ULL * len * 2 * (div + 1), NANOSECONDS_PER_SECOND, CP_SIO_CLK_HZ);
++            ns = muldiv64(8ULL * len * 2 * (div + 1), NANOSECONDS_PER_SECOND,
++                          a7m4_cp_sio_clk_hz());
+         }
+         if (m->busy[ch]) {
+             error_printf("a6700-cp-sio: ch %u start while busy: previous block dropped\n", ch);
+@@ -4371,6 +4379,9 @@
+ {
+     qemu_set_irq(m->irq[u], m->done[u] && (m->regs[u]->r[0x0C >> 2] & BIT(8)));
+ }
++
++static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p);
++static bool a7m4_cp_adc_oneshot(void);
+ 
+ static void cp_adc_latch(CpAdc *m, unsigned u)
+ {
+@@ -4378,7 +4389,7 @@
+ 
+     for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
+         if (mask & BIT(p)) {
+-            m->result[u][p] = CP_ADC_RELEASED;      /* [A] released, no key injected */
++            m->result[u][p] = a7m4_cp_adc_level_get(u, p);
+         }
+     }
+ }
+@@ -4400,7 +4411,8 @@
+                      r[0x0C >> 2], CP_ADC_INTID0 + u,
+                      (r[0x0C >> 2] & BIT(8)) ? "raised" : "not raised (+0x0C bit 8 clear)");
+     }
+-    if ((r[0x08 >> 2] & 3) == 2 && (r[0x04 >> 2] & 1)) {    /* continuous [I, sibling] */
++    if (!a7m4_cp_adc_oneshot() &&
++        (r[0x08 >> 2] & 3) == 2 && (r[0x04 >> 2] & 1)) {    /* continuous [I, sibling] */
+         cp_adc_latch(m, u);
+         m->busy[u] = 1;
+         timer_mod(m->timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADC_CONT_NS);
+@@ -5140,6 +5152,8 @@
+     v = cp_evr1_read(s, off & ~3ULL, v);            /* E9870: no-op unless cp-evsel-u1=on */
+     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+ }
++
++static void a7m4_cp_regs_written(const CpRegs *r, hwaddr word);
+ 
+ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+ {
+@@ -5170,6 +5184,7 @@
+         cp_evr1_written(s, word);   /* E9870: no-op unless cp-evsel-u1=on */
+         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
+         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
++        a7m4_cp_regs_written(s, word);
+         return;
+     }
+     switch (word & 0xC) {
+@@ -5825,6 +5840,20 @@
+ static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
+                              const char *plan_reason);
+ 
++static bool a7m4_cp_link_generic_enabled(void);
++static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp);
++static void a7m4_cp_gen_resp(CpLinkChardev *l, const uint8_t *p, uint32_t plen);
++static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
++                                     const uint64_t *pa, const uint32_t *len,
++                                     const uint8_t *data);
++static void a7m4_cp_link_serve_read(CpLinkChardev *l, uint32_t id,
++                                    uint64_t pa, uint32_t len);
++static const char *a7m4_cp_keys_reset_high(void);
++static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
++                                     DeviceState *gic);
++static bool a7m4_cp_memcfg4_device_enabled(void);
++static void a7m4_cp_init_windows(MemoryRegion *sysmem);
++
+ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
+ {
+     CpDmacCopy copies[CP_DMAC_LIST_CAP];
+@@ -5863,6 +5892,10 @@
+         return;
+     }
+     llp = s->slot[bank][q][7] | (uint64_t)s->slot[bank][q][8] << 32;
++    if (a7m4_cp_link_generic_enabled()) {
++        a7m4_cp_gen_issue(s, bank, q, llp);
++        return;
++    }
+     cp_dmac_log("issue bank %c q %u", bank ? 'B' : 'A', q);
+     reason = cp_dmac_plan(s, bank, llp, copies, &ncopies);
+     if (reason && bank == 1 && cp_peer_pull.on &&
+@@ -6392,6 +6425,9 @@
+     MemoryRegion *mr;
+     hwaddr xaddr, xlen = len[0];
+ 
++    if (a7m4_cp_link_generic_enabled()) {
++        return a7m4_cp_link_apply_write(l, n, pa, len, data);
++    }
+     if (!cp_link_dram.on) {
+         cp_link_fail(l, "WRITE space CP_DRAM while cp-link-dram-write is off");
+         return false;
+@@ -6587,6 +6623,10 @@
+     }
+     pa = ldq_le_p(p + 8);
+     len = ldl_le_p(p + 16);
++    if (a7m4_cp_link_generic_enabled() && space == CP_LINK_SPACE_CP_DRAM) {
++        a7m4_cp_link_serve_read(l, id, pa, len);
++        return;
++    }
+     if (space != CP_LINK_SPACE_CP_RING && space != CP_LINK_SPACE_CP_POOL) {
+         cp_link_failf(l, "READ_REQ space %u is neither CP_RING nor CP_POOL",
+                       space);
+@@ -6957,6 +6997,10 @@
+         cp_link_serve_read(l, p, plen);
+         return;
+     case CP_LINK_F_READ_RESP:
++        if (a7m4_cp_link_generic_enabled()) {
++            a7m4_cp_gen_resp(l, p, plen);
++            return;
++        }
+         if (cp_peer_pull.on) {
+             cp_peer_pull_resp(l, p, plen);
+             return;
+@@ -7992,7 +8036,12 @@
+     memory_region_add_subregion_overlap(sysmem, 0, catchall, -1000);
+ 
+     for (size_t i = 0; i < ARRAY_SIZE(cp_ram); i++) {
+-        MemoryRegion *mr = g_new0(MemoryRegion, 1);
++        MemoryRegion *mr;
++
++        if (i == 3 && a7m4_cp_memcfg4_device_enabled()) {
++            continue;
++        }
++        mr = g_new0(MemoryRegion, 1);
+ 
+         memory_region_init_ram(mr, NULL, cp_ram[i].name, cp_ram[i].size,
+                                &error_fatal);
+@@ -8016,6 +8065,7 @@
+         memory_region_init_ram(ext, NULL, "cp.dram-window", 0x70000000ULL, &error_fatal);
+         memory_region_add_subregion_overlap(sysmem, 0x10000000ULL, ext, -1);
+     }
++    a7m4_cp_init_windows(sysmem);
+     if (s->loader_exec) {
+         /*
+          * [O] The loader's EL3 tables map 0x8_00000000 (its stage-1 descriptor
+@@ -8785,12 +8835,19 @@
+             g_free(high);
+             high = with_req;
+         }
++        const char *kh = a7m4_cp_keys_reset_high();
++        if (*kh) {
++            char *with_keys = g_strdup_printf("%s%s%s", high, *high ? "," : "", kh);
++            g_free(high);
++            high = with_keys;
++        }
+         if (*high) {
+             qdev_prop_set_string(gpio, "reset-high", high);
+         }
+     }
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
++    a7m4_cp_init_peripherals(sysmem, gpio, gic);
+     if (s->spi0_slave) {
+         cp_create_spi0(s, gpio);
+     }
+@@ -11011,3 +11068,5 @@
+ }
+ 
+ type_init(sony_a6700_cp_machine_register)
++
++#include "sony-a7m4-cp.c"
+--- a/hw/arm/sony-a6700.c
++++ b/hw/arm/sony-a6700.c
+@@ -36,6 +36,13 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/qdev-properties-system.h"
+ #include "hw/sysbus.h"
++#include "crypto/hmac.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/a7m4-bcm4339.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_bus.h"
++#include "hw/pci/pci_host.h"
++#include "hw/pci/msi.h"
+ #include "migration/vmstate.h"
+ #include "migration/blocker.h"
+ #include "migration/qemu-file-types.h"
+@@ -200,6 +207,8 @@
+ /* arm,pl330 DMA controllers from the device tree: mdma@F1056000 (disabled in the DT, SPI 0x50..)
+  * and mdma@F1057000 (enabled, SPI 0x71..0x78). The first interrupt is wired to the abort line and
+  * every event line; the real event-to-SPI split of the SoC is not known yet. */
++static unsigned a7m4_pl330_abort_spi(unsigned spi0);
++
+ static void a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwaddr base, unsigned spi0,
+                                bool dmaend_flush)
+ {
+@@ -233,7 +242,8 @@
+     object_property_set_link(OBJECT(dev), "memory", OBJECT(dma), &error_abort);
+     sysbus_realize_and_unref(sbd, &error_fatal);
+     sysbus_mmio_map(sbd, 0, base);
+-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi0));
++    /* Sony irqs.h: PL330 abort IRQ is event base + 32 (INTID 144 / 177). */
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, a7m4_pl330_abort_spi(spi0)));
+     for (i = 0; i < 8; i++) {
+         sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
+     }
+@@ -457,6 +467,10 @@
+     bool armed_write;         /* CTRL +0x0 bit 0 set and bit 5 (write direction) set */
+     uint64_t filled;          /* highest byte end written by any master since arming */
+     uint32_t need;            /* LENGTH +0x24 of the current operation (diagnostic) */
++    bool armed_read;          /* CTRL +0x0 bit 0 set and bit 5 (write direction) clear */
++    uint64_t read_filled;     /* highest byte end written by SDHCI ADMA on read */
++    SDHCIState *waiter;       /* eMMC SDHCI woken/pumped on crypt FIFO progress */
++    uint64_t wait_end;        /* deferred write descriptor end offset inside window */
+ } A6700CryptWindow;
+ 
+ typedef struct A6700Regs {
+@@ -484,6 +498,9 @@
+ {
+     s->armed_write = (ctrl & BIT(0)) && (ctrl & BIT(5));
+     s->filled = 0;
++    s->armed_read = (ctrl & BIT(0)) && !(ctrl & BIT(5));
++    s->read_filled = 0;
++    s->wait_end = 0;
+ }
+ 
+ static bool a6700_crypt_window_contains(void *opaque, uint64_t addr,
+@@ -515,7 +532,12 @@
+     if (len > s->size - off) {
+         return false;
+     }
+-    return s->filled >= off + len;
++    if (s->filled < off + len) {
++        s->wait_end = off + len;
++        return false;
++    }
++    s->wait_end = 0;
++    return true;
+ }
+ 
+ /* E6700004 crypt-emmc-xts hooks (defined below a6700_create_crypt_window). */
+@@ -528,6 +550,15 @@
+     A6700CryptWindow *s = opaque;
+     uint64_t v = 0;
+ 
++    if (s->armed_read && s->waiter && off + size <= s->size) {
++        while (s->read_filled < off + size) {
++            uint64_t prev = s->read_filled;
++
++            if (!sdhci_pump_read_dma(s->waiter) || s->read_filled == prev) {
++                break;
++            }
++        }
++    }
+     if (a6700_xts_on && off + size <= s->size) {
+         a6700_xts_window_read(off, size);
+     }
+@@ -589,6 +620,13 @@
+     }
+     if (s->armed_write && off + size > s->filled) {
+         s->filled = off + size;
++        if (s->waiter && s->wait_end && s->filled >= s->wait_end) {
++            s->wait_end = 0;
++            sdhci_kick_dma_ready(s->waiter);
++        }
++    }
++    if (s->armed_read && off + size > s->read_filled) {
++        s->read_filled = off + size;
+     }
+     if (a6700_xts_on) {
+         a6700_xts_window_write(s, off, size);
+@@ -1454,6 +1492,9 @@
+     return word < 0x800;             /* CLKSEL, RESET and the [A] gate banks */
+ }
+ 
++static void a7m4_scu_read_hook(A6700Regs *s, hwaddr abs, uint32_t *v);
++static bool a7m4_pcie_dbi_read_override(hwaddr abs, uint32_t *out);
++
+ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
+ {
+     uint32_t v = s->r[off >> 2];
+@@ -1474,6 +1515,10 @@
+                           "0x%08x (bit 24 = 0: SD inserted, bit 25 = 0: not protected)\n",
+                           a6700_sd_detect_reads, v);
+         }
++    }
++    a7m4_scu_read_hook(s, abs, &v);
++    if (a7m4_pcie_dbi_read_override(abs, &v)) {
++        return v;
+     }
+     if (abs == A6700_CRYPT_EMMC_BASE + 4) {
+         /*
+@@ -1894,6 +1939,8 @@
+ 
+     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+ }
++
++static void a7m4_scu_write_hook(A6700Regs *s, hwaddr word, uint32_t v, bool is_default);
+ 
+ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+ {
+@@ -2073,11 +2120,13 @@
+             s->r[word >> 2] = v;
+             break;
+         default:
++            a7m4_scu_write_hook(s, word, v, true);
+             return;
+         }
+     } else {
+         s->r[word >> 2] = v;
+     }
++    a7m4_scu_write_hook(s, word, v, false);
+     if (s->base == A6700_SCU_BASE && a6700_spi0_dev && (word == 0xF1C || word == 0xF20)) {
+         /*
+          * E6700003 spi0-link: CP_RESET (+0xF1C) / CP_BOOTMODE (+0xF20). [O] a6700 writer: the 2.00
+@@ -3919,6 +3968,8 @@
+  * One snapshot: read the latched window, hash it, report its statistics, write the
+  * raw dump and then the JSON receipt (so a receipt always names an existing raw).
+  */
++static void a7m4_scanout_console_blit(A6700Scanout *tap, unsigned idx);
++
+ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
+                                    uint64_t draw_count, uint32_t op,
+                                    const char *kind, uint32_t dst, uint32_t w,
+@@ -4325,6 +4376,7 @@
+                          "later draws are counted but not written\n",
+                          tap->max_frames);
+         }
++        a7m4_scanout_console_blit(tap, idx);
+         return;
+     }
+     a6700_scanout_snapshot(tap, idx, gpe, draw_count, op, kind, dst, w, h,
+@@ -5634,12 +5686,16 @@
+      * an unknown register must not be latched or read back as if it were GPIO.
+      */
+ }
++
++static bool a7m4_gpio_accepts(void *opaque, hwaddr off, unsigned size,
++                              bool is_write, MemTxAttrs attrs);
+ 
+ static const MemoryRegionOps a6700_gpio_ops = {
+     .read = a6700_gpio_read,
+     .write = a6700_gpio_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+-    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .valid = { .min_access_size = 4, .max_access_size = 4,
++               .accepts = a7m4_gpio_accepts },
+     .impl = { .min_access_size = 4, .max_access_size = 4 },
+ };
+ 
+@@ -5941,6 +5997,8 @@
+     }
+ };
+ 
++static uint8_t a7m4_gic_spi_target(unsigned intid);
++
+ static void a6700_gic_spi_targets(void *opaque, bool running, RunState state)
+ {
+     A6700GicHandoff *h = opaque;
+@@ -5951,7 +6009,7 @@
+     }
+     h->done = true;
+     for (i = GIC_INTERNAL; i < A6700_NUM_IRQS; i++) {
+-        h->gic->irq_target[i] = 1;
++        h->gic->irq_target[i] = a7m4_gic_spi_target(i);
+     }
+ }
+ 
+@@ -13741,6 +13799,15 @@
+  * an outbound cfg transfer for bus 1, dev 0, fn 0 through the matching half.
+  * Anything else, including a stale region-0 MEM window, keeps reading 0.
+  */
++static bool a7m4_pcie_iatu_unrolled_enabled(void);
++static bool a7m4_pcie_ep_owns_unrolled(hwaddr off);
++static bool a7m4_pcie_ep_caps_live_enabled(void);
++static uint32_t a7m4_pcie_ep_cfg_read_live(A6700PcieEp *s, hwaddr reg);
++static void a7m4_pcie_ep_cfg_write_live(A6700PcieEp *s, hwaddr off,
++                                        uint64_t val, unsigned size);
++static hwaddr a7m4_pcie_phy_size(void);
++static void a7m4_pcie_ep_init_hook(MemoryRegion *sysmem, A6700Regs *dbi);
++
+ static bool a6700_pcie_ep_owns(A6700PcieEp *s, hwaddr off)
+ {
+     uint32_t viewport, type, ctrl2, base_lo, base_hi, tgt_lo, tgt_hi;
+@@ -13749,6 +13816,9 @@
+     if (!s->dbi) {
+         return false;
+     }
++    if (a7m4_pcie_iatu_unrolled_enabled()) {
++        return a7m4_pcie_ep_owns_unrolled(off);
++    }
+     viewport = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_VIEWPORT);
+     type     = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_TYPE);
+     ctrl2    = a6700_regs_word(s->dbi, A6700_PCIE_I_ATU_ENABLE);
+@@ -13806,7 +13876,9 @@
+             s->phy->linkup_seen = true;
+             a6700_pcie_phy_update(s->phy);
+         }
+-        if (reg < 0x40) {
++        if (a7m4_pcie_ep_caps_live_enabled() && reg < 0x200) {
++            v = a7m4_pcie_ep_cfg_read_live(s, reg);
++        } else if (reg < 0x40) {
+             v = a6700_pcie_ep_cfg[reg >> 2];
+         } else if (reg < 0x70) {
+             v = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
+@@ -13858,6 +13930,10 @@
+         /* Header/BAR words are read-only: no BAR is claimed. */
+         return;
+     }
++    if (a7m4_pcie_ep_caps_live_enabled() && reg < 0x200) {
++        a7m4_pcie_ep_cfg_write_live(s, off, val, size);
++        return;
++    }
+     if (reg < 0x70) {
+         uint32_t old = a6700_pcie_ep_cap_read(s, reg & ~3ULL);
+         unsigned shift = (off & 3) * 8;
+@@ -14087,6 +14163,7 @@
+     /* link cap: 2.5 GT/s x1, DLL report [O a7c:1435]; pcie-link-gen3 max 8 GT/s [A] */
+     dbi->r[0x7C / 4] = link_gen3 ? 0x00100013 : 0x00100011;
+     dbi->r[0x80 / 4] = 0x20110000;      /* link status: x1 2.5 GT/s, DLL active [O a7c:1436] */
++    a7m4_pcie_ep_init_hook(sysmem, dbi);
+     /*
+      * Link-up gates bus-1 config: dw_pcie_valid_config refuses every bus other
+      * than the root bus while the link is down (vmlinux 0xffffff80082c74b0 ->
+@@ -14123,7 +14200,7 @@
+         MemoryRegion *mr = g_new(MemoryRegion, 1);
+ 
+         memory_region_init_io(mr, NULL, &a6700_pcie_phy_ops, phy,
+-                              "a6700-pcie-i-phy", A6700_PCIE_I_PHY_SIZE);
++                              "a6700-pcie-i-phy", a7m4_pcie_phy_size());
+         memory_region_add_subregion_overlap(sysmem, A6700_PCIE_I_PHY_BASE,
+                                             mr, 1);
+     }
+@@ -14147,7 +14224,8 @@
+  * offsets are logged once and ignored.
+  */
+ #define A6700_PCIEDMA_BASE       0xF7380000ULL  /* pcie_dmacs ch0 +0x1248 [O] */
+-#define A6700_PCIEDMA_SIZE       0x1000        /* one channel block, contract §8 [O] */
++/* Queue 7 slots sit at 0x1000 (bank A) and 0x1100 (bank B), matching CP 0x1200. */
++#define A6700_PCIEDMA_SIZE       0x1200
+ #define A6700_PCIEDMA_INTID      198            /* DT pcie_i <0 0xa6 4> [O] */
+ #define A6700_PCIEDMA_GIC_INPUT  (A6700_PCIEDMA_INTID - 32)
+ 
+@@ -15761,6 +15839,19 @@
+  * the LOW/HIGH tail/flag word of one of the four AP ring pages, inside the
+  * first MiB of AP DRAM); nothing is written when any part is refused.
+  */
++static bool a7m4_link_generic_enabled(void);
++static void a7m4_link_bell0(A6700CpStub *stub);
++static bool a7m4_link_apply_write(A6700LinkChardev *l, A6700CpStub *stub,
++                                  unsigned n, const uint64_t *pa,
++                                  const uint32_t *len, const uint8_t *data);
++static bool a7m4_link_handle_read_req(A6700LinkChardev *l, A6700CpStub *stub,
++                                      const uint8_t *p, size_t plen);
++static bool a7m4_pciedma_generic_issue(A6700Pciedma *s, unsigned bank,
++                                       uint32_t q, hwaddr base, uint32_t cmd);
++static void a7m4_pciedma_generic_resp(A6700Pciedma *s, uint32_t id,
++                                      uint16_t status, const uint8_t *data,
++                                      size_t len);
++
+ static bool a6700_link_apply_write(A6700LinkChardev *l, unsigned space,
+                                    const uint8_t *p, size_t plen)
+ {
+@@ -15810,6 +15901,9 @@
+         a6700_link_fail(l, "WRITE into a non-AP space is refused");
+         return false;
+     }
++    if (a7m4_link_generic_enabled()) {
++        return a7m4_link_apply_write(l, stub, n, pa, len, data);
++    }
+     for (i = 0; i < n; i++) {
+         unsigned pg;
+         uint32_t woff;
+@@ -16052,6 +16146,9 @@
+         a6700_link_apply_write(l, p[0], p, plen);
+         return;
+     case A6700_LINK_F_READ_REQ:
++        if (a7m4_link_handle_read_req(l, stub, p, plen)) {
++            return;
++        }
+         if (a6700_serve_pull.on && plen == A6700_LINK_READ_REQ_SIZE &&
+             p[4] == A6700_LINK_SPACE_AP_DRAM) {
+             if (p[5] || p[6] || p[7] || ldl_le_p(p + 20) != 0 ||
+@@ -16105,6 +16202,10 @@
+         }
+         error_printf("a6700-cp-link: BELL ch %u kind %u level %u -> P17.4 "
+                      "(bell %u)\n", p[0], p[1], p[2], l->bells_in);
++        if (a7m4_link_generic_enabled() && p[0] == 0) {
++            a7m4_link_bell0(stub);
++            return;
++        }
+         if (a6700_cp_bell_line && p[0] == 0 && stub->handshake_pulsed) {
+             /* E9864: one BELL = one edge; no latch, hold or guest-memory read */
+             a6700_cp_bell_line_edge(stub);
+@@ -16292,7 +16393,8 @@
+     }
+     if (space != A6700_LINK_SPACE_CP_RING &&
+         space != A6700_LINK_SPACE_CP_POOL &&
+-        !(space == A6700_LINK_SPACE_CP_DRAM && a6700_icdt_dma_on)) {
++        !(space == A6700_LINK_SPACE_CP_DRAM &&
++          (a6700_icdt_dma_on || a7m4_link_generic_enabled()))) {
+         error_printf("a6700-cp-link: outbound write to space %u is not a "
+                      "peer space; refused\n", space);
+         return false;
+@@ -16379,7 +16481,8 @@
+     uint8_t body[A6700_LINK_READ_REQ_SIZE];
+ 
+     if (space != A6700_LINK_SPACE_CP_RING &&
+-        space != A6700_LINK_SPACE_CP_POOL) {
++        space != A6700_LINK_SPACE_CP_POOL &&
++        !(space == A6700_LINK_SPACE_CP_DRAM && a7m4_link_generic_enabled())) {
+         error_printf("a6700-cp-link: READ_REQ space %u is not a peer space; "
+                      "refused\n", space);
+         return false;
+@@ -17030,6 +17133,9 @@
+         a6700_pciedma_link_refuse(s, bank, q, cmd,
+                                   "the cp-link peer is not ready", e, n);
+         return false;
++    }
++    if (a7m4_link_generic_enabled()) {
++        return a7m4_pciedma_generic_issue(s, bank, q, base, cmd);
+     }
+     if (a6700_icdt_dma_on && bank == 0 && q == A6700_ICDT_QUEUE &&
+         cmd == A6700_PCIEDMA_CMD_LIST) {
+@@ -17286,6 +17392,10 @@
+ {
+     unsigned q;
+ 
++    if (a7m4_link_generic_enabled()) {
++        a7m4_pciedma_generic_resp(s, id, status, data, len);
++        return;
++    }
+     if (!s->link_pull.used) {
+         error_printf("a6700-pciedma: READ_RESP id %u with no pull "
+                      "outstanding; ignored\n", id);
+@@ -17382,8 +17492,14 @@
+         a6700_pciedma_complete(s, bank, BIT(16 + q));
+         return;
+     }
+-    /* [O] contract §4: the completion handler owns and clears bit 3. */
+-    cmd = a6700_pciedma_word(s, base) & ~BIT(3);
++    /*
++     * [O] contract §4: the completion handler owns bit 3 on list ops (0x308),
++     * while plain copy is 0x008 itself; preserve CMD_COPY before clearing bit 3.
++     */
++    cmd = a6700_pciedma_word(s, base);
++    if (cmd != A6700_PCIEDMA_CMD_COPY) {
++        cmd &= ~BIT(3);
++    }
+     if (s->peer) {
+         ok = a6700_pciedma_peer_issue(s, bank, q, base, cmd);
+     } else if (s->link) {
+@@ -20393,6 +20509,12 @@
+                  a6700_darwin_link, A6700_SIO0_GIC_INPUT);
+ }
+ 
++static void a7m4_scu_init_hook(A6700Regs *scu);
++static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
++                                     MemoryRegion *sysmem,
++                                     DeviceState *gic,
++                                     MemoryRegion *dma);
++
+ static void sony_a6700_init(MachineState *machine)
+ {
+     SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
+@@ -20484,7 +20606,7 @@
+                          "frame transport (choose one)");
+             exit(1);
+         }
+-        if (!ms->cp_stub) {
++        if (!ms->cp_stub && !a7m4_link_generic_enabled()) {
+             error_report("cp-link requires cp-stub=on: the P17.4 doorbell "
+                          "(INTID 92) and the AP-page allow-list belong to the "
+                          "GPIO-backed CP stub");
+@@ -20874,6 +20996,9 @@
+                               qdev_get_gpio_in(gic, ppibase + PPI_TIMER_NS_EL2));
+         qdev_connect_gpio_out(cpudev, GTIMER_SEC,
+                               qdev_get_gpio_in(gic, ppibase + PPI_TIMER_S_EL1));
++        /* DTB pmu (arm,armv8-pmuv3): per-core SPI 240..243 (INTID 272..275). */
++        qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
++                                    qdev_get_gpio_in(gic, 240 + i));
+     }
+ 
+     /* Unmodelled SoC windows: low priority, read as zero, every access logged. */
+@@ -20917,7 +21042,16 @@
+         gpio = a6700_create_gpio(sysmem, gic, reset_high);
+ 
+         ms->gpio_dev = gpio;
+-        if (ms->cp_stub) {
++        if (a7m4_link_generic_enabled() && ms->cp_link && *ms->cp_link) {
++            A6700CpStub *cp = g_new0(A6700CpStub, 1);
++
++            cp->as = &address_space_memory;
++            cp->p17_4 = qdev_get_gpio_in(gpio, A6700_GPIO_INT_PORT * 32 + 4);
++            cp->handshake_pulsed = true;
++            error_printf("a7m4-cp-link: direct doorbell P17.4 (no cp-stub timer, "
++                         "no synthetic handshake, no a6700 ring observer)\n");
++            cp_state = cp;
++        } else if (ms->cp_stub) {
+             A6700CpStub *cp = g_new0(A6700CpStub, 1);
+ 
+             cp->as = &address_space_memory;
+@@ -21518,6 +21652,7 @@
+     a6700_xreset_on = ms->xreset_req;
+     {
+         A6700Regs *scu = a6700_create_regs(sysmem, "a6700-scu", A6700_SCU_BASE, 0x1000, true);
++        a7m4_scu_init_hook(scu);
+ 
+         if (ms->ap_bootmode) {
+             /*
+@@ -21755,6 +21890,7 @@
+             sdhci->dma_ready = a6700_crypt_window_ready;
+             sdhci->dma_window = a6700_crypt_window_contains;
+             sdhci->dma_ready_opaque = crypt_window;
++            crypt_window->waiter = sdhci;
+         }
+         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd), 0, 0xF10D6000, 1);
+         /* IRQ_EMMC0 = 208 in Sony's irqs.h; global number minus 32 = SPI 176 */
+@@ -21880,6 +22016,7 @@
+     } else {
+         a6700_load_boot(machine);
+     }
++    a7m4_ap_init_peripherals(ms, sysmem, gic, dma);
+     a6700_timebase_start(&ms->tb, "sony-a6700");
+     a6700_runctl_start(&ms->rc, "sony-a6700");
+ }
+@@ -23284,3 +23421,5 @@
+ }
+ 
+ type_init(sony_a6700_machine_register)
++
++#include "sony-a7m4.c"

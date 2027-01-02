@@ -1158,6 +1158,7 @@ struct Cxd90045AifState {
     uint32_t nch;
     uint32_t mmio_size;
     bool frame_sync;
+    bool vfx_box8;
     int32_t liveview_ch;
     uint32_t irq0_mask;
     uint32_t irq1_mask;
@@ -1287,6 +1288,81 @@ static int aif_find_dram_read_ch(const Cxd90045AifState *s, uint32_t mask)
         }
     }
     return -1;
+}
+
+/*
+ * E6400005: a 1280x720 UYVY plane at pitch 1920 is reduced to 160x90.
+ * The firmware programs a step of 8.0 and first centre of 3.5 in both
+ * axes on VFX0 or VFX1. Match the AIF geometry only. The coefficients
+ * and rounding of the physical resizer are unknown.
+ */
+static bool aif_vfx_box8_request(const Cxd90045AifState *s, uint32_t mask)
+{
+    return s->vfx_box8 && s->nch == 2 &&
+           (s->mmio_base == 0xF30A1000 || s->mmio_base == 0xF30B1000) &&
+           mask == (AIF_CH_BIT(0) | AIF_CH_BIT(1)) &&
+           s->regs[0x200 >> 2] == 1 && s->regs[0x280 >> 2] == 1 &&
+           s->regs[0x224 >> 2] == 2560 && s->regs[0x228 >> 2] == 1280 &&
+           (s->regs[0x22c >> 2] & 0x3fff) == 719 &&
+           s->regs[0x2a4 >> 2] == 320 && s->regs[0x2a8 >> 2] == 0 &&
+           (s->regs[0x2ac >> 2] & 0x3fff) == 89;
+}
+
+static bool aif_vfx_ram(uint32_t addr, hwaddr size, bool write)
+{
+    hwaddr offset, span = size;
+    MemoryRegion *mr;
+
+    if (!aif_dram_range_ok(addr, size)) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, addr, &offset, &span,
+                                 write, MEMTXATTRS_UNSPECIFIED);
+    return span >= size && memory_region_is_ram(mr) &&
+           !memory_region_is_rom(mr) && !memory_region_is_ram_device(mr);
+}
+
+static bool aif_vfx_box8(Cxd90045AifState *s)
+{
+    uint32_t src = s->regs[0x220 >> 2], dst = s->regs[0x2a0 >> 2];
+    g_autofree uint8_t *rows = NULL;
+    g_autofree uint8_t *out = NULL;
+
+    if (!aif_vfx_ram(src, 719 * 3840 + 2560, false) ||
+        !aif_vfx_ram(dst, 90 * 320, true)) {
+        return false;
+    }
+    /* Finish reading all input, even for overlapping buffers, before DMA. */
+    rows = g_malloc(8 * 2560);
+    out = g_malloc(90 * 320);
+    for (unsigned y = 0; y < 90; y++) {
+        for (unsigned row = 0; row < 8; row++) {
+            if (address_space_read(&address_space_memory,
+                                   src + (8 * y + row) * 3840,
+                                   MEMTXATTRS_UNSPECIFIED, rows + row * 2560,
+                                   2560) != MEMTX_OK) {
+                return false;
+            }
+        }
+        for (unsigned pair = 0; pair < 80; pair++) {
+            /* Each Y covers eight pixels. Cb and Cr cover eight pairs. */
+            unsigned sum[4] = { 0 };
+            for (unsigned row = 0; row < 8; row++) {
+                const uint8_t *p = rows + row * 2560 + pair * 32;
+                for (unsigned i = 0; i < 8; i++, p += 4) {
+                    sum[0] += p[0];
+                    sum[2] += p[2];
+                    sum[i < 4 ? 1 : 3] += p[1] + p[3];
+                }
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                out[y * 320 + pair * 4 + k] = (sum[k] + 32) >> 6;
+            }
+        }
+    }
+    return address_space_write(&address_space_memory, dst,
+                               MEMTXATTRS_UNSPECIFIED, out, 90 * 320) == MEMTX_OK;
 }
 
 static void aif_copy_dram_to_dram(Cxd90045AifState *s, unsigned src_ch,
@@ -1804,6 +1880,7 @@ static void aif_schedule(Cxd90045AifState *s)
 static void aif_complete_mask(Cxd90045AifState *s, uint32_t mask)
 {
     int src_ch = aif_find_dram_read_ch(s, mask);
+    bool box8 = aif_vfx_box8_request(s, mask);
     uint32_t en = s->regs[0x08 >> 2];
     uint32_t lv_bits = 0;
     if (s->liveview_ch >= 0) {
@@ -1819,8 +1896,19 @@ static void aif_complete_mask(Cxd90045AifState *s, uint32_t mask)
         }
     }
 
-    if (src_ch >= 0) {
-        aif_copy_dram_to_dram(s, (unsigned)src_ch, mask);
+    if (src_ch >= 0 || box8) {
+        if (box8) {
+            if (!aif_vfx_box8(s)) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "cxd90045.aif: VFX box8 transfer failed\n");
+                return;
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.aif: VFX box8 0x%08x -> 0x%08x\n",
+                          s->regs[0x220 >> 2], s->regs[0x2a0 >> 2]);
+        } else {
+            aif_copy_dram_to_dram(s, (unsigned)src_ch, mask);
+        }
         if (s->nch == 2 && src_ch == 0 && (mask & 0x11u) == 0x11u &&
             s->mmio_base != 0) {
             uint32_t lli = 0;
@@ -2139,6 +2227,7 @@ static const Property aif_props[] = {
     DEFINE_PROP_UINT32("nch", Cxd90045AifState, nch, 4),
     DEFINE_PROP_UINT32("mmio-size", Cxd90045AifState, mmio_size, 0x800),
     DEFINE_PROP_BOOL("frame-sync", Cxd90045AifState, frame_sync, false),
+    DEFINE_PROP_BOOL("vfx-box8", Cxd90045AifState, vfx_box8, false),
     DEFINE_PROP_INT32("liveview-ch", Cxd90045AifState, liveview_ch, -1),
     DEFINE_PROP_UINT32("irq0-mask", Cxd90045AifState, irq0_mask, 0x000000F0u),
     DEFINE_PROP_UINT32("irq1-mask", Cxd90045AifState, irq1_mask, 0x0000F000u),
@@ -2385,6 +2474,8 @@ struct Cxd90045CcnrState {
     const Cxd90045LiveViewSource *lv_src;
     uint8_t *lv_cache;
     uint32_t lv_cache_w, lv_cache_h;
+    uint32_t lv_cache_frame_w, lv_cache_x;
+    bool movie_stripes;
     uint32_t kicks_logged;
 };
 
@@ -2410,31 +2501,75 @@ static bool ccnr_is_idle_poll_reg(hwaddr w)
 #define CCNR_OUT_PITCH 0x002Cu
 #define CCNR_OUT_Y     0x04A4u
 
+/*
+ * E1300028: the two ILCE-6400 outputs are 1920 bytes apart, but the
+ * local working widths include a 64-column margin. Treat the two
+ * programmed 1920-wide active rectangles as adjacent luma columns.
+ * This is a layout hypothesis for test images. It does not model
+ * the physical filter, the input margin or the reference surfaces.
+ */
+static bool ccnr_movie_stripe(const Cxd90045CcnrState *s, uint32_t base)
+{
+    const uint32_t *r = s->regs;
+    unsigned side;
+    uint32_t first;
+
+    if (!s->movie_stripes || (s->mmio_base != 0xf3850000 &&
+                             s->mmio_base != 0xf3950000)) {
+        return false;
+    }
+    side = s->mmio_base == 0xf3950000;
+    first = 0x27000000 + 1920 * side;
+    if (base < first || (base - first) % (3840 * 2160) ||
+        (base - first) / (3840 * 2160) >= 6) {
+        return false;
+    }
+    return r[CCNR_OUT_W / 4] == 1984 && r[CCNR_OUT_H / 4] == 2160 &&
+           r[CCNR_OUT_PITCH / 4] == 1984 && r[0x30 / 4] == 540 &&
+           r[0xa0 / 4] == side && r[0xf8 / 4] == 1856 * side &&
+           r[0x46c / 4] == 7680 && r[0x4b0 / 4] == 64 * (1 + side) &&
+           r[0x1c00 / 4] == 1 && r[0x1c04 / 4] == 2 - side &&
+           r[0x1c30 / 4] == side &&
+           r[0x2028 / 4] == 1920 && r[0x202c / 4] == 540 &&
+           r[0x3028 / 4] == 1920 && r[0x302c / 4] == 2160;
+}
+
 static void ccnr_fill_output(Cxd90045CcnrState *s)
 {
     uint32_t w = s->regs[CCNR_OUT_W >> 2], h = s->regs[CCNR_OUT_H >> 2];
     uint32_t pitch = s->regs[CCNR_OUT_PITCH >> 2], base = s->regs[CCNR_OUT_Y >> 2];
+    uint32_t x0 = 0, frame_w = w;
 
     if (s->kicks_logged < 16) {
         s->kicks_logged++;
         fprintf(stderr, "[CCNR] 0x%08" HWADDR_PRIx " kick out w=%u h=%u pitch=%u y=0x%08x\n",
                 s->mmio_base, w, h, pitch, base);
     }
+    if (ccnr_movie_stripe(s, base)) {
+        w = s->regs[0x3028 / 4];
+        x0 = s->regs[0xa0 / 4] * w;
+        frame_w = pitch = 2 * w;
+    }
     if (!s->lv_src || s->lv_src->kind == CXD90045_LV_NONE ||
-        w < 16 || w > 4096 || h < 16 || h > 4096 || pitch < w || pitch > 16384 ||
-        base < 0x04800000u || (uint64_t)base + (uint64_t)pitch * (h - 1) + w > 0x40000000ULL) {
+        w < 16 || w > 4096 || h < 16 || h > 4096 || pitch < w ||
+        pitch > 16384 || base < 0x04800000u ||
+        (uint64_t)base + (uint64_t)pitch * (h - 1) + w > 0x40000000ULL) {
         return;
     }
-    if (!s->lv_cache || s->lv_cache_w != w || s->lv_cache_h != h) {
+    if (!s->lv_cache || s->lv_cache_w != w || s->lv_cache_h != h ||
+        s->lv_cache_frame_w != frame_w || s->lv_cache_x != x0) {
         g_free(s->lv_cache);
         s->lv_cache = g_malloc((size_t)w * h);
         for (uint32_t y = 0; y < h; y++) {
             for (uint32_t x = 0; x < w; x++) {
-                s->lv_cache[(size_t)y * w + x] = cxd90045_liveview_sample(s->lv_src, x, y, w, h);
+                s->lv_cache[(size_t)y * w + x] =
+                    cxd90045_liveview_sample(s->lv_src, x0 + x, y, frame_w, h);
             }
         }
         s->lv_cache_w = w;
         s->lv_cache_h = h;
+        s->lv_cache_frame_w = frame_w;
+        s->lv_cache_x = x0;
     }
     if (pitch == w) {
         address_space_write(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED,
@@ -2447,9 +2582,14 @@ static void ccnr_fill_output(Cxd90045CcnrState *s)
     }
 }
 
-void cxd90045_ccnr_set_source(DeviceState *dev, const Cxd90045LiveViewSource *src)
+void cxd90045_ccnr_set_source(DeviceState *dev,
+                             const Cxd90045LiveViewSource *src,
+                             bool movie_stripes)
 {
-    CXD90045_CCNR(dev)->lv_src = src;
+    Cxd90045CcnrState *s = CXD90045_CCNR(dev);
+
+    s->lv_src = src;
+    s->movie_stripes = movie_stripes;
 }
 
 static void ccnr_update_irq(Cxd90045CcnrState *s)

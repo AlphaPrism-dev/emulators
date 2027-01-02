@@ -1,0 +1,44 @@
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -151,10 +151,30 @@
+     } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, start));
+ 
+     return icount;
++}
++
++/*
++ * a7m4: A7M4_ICOUNT_DIV=n (with shift=0) runs 2^n instructions per virtual
++ * nanosecond, so a 4-core guest under single-threaded icount is not 2^n times
++ * slower than the silicon relative to its own timers.
++ */
++static int icount_div = -1;
++
++static int icount_div_get(void)
++{
++    if (icount_div < 0) {
++        const char *e = getenv("A7M4_ICOUNT_DIV");
++        icount_div = e ? atoi(e) : 0;
++    }
++    return icount_div;
+ }
+ 
+ int64_t icount_to_ns(int64_t icount)
+ {
++    int div = icount_div_get();
++    if (div) {
++        return icount >> div;
++    }
+     return icount << qatomic_read(&timers_state.icount_time_shift);
+ }
+ 
+@@ -225,6 +245,10 @@
+ int64_t icount_round(int64_t count)
+ {
+     int shift = qatomic_read(&timers_state.icount_time_shift);
++    int div = icount_div_get();
++    if (div) {
++        return count << div;
++    }
+     return (count + (1 << shift) - 1) >> shift;
+ }
+ 

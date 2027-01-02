@@ -41,6 +41,7 @@ typedef struct CpJpegImage {
     int pw, ph;          /* MCU-padded luma size */
     int cw, ch;          /* chroma plane size */
     int restart;         /* DRI interval, 0 = none */
+    int rate;            /* 1, 2, 4 or 8: pw/ph/cw/ch are the reduced sizes */
     uint8_t *y, *cb, *cr;
 } CpJpegImage;
 
@@ -304,6 +305,41 @@ static inline void cpjpeg_idct(const int16_t *coef, const uint16_t *q, uint8_t *
     }
 }
 
+/*
+ * Reduced inverse DCT for a scaled decode: the n x n (n = 4, 2, 1) lowest frequencies of the block
+ * give n x n samples.  [A] The unit's scaling filter is [U].
+ */
+static inline void cpjpeg_idct_reduced(const int16_t *coef, const uint16_t *q, int n, uint8_t *out,
+                                       int stride)
+{
+    static const double cos4[4][4] = {      /* cos((2x+1) u pi / 8), [x][u] */
+        { 1, 0.9238795325112867, 0.7071067811865476, 0.3826834323650898 },
+        { 1, 0.3826834323650898, -0.7071067811865476, -0.9238795325112867 },
+        { 1, -0.3826834323650898, -0.7071067811865476, 0.9238795325112867 },
+        { 1, -0.9238795325112867, 0.7071067811865476, -0.3826834323650898 },
+    };
+    static const double cos2[2][2] = { { 1, 0.7071067811865476 }, { 1, -0.7071067811865476 } };
+
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            double acc = 0;
+            int v;
+
+            for (int w = 0; w < n; w++) {
+                for (int u = 0; u < n; u++) {
+                    double cx = n == 4 ? cos4[x][u] : n == 2 ? cos2[x][u] : 1;
+                    double cy = n == 4 ? cos4[y][w] : n == 2 ? cos2[y][w] : 1;
+
+                    acc += (u ? 1 : 0.7071067811865476) * (w ? 1 : 0.7071067811865476) *
+                           coef[w * 8 + u] * q[w * 8 + u] * cx * cy;
+                }
+            }
+            v = (int)(acc / 4 + 128.5 + 1024) - 1024;
+            out[y * stride + x] = v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
+        }
+    }
+}
+
 static inline int cpjpeg_build_huff(CpJpegHuff *h, const uint8_t *counts, const uint8_t *vals,
                                     int nvals)
 {
@@ -379,10 +415,10 @@ static inline int cpjpeg_decode_block(CpJpegBits *b, const CpJpegHuff *dc, const
 }
 
 /*
- * Decode buf[0, len) (must start with SOI).  Returns 0 and fills img, or -1 with a message in
- * err.  On error img holds no buffers.
+ * Decode buf[0, len) (must start with SOI) at 1/rate size.  Returns 0 and fills img, or -1 with a
+ * message in err.  On error img holds no buffers.
  */
-static inline int cpjpeg_decode(const uint8_t *buf, size_t len, CpJpegImage *img,
+static inline int cpjpeg_decode(const uint8_t *buf, size_t len, int rate, CpJpegImage *img,
                                 char *err, size_t errlen)
 {
     uint16_t q[4][64];
@@ -395,6 +431,10 @@ static inline int cpjpeg_decode(const uint8_t *buf, size_t len, CpJpegImage *img
     memset(img, 0, sizeof(*img));
     memset(hdc, 0, sizeof(hdc));
     memset(hac, 0, sizeof(hac));
+    img->rate = rate;
+    if (rate != 1 && rate != 2 && rate != 4 && rate != 8) {
+        return cpjpeg_err(err, errlen, "rate %d", rate);
+    }
     if (len < 4 || buf[0] != 0xFF || buf[1] != 0xD8) {
         return cpjpeg_err(err, errlen, "stream does not start with SOI");
     }
@@ -523,14 +563,14 @@ static inline int cpjpeg_decode(const uint8_t *buf, size_t len, CpJpegImage *img
             p += 4 + seglen;
             {
                 int mcux = (img->w + 15) / 16, mcuy = (img->h + 8 * img->v - 1) / (8 * img->v);
-                int mx, my, n = 0, rst = 0, total = mcux * mcuy;
+                int mx, my, n = 0, rst = 0, total = mcux * mcuy, bs = 8 / rate;
                 CpJpegBits b = { buf + p, buf + len, 0, 0 };
                 int16_t coef[64];
 
-                img->pw = mcux * 16;
-                img->ph = mcuy * 8 * img->v;
-                img->cw = mcux * 8;
-                img->ch = mcuy * 8;
+                img->pw = mcux * 2 * bs;
+                img->ph = mcuy * bs * img->v;
+                img->cw = mcux * bs;
+                img->ch = mcuy * bs;
                 if ((size_t)img->pw * img->ph > CPJPEG_MAX_PIXELS) {
                     return cpjpeg_err(err, errlen, "frame %dx%d too large", img->w, img->h);
                 }
@@ -571,14 +611,18 @@ static inline int cpjpeg_decode(const uint8_t *buf, size_t len, CpJpegImage *img
                                     }
                                     if (order[i] == 0) {
                                         stride = img->pw;
-                                        dst = img->y + (size_t)(my * 8 * img->v + by * 8) * stride
-                                              + mx * 16 + bx * 8;
+                                        dst = img->y + (size_t)(my * img->v + by) * bs * stride
+                                              + (mx * 2 + bx) * bs;
                                     } else {
                                         stride = img->cw;
                                         dst = (order[i] == 1 ? img->cb : img->cr)
-                                              + (size_t)my * 8 * stride + mx * 8;
+                                              + (size_t)my * bs * stride + mx * bs;
                                     }
-                                    cpjpeg_idct(coef, q[c->tq], dst, stride);
+                                    if (rate == 1) {
+                                        cpjpeg_idct(coef, q[c->tq], dst, stride);
+                                    } else {
+                                        cpjpeg_idct_reduced(coef, q[c->tq], bs, dst, stride);
+                                    }
                                 }
                             }
                         }

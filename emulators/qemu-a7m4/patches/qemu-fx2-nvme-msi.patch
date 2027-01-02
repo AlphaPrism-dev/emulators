@@ -1,0 +1,92 @@
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index 76ff92c..cc52bff 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -207,6 +207,7 @@
+ #include "system/system.h"
+ #include "system/block-backend.h"
+ #include "system/hostmem.h"
++#include "hw/pci/msi.h"
+ #include "hw/pci/msix.h"
+ #include "hw/pci/pcie_sriov.h"
+ #include "system/spdm-socket.h"
+@@ -661,7 +662,8 @@ static void nvme_irq_check(NvmeCtrl *n)
+     PCIDevice *pci = PCI_DEVICE(n);
+     uint32_t intms = ldl_le_p(&n->bar.intms);
+ 
+-    if (msix_enabled(pci)) {
++    /* shortcut: INTMS/INTMC also apply to plain MSI per spec; ignored (Linux never uses them) */
++    if (msix_enabled(pci) || msi_enabled(pci)) {
+         return;
+     }
+ 
+@@ -685,6 +687,9 @@ static void nvme_irq_assert(NvmeCtrl *n, NvmeCQueue *cq)
+         if (msix_enabled(pci)) {
+             trace_pci_nvme_irq_msix(cq->vector);
+             msix_notify(pci, cq->vector);
++        } else if (msi_enabled(pci)) {
++            /* x-msi-only: plain MSI, edge-triggered, so there is no deassert */
++            msi_notify(pci, cq->vector);
+         } else {
+             trace_pci_nvme_irq_pin();
+             assert(cq->vector < 32);
+@@ -699,7 +704,7 @@ static void nvme_irq_assert(NvmeCtrl *n, NvmeCQueue *cq)
+ static void nvme_irq_deassert(NvmeCtrl *n, NvmeCQueue *cq)
+ {
+     if (cq->irq_enabled) {
+-        if (msix_enabled(PCI_DEVICE(n))) {
++        if (msix_enabled(PCI_DEVICE(n)) || msi_enabled(PCI_DEVICE(n))) {
+             return;
+         } else {
+             assert(cq->vector < 32);
+@@ -9138,7 +9143,18 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
+         pcie_ari_init(pci_dev, 0x100);
+     }
+ 
+-    if (n->params.msix_exclusive_bar && !pci_is_vf(pci_dev)) {
++    if (n->params.msi_only && !pci_is_vf(pci_dev)) {
++        /*
++         * x-msi-only: no MSI-X, one 64-bit MSI vector without per-vector masking, for hosts
++         * whose MSI controller rejects MSI-X (e.g. the DesignWare RC on sony-fx2).
++         */
++        bar_size = nvme_mbar_size(n->num_queues, 0, NULL, NULL);
++        memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
++                              bar_size);
++        pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                         PCI_BASE_ADDRESS_MEM_TYPE_64, &n->iomem);
++        ret = msi_init(pci_dev, 0, 1, true, false, errp);
++    } else if (n->params.msix_exclusive_bar && !pci_is_vf(pci_dev)) {
+         bar_size = nvme_mbar_size(n->num_queues, 0, NULL, NULL);
+         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
+                               bar_size);
+@@ -9734,7 +9750,9 @@ static void nvme_exit(PCIDevice *pci_dev)
+         host_memory_backend_set_mapped(n->pmr.dev, false);
+     }
+ 
+-    if (n->params.msix_exclusive_bar && !pci_is_vf(pci_dev)) {
++    if (n->params.msi_only && !pci_is_vf(pci_dev)) {
++        msi_uninit(pci_dev);
++    } else if (n->params.msix_exclusive_bar && !pci_is_vf(pci_dev)) {
+         msix_uninit_exclusive_bar(pci_dev);
+     } else {
+         msix_uninit(pci_dev, &n->bar0, &n->bar0);
+@@ -9779,6 +9797,7 @@ static const Property nvme_props[] = {
+                        params.sriov_max_vq_per_vf, 0),
+     DEFINE_PROP_BOOL("msix-exclusive-bar", NvmeCtrl, params.msix_exclusive_bar,
+                      false),
++    DEFINE_PROP_BOOL("x-msi-only", NvmeCtrl, params.msi_only, false),
+     DEFINE_PROP_UINT16("mqes", NvmeCtrl, params.mqes, 0x7ff),
+     DEFINE_PROP_UINT16("spdm_port", PCIDevice, spdm_port, 0),
+     DEFINE_PROP_SPDM_TRANS("spdm_trans", PCIDevice, spdm_trans,
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index 43e3c91..2ac81df 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -577,6 +577,7 @@ typedef struct NvmeParams {
+     uint32_t  sriov_max_vq_per_vf;
+     uint32_t  sriov_max_vi_per_vf;
+     bool     msix_exclusive_bar;
++    bool     msi_only;
+     bool     ocp;
+ 
+     struct {

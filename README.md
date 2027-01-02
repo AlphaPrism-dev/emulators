@@ -10,5 +10,7 @@ QEMU and software emulators for Sony BIONZ X and BIONZ XR camera firmware.
 - `emulators/qemu-a6400/`
 - `emulators/qemu-a6700/`
 - `emulators/qemu-a7c/`
+- `emulators/qemu-a7m4/`
+- [`emulators/qemu-a7r2/`](emulators/qemu-a7r2/) — Sony α7R II (ILCE-7RM2), firmware 4.01
 - `emulators/qemu-a7rm3a/`
 - `emulators/qemu-fx2/`

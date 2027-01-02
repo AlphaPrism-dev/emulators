@@ -7,6 +7,7 @@ pair root and /proc, and the HTTP server binds 127.0.0.1 on an ephemeral port.
 import importlib.util
 import json
 import os
+import re
 import struct
 import tempfile
 import threading
@@ -70,6 +71,21 @@ class Rgba4444Tests(unittest.TestCase):
         self.assertEqual(bytes(rows[0][4:8]), bytes([0, 0xFF, 0, 0xFF]))     # G=F, A=F
         self.assertEqual(bytes(rows[1][0:4]), bytes([0x11, 0x22, 0x33, 0x44]))
         self.assertEqual(bytes(rows[1][4:8]), bytes([0, 0, 0, 0]))
+
+    def test_turned_screen_rotates_picture_and_touch_back(self):
+        raw = struct.pack("<4H", 0x100F, 0x200F, 0x300F, 0x400F)
+        rows = _read_png(panel.rgba4444_to_png(raw, 2, 2, 2, half_turn=True))[3]
+        flat = bytes().join(bytes(r) for r in rows)
+        self.assertEqual(list(flat[0::4]), [0x44, 0x33, 0x22, 0x11])
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "keys.live.jsonl"
+            self.assertFalse(panel.screen_half_turned(log))
+            for key, turned in (("hinge-out", False), ("hinge-selfie", True), ("enter", True),
+                                ("hinge-turned", True), ("hinge-stowed", False)):
+                with log.open("a") as f:
+                    f.write(json.dumps({"key": key}) + "\n")
+                self.assertEqual(panel.screen_half_turned(log), turned, key)
+        self.assertEqual(panel.half_turn_touch("touch tap 0 10 100"), "touch tap 639 469 100")
 
     def test_short_raw_is_refused(self):
         with self.assertRaises(ValueError):
@@ -217,9 +233,28 @@ class HttpTests(unittest.TestCase):
         self.assertNotIn(b"https://", body)
         self.assertIn(b"INTERACTIVE PANEL", body)
 
+    def test_camera_model_files_are_served_same_origin_only(self):
+        page = self._call("GET", "/")[2].decode()
+        refs = re.findall(r'(?:src|href)\s*=\s*"([^"]*)"', page)
+        self.assertIn("a6700_panel_camera.js", refs)
+        self.assertIn("a6700_panel_camera.css", refs)
+        for ref in refs:                     # relative, same origin: no scheme, no //host
+            self.assertNotRegex(ref, r"^(?:[a-z][a-z0-9+.-]*:|//)", ref)
+        for name, ctype in (("a6700_panel_camera.js", "javascript"), ("a6700_panel_camera.css", "text/css")):
+            status, headers, body = self._call("GET", "/" + name)
+            self.assertEqual(status, 200)
+            self.assertIn(ctype, headers["Content-Type"])
+            text = body.decode()
+            # the only URL-shaped string is the SVG namespace id (an identifier, never fetched)
+            self.assertEqual(set(re.findall(r"https?://[^\s\"')]+", text)) - {"http://www.w3.org/2000/svg"}, set())
+            self.assertNotIn("@import", text)
+            self.assertNotRegex(text, r"url\(\s*['\"]?(?!data:)[a-z]+:")
+        self.assertEqual(self._call("GET", "/a6700_panel.py")[0], 404)   # only the listed files
+
     def test_posts_need_the_header_and_keys_and_qmp_are_refused(self):
         self.assertEqual(self._call("POST", "/run/stop", {}, header=False)[0], 403)
         self.assertEqual(self._call("POST", "/key/tap/MENU", {})[0], 409)
+        self.assertEqual(self._call("POST", "/touch/tap", {"x": 1, "y": 2})[0], 409)
         self.assertEqual(self._call("POST", "/emu/pause", {})[0], 409)
         self.assertEqual(self._call("POST", "/emu/resume", {})[0], 409)
 
@@ -273,6 +308,57 @@ class LiveKeyFormatTests(unittest.TestCase):
     def test_key_catalogue_reads_the_machine_tables(self):
         names = {k["name"] for k in panel.key_catalogue()}
         self.assertLessEqual({"enter", "custom", "menu"}, names)
+
+
+class CameraControlTests(unittest.TestCase):
+    CANONICAL = {
+        "shutter-half", "shutter-full", "movie", "fn", "af-on", "c1", "c2", "c3", "trash",
+        "dial-front-cw", "dial-front-ccw", "dial-rear-cw", "dial-rear-ccw", "wheel-cw", "wheel-ccw",
+        "power-on", "power-off", "touch",
+        "enter", "up", "down", "left", "right", "custom", "power", "play", "menu",
+    } | {f"mode-dial-{p}" for p in ("auto", "p", "a", "s", "m", "mr1", "mr2", "mr3", "movie", "sq")}
+
+    def test_canonical_name_table(self):
+        names = [c[0] for c in panel.CAMERA_CONTROLS]
+        self.assertEqual(len(names), len(set(names)), "duplicate canonical name")
+        self.assertEqual(set(names), self.CANONICAL)
+        for name, label, kind in panel.CAMERA_CONTROLS:
+            self.assertRegex(name, panel.CONTROL_NAME_RE)
+            self.assertTrue(label)
+            self.assertIn(kind, ("button", "detent", "position", "touch"))
+
+    def test_controls_light_up_from_the_key_catalogue(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "sony-a6700.c"
+            src.write_text('} a6700_ap_key_names[] = {\n    { "enter",  true,  0, 0, 45 },\n'
+                           '    { "shutter-half", false, 3, 4, 0 },\n};\n'
+                           '} a6700_ap_front_names[] = {\n    { "menu",  2, 1 },\n};\n')
+            cat = panel.key_catalogue(src)
+            self.assertEqual([k["name"] for k in cat], ["enter", "shutter-half", "menu"])
+            by = {c["name"]: c for c in panel.camera_controls(cat)}
+        for name in ("enter", "shutter-half", "menu"):
+            self.assertTrue(by[name]["modelled"], name)
+            self.assertIsNone(by[name]["reason"])
+        for name in ("shutter-full", "touch", "mode-dial-p", "play"):
+            self.assertFalse(by[name]["modelled"], name)
+            self.assertEqual(by[name]["reason"], "no hardware model yet")
+        # the machine as it is today: the five ADC keys, custom and the front keys only
+        real = {c["name"]: c["modelled"] for c in panel.camera_controls()}
+        self.assertEqual({n for n, m in real.items() if m} & self.CANONICAL,
+                         {k["name"] for k in panel.key_catalogue()} & self.CANONICAL)
+
+    def test_touch_request_lines(self):
+        self.assertEqual(panel.touch_request("press", 0, 0), "touch press 0 0")
+        self.assertEqual(panel.touch_request("move", 639.7, 479), "touch move 639 479")
+        self.assertEqual(panel.touch_request("release", 320, 240), "touch release 320 240")
+        self.assertEqual(panel.touch_request("tap", 12, 34, 150), "touch tap 12 34 150")
+        self.assertEqual(panel.touch_request("tap", 12, 34), "touch tap 12 34 100")
+        self.assertEqual(panel.touch_request("press", 5, 6, 999), "touch press 5 6")   # hold only for tap
+        for bad in (("hold", 1, 1), ("press", 640, 0), ("press", 0, 480), ("press", -1, 0),
+                    ("press", "1", 0), ("press", None, 0), ("press", True, 0), ("move", float("nan"), 0),
+                    ("tap", 1, 1, 0), ("tap", 1, 1, 10001), ("tap", 1, 1, "x")):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                panel.touch_request(*bad)
 
 
 class FileTailTests(unittest.TestCase):
@@ -340,6 +426,35 @@ class RunWatcherTests(unittest.TestCase):
             self.assertEqual(w.state["sides"]["ap"]["uart_guest_s"], 2.25)
             self.assertTrue(w.state["ended"])
 
+    def test_power_on_layout_reads_the_launchers_file_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            rd = Path(d)
+            (rd / "summary.json").write_text(json.dumps({"schema": panel.POWER_ON_SCHEMA, "stop": {"reason": "budget"}}))
+            layout = panel.run_layout(rd)
+            self.assertEqual(layout["mode"], "power-on")
+            self.assertEqual(set(layout["sides"]), {"ap", "cp", "dw"})
+            (rd / "summary.json").unlink()
+            w = panel.RunWatcher(rd, panel.EventHub(), side="power-on")
+            (rd / "ap-uart0.log").write_text("[    0.500000] ap\n")
+            (rd / "cp-uart0.log").write_text("cp line\n")
+            (rd / "dw.log").write_text("dw line\n")
+            (rd / "start.txt").write_text("a6700 power-on: boot=rom\n")
+            w.poll_once()
+            self.assertEqual(list(w.history["ap.uart"]), ["[    0.500000] ap"])
+            self.assertEqual(list(w.history["cp.uart"]), ["cp line"])
+            self.assertEqual(list(w.history["dw.out"]), ["dw line"])
+            self.assertEqual(list(w.history["harness"]), ["a6700 power-on: boot=rom"])
+            self.assertFalse(w.state["ended"])
+            (rd / "summary.json").write_text(json.dumps({"schema": panel.POWER_ON_SCHEMA, "stop": {"reason": "budget"}}))
+            w.poll_once()
+            self.assertTrue(w.state["ended"])
+            self.assertEqual(w.state["sides"]["ap"]["verdict"], "budget")
+
+    def test_live_record_keeps_the_epochs_of_a_launcher_answer(self):
+        rec = panel.live_record({**_fired(1, 5), "request_epoch": 7, "epoch": 8})
+        self.assertEqual((rec["request_epoch"], rec["epoch"]), (7, 8))
+        self.assertNotIn("epoch", panel.live_record(_fired(2, 6)))
+
 
 def _sse_events(resp, want, limit=200):
     """Read SSE messages until an event named `want` arrives; returns (name, data) pairs."""
@@ -361,8 +476,9 @@ def _sse_events(resp, want, limit=200):
 class FakeKeysQemu:
     """A stand-in for QEMU's ap-keys-live chardev: hello on connect, scheduled + fired answers."""
 
-    def __init__(self, path):
+    def __init__(self, path, keys=("enter",)):
         import socket
+        self.keys = keys
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(str(path))
         self.srv.listen(1)
@@ -374,22 +490,26 @@ class FakeKeysQemu:
         self.conn = conn
         f = conn.makefile("rwb")
         f.write(json.dumps({"ap_keys_live": "hello", "lead_ms": 10, "keys": [
-            {"name": "enter", "input": "adc0.0", "available": True}]}).encode() + b"\n")
+            {"name": k, "input": "adc0.0", "available": True} for k in self.keys]}).encode() + b"\n")
         f.flush()
         ms = 40000
         for raw in f:
             req = raw.decode().strip()
             self.got.append(req)
             key, act = req.split()[:2]
-            if key != "enter":
+            if key not in self.keys:
                 f.write(json.dumps({"ap_keys_live": "refused", "request": req,
                                     "error": f"unknown key '{key}'"}).encode() + b"\n")
             else:
                 ms += 10
                 sched = {"ap_keys_live": "scheduled", "seq": len(self.got), "key": key, "action": act,
-                         "guest_ms": ms, "schedule": f"{ms} {key} {act}"}
+                         "guest_ms": ms, "schedule": f"{ms} {req}"}
                 f.write(json.dumps(sched).encode() + b"\n")
-                f.write(json.dumps(_fired(len(self.got), ms, key, act)).encode() + b"\n")
+                if act == "tap":                  # a tap is two events: press and release
+                    f.write(json.dumps(dict(sched, action="release")).encode() + b"\n")
+                else:
+                    f.write(json.dumps(dict(_fired(len(self.got), ms, key, act),
+                                            schedule=f"{ms} {req}")).encode() + b"\n")
             f.flush()
 
     def close(self):
@@ -468,6 +588,47 @@ class RunHttpTests(unittest.TestCase):
             self.assertEqual(panel.live_schedule(log.read_text()), ["40010 enter press"])
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/keys.live.txt", timeout=10) as r:
                 self.assertIn("40010 enter press", r.read().decode())
+
+    def _keys_panel(self, keys):
+        d = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(d.cleanup)
+        rd = self.rd = Path(d.name)
+        fake = FakeKeysQemu(rd / "k.sock", keys=keys)
+        self.addCleanup(fake.close)
+        rp = panel.RunPanel(rd, side="ap", keys_socket=str(rd / "k.sock"))
+        self.addCleanup(rp.keys.close)
+        port = self._serve(rp)
+        for _ in range(100):
+            if rp.keys.connected and rp.keys.hello:
+                break
+            time.sleep(0.05)
+        return fake, port
+
+    def test_touch_requests_reach_qemu_as_touch_lines(self):
+        fake, port = self._keys_panel(("enter", "touch"))
+        for action, body in (("press", {"x": 10, "y": 20}), ("move", {"x": 11.6, "y": 21}),
+                             ("release", {"x": 12, "y": 22}), ("tap", {"x": 639, "y": 479, "hold_ms": 80})):
+            status, out = self._post(port, "/touch/" + action, body)
+            self.assertEqual(status, 200, out)
+        self.assertEqual(fake.got, ["touch press 10 20", "touch move 11 21", "touch release 12 22",
+                                    "touch tap 639 479 80"])
+        self.assertEqual(self._post(port, "/touch/press", {"x": 640, "y": 0})[0], 400)
+        self.assertEqual(self._post(port, "/touch/hover", {"x": 1, "y": 1})[0], 404)
+        self.assertEqual(len(fake.got), 4)
+        log = self.rd / panel.KEYS_LIVE
+        want = ["40010 touch press 10 20", "40020 touch move 11 21", "40030 touch release 12 22"]
+        for _ in range(100):
+            if log.exists() and len(log.read_text().splitlines()) >= 3:
+                break
+            time.sleep(0.05)
+        self.assertEqual(panel.live_schedule(log.read_text()), want)   # the replay keeps the coordinates
+
+    def test_touch_without_a_touch_model_is_refused_before_qemu(self):
+        fake, port = self._keys_panel(("enter",))
+        status, out = self._post(port, "/touch/tap", {"x": 1, "y": 2})
+        self.assertEqual(status, 409)
+        self.assertEqual(out["error"], "touch: no hardware model yet")
+        self.assertEqual(fake.got, [])
 
 
 if __name__ == "__main__":

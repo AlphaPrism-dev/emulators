@@ -45,4 +45,4 @@ fi
 mkdir -p "$Q/build"
 echo "QEMU tree ready at: $Q"
 echo "Build with:"
-echo "  cd \"$Q/build\" && ../configure --target-list=arm-softmmu --enable-sdl --disable-werror && ninja qemu-system-arm qemu-img"
+echo "  cd \"$Q/build\" && ../configure --target-list=arm-softmmu --enable-sdl --disable-werror && ninja qemu-system-arm qemu-img qemu-io"

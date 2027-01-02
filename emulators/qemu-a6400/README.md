@@ -313,6 +313,102 @@ replay receipts must separately prove it was the same card reopened
 in a fresh QEMU process. Current firmware playback and capture
 limits are in [E0650](../../docs/evidence/0650-qemu-virtual-media-gates.md).
 
+### ILCE-6400 SA1 Zoom NR release
+
+On the second or a later movie attempt the application can open an
+encoder channel and still lack the audio completion from the preceding
+preview transition. [E2400027](https://github.com/AlphaPrism-dev/prism-research/blob/b59771158150116934e1b895745ded71491a0cf9/docs/evidence/2400027-movie-start-readiness.md)
+traces that branch. [E3600028](https://github.com/AlphaPrism-dev/prism-research/blob/8c37c5f7c0e5cc1fefea1ef463aad2d8546cf0ca/docs/evidence/3600028-vcdcodec-sa-zoom.md)
+measures the shared-memory writes in both original scalar programs.
+
+With `MOVIE_CODEC_HLE=1`, append the following to the existing QEMU
+arguments to enable the experimental terminal iteration. It is off by
+default. Preserve any clock, monitor and media options in the launch.
+
+```bash
+export QEMU_EXTRA="${QEMU_EXTRA:-} -global cxd90014-sa.zoom-nr-release=on"
+```
+
+Only SA1 (index 3, `0xf35c0000`) can arm the timer. The observed RUN,
+GO, DRAM mode, entry, mailbox table, A/C masks and all three file
+identities must agree. The table selects `sa_integenc.bin` first and
+`sa_zoom_nr.bin` second, with `sa_zima_startup_minna1.bin` at
+`0x23fea000`. The model checks the three complete images at arm time
+and again before the terminal publication. It also checks the 16 KiB
+preset, mode 9, the two ring descriptors, both cursor bounds, the
+request and the previous bank. The controller retains its own bank
+across a re-arm. A new boot starts with bank 0.
+
+A virtual poll every 16,666,666 ns is a scheduling hypothesis. For the
+observed pending start and termination value 2 the model writes exactly
+three little-endian words in order. It publishes the alternate index
+at +0x1cc, consumes the start at +0x1c8 and publishes 3 at +0x1f8.
+The guest then runs its own close command and callback. No new IRQ,
+PCM, producer pointer or application event is supplied. Ordinary
+sample processing, command 1, the alternate parameter writeback mode
+and error reporting are outside this model. An unsupported terminal
+request cancels the poll without publishing a result.
+
+The optional `cxd90014-sa/zoom-nr-release` VMState subsection saves
+the share address, retained bank and absolute timer deadline. Use the
+same property on both ends of a migration. The subsection is absent
+while idle.
+
+#### Interior start positions
+
+The existing release policy requires all four start positions at the
+ring base. For the separate recorded interior case, add
+`-global cxd90014-sa.zoom-nr-interior-start=on` to the options
+above. It defaults off and requires both `movie-codec-hle` and
+`zoom-nr-release`. Keep all three properties unchanged on restore.
+
+[The original ARM queries and DSP replay](https://github.com/AlphaPrism-dev/prism-research/pull/1667)
+separate both ring bounds from the four initial positions. The
+additional path accepts only the observed share at `0x3e978400`,
+ring at `0x3e842400`, bank 0 and four equal, word-aligned positions
+strictly inside the ring. The unused producer must still point
+3,200 bytes beyond that position with a single wrap. All mode,
+start, request, program, preset and both producer checks still apply.
+The timer and terminal store sequence are unchanged.
+
+The [earlier control](https://github.com/AlphaPrism-dev/prism-research/blob/5723ddd22695eb641e9a11a3c34576a333231f11/docs/evidence/6400011-static-luma-series.md)
+retains a failed release on movie three of lu2-30. Two independent
+qtests load the corresponding 512-byte cuts and compare the entire
+result with the original DSP. The base-only policy leaves both
+requests pending. With the new property the digests match the
+original controller and worker. This tests the measured states.
+The order that produced those entries in that run remains unknown.
+
+Set `A6400_ZOOM_NR_TERMINAL` to the original private
+`lu2-30/zoom-nr` folder for the two byte comparisons. The other
+checks use locally constructed shares and the inputs below.
+
+#### Inputs and setup
+
+Run from the emulator repository root with `A6400_QEMU_DIR` set to
+the QEMU 11.1.3 tree built above. The default tests exercise refusal
+with no private inputs. The other tests use the three original files
+from `0700_part_image/dev/nflasha15_unpacked/sabin` and the preset
+from an offline ILCE-6400 2.00 HD session. For an existing QMP
+connection to that emulator, pause during recording, use
+`pmemsave` at PA `0x3e974400` for exactly 16,384 bytes and resume.
+The expected preset SHA-256 is
+`7c0863a9acb35523c9574763096e140d8f1ecea3180cf9ce02ba81c3c79de913`.
+Keep these files private.
+
+```bash
+python3 -m unittest emulators/qemu-a6400/tests/test_qemu_sa_zoom_nr.py -v
+A6400_SABIN_DIR="$dev/nflasha15_unpacked/sabin" \
+A6400_ZOOM_NR_PRESET="$work/preset.bin" \
+python3 -m unittest emulators/qemu-a6400/tests/test_qemu_sa_zoom_nr.py -v
+```
+
+The qtests check every byte of the share, re-arm, pointer bounds,
+image replacement, option defaults, reset and the one-nanosecond
+boundary around a restored deadline. The snapshot test uses one
+dummy CPU because four dummy threads can hang in `pause_all_vcpus`
+on macOS. Full firmware sessions keep the four original CPU cores.
+
 ### Movie codec limits: a measurement layer, not a gate
 
 `MOVIE_CODEC_HLE=1` replaces the IMOLA/ZIMA video encoder with a high-level model. By default it
@@ -343,8 +439,292 @@ python -m tools.research.qemu_codec_report OUT/codec-report.jsonl --clip OUT/exp
 
 Known limits: the model encodes no picture (zero-residual I slices, all-skip P slices, no
 B pictures); without the XDMAC descriptor-chain fix (E0804) the P samples of a muxed clip
-are mostly zero-filled (also with the layer off); the encoder is fed at ~29.97 pictures per
-virtual second whatever the declared frame rate; the SD card has no throughput model.
+are mostly zero-filled (also with the layer off). The HD encoder is fed
+about 29.97 pictures per virtual second. The stock 4K 30p path supplies
+about half that number. The SD card has no throughput model.
+
+### ILCE-6400 XAVC S movie clocks
+
+The F01 front end supplies about 30 pictures per virtual second. The
+stock 60p movie stores 60,000/1,001 pictures per **media** second.
+Recording 48,000 stereo PCM frames every **virtual** second can therefore
+give the MP4 nearly twice as much audio as video. An MP4 and a thumbnail
+alone do not establish timeline agreement.
+
+On the existing ILCE-6400 2.00 WBI movie recipe, opt in with
+`MOVIE_60P_CLOCK=1`. The corresponding machine property is
+`-M sony-a6400,movie-60p-clock=on`. It requires `movie-codec-hle=on`
+and either `audio-io=on` or `peripherals=on`. The launcher already
+sets the codec and audio options in the F01 movie flow. The clock
+experiment defaults to off and rejects other machine and body profiles.
+
+From the prism-research checkout, with a matching emulator build and a
+new private output directory, run the usual media flow once per policy.
+
+```sh
+export ALPHAPRISM_EMULATORS=/path/to/emulators
+export A6400_QEMU_DIR=/path/to/built-qemu
+export PYTHONPATH="$PWD"
+for clock in 0 1; do
+    out="$(mktemp -d "$work/movie-$clock.XXXXXXXX")" || exit 1
+    MOVIE_60P_CLOCK="$clock" python -m tools.research.qemu_wbi_media_flows movie \
+        --data-dir "$data" --ulogio "$ulogio" --out-dir "$out" || exit 1
+done
+```
+
+`work` is an existing private directory, `data` is the output of
+`tools.research.qemu_packaged_inputs` for the ILCE-6400 updater, and
+`ulogio` is its matching WBI logging input. Use absolute paths without
+spaces. Each run creates a fresh virtual SD image. Compare the three
+tracks of `export_movie/PRIVATE/M4ROOT/CLIP/C0001.MP4` separately. For
+90 coded pictures the expected video and metadata duration is 90,090
+ticks at 60 kHz, corresponding to 72,072 stereo frames at 48 kHz. A
+host decoder honoring the one-picture edit can display 89 pictures.
+
+The policy links AudioIp and SA3 to the existing IMOLA media clock.
+At the stock rate the supply is 24,000 stereo frames per virtual second.
+It preserves the 48 kHz file format. Periodic SYSV and encoder callbacks
+use their previous deadlines when the next event is still in the future
+and the 200 µs SYSV pulse can finish. A missed period rebases from the
+current clock. A fresh encoder START owns a full first interval.
+The encoder synchronizes the matching capture DMA ring before reading
+it. For active DMA the model holds back one complete audio unit until
+more input arrives or the guest supplies an exclusive end. This is a
+modeling assumption. At 570 SYSV intervals a full packet could otherwise
+commit 24 frames beyond the requested end. The model also reads the
+IMOLA timing words when codec reporting is disabled. A qtest switches
+the supply back to 48,000 at HD 30p.
+
+For the stock 1920×1080 HD 60p start block (M/N/Nd = 3/30/60),
+`GOP_FIDELITY=1` with `CODEC_LIMITS=1` also models B pictures. The
+first coded picture originally arrived at PTS 94,504. The I/P model
+starts at 90,000. With B pictures the guest omitted the first 2,402
+stereo frames even with the correct STOP position. With the opt-in
+clock, subtract the same 4,504 ticks from both timestamp fields. This
+preserves composition offsets. In a 60-picture paired test, video
+payload bytes stayed identical and the MP4 retained all 48,048 PCM
+frames from the encoder ring. The simpler I/P model can still lose its
+first displayed picture to the edit list.
+
+The independent `MOVIE_4K30_CLOCK=1` launcher option includes the
+shared clock and also enables
+`-global cxd90045-imola.movie-4k30-clock=on`. It requires
+`CODEC_LIMITS=1`. Its additional selection is limited to the observed
+3840×2160 30p 100M start with timing words 4,004 and 240,000,
+M/N/Nd of 3/15/30, eight slices, target 97,000,000 bits/s, High
+Level 5.1 and the stock chroma/depth words 1/0. The selector persists
+through STOP for the audio drain. Neither HD 30p nor 4K 24p selects it.
+
+The guest processes two stripes per 4K picture. The F01 model takes
+about two virtual seconds for one media second in this profile as
+well. Use the same 24,000 stereo frames per virtual second. With GOP
+fidelity, subtract the 9,009-tick lead from both presentation and
+decode timestamps. In a paired 45-picture test, the uncorrected GOP
+start omitted 4,804 of 72,072 stereo frames. The aligned file retained
+all 72,072. In a 120-picture test, the three tracks agreed at 4.004 s
+and all 192,192 PCM frames matched the encoded ring. For input checks,
+native menu steps and timeline verification, see
+[prism-research #1660](https://github.com/AlphaPrism-dev/prism-research/pull/1660).
+The 4K MP4 and XML can exist even when a separate JPEG operation
+fails and the thumbnail is missing.
+
+#### Experimental 24p field and audio timing
+
+The timecode worker sees a different bit from the one controlling the
+engine frame phase. With SYSV +0x28 bit 1 always clear it can keep 30
+as the applied rate while 24 remains pending. With an even current
+counter the guest then selected picture zero in four earlier runs.
+Odd counters also admitted a nonzero target without accepting 24 Hz.
+See [the two guest paths](https://github.com/AlphaPrism-dev/prism-research/pull/1662).
+
+For the ILCE-6400 F01 profile use `MOVIE_60P_CLOCK=1`,
+`MOVIE_CODEC_HLE=1`, `AUDIO_IO=1` and `CODEC_LIMITS=1`. Append the
+following arguments to the existing QEMU options, keeping the original
+icount, IIF1 and storage setup.
+
+```text
+-global cxd90014-vph.sysv-field-phase=1
+-global cxd90045-imola.movie-4k24-clock=on
+```
+
+The phase selector changes only bit 1. Value 1 sets it on even engine
+frames, 2 sets it on odd frames and 0 retains the register value.
+The first two settings both allowed the guest's pending 24 Hz change.
+Neither establishes the physical waveform.
+
+The separate audio option requires 3840×2160, timing 5,005/240,000,
+GOP 3/12/24, eight slices, target 57 or 97 Mbit/s and the same High
+Level 5.1 and pixel format checks as 4K30. At 15,000/1,001 inputs
+per virtual second and 24,000/1,001 pictures per media second it
+supplies 30,000 stereo frames per virtual second. For reordered
+pictures it removes the initial 11,261 ticks from both timestamps.
+In matched 36-picture menu experiments the original timing omitted
+6,005 stereo frames from the front. The aligned files retained all
+72,072 frames at each bitrate. This is a separate measurement from
+the field transition.
+
+#### Closing and reopening IMOLA
+
+The additional `-global cxd90045-imola.movie-restart=on` switch uses
+the same shared clock and codec prerequisites. By default the first
+boot releases VCD reset and the guest still reads zero at
+`0xf4000080` on its next open. The original Thumb code returns
+`0x10002000` and issues no new INIT in the observed interval.
+
+The option tracks a written final picture, any following 0x23 buffer
+releases on that channel, channel close 0x10 and common END 0x11.
+Only the following zero word at +0x1004 with no queued or unacknowledged
+result, pending timer or IRQ holds VCD in reset. Another command
+cancels a partial match. No queue is flushed. The next boot still
+requires the guest's reset release. The channel sequence wraps after
+the three data mailbox slots at a completed shutdown. The old allocator
+reached channel 4 on the fourth open. Reusing 1 immediately also failed
+on some repeat attempts. Keep the same properties across migration.
+
+The shutdown behavior is an explicit model assumption. A successful
+restart requires two complete channel lifecycles, two closed-card files
+and independent checks of both streams. Some repeat attempts still
+reached channel creation without a new encoder start.
+The [optional VFX reduction](https://github.com/AlphaPrism-dev/emulators/pull/22)
+addresses an independent thumbnail failure before the preview returns.
+
+#### Cold encoder allocation
+
+The separate `-global cxd90045-imola.cold-channel=on` switch models
+one encoder with a free group-zero slot at boot. It defaults off
+and requires `movie-restart=on`, `gop-fidelity=on` and their clock
+and codec prerequisites. Leave this option unchanged across VM saves.
+Omitting it keeps the rotating allocation above.
+
+The [ARM and MIPS study](https://github.com/AlphaPrism-dev/prism-research/blob/54deac575bc59f8bb075d2e502583705d01d4f50/docs/evidence/3600031-vcdcodec-activation.md)
+finds that the cold selector at `0x800dcbf0` returns index 0. The
+writer at `0x800dc78c` sets bit 31 separately from the index. The
+ARM poll at `0x639d380e` retries a raw zero. The CREATE consumer
+returns the eight-bit index from a nonzero response with a clear
+error field. The model applies this framing only to a validated
+CREATE on a fresh INIT. It leaves the existing HLE for INIT, the
+other command responses and the result delivery schedule in place.
+
+The supported ILCE-6400 request uses the control pair at
+`0x81d80100` and `0x81d80140`, a 3840 × 2160 allocation limit,
+the measured workspaces and a 100 MiB ES ring at `0xb3800000`.
+The guest's first free pool starts at `0x81e8ea00`. The two
+startup arguments and the independent picture and output pointers
+must use that pool. A second allocation, a malformed request,
+an unexpected command or a picture outside this lifecycle fails
+closed. Pending INIT results cannot be discarded to start CREATE.
+Normal release, close and END still require the final drain.
+
+In the [independent ARM replay](https://github.com/AlphaPrism-dev/prism-research/pull/1670),
+the guest reads `0x80000000` at `0xf4004020`, chooses lock
+`0x6805e7` and uses group zero for control, start, pictures and
+releases. The [closed-card collector](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
+checks repeat starts separately. These runs exercise an allocation
+hypothesis in the HLE. Physical channel ownership and the intervening
+device-side INIT handshake remain open.
+
+Run the local controls from this checkout with the research repository
+on the Python path and `A6400_QEMU_DIR` pointing to the build tree.
+
+```sh
+python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_imola_cold_channel.py -v
+```
+
+#### ILCE-6400 boot and result mailboxes
+
+Two independent IMOLA properties exercise
+[the original result writer and interrupt-side consumer](https://github.com/AlphaPrism-dev/prism-research/blob/409e67a6fe7b42ea69a79fb848c19f01fc1d5407/docs/evidence/3600034-vcdcodec-result-ring.md).
+Both default off and require the ILCE-6400 movie clock. Select the same
+properties across VM saves. The optional mailbox subsection records the
+configuration, the next unread position and the outstanding endpoint.
+
+- `-global cxd90045-imola.boot-mailbox=on` routes BOOTED through
+  `0xf4004104` with word `0x81221310` and mask `0x100`. The ARM
+  handler selects group 255 and clears the word with a zero store.
+  The original model uses group 0, mask `0x10` and `0xf4004030`.
+- `-global cxd90045-imola.result-batching=on` publishes the existing
+  HLE result bytes into the measured four-group table at `0x81d80000`.
+  Each ring has 256 slots of 64 bytes. Publication can continue while
+  an earlier notification is outstanding. The handler clears the
+  selected word at +0x4030 through +0x403c, reads the indicated slots
+  and acknowledges the last one at +0x4010 through +0x401c.
+  A matching acknowledgement exposes the latest pending index.
+  The model reserves one empty slot and defers queued work when the
+  next write would overtake the reader.
+
+The result policy requires the measured table dimensions, per-group
+addresses, running VCD and a complete request. The current model
+accepts the exact observed return format, bit 31 OR the announced
+index. Wrong or premature returns do not release an outstanding
+notification. Neither property changes the encoder or assigns
+a channel. The 500 µs boot delay and result timers remain modeling
+choices. The native CPU experiment followed *error* results with INIT
+pending. Applying the same delivery mechanism to the existing modeled
+video results is a hypothesis. No successful native INIT, native output
+serial or physical IRQ timing is implied.
+
+Run the boot-port, grouped results, wrap, finite-queue, shutdown and
+fresh-process VM restore controls with the same environment as above.
+
+```sh
+python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_imola_result_mailbox.py -v
+```
+
+#### Experimental 24p display cadence
+
+For repeated ILCE-6400 4K 24p movies, add
+`-global cxd90014-vph.movie-24p-cadence=on` to the field, audio,
+restart and thumbnail options above. The default is off. The switch
+requires the ILCE-6400 movie clock. Keep it unchanged across migration.
+
+On the first return from 24p the guest requests display mode 4 while
+mode 6 is active. Its VPH handler checks bits 2:0 for 7 and bits 11:8
+for 9 at `0xf344011c`. With both fields still zero, the display
+transition stays pending and the next rate request cannot take the
+VDF semaphore. The encoder can open a channel in this state.
+
+The option advances two counters on the existing output vsync. They
+run only for the measured control and format words at offsets
+`0x100`, `0x108`, `0x15c`, `0x19c`, `0x1e4` and `0x1ec`.
+The guest programs 9 in all three format banks. The proposed periods
+of ten and eight ticks and their alignment are model assumptions.
+Reads neither advance the counters nor change other bits. Leaving the
+configuration resets the phase. An optional VMState subsection saves
+a nonzero phase.
+
+In the [F01 study](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
+the original guest completed five recordings at each 24p preset.
+The guest still makes the mode change, releases the semaphore and
+starts each movie. There is no physical waveform measurement or
+guarantee that every recording will complete.
+
+#### Audio stop and state
+
+For type 6 LPCM the 64-bit STOP position is exclusive. A positive
+remainder within one ring drains through the normal queues, including
+a partial final access unit. An exact endpoint adds no descriptor.
+Completion waits for the descriptor read pointer to catch up. Ring
+changes during encoding or drain are rejected. An
+already passed or out-of-range target is reported without padding or
+an invented completion. Only the opt-in policy removes the ten-poll
+drain timeout. Preserve the same machine options across migration.
+
+Two corrections apply independently of the policy. Reading the START
+position as one little-endian 64-bit field preserves the high word when
+bit 31 is set. Restoring a running cold SYSV derives the running flag
+from its saved timer. The migration stream keeps its existing layout.
+
+The firmware still chooses the stop position and writes the file.
+The encoder and microphone are models. Agreement of track durations
+does not establish real sensor imagery, physical A/V synchronization,
+general frame-rate support or throughput. Use the PCM and IMOLA qtests
+for the model in isolation. Run these commands in the emulator checkout
+with the research checkout on `PYTHONPATH` as above.
+
+```sh
+python -m unittest emulators/qemu-a6400/tests/test_qemu_audio_pcm_wp.py \
+    emulators/qemu-a6400/tests/test_qemu_imola_codec_limits.py
+```
 
 ### USB baseline before streaming
 
@@ -714,6 +1094,42 @@ on the virtual clock, using a 36 MHz source inferred in E0568. Event A
 latches status bit 0 and, when enabled, raises IRQ 35. The experiment
 covers the input event and leaves CamPig IRQ 36 and Ydet data unmodelled.
 
+### ILCE-6400 movie stripes
+
+On ILCE-6400 v2.00, a 4K movie programs both CCNR units. Each local
+working width is 1984, with a second output base 1920 bytes above the
+first. The default local test-image fills overlap. The original guest
+observations and a byte comparison are in
+[E1300028](https://github.com/AlphaPrism-dev/prism-research/pull/1670).
+
+Add `-M ccnr-movie-stripes=on` to an existing `sony-a6400` invocation
+with the ILCE-6400 profile, `movie-codec-hle=on` and an explicit
+live-view source. For each matching rising edge, that CCNR unit writes
+just its 1920 columns with a row distance of 3840. Both units sample
+the same 3840×2160 scene. There is no wait for the other unit and no
+change to the interrupt or completion timer. The option defaults off.
+It is a startup setting. Use the same setting and source when restoring
+a saved VM.
+
+The match requires both active width banks, local geometry, the side,
+origin, size and shift controls, and the six observed plane addresses
+starting at `0x27000000`. Other layouts retain the existing model.
+With no source there is no image write. The row spacing is an
+experimental interpretation of these measurements. Physical pixel
+packing, chroma and overlap filtering remain unverified. This change
+does not make the IMOLA HLE encode these pixels.
+
+#### Inputs and setup
+
+Build the ARM system emulator using the instructions above. Include
+`qemu-io` for full-system tests that use the F01 settings overlay.
+The qtests require only the built emulator and generated test data.
+
+```sh
+export A6400_QEMU_DIR=/path/to/the/built/qemu
+python -m unittest discover -s emulators/qemu-a6400/tests -p test_qemu_ccnr_stripes.py -v
+```
+
 ### Experimental live-view input
 
 Set `LIVEVIEW_SOURCE=bars` to enable Sgc1 raster completion, CamPig/Ydet, and
@@ -728,6 +1144,38 @@ kicks the CCNR engine (`0xF3850000`) with a DRAM output plane, the model
 writes it there, so the panel shows the image while a movie records
 ([E0825](../../docs/evidence/0825-ilce-7rm4a-movie-live-view-and-thumbnail-fill.md)).
 The CCNR model writes luma only.
+
+#### Experimental 8:1 UYVY thumbnail reduction
+
+On the ILCE-6400 2.00 WBI movie flow, append
+`-global cxd90045-aif.vfx-box8=on` to the QEMU arguments to try an
+area filter in the final VFX reduction. Preserve the existing
+`-icount`, IIF1 and storage settings. The default still samples the
+top left pair. No clock option is required.
+
+The option applies only to the observed two-channel transfer on
+VFX0 or VFX1 (`0xf30a1000` or `0xf30b1000`). Both controls are 1.
+The source has 720 rows of 2,560 active bytes with 1,280 bytes of
+padding. The destination has 90 rows of 320 bytes with no padding.
+The firmware places it between two 15-row bands in a 160×120 image.
+Only active rows are written. The model averages each group of 8×8
+luma samples and each group of 8×8 chroma samples independently,
+rounding ties up. It checks both RAM spans before copying. The existing
+timer supplies the completion only after a successful transfer.
+
+The guest programs steps `0x8000` and offsets `0x3800` on both axes,
+consistent with an eight-pixel interval centered at 3.5. The filter
+is a model assumption. Selection uses the AIF geometry, not a decoded
+VFX coefficient bank. No values are inferred for the physical filter.
+
+In the repeated 4K 30p test, the original point samples produced a
+10,253-byte JPEG scan including EOI for a buffer with 10,159 bytes
+left. A separate 1280×720 JPEG already fit. With the area model the
+small scan occupied 5,928 bytes. The guest wrote the outer and embedded
+JPEGs and reacquired the preview resource. The JPEG encoder, tables,
+buffer limits, callback path and guest instructions were unchanged.
+This tests the thumbnail path. It does not qualify the video clock
+or establish that another recording can start.
 
 The CamPig/AIF overlay retains the a5000 model attribution and is licensed
 under GPL-2.0-or-later; see [COPYING](COPYING).
@@ -770,6 +1218,71 @@ GPU, SA DSP ID responses, and a P2S writer. Five guest seconds after
 `SetContentTarget`, graphic console 0 shows the viewfinder readout (E0536).
 In that replay the YUV layer was off. Forcing `isOutputEvf` to return 0 did
 not select the rear-LCD skin (E0541). See [STATUS.md](STATUS.md).
+
+### Encode the ILCE-6400 static luma plane
+
+The optional machine property `imola-static-luma=on` samples the
+picture selected by the firmware for each H.264 command. It defaults
+off. This experiment targets the four observed AVC starts on the
+ILCE-6400 profile, HD 60p 50M, 4K 30p 100M and 4K 24p 60M or 100M.
+It requires the original row pitch to match the visible width.
+
+[The ARM comparison](https://github.com/AlphaPrism-dev/prism-research/pull/1670)
+and [the MIPS receiver study](https://github.com/AlphaPrism-dev/prism-research/pull/1648)
+place the descriptor pointer at picture command +0x10. The next
+indirection yields a plane from the observed movie ring. The model
+checks the channel pool, descriptor, picture ordinal and frame extent.
+Only the measured luma path is consumed. Chroma is neutral (128).
+The last visible HD line extends through the coded padding.
+
+With the optional [cold allocator](https://github.com/AlphaPrism-dev/emulators/pull/21)
+enabled, group zero has its own measured OPA pool at `0x81e8ea00`.
+The first picture descriptor is at `0x81e8fa00` after the four
+start reservations. The same channel, pointer alignment, plane,
+ordinal and scene checks apply. With the ordinary allocator, a
+group-zero picture fails even if the command and descriptor agree.
+
+An intra slice uses an exact vertical or horizontal prediction where
+possible and literal I_PCM blocks elsewhere. Deblocking is disabled
+in this mode. If an intra picture exceeds the nominal byte target,
+later pictures use correspondingly less filler. The ordinary P and
+B slices use skipped blocks. The model checks the entire input
+against the first successfully written plane before each later
+picture. The reference digest survives VM save and restore.
+
+Invalid descriptors, a changed scene or more than 1,024 literal
+blocks in one picture stop publication. With `codec-report` enabled,
+the reason appears in a `luma_rejected` event. Use a fresh recording
+after a rejection. Motion, chroma input, noise reduction, hardware
+quantization and physical transfer timing remain outside this model.
+
+#### Inputs and setup
+
+Build the ARM emulator and both image tools as above. With the
+existing ILCE-6400 recording inputs, add these arguments at startup.
+The [CCNR change](https://github.com/AlphaPrism-dev/emulators/pull/24)
+is required for the full-width 4K bars experiment. An isolated qtest
+can also provide its own test plane without CCNR.
+
+```sh
+"$A6400_QEMU_DIR/build/qemu-system-arm" "${boot_args[@]}" \
+    -M sony-a6400,movie-codec-hle=on,liveview-source=bars,imola-static-luma=on \
+    -global cxd90045-imola.codec-limits=on \
+    -global cxd90045-imola.gop-fidelity=on
+```
+
+For the combined 4K run also pass `-M ccnr-movie-stripes=on`.
+Keep the same options on snapshot restore. The [collector and timeline
+checks](https://github.com/AlphaPrism-dev/prism-research/pull/1660)
+cover the menu and closed MP4. Run the tests from this repository
+with the research checkout on the Python path. FFmpeg enables the
+two independent decoder tests. The test data are constructed locally.
+
+```sh
+export A6400_QEMU_DIR=/path/to/the/built/qemu
+PYTHONPATH=/path/to/prism-research python -m unittest discover \
+    -s emulators/qemu-a6400/tests -p test_qemu_imola_static_luma.py -v
+```
 
 ## USB and sensor diagnostics
 

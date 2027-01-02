@@ -1,0 +1,128 @@
+/* ILCE-6700 interactive camera model (per-run panel, E6700008). Interactive, not evidence.
+   Own geometry only: no external assets, no brand marks. Loaded by a6700_panel.html. */
+.cam { --mm: 5px; --body: #2b2b2e; --body-hi: #38383c; --body-edge: #1b1b1d; --ink: #e9e9e4;
+       --ink-dim: #a9a9a2; --live: #6cc08f; --off: #e0a06a; --rec: #d23a2f; --lcd: #000; }
+.cam-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.cam-bar button { padding: 4px 10px; font-size: 12px; }
+.cam-bar .note { margin: 0 0 0 6px; }
+.cam-stage { position: relative; display: grid; grid-template-columns: 300px minmax(0, 1fr);
+             gap: 24px; align-items: center; min-width: 0; }
+@media (max-width: 820px) { .cam-stage { grid-template-columns: 1fr; } }
+
+/* EVF panel, drawn beside the body; the leader line points from the eyepiece to it */
+.cam-evf { border: 2px solid var(--accent); border-radius: 8px; padding: 8px; background: var(--panel);
+           position: relative; z-index: 2; }
+.cam-evf-title { font-weight: 600; font-size: 13px; margin-bottom: 6px; }
+.cam-evf-screen { position: relative; width: 100%; aspect-ratio: 4 / 3; background: var(--lcd, #000);
+                  border-radius: 4px; overflow: hidden; background: #000; }
+.cam-evf-screen img, .cam-lcd img { position: absolute; inset: 0; width: 100%; height: 100%;
+                  image-rendering: pixelated; pointer-events: none; }
+.cam-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+             text-align: center; color: #9a9a93; font-size: 12px; padding: 6px; pointer-events: none; }
+.cam-evf-label { font-size: 12px; color: var(--warn); margin-top: 6px; }
+.cam-evf-where { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+/* 3D scene */
+.cam-view { position: relative; min-width: 0; overflow: hidden; touch-action: none; user-select: none;
+            -webkit-user-select: none; height: calc(var(--mm) * 90); transition: height .3s; }
+.cam-view.v3d { perspective: calc(var(--mm) * 420); cursor: grab; }
+.cam-view.v3d.dragging { cursor: grabbing; }
+.cam-scene { position: absolute; left: 50%; top: 50%; width: 0; height: 0; transform-style: preserve-3d;
+             transition: transform .45s ease; }
+.cam-scene.nodelay { transition: none; }
+.cam-group { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-style: preserve-3d; }
+.cam-face { position: absolute; box-sizing: border-box; background: var(--body);
+            border: 1px solid var(--body-edge); backface-visibility: hidden;
+            -webkit-backface-visibility: hidden; color: var(--ink);
+            font: calc(var(--mm) * 2) / 1.15 system-ui, sans-serif; }
+.cam-face.rounded { border-radius: calc(var(--mm) * 4); }
+.cam-face-front, .cam-face-back { background: linear-gradient(180deg, var(--body-hi), var(--body) 30%); }
+.cam-face-gripfront { background: repeating-linear-gradient(90deg, #252527 0 3px, #2d2d30 3px 6px); }
+.cam-face-side, .cam-face-bottom { background: #262628; }
+.cam-deco { position: absolute; box-sizing: border-box; display: flex; align-items: center;
+            justify-content: center; text-align: center; color: var(--ink-dim); font-size: calc(var(--mm) * 1.8); }
+.cam-label { position: absolute; color: var(--ink-dim); font-size: calc(var(--mm) * 1.8); white-space: nowrap;
+             letter-spacing: .03em; pointer-events: none; }
+.cam-evf-house { background: #1f1f21; border-radius: calc(var(--mm) * 3); border: 1px solid #111; }
+.cam-eyepiece { background: radial-gradient(circle at 40% 40%, #2e3a48, #05070a 70%);
+                border-radius: calc(var(--mm) * 2); border: 2px solid #0c0c0d; color: #8fa7c0; }
+.cam-lcd-frame { position: absolute; background: #111; border-radius: calc(var(--mm) * 1.2);
+                 box-sizing: border-box; padding: calc(var(--mm) * 1); }
+.cam-lcd { position: relative; width: 100%; height: 100%; background: #000; cursor: crosshair;
+           touch-action: none; overflow: hidden; }
+.cam-lcd svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cam-lcd.nomodel { cursor: not-allowed; }
+.cam-mount { border-radius: 50%; background: radial-gradient(circle, #111 0 60%, #8d8d88 61% 66%, #3a3a3d 67%);
+             border: 2px solid #1a1a1b; }
+.cam-sensor { background: linear-gradient(135deg, #3b3550, #1d2a33); border: 1px solid #555; }
+.cam-shoe { background: #1d1d1f; border: 1px solid #555; border-radius: 2px; }
+.cam-mic { background: radial-gradient(circle, #111 30%, transparent 32%) 0 0 / 6px 6px; }
+
+/* controls */
+.cam-ctl { position: absolute; box-sizing: border-box; display: flex; align-items: center;
+           justify-content: center; text-align: center; font-size: calc(var(--mm) * 1.9); font-weight: 600;
+           color: var(--ink); background: #3c3c40; border: 1px solid #111; cursor: pointer;
+           touch-action: none; user-select: none; -webkit-user-select: none; line-height: 1; }
+.cam-ctl.round { border-radius: 50%; }
+.cam-ctl.live:hover { outline: 2px solid var(--live); outline-offset: 1px; }
+.cam-ctl.off { opacity: .8; cursor: not-allowed; }
+.cam-ctl.nomodel { opacity: .42; cursor: not-allowed; border-style: dashed; border-color: #888; }
+.cam-ctl.down { background: var(--live); color: #111; }
+.cam-ctl.pulse { animation: cam-pulse .35s ease-out; }
+@keyframes cam-pulse { from { box-shadow: 0 0 0 0 rgba(108, 192, 143, .9); }
+                       to { box-shadow: 0 0 0 8px rgba(108, 192, 143, 0); } }
+.cam-ctl.sel { background: var(--accent); color: #fff; }
+.cam-ctl.rec { color: var(--rec); }
+.cam-ctl.rec::before { content: ""; width: calc(var(--mm) * 2); height: calc(var(--mm) * 2);
+                       border-radius: 50%; background: var(--rec); margin-right: 2px; }
+.cam-dial { position: absolute; box-sizing: border-box; display: flex; border-radius: calc(var(--mm) * 1);
+            background: repeating-linear-gradient(90deg, #1c1c1e 0 2px, #4a4a4e 2px 4px); overflow: visible; }
+.cam-dial.vert { flex-direction: column;
+                 background: repeating-linear-gradient(0deg, #1c1c1e 0 2px, #4a4a4e 2px 4px); }
+.cam-dial .cam-ctl { position: relative; flex: 1; background: transparent; border: 0;
+                     font-size: calc(var(--mm) * 1.6); color: #fff; text-shadow: 0 0 2px #000;
+                     justify-content: flex-start; padding: 0 calc(var(--mm) * 0.8); }
+.cam-dial .cam-ctl + .cam-ctl { justify-content: flex-end; }
+.cam-dial.vert .cam-ctl { justify-content: center; }
+.cam-dial .cam-ctl.down { background: rgba(108, 192, 143, .6); }
+.cam-dial-name { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%);
+                 text-align: center; font-size: calc(var(--mm) * 1.5); color: #fff; text-shadow: 0 0 3px #000;
+                 pointer-events: none; white-space: nowrap; }
+.cam-wheel { position: absolute; border-radius: 50%; background: radial-gradient(circle, #2b2b2e 0 38%, #47474b 39% 100%);
+             border: 2px solid #18181a; box-sizing: border-box; }
+.cam-wheel .cam-ctl { background: transparent; border-color: transparent; }
+.cam-wheel .cam-ctl.round { background: #3c3c40; border-color: #111; }
+.cam-modedial { position: absolute; border-radius: 50%; box-sizing: border-box; border: 2px solid #111;
+                background: repeating-conic-gradient(#2a2a2d 0 4deg, #3d3d41 4deg 8deg); }
+.cam-modedial-cap { position: absolute; border-radius: 50%; background: #303034; border: 1px solid #111; }
+.cam-modedial .cam-ctl { background: #1f1f22; border-radius: 3px; font-size: calc(var(--mm) * 1.5); padding: 0 1px; }
+.cam-modedial .cam-ctl.sel, .cam-switch .cam-ctl.sel, .cam-ring .cam-ctl.sel { background: var(--accent); color: #fff; }
+.cam-switch { position: absolute; display: flex; gap: 2px; }
+.cam-switch .cam-ctl { position: relative; flex: 1; border-radius: 3px; font-size: calc(var(--mm) * 1.45); }
+.cam-ring { position: absolute; border-radius: 50%; background: #48484c; border: 1px solid #111; }
+.cam-ring .cam-ctl { background: transparent; border: 0; font-size: calc(var(--mm) * 1.5); color: var(--ink); }
+.cam-shutter { position: absolute; border-radius: 50%; }
+.cam-shutter .cam-ctl { background: radial-gradient(circle at 40% 35%, #8a8a8e, #4a4a4e); }
+.cam-shutter .cam-ctl.s2 { background: radial-gradient(circle at 40% 35%, #b0b0b4, #6a6a6e); font-size: calc(var(--mm) * 1.5); color: #111; }
+
+/* leader line, tooltip */
+.cam-leader { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible;
+              z-index: 3; }
+.cam-leader line { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 7 4; }
+.cam-leader path { fill: var(--accent); }
+.cam-leader circle { fill: none; stroke: var(--accent); stroke-width: 2.5; }
+.cam-tip { position: absolute; z-index: 5; pointer-events: none; background: #111; color: #fff;
+           border: 1px solid var(--off); border-radius: 6px; padding: 4px 8px; font-size: 12px;
+           max-width: 320px; opacity: 0; transition: opacity .15s; transform: translate(-50%, -100%); }
+.cam-tip.show { opacity: 1; }
+
+/* off-body inputs, meta, control table */
+.cam-extra { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; font-size: 12px; }
+.cam-extra .cam-ctl { position: relative; padding: 6px 10px; border-radius: 6px; font-size: 12px; }
+.cam-meta { color: var(--muted); font-size: 12px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.cam-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+.cam-table th, .cam-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); }
+.cam-table code { font-family: var(--mono); }
+.cam-st-live { color: var(--ok); }
+.cam-st-off { color: var(--warn); }
+.cam-st-nomodel { color: var(--muted); }

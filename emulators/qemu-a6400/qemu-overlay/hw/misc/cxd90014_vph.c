@@ -44,7 +44,9 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/misc/cxd90045_movie_clock.h"
 #include "migration/vmstate.h"
+#include "qapi/error.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -76,6 +78,11 @@ struct VphState {
     qemu_irq sysv_vd_out;           /* -> DFE SyncSeq 1V clock (60 Hz) */
     bool sysv_cold;
     bool sysv_running;
+    bool movie_60p_clock;
+    uint8_t sysv_field_phase;
+    bool movie_24p_cadence;
+    uint8_t cadence_phase;
+    int64_t vd_due_ns; /* Derived from vtick after load. */
     QemuConsole *con;
     uint32_t w, h;
     QemuConsole *hdmi_con;          /* line output (HDMI) */
@@ -144,6 +151,15 @@ static void vph_vlower(void *opaque)
     qemu_set_irq(s->vd_out, 0);
 }
 
+static void vph_arm_vtick(VphState *s, int64_t now, bool continuing)
+{
+    int64_t due = s->movie_60p_clock && continuing ? s->vd_due_ns : 0;
+
+    s->vd_due_ns = cxd90045_movie_deadline(now, due, V_US * SCALE_US,
+                                           200 * SCALE_US);
+    timer_mod(s->vtick, s->vd_due_ns);
+}
+
 static void vph_vtick(void *opaque)
 {
     VphState *s = opaque;
@@ -153,7 +169,7 @@ static void vph_vtick(void *opaque)
     qemu_set_irq(s->irq_sysv, 1);
     qemu_set_irq(s->vd_out, 1);
     timer_mod(s->vlower, now + 200 * SCALE_US);
-    timer_mod(s->vtick, now + V_US * SCALE_US);
+    vph_arm_vtick(s, now, true);
 }
 
 static void vph_aif_done(VphState *s, unsigned k)
@@ -174,6 +190,25 @@ static void vph_lower(void *opaque)
     VphState *s = opaque;
     qemu_set_irq(s->irq_v101, 0);
     qemu_set_irq(s->irq_v102, 0);
+}
+
+/*
+ * ILCE-6400 v2.00, VPH mode 4 -> 6. The guest programs three matching
+ * format words (enable and 9). On the reverse transition the original
+ * code at 0x63a33066 samples +0x11c[2:0] and [11:8]. Model these as
+ * counters with periods 8 and 10 on the output clock. Their common
+ * phase, initial position and clock source are experimental. A read
+ * never advances either counter. See prism-research #1660.
+ */
+#define VPH_CADENCE_PERIOD 40
+#define VPH_CADENCE_MASK   0x0f07u
+
+static bool vph_24p_active(const VphState *s)
+{
+    return s->movie_24p_cadence &&
+           R(0x100) == 0x21010000 && R(0x108) == 0x10 &&
+           R(0x1e4) == 0x10002 && R(0x15c) == 0x01090000 &&
+           R(0x19c) == 0x01090000 && R(0x1ec) == 0x01090000;
 }
 
 static void vph_tick(void *opaque)
@@ -238,6 +273,9 @@ static void vph_tick(void *opaque)
             fprintf(stderr, "[VPH] YUV layer still off at vsync %u "
                     "en144=0x%x ch51=0x%08x\n", vt, en, ybase);
         }
+    }
+    if (vph_24p_active(s)) {
+        s->cadence_phase = (s->cadence_phase + 1) % VPH_CADENCE_PERIOD;
     }
     qemu_set_irq(s->irq_v101, 1);
     qemu_set_irq(s->irq_v102, 1);
@@ -455,6 +493,10 @@ static const GraphicHwOps vph_hdmi_ops = {
 static uint64_t vph_read(void *opaque, hwaddr off, unsigned size)
 {
     VphState *s = opaque;
+    if (off == 0x11c && vph_24p_active(s)) {
+        return (R(off) & ~VPH_CADENCE_MASK) |
+               ((s->cadence_phase % 10u) << 8) | (s->cadence_phase % 8u);
+    }
     if (off >= AIF(0) && off < AIF(8) && (off & 0x7f) == 0x04) {
         return R(off) & ~0x80000000u;          /* never "still running" */
     }
@@ -493,6 +535,9 @@ static void vph_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
     }
     R(off) = v;
+    if (s->cadence_phase && !vph_24p_active(s)) {
+        s->cadence_phase = 0;
+    }
 }
 
 static uint64_t sysv_read(void *opaque, hwaddr off, unsigned size)
@@ -511,7 +556,18 @@ static uint64_t sysv_read(void *opaque, hwaddr off, unsigned size)
          * (docs/RE_ENGINE_STABILITY.md §1).  hypothesis: polarity/phase
          * relative to the engine frame event.
          */
-        return (s->sysv[off / 4] & ~1u) | (s->frame & 1);
+        uint32_t status = (s->sysv[off / 4] & ~1u) | (s->frame & 1);
+
+        if (s->sysv_field_phase) {
+            /*
+             * E1300024: the field input is bit 1, distinct from phase.
+             * The two experimental polarities both preserve frame parity.
+             * Samples from a physical camera do not specify a waveform.
+             */
+            bool high = (s->frame & 1u) == s->sysv_field_phase - 1u;
+            status = (status & ~2u) | (high ? 2u : 0u);
+        }
+        return status;
     }
     return s->sysv[off / 4];
 }
@@ -525,7 +581,7 @@ static void sysv_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
          off == 0x030 || off == 0x100)) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->sysv_running = true;
-        timer_mod(s->vtick, now + V_US * SCALE_US);
+        vph_arm_vtick(s, now, false);
         if (s->sysv_vd_out) {
             timer_mod(s->sysv_1v_timer, now + SYSV_1V_NS);
         }
@@ -551,6 +607,7 @@ static void vph_reset(DeviceState *dev)
     memset(s->vph, 0, sizeof(s->vph));
     memset(s->sysv, 0, sizeof(s->sysv));
     s->frame = 0;
+    s->cadence_phase = 0;
     s->aif_started = 0;
     s->osd_visible = 0;
     s->line_visible = 0;
@@ -561,11 +618,12 @@ static void vph_reset(DeviceState *dev)
     timer_del(s->sysv_1v_timer);
     if (s->sysv_cold) {
         s->sysv_running = false;
+        s->vd_due_ns = 0;
         timer_del(s->vtick);
         timer_del(s->vlower);
     } else {
         s->sysv_running = true;
-        timer_mod(s->vtick, now + V_US * SCALE_US);
+        vph_arm_vtick(s, now, false);
         if (s->sysv_vd_out) {
             timer_mod(s->sysv_1v_timer, now + SYSV_1V_NS);
         }
@@ -575,6 +633,17 @@ static void vph_reset(DeviceState *dev)
 static void vph_realize(DeviceState *dev, Error **errp)
 {
     VphState *s = CXD_VPH(dev);
+
+    if (s->sysv_field_phase > 2 ||
+        (s->sysv_field_phase && !s->movie_60p_clock)) {
+        error_setg(errp, "sysv-field-phase needs the ILCE-6400 movie clock "
+                   "and a phase of 0 (off), 1 (even) or 2 (odd)");
+        return;
+    }
+    if (s->movie_24p_cadence && !s->movie_60p_clock) {
+        error_setg(errp, "movie-24p-cadence needs the ILCE-6400 movie clock");
+        return;
+    }
     s->w = 640;
     s->h = 480;
     s->con = qemu_graphic_console_create(dev, 0, &vph_gfx_ops, s);
@@ -607,9 +676,26 @@ static void vph_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(obj), vph_hdmi_tmds, "hdmi-tmds", 1);
 }
 
+static int vph_pre_load(void *opaque)
+{
+    VphState *s = opaque;
+
+    /* A snapshot saved with the option off has no cadence subsection. */
+    s->cadence_phase = 0;
+    return 0;
+}
+
 static int vph_post_load(void *opaque, int version_id)
 {
     VphState *s = opaque;
+
+    if (s->cadence_phase >= VPH_CADENCE_PERIOD ||
+        (s->cadence_phase && !vph_24p_active(s))) {
+        return -EINVAL;
+    }
+    /* A cold SYSV may have been started by the guest before migration. */
+    s->sysv_running = timer_pending(s->vtick);
+    s->vd_due_ns = s->sysv_running ? timer_expire_time_ns(s->vtick) : 0;
     if (s->con && s->w && s->h) {
         qemu_console_resize(s->con, s->w, s->h);
     }
@@ -650,10 +736,29 @@ static const VMStateDescription vmstate_cxd_vph_aif_busy = {
     }
 };
 
+static bool vph_cadence_needed(void *opaque)
+{
+    VphState *s = opaque;
+
+    return s->cadence_phase != 0;
+}
+
+static const VMStateDescription vmstate_cxd_vph_cadence = {
+    .name = "cxd90014-vph/24p-cadence",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vph_cadence_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(cadence_phase, VphState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd_vph = {
     .name = "cxd90014-vph",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = vph_pre_load,
     .post_load = vph_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(vph, VphState, VPH_SIZE / 4),
@@ -674,12 +779,16 @@ static const VMStateDescription vmstate_cxd_vph = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxd_vph_aif_busy,
         &vmstate_cxd_vph_sysv_1v,
+        &vmstate_cxd_vph_cadence,
         NULL
     }
 };
 
 static const Property vph_props[] = {
     DEFINE_PROP_BOOL("sysv-cold", VphState, sysv_cold, false),
+    DEFINE_PROP_BOOL("movie-60p-clock", VphState, movie_60p_clock, false),
+    DEFINE_PROP_BOOL("movie-24p-cadence", VphState, movie_24p_cadence, false),
+    DEFINE_PROP_UINT8("sysv-field-phase", VphState, sysv_field_phase, 0),
     DEFINE_PROP_UINT32("aif-busy-us", VphState, aif_busy_us, 0),
 };
 

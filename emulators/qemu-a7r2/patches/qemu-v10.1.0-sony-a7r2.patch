@@ -1,0 +1,238 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -717,2 +717,26 @@
+     select AR6003_SDIO
+     select SD
++
++config SONY_A7R2
++    bool
++    default y
++    depends on TCG && ARM
++    select A9MPCORE
++    select ARM_MPTIMER
++    select PL011 # UART
++    select PL310 # L2 cache controller
++    select UNIMP
++    select CXD4115_TIMER
++    select CXD90014_SYSCTL
++    select CXD90014_SA
++    select CXD90014_IDT
++    select A5K_NFC
++    select CXD90014_DDRC
++    select CXD90014_NAND
++    select CXD90014_DMAC
++    select CXD90014_USBHDC
++    select DMP_SMAPH
++    select CXD90014_HDMI
++    select SDHCI
++    select AR6003_SDIO
++    select SD
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -87,2 +87,3 @@
+ hw_common_arch += {'arm': arm_common_ss}
+ arm_common_ss.add(when: 'CONFIG_SONY_A5000', if_true: files('sony_a5000.c'))
++arm_common_ss.add(when: 'CONFIG_SONY_A7R2', if_true: files('sony_a7r2.c'))
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -234,2 +234,6 @@
+ cxd90014_hdmi_tmds(int on, unsigned vic) "tmds %d (AVI VIC %u)"
+ cxd90014_hdmi_ddc_read(unsigned addr, unsigned segm, unsigned off, unsigned count, int nack) "DDC read addr 0x%02x segm %u offset 0x%02x count %u nack %d"
++
++# cxd90014_vph.c
++cxd_vph_aif_wr(int ch, unsigned off, uint32_t val) "vph aif ch%d +0x%x = 0x%x"
++cxd_vph_wr(unsigned off, uint32_t val) "vph +0x%x = 0x%x"
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -169,4 +169,5 @@
+ system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_evsel.c'))
+ system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_p2s.c'))
++system_ss.add(when: 'CONFIG_SONY_A7R2', if_true: files('cxd90014_audio.c', 'cxd90014_dfe.c', 'cxd90014_pre.c', 'cxd90014_ppu.c', 'cxd90014_zma.c', 'cxd90014_zima.c', 'cxd90014_jpeg.c'))
+ system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_campig.c'))
+ system_ss.add(when: 'CONFIG_CXD90014_SYSCTL', if_true: files('cxd90014_ldec.c'))
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -424,5 +424,5 @@
+ # cxd90014_p2s.c
+ cxd_p2s_start(uint32_t cnt, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) "start cnt 0x%02x payload %08x %08x %08x %08x"
+-cxd_p2s_done(void) "transfer done, IRQ 38"
++cxd_p2s_done(void) "transfer done"
+
+ # cxd90014_campig.c
+@@ -460,2 +460,6 @@
+ a5k_lens_reply(uint64_t len, uint64_t pos, uint64_t taken, int id, int64_t us) "reply len %" PRIu64 " at %" PRIu64 " taken %" PRIu64 " first block 0x%02x t=%" PRId64
+ a5k_lens_in(int n, int level, int64_t us) "in%d = %d t=%" PRId64
++
++# cxd90014_evsel.c
++cxd_evsel_wr(unsigned off, uint32_t val) "evsel +0x%x = 0x%x"
++cxd_evsel_fire(int k) "evsel comparator %d fired"
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -140,4 +140,9 @@
+
+     uint8_t spec_version;
++    uint8_t speed_class;
++    uint8_t uhs_speed_grade;
++    bool switching_1v8;
++    bool uhs_active;
++    bool sony_empty_cmd42;
+     uint64_t boot_part_size;
+     BlockBackend *blk;
+@@ -306,6 +310,15 @@
+
+     switch (millivolts) {
++    case 1700 ... 1950:
++        if (sd->switching_1v8) {
++            sd->switching_1v8 = false;
++            sd->uhs_active = true;
++            sd->dat_lines = 0x0f;
++        }
++        break;
+     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
+     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
++        sd->uhs_active = false;
++        sd->switching_1v8 = false;
+         break;
+     default:
+@@ -420,4 +433,9 @@
+     }
+     sd->scr[3] = 0x00;
++    if (sd->uhs_speed_grade && sd->size > SDSC_MAX_CAPACITY &&
++        sd->spec_version >= SD_PHY_SPECv3_01_VERS) {
++        sd->scr[1] = (sd->scr[1] & 0x0f) | (3 << 4);
++        sd->scr[3] = 2; /* CMD23 */
++    }
+     /* reserved for manufacturer usage */
+     sd->scr[4] = 0x00;
+@@ -702,4 +720,20 @@
+ {
+     memset(sd->sd_status, 0, 64);
++    /* ACMD13 status fields adapted from AlphaPrism-dev/prism-research
++     * c9acb6d, qemu-v11.1.3-sony-a6400.patch. Card capabilities only. */
++    if (sd->speed_class == 10) {
++        sd->sd_status[8] = 4;
++        sd->sd_status[10] = 0x90; /* 4 MiB allocation unit */
++        sd->sd_status[12] = 8;
++        sd->sd_status[13] = 4;
++    } else {
++        sd->sd_status[8] = sd->speed_class / 2;
++    }
++    if (sd->uhs_speed_grade) {
++        sd->sd_status[14] = (sd->uhs_speed_grade << 4) | 9;
++        if (sd->uhs_speed_grade == 3) {
++            sd->sd_status[15] = 30;
++        }
++    }
+ }
+
+@@ -903,4 +937,6 @@
+
+     sd->state = sd_idle_state;
++    sd->switching_1v8 = false;
++    sd->uhs_active = false;
+
+     /* card registers */
+@@ -1208,5 +1244,5 @@
+     sd->data[11] = 0x43;
+     sd->data[12] = 0x80;    /* Supported group 1 functions */
+-    sd->data[13] = 0x03;
++    sd->data[13] = sd->uhs_active ? 0x07 : 0x03; /* through SDR50 */
+
+     memset(&sd->data[14], 0, 3);
+@@ -1272,4 +1308,15 @@
+
+     pwd_len -= sd->pwd_len;
++    /*
++     * The ILCE-7RM2 sends an empty CMD42 at mount time and treats
++     * LOCK_UNLOCK_FAILED as a media error. Only accept the no-op for
++     * an unlocked card with no password on an opted-in board. Leave
++     * the ordinary QEMU SD path unchanged.
++     */
++    if (sd->sony_empty_cmd42 && !sd->pwd_len && !pwd_len &&
++        !set_pwd && !clr_pwd && !lock && !erase &&
++        !(sd->card_status & CARD_IS_LOCKED)) {
++        return;
++    }
+     if ((pwd_len && !set_pwd) ||
+                     (clr_pwd && (set_pwd || lock)) ||
+@@ -1551,4 +1597,20 @@
+     }
+     return sd_invalid_state_for_cmd(sd, req);
++}
++
++/* CMD11, based on AlphaPrism c9acb6d. Keep the normal 3.3 V default. */
++static sd_rsp_type_t sd_cmd_VOLTAGE_SWITCH(SDState *sd, SDRequest req)
++{
++    if (!sd->uhs_speed_grade) {
++        return sd_cmd_optional(sd, req);
++    }
++    if (sd->state != sd_ready_state || sd->uhs_active ||
++        !FIELD_EX32(sd->ocr, OCR, ACCEPT_SWITCH_1V8)) {
++        return sd_invalid_state_for_cmd(sd, req);
++    }
++    sd->switching_1v8 = true;
++    sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8, 0);
++    sd->dat_lines = 0;
++    return sd_r1;
+ }
+
+@@ -2055,4 +2117,9 @@
+     if (sd_is_spi(sd)) {
+         return sd_r1;
++    }
++    if (sd->uhs_speed_grade && sd->size > SDSC_MAX_CAPACITY &&
++        sd->spec_version >= SD_PHY_SPECv3_01_VERS && !sd->uhs_active &&
++        FIELD_EX32(req.arg, OCR, ACCEPT_SWITCH_1V8)) {
++        sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8, 1);
+     }
+     return sd_r3;
+@@ -2658,5 +2725,5 @@
+         [9]  = {0,  sd_ac,   "SEND_CSD", sd_cmd_SEND_CSD},
+         [10] = {0,  sd_ac,   "SEND_CID", sd_cmd_SEND_CID},
+-        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_optional},
++        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_VOLTAGE_SWITCH},
+         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
+         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
+@@ -2773,4 +2840,12 @@
+     int ret;
+
++    if ((sd->speed_class != 0 && sd->speed_class != 2 &&
++         sd->speed_class != 4 && sd->speed_class != 6 &&
++         sd->speed_class != 10) ||
++        (sd->uhs_speed_grade != 0 && sd->uhs_speed_grade != 1 &&
++         sd->uhs_speed_grade != 3)) {
++        error_setg(errp, "Invalid SD speed-class or uhs-speed-grade");
++        return;
++    }
+     switch (sd->spec_version) {
+     case SD_PHY_SPECv1_10_VERS
+@@ -2837,4 +2912,7 @@
+     DEFINE_PROP_UINT8("spec_version", SDState,
+                       spec_version, SD_PHY_SPECv3_01_VERS),
++    DEFINE_PROP_UINT8("speed-class", SDState, speed_class, 0),
++    DEFINE_PROP_UINT8("uhs-speed-grade", SDState, uhs_speed_grade, 0),
++    DEFINE_PROP_BOOL("sony-empty-cmd42", SDState, sony_empty_cmd42, false),
+ };
+
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -455,8 +455,7 @@
+     }
+
+-    if (!FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+-        /* Device is not in tuning */
+-        sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+-    }
++    /* AlphaPrism E0715: consume the tuning block internally so the
++     * card returns to transfer state even without a guest FIFO read. */
++    sdbus_read_data(&s->sdbus, s->fifo_buffer, blk_size);
+
+     if (FIELD_EX32(s->hostctl2, SDHC_HOSTCTL2, EXECUTE_TUNING)) {
+@@ -466,4 +465,7 @@
+         s->prnsts &= ~(SDHC_DAT_LINE_ACTIVE | SDHC_DOING_READ |
+                        SDHC_DATA_INHIBIT);
++        if (s->norintstsen & SDHC_NISEN_RBUFRDY) {
++            s->norintsts |= SDHC_NIS_RBUFRDY;
++        }
+         goto read_done;
+     }

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ILCE-6700 panel</title>
+<link rel="stylesheet" href="a6700_panel_camera.css">
 <style>
   :root {
     --bg: #f6f6f4; --fg: #1c1c1a; --muted: #6b6b66; --panel: #ffffff; --line: #d9d9d3;
@@ -101,6 +102,12 @@
 
 <!-- ===================== per-run mode (E6700008) ===================== -->
 <main id="run-mode" class="run" hidden>
+  <section class="wide" id="camera-section">
+    <h2>Camera model: ILCE-6700 (emulated)</h2>
+    <div id="camera"></div>
+    <div class="note">Click a control for a tap (tap hold below), press and hold for press ... release. Dials: click the left (ccw) or right (cw) half, or turn the mouse wheel over them. Shutter: outer ring = half press (S1), centre = full press (S2). Dashed controls have no hardware model yet; they light up when their canonical name appears in the machine's key table.</div>
+  </section>
+
   <section>
     <h2>Screen (display-scanout tap)</h2>
     <div class="tabs" id="surface-tabs"></div>
@@ -126,8 +133,7 @@
       <input type="text" id="raw-key" placeholder="raw input: adc0.0=0x02d or gpio17.18=0">
       <button id="raw-down">press</button><button id="raw-up">release</button>
     </div>
-    <h2 style="margin-top:12px">Controls without a hardware model</h2>
-    <div class="keys" id="nomodel"></div>
+    <div class="note">Controls without a hardware model are drawn dashed on the camera model; the list with every canonical name is under the model.</div>
     <div class="err" id="key-err"></div>
     <details open><summary>Key events (answers from QEMU; applied events go to keys.live.jsonl)</summary>
       <div class="list" id="key-log"></div>
@@ -247,6 +253,7 @@
   </section>
 </main>
 
+<script src="a6700_panel_camera.js"></script>
 <script>
 (() => {
   const HDR = { "X-A6700-Panel": "1", "Content-Type": "application/json" };
@@ -370,7 +377,8 @@
       $("draw-list").innerHTML = draws.slice(-60).reverse().map(d =>
         "<div>#" + esc(d.draw_count) + " surf " + esc(d.surface) + " " + esc(d.kind || d.op) +
         (d.clear ? " clear" : "") + (d.uniform ? " uniform" : "") + " nz " + esc(d.nonzero_pixels) +
-        " <span class='k'>" + guestS(d.guest_time_ns) + "</span></div>").join("");
+        " <span class='k'>" + guestS(d.guest_time_ns) + "</span>" +
+        (d.wall_ns != null ? " <span class='k'>wall " + (d.wall_ns / 1e9).toFixed(3) + " s</span>" : "") + "</div>").join("");
     }
 
     // screen
@@ -410,6 +418,7 @@
       frames[f.side + "/" + f.surface] = f;
       surfaceTabs();
       loadFrame();
+      loadCameraFrame();
     }
 
     // state
@@ -493,6 +502,33 @@
       $("cmdline").textContent = out.join("\n\n") || "-";
     }
 
+    // camera model (a6700_panel_camera.js): rear LCD and EVF show the newest complete AP frame
+    const cam = window.A6700Camera ? window.A6700Camera.mount({
+      root: $("camera"),
+      holdMs: () => Number($("hold").value) || 100,
+      post: (path, body) => api("POST", path, body),
+      log: (text, cls) => keyLog(text, cls),
+      error: (text) => { $("key-err").textContent = text; },
+    }) : null;
+    if (cam) cam.update(status, control);
+    let camUrl = null, camKey = null;
+    async function loadCameraFrame() {
+      let f = null;
+      for (const x of Object.values(frames)) if (x.side === "ap" && (!f || x.draw > f.draw)) f = x;
+      if (!cam || !f) return;
+      const key = f.surface + "@" + f.draw;
+      if (key === camKey) return;
+      camKey = key;
+      try {
+        const r = await fetch("/frame.png?side=ap&surface=" + f.surface + "&draw=" + f.draw, { cache: "no-store" });
+        if (!r.ok) { camKey = null; return; }
+        const url = URL.createObjectURL(await r.blob());
+        cam.setFrame(url, f);
+        if (camUrl) URL.revokeObjectURL(camUrl);
+        camUrl = url;
+      } catch (e) { camKey = null; }
+    }
+
     // camera control
     const held = new Set();
     function keyLog(text, cls) {
@@ -533,6 +569,7 @@
         wrap.appendChild(b); wrap.appendChild(t);
         pad.appendChild(wrap);
       }
+      if (cam) cam.update(status, control);
       $("raw-down").disabled = $("raw-up").disabled = $("raw-key").disabled = !live;
       $("keys-export").hidden = !(control && control.live);
       const ro = $("ctl-readonly");
@@ -551,15 +588,6 @@
     }
     $("raw-down").addEventListener("click", () => sendKey("down", $("raw-key").value.trim()));
     $("raw-up").addEventListener("click", () => sendKey("up", $("raw-key").value.trim()));
-    for (const name of status.no_model.controls) {
-      const b = document.createElement("button");
-      b.textContent = name; b.disabled = true; b.title = status.no_model.reason;
-      $("nomodel").appendChild(b);
-    }
-    const nm = document.createElement("div");
-    nm.className = "note"; nm.style.gridColumn = "1 / -1";
-    nm.textContent = "Disabled: " + status.no_model.reason + " in the sony-a6700 machine for these inputs.";
-    $("nomodel").appendChild(nm);
 
     // observer
     function renderObserver(o) {
@@ -592,7 +620,7 @@
       frames = {}; for (const f of h.frames || []) frames[f.side + "/" + f.surface] = f;
       state = h.state; status = h.status; info = status.info || {}; control = status.control; layout = status.layout;
       tabs(); renderConsole(); renderState(); renderGates(); renderTimeline(); renderJsonTabs();
-      renderCmd(); keyButtons(); surfaceTabs(); loadFrame(); renderObserver(status.observer);
+      renderCmd(); keyButtons(); surfaceTabs(); loadFrame(); loadCameraFrame(); renderObserver(status.observer);
     }
 
     let tlTimer = null;
@@ -617,6 +645,7 @@
       if (d.fired) keyLog("applied " + d.fired.schedule + " at guest " + guestS(d.fired.guest_ns) +
                           ", icount " + d.fired.icount + " -> " + d.fired.effect + (d.fired.replay_exact ? "" : " (late)"), "ok");
       if (d.refused) keyLog("refused by QEMU: " + d.refused.error, "bad");
+      if (d.unrecorded) keyLog("applied but not recorded in keys.live.jsonl: " + d.unrecorded, "bad");
     });
     es.addEventListener("ended", () => {
       es.close(); $("conn").textContent = "server stopped (run over)"; $("conn").className = "pill";

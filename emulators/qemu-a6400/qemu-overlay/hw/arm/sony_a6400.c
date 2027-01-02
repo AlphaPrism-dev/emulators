@@ -5691,6 +5691,7 @@ static bool sony_a6400_pmic_reset;
 static bool sony_a6400_remote_suspend_bypass;
 static bool sony_a6400_still_capture;
 static bool sony_a6400_movie_codec_hle;
+static bool sony_a6400_movie_60p_clock;
 
 /*
  * Active 0xF3030000 IDT/RCRAW compressor/decompressor (still-capture=on,
@@ -8494,9 +8495,38 @@ static void sony_set_movie_codec_hle(Object *obj, bool enabled, Error **errp)
     sony_a6400_movie_codec_hle = enabled;
 }
 
+static bool sony_get_movie_60p_clock(Object *obj, Error **errp)
+{
+    return sony_a6400_movie_60p_clock;
+}
+
+static void sony_set_movie_60p_clock(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "movie-60p-clock is a startup option");
+        return;
+    }
+    sony_a6400_movie_60p_clock = enabled;
+}
+
 static bool sony_a6400_dfe_sensor;
 static bool sony_a6400_dfe_path_end;
 static bool sony_a6400_sysv_cold;
+static bool sony_a6400_ccnr_movie_stripes;
+
+static bool sony_get_ccnr_movie_stripes(Object *obj, Error **errp)
+{
+    return sony_a6400_ccnr_movie_stripes;
+}
+
+static void sony_set_ccnr_movie_stripes(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "ccnr-movie-stripes is a startup option");
+        return;
+    }
+    sony_a6400_ccnr_movie_stripes = enabled;
+}
 
 static bool sony_get_dfe_path_end(Object *obj, Error **errp)
 {
@@ -8524,6 +8554,22 @@ static void sony_set_dfe_sensor(Object *obj, bool enabled, Error **errp)
         return;
     }
     sony_a6400_dfe_sensor = enabled;
+}
+
+static bool sony_a6400_imola_static_luma;
+
+static bool sony_get_imola_static_luma(Object *obj, Error **errp)
+{
+    return sony_a6400_imola_static_luma;
+}
+
+static void sony_set_imola_static_luma(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "imola-static-luma is a startup option");
+        return;
+    }
+    sony_a6400_imola_static_luma = enabled;
 }
 
 static bool sony_get_sysv_cold(Object *obj, Error **errp)
@@ -8632,6 +8678,14 @@ static void sony_a6400_init(MachineState *machine)
         body = &sony_body_profiles[0];
     }
     sony_active_body = body;
+    if (sony_a6400_ccnr_movie_stripes &&
+        (strcmp(mc->name, "sony-a6400") ||
+         strcmp(body->target_id, "ilce_6400") ||
+         !sony_a6400_movie_codec_hle)) {
+        error_report("ccnr-movie-stripes=on requires ILCE-6400 "
+                     "and movie-codec-hle=on");
+        exit(1);
+    }
     sony_a6400_hdmi_cec_dev = NULL;
     sony_a6400_caif = NULL;
     sony_a6400_caif_rx_active = false;
@@ -8657,6 +8711,13 @@ static void sony_a6400_init(MachineState *machine)
     bool bcm4339_on = sony_a6400_bcm4339 || sony_a6400_peripherals;
     bool hdmi_cec_on = sony_a6400_hdmi_cec || sony_a6400_peripherals;
     bool audio_io_on = sony_a6400_audio_io || sony_a6400_peripherals;
+    if (sony_a6400_movie_60p_clock &&
+        (strcmp(mc->name, "sony-a6400") || strcmp(body->target_id, "ilce_6400") ||
+         !sony_a6400_movie_codec_hle || !audio_io_on)) {
+        error_report("movie-60p-clock=on requires ILCE-6400, movie-codec-hle=on "
+                     "and audio-io=on or peripherals=on");
+        exit(1);
+    }
     const char *lens_cfg = (sony_a6400_emount_lens && *sony_a6400_emount_lens) ?
         sony_a6400_emount_lens :
         (sony_a6400_peripherals ?
@@ -8676,8 +8737,10 @@ static void sony_a6400_init(MachineState *machine)
     DeviceState *a9mp;
     DeviceState *i2c0_dev = NULL;
     DeviceState *vph_dev = NULL;
+    DeviceState *audio = NULL;
     DeviceState *imola = sony_a6400_movie_codec_hle ? qdev_new("cxd90045-imola") : NULL;
-    DeviceState *movie_clock = sony_body_is_a7c() ? imola : NULL;
+    DeviceState *movie_clock = (sony_body_is_a7c() || sony_a6400_movie_60p_clock)
+                               ? imola : NULL;
     SysBusDevice *sbd;
     qemu_irq pic[CXD90045_NUM_IRQS];
     unsigned ncpu = machine->smp.cpus;
@@ -8687,6 +8750,16 @@ static void sony_a6400_init(MachineState *machine)
     BlockBackend *sd2_blk;
     int i;
 
+    if (sony_a6400_imola_static_luma &&
+        (strcmp(mc->name, "sony-a6400") ||
+         strcmp(body->target_id, "ilce_6400") || !imola)) {
+        error_report("imola-static-luma=on requires ILCE-6400 "
+                     "and movie-codec-hle=on");
+        exit(1);
+    }
+    if (imola) {
+        qdev_prop_set_bit(imola, "static-luma", sony_a6400_imola_static_luma);
+    }
     sony_a6400_sd_bus = NULL;
     sony_a6400_pcie_sd_bus[0] = sony_a6400_pcie_sd_bus[1] = NULL;
     sony_a6400_hdmi_dev = NULL;
@@ -8941,8 +9014,8 @@ static void sony_a6400_init(MachineState *machine)
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(rf), 0, 0xF3420000ULL, -500);
     }
     if (audio_io_on) {
-        cxd90045_audio_create(machine, sysmem, sony_a6400_audio_input,
-                              sony_a6400_audio_mic_plugged, movie_clock);
+        audio = cxd90045_audio_create(machine, sysmem, sony_a6400_audio_input,
+                                      sony_a6400_audio_mic_plugged, movie_clock);
     }
 
     /*
@@ -9556,6 +9629,7 @@ static void sony_a6400_init(MachineState *machine)
     }
 
     if (imola) {
+        qdev_prop_set_bit(imola, "movie-60p-clock", sony_a6400_movie_60p_clock);
         if (sony_body_is_a7c() && g_strcmp0(sony_a6400_liveview_source, "bars") == 0) {
             qdev_prop_set_bit(imola, "color-bars", true);
         }
@@ -9579,7 +9653,8 @@ static void sony_a6400_init(MachineState *machine)
             object_property_add_child(OBJECT(machine), ccnr_units[k].name,
                                       OBJECT(ccnr));
             sysbus_realize_and_unref(SYS_BUS_DEVICE(ccnr), &error_fatal);
-            cxd90045_ccnr_set_source(ccnr, &sony_a6400_lv_src);
+            cxd90045_ccnr_set_source(ccnr, &sony_a6400_lv_src,
+                                     sony_a6400_ccnr_movie_stripes);
             sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ccnr), 0,
                                     ccnr_units[k].base, -400);
             sysbus_connect_irq(SYS_BUS_DEVICE(ccnr), 0,
@@ -9648,6 +9723,7 @@ static void sony_a6400_init(MachineState *machine)
             ? (sony_a6400_vph_aif_busy ? 2000u : 0u)
             : body->vph_aif_busy_us;
         qdev_prop_set_bit(vph, "sysv-cold", sony_a6400_sysv_cold);
+        qdev_prop_set_bit(vph, "movie-60p-clock", sony_a6400_movie_60p_clock);
         qdev_prop_set_uint32(vph, "aif-busy-us", vph_aif_busy_us);
         qdev_set_id(vph, g_strdup("vph"), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(vph), &error_fatal);
@@ -9802,9 +9878,17 @@ static void sony_a6400_init(MachineState *machine)
         for (int n = 0; n < ARRAY_SIZE(sa_cores); n++) {
             DeviceState *sa = qdev_new("cxd90014-sa");
             qdev_prop_set_uint32(sa, "index", n);
+            /* The machine owns this experiment, including the off case. */
+            qdev_prop_set_bit(sa, "movie-60p-clock",
+                              n == 3 && sony_a6400_movie_60p_clock);
             if (n == 3 && movie_clock) {
                 object_property_set_link(OBJECT(sa), "movie-clock", OBJECT(movie_clock),
                                          &error_fatal);
+                if (sony_a6400_movie_60p_clock) {
+                    qdev_prop_set_bit(sa, "movie-codec-hle", true);
+                    object_property_set_link(OBJECT(sa), "movie-audio",
+                                             OBJECT(audio), &error_fatal);
+                }
             }
             qdev_prop_set_uint64(sa, "base", sa_cores[n].base);
             qdev_prop_set_string(sa, "core-id", sa_cores[n].id);
@@ -10408,12 +10492,25 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
                                    sony_set_movie_codec_hle);
     object_class_property_set_description(OBJECT_CLASS(mc), "movie-codec-hle",
         "Enable opt-in IMOLA H.264 VCD HLE (0xF4000000 IRQ 58) and CCNR (0xF3850000/0xF3950000)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "movie-60p-clock",
+                                   sony_get_movie_60p_clock,
+                                   sony_set_movie_60p_clock);
+    object_class_property_set_description(OBJECT_CLASS(mc), "movie-60p-clock",
+        "ILCE-6400 XAVC S HD 60p experiment: link IMOLA to PCM and keep "
+        "periodic SYSV and audio deadlines (default off)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-sensor",
                                    sony_get_dfe_sensor,
                                    sony_set_dfe_sensor);
     object_class_property_set_description(OBJECT_CLASS(mc), "dfe-sensor",
         "Enable stateful CXD90045 DFE sensor front-end (Leo CRG, DFE mailbox, "
         "DfeTop, SyncSeq, DrvSGC0/1, P2S frame-sync gate, SLVS-EC, RdcW0)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "ccnr-movie-stripes",
+                                   sony_get_ccnr_movie_stripes,
+                                   sony_set_ccnr_movie_stripes);
+    object_class_property_set_description(OBJECT_CLASS(mc),
+        "ccnr-movie-stripes",
+        "ILCE-6400: place the two 4K CCNR outputs in separate columns "
+        "of the test image (requires movie-codec-hle=on)");
     object_class_property_add_bool(OBJECT_CLASS(mc), "dfe-path-end",
                                    sony_get_dfe_path_end,
                                    sony_set_dfe_path_end);
@@ -10427,6 +10524,12 @@ static void sony_cxd90045_common_machine_init(MachineClass *mc,
     object_class_property_set_description(OBJECT_CLASS(mc), "sysv-cold",
         "Hold SYSV 0xF3402000 master V-clock stopped at cold reset until the "
         "guest writes non-zero to SYSV control (+0x010/+0x020/+0x02C/+0x030/+0x100)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "imola-static-luma",
+                                   sony_get_imola_static_luma,
+                                   sony_set_imola_static_luma);
+    object_class_property_set_description(OBJECT_CLASS(mc), "imola-static-luma",
+        "Encode a static ILCE-6400 test plane from the picture command "
+        "(requires movie-codec-hle, codec-limits and gop-fidelity)");
     object_class_property_add(OBJECT_CLASS(mc), "sg-clock-hz", "uint64",
                               sony_get_sg_clock_hz, sony_set_sg_clock_hz,
                               NULL, NULL);

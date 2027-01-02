@@ -27,6 +27,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "system/address-spaces.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -43,6 +44,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(CxdImolaState, CXD90045_IMOLA)
 #define IMOLA_HOST_SIZE  0x7000u
 #define IMOLA_CORES      4u
 #define IMOLA_RES_QSIZE  64u
+#define IMOLA_BOOT_WORD  0x81221310u
+#define IMOLA_BOOT_IRQ   0x100u
+#define IMOLA_TABLE_PA   0x81d80000u
+
+enum ImolaCloseStep {
+    IMOLA_NO_CLOSE, IMOLA_FINAL_PICTURE, IMOLA_CHANNEL_CLOSED, IMOLA_END
+};
+
+enum ImolaColdPhase {
+    IMOLA_COLD_BOOT, IMOLA_COLD_INIT, IMOLA_COLD_CREATED,
+    IMOLA_COLD_ACTIVE, IMOLA_COLD_REJECTED,
+};
 
 typedef struct ImolaResItem {
     uint8_t pkt[64];
@@ -53,6 +66,18 @@ struct CxdImolaState {
     SysBusDevice parent_obj;
     MemoryRegion host_iomem;
     bool color_bars;
+    bool movie_60p_clock;
+    bool movie_4k30_clock;
+    bool movie_4k24_clock;
+    bool movie_restart;
+    uint8_t close_step;
+    bool cold_channel;
+    uint8_t cold_phase;
+    bool boot_mailbox;
+    bool result_batching;
+    uint8_t mailbox_options;
+    uint8_t res_next_read[IMOLA_CORES];
+    uint8_t res_announced[IMOLA_CORES];
     qemu_irq irq;
     QEMUTimer *boot_timer;
     QEMUTimer *res_timer;
@@ -86,6 +111,11 @@ struct CxdImolaState {
     uint8_t res_q_tail[IMOLA_CORES];
     uint8_t res_q_count[IMOLA_CORES];
     bool res_inflight[IMOLA_CORES];
+
+    /* Optional single-scene capture. Keep identity across inter pictures. */
+    bool static_luma;
+    bool luma_valid;
+    uint8_t luma_digest[32];
 
     /* codec-limits layer (opt-in) */
     bool codec_limits;
@@ -215,11 +245,96 @@ static void imola_update_irq(CxdImolaState *s)
     qemu_set_irq(s->irq, active);
 }
 
+static uint32_t imola_result_base(unsigned core)
+{
+    return IMOLA_TABLE_PA + 0x140 + 0x4040 * core;
+}
+
+/*
+ * E3600034. The index identifies the last published record, including
+ * when the next write has wrapped to slot zero. Keep it independent of
+ * the visible word, which the ARM interrupt handler clears before ACK.
+ */
+static void imola_announce(CxdImolaState *s, unsigned core)
+{
+    uint8_t last = (s->res_write_idx[core] - 1u) & 0xffu;
+
+    s->res_inflight[core] = true;
+    s->res_announced[core] = last;
+    s->mbox_vcd2host[core] = 0x20000000u | last;
+    s->irq_status |= 0x10u << core;
+    qemu_log_mask(LOG_UNIMP,
+                  "cxd90045.imola: result notice core=%u last=%u\n",
+                  core, (unsigned)last);
+}
+
+static void imola_publish_batch(CxdImolaState *s, unsigned core)
+{
+    while (s->res_q_count[core]) {
+        size_t qslot = core * IMOLA_RES_QSIZE + s->res_q_head[core];
+        ImolaResItem *item = &s->res_q[qslot];
+        unsigned idx = s->res_write_idx[core];
+        unsigned next = (idx + 1u) & 0xffu;
+        uint32_t pa = item->ring_pa + idx * 64u;
+
+        /* Reserve one empty position. A later guest ACK re-arms the timer. */
+        if (next == s->res_next_read[core]) {
+            return;
+        }
+        if (item->ring_pa != imola_result_base(core) ||
+            address_space_write(&address_space_memory, pa,
+                                MEMTXATTRS_UNSPECIFIED, item->pkt,
+                                sizeof(item->pkt)) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "cxd90045.imola: cannot post core=%u index=%u\n",
+                          core, idx);
+            return;
+        }
+        s->res_q_head[core] = (s->res_q_head[core] + 1u) % IMOLA_RES_QSIZE;
+        s->res_q_count[core]--;
+        s->res_write_idx[core] = next;
+        qemu_log_mask(LOG_UNIMP,
+                      "cxd90045.imola: res_done core=%u idx=%u type=0x%02x slot=0x%08x\n",
+                      core, idx, item->pkt[2], pa);
+        if (!s->res_inflight[core]) {
+            imola_announce(s, core);
+        }
+    }
+}
+
+static void imola_result_ack(CxdImolaState *s, unsigned core, uint32_t value)
+{
+    if (!s->res_inflight[core] || (s->irq_status & (0x10u << core)) ||
+        value != (0x80000000u | s->res_announced[core])) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "cxd90045.imola: unmatched ACK core=%u value=0x%08x\n",
+                      core, value);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "cxd90045.imola: result ack core=%u last=%u\n",
+                  core, (unsigned)s->res_announced[core]);
+    s->res_next_read[core] = (s->res_announced[core] + 1u) & 0xffu;
+    s->res_inflight[core] = false;
+    if (s->res_next_read[core] != s->res_write_idx[core]) {
+        imola_announce(s, core);
+        imola_update_irq(s);
+    }
+    if (s->res_q_count[core] && !timer_pending(s->res_timer)) {
+        timer_mod(s->res_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                100 * SCALE_US);
+    }
+}
+
 static void imola_res_tick(void *opaque)
 {
     CxdImolaState *s = opaque;
 
     for (unsigned core = 0; core < IMOLA_CORES; core++) {
+        if (s->result_batching) {
+            imola_publish_batch(s, core);
+            continue;
+        }
         if (s->res_inflight[core] || s->res_q_count[core] == 0) {
             continue;
         }
@@ -260,7 +375,8 @@ static void imola_queue_res(CxdImolaState *s, unsigned core, uint32_t res_ring_p
     s->res_q[qslot].ring_pa = res_ring_pa;
     s->res_q_tail[core] = (tail + 1u) % IMOLA_RES_QSIZE;
     s->res_q_count[core]++;
-    if (!s->res_inflight[core]) {
+    if (s->result_batching ? !timer_pending(s->res_timer) :
+                             !s->res_inflight[core]) {
         timer_mod(s->res_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200 * SCALE_US);
     }
@@ -271,8 +387,16 @@ static void imola_boot_tick(void *opaque)
     CxdImolaState *s = opaque;
 
     memset(s->res_write_idx, 0, sizeof(s->res_write_idx));
-    s->mbox_vcd2host[0] = 0x80000000u; /* bit 31: [IMLINT]BOOTED */
-    s->irq_status |= 0x10u;            /* slot[0] mask */
+    memset(s->res_next_read, 0, sizeof(s->res_next_read));
+    memset(s->res_announced, 0, sizeof(s->res_announced));
+    if (s->boot_mailbox) {
+        /* E3600034: independent 0x4c0 callee and ARM group 0xff. */
+        s->reg4104 = IMOLA_BOOT_WORD;
+        s->irq_status |= IMOLA_BOOT_IRQ;
+    } else {
+        s->mbox_vcd2host[0] = 0x80000000u; /* bit 31: [IMLINT]BOOTED */
+        s->irq_status |= 0x10u;            /* slot[0] mask */
+    }
     qemu_log_mask(LOG_UNIMP,
                   "cxd90045.imola: boot_done IRQ58 (status=0x%08x mask=0x%08x)\n",
                   s->irq_status, s->irq_mask);
@@ -581,7 +705,35 @@ static double cl_fps(const CxdImolaState *s)
     return (double)s->cl_timescale / (2.0 * (double)s->cl_nuit);
 }
 
-/* The A7C front end supplies 30000/1001 pictures per virtual second.
+static bool imola_clock_uhd(const CxdImolaState *s)
+{
+    /*
+     * The observed UHD starts have two stripes per job. Retain this
+     * selection through the audio drain after STOP clears cl_valid.
+     * An invalid format must not acquire it just by matching the rate.
+     */
+    return s->cl_w == 3840 && s->cl_h == 2160 &&
+           s->cl_timescale == 240000 && s->cl_m == 3 && s->cl_slices == 8 &&
+           s->cl_profile == 100 && s->cl_level == 51 &&
+           s->cl_chroma == 1 && s->cl_depth == 0;
+}
+
+static bool imola_clock_4k30(const CxdImolaState *s)
+{
+    return s->movie_4k30_clock && imola_clock_uhd(s) &&
+           s->cl_nuit == 4004 && s->cl_n == 15 && s->cl_nd == 30 &&
+           s->cl_target == 97000000;
+}
+
+static bool imola_clock_4k24(const CxdImolaState *s)
+{
+    return s->movie_4k24_clock && imola_clock_uhd(s) &&
+           s->cl_nuit == 5005 && s->cl_n == 12 && s->cl_nd == 24 &&
+           (s->cl_target == 57000000 || s->cl_target == 97000000);
+}
+
+/* The A7C and opt-in ILCE-6400 front ends supply about 30000/1001
+ * HD pictures per virtual second.
  * Stock 60000/1001p therefore advances one media second in two virtual
  * seconds. The mic already supplies pre-roll before ENC_START and the muxer
  * drains it after ENC_STOP. Retain the selected timing across that interval,
@@ -591,7 +743,11 @@ unsigned cxd90045_movie_pcm_rate(DeviceState *imola)
     if (imola) {
         CxdImolaState *s = CXD90045_IMOLA(imola);
 
-        if ((!s->cl_timescale && !s->cl_nuit) ||
+        if (imola_clock_4k24(s)) {
+            /* 15000/1001 inputs per virtual second at 24000/1001 media. */
+            return 30000;
+        }
+        if (imola_clock_4k30(s) || (!s->cl_timescale && !s->cl_nuit) ||
             (uint64_t)s->cl_timescale * 1001 == (uint64_t)s->cl_nuit * 120000) {
             return 24000;
         }
@@ -730,6 +886,27 @@ static const char *fq_deblock(CxdImolaState *s)
     return "constant_C";
 }
 
+static bool imola_luma_layout(const CxdImolaState *s)
+{
+    if (s->cl_profile != 100 || s->cl_m != 3 || s->cl_nd != 2 * s->cl_n ||
+        s->cl_timescale != 240000 || s->cl_chroma != 1 ||
+        (s->cl_depth && s->cl_depth != 8)) {
+        return false;
+    }
+    if (s->cl_w == 1920 && s->cl_h == 1080) {
+        return s->cl_slices == 4 && s->cl_n == 30 &&
+               s->cl_nuit == 2002 && s->cl_target == 50000000;
+    }
+    if (s->cl_w != 3840 || s->cl_h != 2160 || s->cl_slices != 8) {
+        return false;
+    }
+    if (s->cl_n == 15) {
+        return s->cl_nuit == 4004 && s->cl_target == 97000000;
+    }
+    return s->cl_n == 12 && s->cl_nuit == 5005 &&
+           (s->cl_target == 57000000 || s->cl_target == 97000000);
+}
+
 static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 {
     uint32_t w1 = imola_to_pa(ldl_le_p(cmd + 12));
@@ -738,6 +915,10 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 
     s->cl_valid = false;
     if (!imola_ram_ok(w1, sizeof(b1)) || !imola_ram_ok(w2, sizeof(b2))) {
+        if (s->movie_4k30_clock || s->movie_4k24_clock) {
+            /* A malformed restart cannot inherit the last 4K selection. */
+            s->cl_w = 0;
+        }
         cl_report(s, "{\"ev\":\"enc_start\",\"error\":\"param blocks out of RAM\"}");
         return;
     }
@@ -759,6 +940,12 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
     s->cl_cpb = cl_rate(b2 + 0x2C, 4);
     s->cl_nuit = lduw_le_p(b2 + 0x36);
     s->cl_timescale = ldl_le_p(b2 + 0x38);
+    if (s->static_luma &&
+        (ldl_le_p(b1 + 0x14) != s->cl_w || !imola_luma_layout(s))) {
+        cl_report(s, "{\"ev\":\"luma_rejected\","
+                     "\"reason\":\"unsupported geometry or clock\"}");
+        return;
+    }
     /*
      * The SPS this layer writes is 4:2:0 with frame_mbs_only, so its cropping
      * unit is 2 pixels: an odd width or height would come out one pixel larger.
@@ -830,7 +1017,10 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
             s->fq_trans, s->fq_mtx, s->fq_init_cpb_len, s->fq_cpb_len,
             s->fq_dpb_len, s->fq_toff_len);
     }
-    if (s->gop_fidelity) {
+    if (s->static_luma) {
+        g_string_append(g, "\"gop_fidelity\":{\"deblock_disabled\":true,"
+                           "\"static_luma\":true,\"chroma\":128},");
+    } else if (s->gop_fidelity) {
         g_string_append_printf(g,
             "\"gop_fidelity\":{\"deblock_div2\":[%d,%d],\"deblock_source\":\"%s\"},",
             s->fd_alpha, s->fd_beta, dbf_src);
@@ -880,6 +1070,7 @@ static void cl_decode_start(CxdImolaState *s, const uint8_t cmd[64])
 
 static void cl_report_stop(CxdImolaState *s, const char *why)
 {
+    s->luma_valid = false;
     if (!s->cl_frames) {
         s->cl_valid = false;
         return;
@@ -1197,8 +1388,155 @@ static void fd_hrd(ImolaBs *bs, const CxdImolaState *s)
     bs_put_bits(bs, MIN(s->fq_toff_len, 31u), 5);
 }
 
+/*
+ * The ILCE-6400 sends the first OPA pointer at command +0x10. The
+ * apparently adjacent word at +0x0c retains three stale bytes (E1300028).
+ * Accept only the observed channel pool, descriptor and plane rings.
+ */
+static uint8_t *imola_read_luma(CxdImolaState *s, unsigned core,
+                                const uint8_t cmd[64], uint8_t digest[32])
+{
+    unsigned width = s->cl_w, height = s->cl_h;
+    uint32_t first = ldl_le_p(cmd + 0x10);
+    uint32_t ring = 0x81e8ea00u + core * 0x80000u;
+    bool hd = width == 1920 && height == 1080;
+    size_t size;
+    uint8_t block[64];
+    uint32_t base;
+    gsize length = 32;
+    g_autoptr(GChecksum) sum = NULL;
+    g_autofree uint8_t *image = NULL;
+
+    /* Only the separate cold-channel allocator starts with group zero. */
+    if (!s->cl_valid || (!core && s->next_ch_id != 0) ||
+        core > 3 || core != s->enc_ch_id ||
+        cmd[0] != core || cmd[4] != core || cmd[5] != s->enc_seq_id ||
+        lduw_le_p(cmd + 6) != (uint16_t)s->enc_frame_idx ||
+        !imola_luma_layout(s) ||
+        first < ring || first - ring >= 0x80000 ||
+        (first - ring) % 1024) {
+        return NULL;
+    }
+    if (address_space_read(&address_space_memory, first,
+                           MEMTXATTRS_UNSPECIFIED, block,
+                           sizeof(block)) != MEMTX_OK) {
+        return NULL;
+    }
+    base = ldl_le_p(block);
+    size = (size_t)width * height;
+    if (ldl_le_p(block + 4) || ldl_le_p(block + 8) ||
+        ldl_le_p(block + 12) || ldl_le_p(block + 16) != 1 ||
+        ldl_le_p(block + 20) != 1 || base < 0x27000000 ||
+        (base - 0x27000000) % size ||
+        (base - 0x27000000) / size >= (hd ? 10 : 6)) {
+        return NULL;
+    }
+
+    image = g_malloc((size_t)width * ROUND_UP(height, 16));
+    if (address_space_read(&address_space_memory, base,
+                           MEMTXATTRS_UNSPECIFIED, image, size) != MEMTX_OK) {
+        return NULL;
+    }
+    /*
+     * The existing inter slices contain only skips. Never carry a stale
+     * reference into a new scene, even if the guest reuses its address.
+     */
+    sum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(sum, image, size);
+    g_checksum_get_digest(sum, digest, &length);
+    if (s->enc_frame_idx &&
+        (!s->luma_valid || memcmp(digest, s->luma_digest, length))) {
+        return NULL;
+    }
+    for (unsigned y = height; y < ROUND_UP(height, 16); y++) {
+        memcpy(image + (size_t)y * width, image + size - width, width);
+    }
+    return g_steal_pointer(&image);
+}
+
+static bool imola_vertical(const uint8_t *block, unsigned stride)
+{
+    for (unsigned y = 0; y < 16; y++) {
+        if (memcmp(block - stride, block + y * stride, 16)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool imola_horizontal(const uint8_t *block, unsigned stride)
+{
+    for (unsigned y = 0; y < 16; y++) {
+        const uint8_t *row = block + y * stride;
+
+        if (memcmp(row - 1, row, 16)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Exact monochrome coding for simple static test planes. Prediction is
+ * allowed only within the slice and only when its residual is zero. At
+ * most 1024 literal macroblocks per picture keep both scratch buffers
+ * bounded, including alignment and emulation prevention.
+ */
+#define IMOLA_LUMA_RBSP (512 * KiB)
+#define IMOLA_LUMA_AU   (1 * MiB)
+
+static bool imola_luma_slice(ImolaBs *bs, const uint8_t *image,
+                             unsigned width, unsigned rows,
+                             unsigned *literal_count)
+{
+    unsigned columns = width / 16;
+    bool above[3840 / 16] = { false };
+
+    for (unsigned row = 0; row < rows; row++) {
+        bool left = false;
+
+        for (unsigned col = 0; col < columns; col++) {
+            const uint8_t *block = image + row * 16 * width + col * 16;
+            bool vertical = row && imola_vertical(block, width);
+            bool predict = vertical || (col && imola_horizontal(block, width));
+
+            if (bs->byte_pos + 392 > bs->cap) {
+                return false;
+            }
+            if (predict) {
+                /* Intra16 luma and chroma. Adjacent PCM gives nC >= 8. */
+                bs_put_ue(bs, vertical ? 1 : 2);
+                bs_put_ue(bs, vertical ? 2 : 1);
+                bs_put_se(bs, 0);
+                if (left || above[col]) {
+                    bs_put_bits(bs, 3, 6);
+                } else {
+                    bs_put_bits(bs, 1, 1);
+                }
+            } else {
+                if (++*literal_count > 1024) {
+                    return false;
+                }
+                bs_put_ue(bs, 25); /* I_PCM */
+                while (bs->bits_in_cur) {
+                    bs_put_bits(bs, 0, 1);
+                }
+                for (unsigned y = 0; y < 16; y++) {
+                    memcpy(bs->rbsp + bs->byte_pos, block + y * width, 16);
+                    bs->byte_pos += 16;
+                }
+                memset(bs->rbsp + bs->byte_pos, 128, 128);
+                bs->byte_pos += 128;
+            }
+            above[col] = left = !predict;
+        }
+    }
+    return true;
+}
+
 static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j,
-                          size_t au_target, size_t *nonvcl_len_out, FdPic *pic_out)
+                          size_t au_target, size_t *nonvcl_len_out,
+                          FdPic *pic_out, const uint8_t *luma)
 {
     FdGop g = fd_gop(s);
     FdPic pic = fd_pic(&g, j);
@@ -1208,7 +1546,9 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
     bool is_idr = pic.type == 'D';
     uint32_t nsl = s->cl_slices;
     ImolaBs bs = { 0 };
-    g_autofree uint8_t *rb = g_malloc(mbs + 4096u);
+    size_t scratch = luma ? IMOLA_LUMA_RBSP : mbs + 4096u;
+    g_autofree uint8_t *rb = g_malloc(scratch);
+    unsigned literal_count = 0;
     size_t pos = 0;
 
     if (nsl < 1u || nsl > hmb) {
@@ -1216,7 +1556,7 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
     }
     *pic_out = pic;
     bs.rbsp = rb;
-    bs.cap = mbs + 4096u;
+    bs.cap = scratch;
 
     /*
      * AUD (primary_pic_type 0 = I, 1 = I/P, 2 = I/P/B) on non-IDR pictures only:
@@ -1413,16 +1753,28 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
             bs_put_bits(&bs, 0, 1);            /* adaptive_ref_pic_marking_mode_flag */
         }
         bs_put_se(&bs, 0);                     /* slice_qp_delta */
-        /* real clips: idc 2 on one slice in eight (the middle one), else 0 */
-        bs_put_ue(&bs, (nsl == 8u && sl == nsl / 2u) ? 2u : 0u);
-        bs_put_se(&bs, s->fd_alpha);
-        bs_put_se(&bs, s->fd_beta);
+        if (luma) {
+            bs_put_ue(&bs, 1); /* preserve the exact input samples */
+        } else {
+            /* Real clips use idc 2 in the middle of eight slices. */
+            bs_put_ue(&bs, (nsl == 8u && sl == nsl / 2u) ? 2u : 0u);
+            bs_put_se(&bs, s->fd_alpha);
+            bs_put_se(&bs, s->fd_beta);
+        }
         if (pic.type == 'B' || pic.type == 'P') {
             bs_put_ue(&bs, n_mb);              /* mb_skip_run: all skipped */
+        } else if (luma) {
+            if (!imola_luma_slice(&bs, luma + r0 * 16 * s->cl_w,
+                                  s->cl_w, r1 - r0, &literal_count)) {
+                return 0;
+            }
         } else {
             imola_intra_blocks(&bs, s->color_bars, s->cl_w, wmb, n_mb);
         }
         bs_rbsp_trailing(&bs);
+        if (luma && pos + 5 + bs.byte_pos + bs.byte_pos / 2 > cap) {
+            return 0;
+        }
         pos = bs_emit_nal(buf, cap, pos, nal, &bs);
     }
 
@@ -1437,6 +1789,149 @@ static size_t fd_build_au(CxdImolaState *s, uint8_t *buf, size_t cap, uint32_t j
     return pos;
 }
 
+/*
+ * E6400006. The guest checks +0x80 on every open. Follow its single
+ * encoder shutdown sequence, invalidating a partial match on any other
+ * command. The packet at 0x23 releases a coded buffer after a picture.
+ */
+static void imola_close_command(CxdImolaState *s, unsigned core,
+                                const uint8_t *cmd)
+{
+    uint8_t last = s->close_step;
+
+    s->close_step = IMOLA_NO_CLOSE;
+    if (s->vcd_rst || cmd[0] != core) {
+        return;
+    }
+    if (core == 0 && cmd[1] == 0x11 && last == IMOLA_CHANNEL_CLOSED) {
+        s->close_step = IMOLA_END;
+    } else if ((core || s->cold_channel) && cmd[4] == core &&
+               cmd[4] == s->enc_ch_id &&
+               last == IMOLA_FINAL_PICTURE) {
+        if (cmd[1] == 0x23) {
+            s->close_step = IMOLA_FINAL_PICTURE;
+        } else if (cmd[1] == 0x10) {
+            s->close_step = IMOLA_CHANNEL_CLOSED;
+        }
+    }
+}
+
+static bool imola_drained(CxdImolaState *s)
+{
+    if (s->irq_status || timer_pending(s->boot_timer) ||
+        timer_pending(s->res_timer)) {
+        return false;
+    }
+    for (unsigned i = 0; i < IMOLA_CORES; i++) {
+        if (s->res_inflight[i] || s->res_q_count[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * The 512-block channel-zero pool also supplies both result tables.
+ * The ARM free list can return blocks in a different order each lap.
+ */
+static bool imola_cold_blocks(const uint8_t cmd[64])
+{
+    uint32_t nested = ldl_le_p(cmd + 0x18);
+    uint32_t blocks[] = {
+        ldl_le_p(cmd + 0x10),
+        ldl_le_p(cmd + 0x24), ldl_le_p(cmd + 0x28),
+        ldl_le_p(cmd + 0x2c), ldl_le_p(cmd + 0x30),
+        nested,
+    };
+
+    unsigned count = nested ? ARRAY_SIZE(blocks) : ARRAY_SIZE(blocks) - 1;
+
+    for (unsigned i = 0; i < count; i++) {
+        if (blocks[i] - 0x81e8ea00u >= 0x80000u ||
+            (blocks[i] - 0x81e8ea00u) % 1024) {
+            return false;
+        }
+        for (unsigned j = 0; j < i; j++) {
+            if (blocks[i] == blocks[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Test the cold single-encoder allocation derived from the stock MIPS
+ * selector and response writer. Do not assign a second encoder or accept
+ * unknown workspaces. Group zero shares its control and picture slots.
+ */
+static bool imola_cold_command(CxdImolaState *s, unsigned core, uint32_t val,
+                               uint32_t pkt, uint32_t slot, uint32_t res,
+                               const uint8_t cmd[64])
+{
+    if (core || val != 0x80000000u || s->vcd_rst ||
+        pkt != 0x81d80000 || slot != pkt + 0x100 || res != pkt + 0x140 ||
+        cmd[0] || cmd[2] || cmd[3] || cmd[4]) {
+        return false;
+    }
+
+    switch (cmd[1]) {
+    case 0x0d: /* INIT. The tail can contain a previous command. */
+        if (s->cold_phase != IMOLA_COLD_BOOT || !imola_drained(s) ||
+            ldl_le_p(cmd + 8) != 0x03c00000 ||
+            ldl_le_p(cmd + 12) != 0x02f80000 ||
+            ldl_le_p(cmd + 16) != 0x00bb0000 ||
+            ldl_le_p(cmd + 28) != 0x00010001) {
+            return false;
+        }
+        s->cold_phase = IMOLA_COLD_INIT;
+        return true;
+    case 0x0f: /* CREATE_CH */
+        /* 0x639d268a and 0x639d268e write bytes 5 and 6 only. */
+        if (s->cold_phase != IMOLA_COLD_INIT || !imola_drained(s) ||
+            cmd[5] || cmd[6] ||
+            ldl_le_p(cmd + 8) != 0x08700f00 ||
+            ldl_le_p(cmd + 12) != 0x03010100 ||
+            ldl_le_p(cmd + 16) != 0x01000705 || ldl_le_p(cmd + 20) ||
+            ldl_le_p(cmd + 24) != 0xa7000000 ||
+            ldl_le_p(cmd + 28) != 0x06400000 ||
+            ldl_le_p(cmd + 32) != 0x82400000 ||
+            ldl_le_p(cmd + 36) != 0x00600000 ||
+            ldl_le_p(cmd + 40) != 0xb3800000 ||
+            ldl_le_p(cmd + 44) != 0x06400000 ||
+            ldl_le_p(cmd + 48) != 0xa1d91800 ||
+            ldl_le_p(cmd + 52) != 0x3f480) {
+            return false;
+        }
+        s->cold_phase = IMOLA_COLD_CREATED;
+        return true;
+    case 0x1e: /* ENC_START */
+        if (s->cold_phase != IMOLA_COLD_CREATED || cmd[5] ||
+            ldl_le_p(cmd + 12) != 0x81e8ea00 ||
+            ldl_le_p(cmd + 16) != 0x81e8ee00) {
+            return false;
+        }
+        s->cold_phase = IMOLA_COLD_ACTIVE;
+        return true;
+    case 0x1f: /* ENC_PICTURE */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               !s->close_step && cmd[5] == s->enc_seq_id &&
+               lduw_le_p(cmd + 6) == (uint16_t)s->enc_frame_idx &&
+               imola_cold_blocks(cmd);
+    case 0x23: /* Release one result */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               s->close_step <= IMOLA_FINAL_PICTURE;
+    case 0x10: /* DESTROY_CH */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               s->close_step == IMOLA_FINAL_PICTURE;
+    case 0x11: /* END */
+        return s->cold_phase == IMOLA_COLD_ACTIVE &&
+               s->close_step == IMOLA_CHANNEL_CLOSED;
+    default:
+        return false;
+    }
+}
+
 static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
 {
     s->mbox_doorbell[core] = val;
@@ -1448,21 +1943,69 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
     uint8_t cmd[64] = {0};
     uint32_t cmd_slot_pa = 0;
     uint32_t res_slot_pa = 0;
+    bool batch_ok = false;
 
     if (s->packet_ofs && imola_ram_ok(pkt_base, 0x100u)) {
         uint32_t hdr_pa = pkt_base + 0xC0u;
-        uint8_t hdr[0x40];
-        address_space_read(&address_space_memory, hdr_pa,
-                           MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr));
+        uint8_t hdr[0x40] = {0};
+        MemTxResult header = address_space_read(&address_space_memory, hdr_pa,
+                                                 MEMTXATTRS_UNSPECIFIED, hdr,
+                                                 sizeof(hdr));
         cmd_slot_pa = imola_to_pa(ldl_le_p(hdr + 0x18 + core * 8));
         res_slot_pa = imola_to_pa(ldl_le_p(hdr + 0x1C + core * 8));
         if (imola_ram_ok(cmd_slot_pa, sizeof(cmd))) {
-            address_space_read(&address_space_memory, cmd_slot_pa,
-                               MEMTXATTRS_UNSPECIFIED, cmd, sizeof(cmd));
+            MemTxResult request = address_space_read(&address_space_memory,
+                                                     cmd_slot_pa,
+                                                     MEMTXATTRS_UNSPECIFIED,
+                                                     cmd, sizeof(cmd));
+            if (s->result_batching) {
+                batch_ok = header == MEMTX_OK && request == MEMTX_OK &&
+                           val == 0x80000000u && !s->vcd_rst &&
+                           !timer_pending(s->boot_timer) &&
+                           pkt_base == IMOLA_TABLE_PA && cmd[0] == core &&
+                           ldl_le_p(hdr + 0x14) == 0x01004004u &&
+                           hdr[0x38] == 1 &&
+                           res_slot_pa == imola_result_base(core) &&
+                           cmd_slot_pa == res_slot_pa - 64;
+            }
         }
     }
 
     uint8_t op = cmd[1];
+    if (s->result_batching) {
+        /* Reserve all results before changing encoder state. */
+
+        unsigned needed = op == 0x1f ? 3 :
+                          (op == 0x0d || op == 0x1e || op == 0x21);
+
+        if (!batch_ok || s->res_q_count[core] + needed > IMOLA_RES_QSIZE) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "cxd90045.imola: rejected result layout or capacity "
+                          "core=%u op=0x%02x\n", core, op);
+            s->mbox_cmd_ack[core] = 0;
+            s->close_step = IMOLA_NO_CLOSE;
+            if (s->cold_channel) {
+                s->cold_phase = IMOLA_COLD_REJECTED;
+            }
+            return;
+        }
+    }
+    if (s->cold_channel) {
+        s->mbox_cmd_ack[core] = 0;
+        if (!imola_cold_command(s, core, val, pkt_base, cmd_slot_pa,
+                                res_slot_pa, cmd)) {
+            qemu_log_mask(LOG_UNIMP, "cxd90045.imola: cold channel rejected "
+                          "op=0x%02x phase=%u core=%u close=%u\n",
+                          op, s->cold_phase, core, s->close_step);
+            s->cold_phase = IMOLA_COLD_REJECTED;
+            s->close_step = IMOLA_NO_CLOSE;
+            cl_report(s, "{\"ev\":\"cold_channel_rejected\"}");
+            return;
+        }
+    }
+    if (s->movie_restart) {
+        imola_close_command(s, core, cmd);
+    }
     s->cmd_count++;
     qemu_log_mask(LOG_UNIMP,
                   "cxd90045.imola: cmd #%u core=%u op=0x%02x "
@@ -1480,14 +2023,17 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
                   ldl_le_p(cmd + 40), ldl_le_p(cmd + 44));
 
     if (op == 0x0Fu) {
-        /* ImolaCreateCh: bits[23:16] = channel id (non-zero), low16 = 0 (OK) */
+        /* 0x800dc78c frames the result independently of bits 23:16. */
         uint8_t ch = s->next_ch_id;
-        s->next_ch_id = (ch >= 15u) ? 1u : (ch + 1u);
+        if (!s->cold_channel) {
+            s->next_ch_id = (ch >= 15u) ? 1u : (ch + 1u);
+        }
         s->enc_es_bus_base = ldl_le_p(cmd + 40);     /* w8: ES buffer RAM1 PA */
         s->enc_es_size = ldl_le_p(cmd + 44);         /* w9: ES buffer size */
         s->enc_es_wp = 0;
         s->enc_frame_idx = 0;
-        s->mbox_cmd_ack[core] = ((uint32_t)ch << 16);
+        s->mbox_cmd_ack[core] = ((uint32_t)ch << 16) |
+                                (s->cold_channel ? 0x80000000u : 0);
         if (s->codec_limits) {
             uint32_t w0 = ldl_le_p(cmd + 8);
             char js[200];
@@ -1499,7 +2045,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
                      ch, s->cl_max_w, s->cl_max_h, s->enc_es_bus_base, s->enc_es_size);
             cl_report(s, js);
         }
-    } else {
+    } else if (!s->static_luma || (op != 0x1e && op != 0x1f)) {
         /* low16 = 0 (OK), upper16 != 0 so polling loop exits */
         s->mbox_cmd_ack[core] = 0x00010000u;
     }
@@ -1513,6 +2059,7 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         imola_queue_res(s, core, res_slot_pa, res);
     } else if (op == 0x1Eu) {
         uint8_t res[64] = {0};
+        s->luma_valid = false;
         s->enc_ch_id = cmd[4];
         s->enc_seq_id = cmd[5];
         s->enc_es_wp = 0;
@@ -1523,9 +2070,36 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             }
             s->cl_idr_count = 0;
             cl_decode_start(s, cmd);
+            if (s->cold_channel && !s->cl_valid) {
+                s->mbox_cmd_ack[core] = 0;
+                s->cold_phase = IMOLA_COLD_REJECTED;
+                return;
+            }
+        } else if (s->movie_60p_clock) {
+            /* Clock selection also needs the timing words when rate
+             * reporting and access-unit synthesis are disabled. */
+            uint32_t w2 = imola_to_pa(ldl_le_p(cmd + 16));
+            uint8_t timing[6];
+
+            if (imola_ram_ok(w2, 0x40) &&
+                address_space_read(&address_space_memory, w2 + 0x36,
+                                   MEMTXATTRS_UNSPECIFIED, timing,
+                                   sizeof(timing)) == MEMTX_OK) {
+                s->cl_nuit = lduw_le_p(timing);
+                s->cl_timescale = ldl_le_p(timing + 2);
+            } else {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "IMOLA movie clock: unavailable ENC_START timing\n");
+            }
         }
         res[0] = (uint8_t)core;
         res[1] = s->enc_ch_id;
+        if (s->static_luma) {
+            if (!s->cl_valid) {
+                return;
+            }
+            s->mbox_cmd_ack[core] = 0x00010000u;
+        }
         res[2] = 0x00u; /* IMOLA_ENC_START_DONE */
         res[8] = s->enc_seq_id;
         imola_queue_res(s, core, res_slot_pa, res);
@@ -1536,6 +2110,17 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         uint32_t aug_bus = ldl_le_p(cmd + 36);     /* w7: NonVCL */
         uint32_t aug_vcl_bus = ldl_le_p(cmd + 40); /* w8: VCL */
         bool is_final = (cmd[8] != 0u || cmd[9] != 0u);
+        g_autofree uint8_t *luma = NULL;
+        uint8_t digest[32];
+
+        if (s->static_luma) {
+            luma = imola_read_luma(s, core, cmd, digest);
+            if (!luma) {
+                cl_report(s, "{\"ev\":\"luma_rejected\","
+                             "\"reason\":\"descriptor or changed scene\"}");
+                return;
+            }
+        }
         s->enc_seq_id = seq_id;
         bool cl = s->codec_limits && s->cl_valid;
         bool fd = cl && s->gop_fidelity;
@@ -1546,6 +2131,17 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             uint32_t mbs = cl_mb_per_frame(s);
             au_target = cl_au_bytes(s);
             au_cap = MAX((size_t)mbs + 8192u, au_target + 64u);
+            if (luma) {
+                /*
+                 * An intra picture can cost more than one nominal AU.
+                 * Reduce later filler by exactly the outstanding excess.
+                 */
+                uint64_t budget = (uint64_t)s->enc_frame_idx * au_target;
+                uint64_t excess = s->cl_es_bytes - MIN(budget, s->cl_es_bytes);
+
+                au_target -= MIN(excess, au_target);
+                au_cap = MAX(au_cap, IMOLA_LUMA_AU);
+            }
             if (fd && s->color_bars) {
                 au_cap += 4096u * MIN(s->cl_slices, 255u);
             }
@@ -1559,7 +2155,12 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
             FdPic pic;
             FdGop fg = fd_gop(s);
             au_len = fd_build_au(s, au, au_cap, s->enc_frame_idx, au_target,
-                                 &nonvcl_len, &pic);
+                                 &nonvcl_len, &pic, luma);
+            if (luma && au_len <= nonvcl_len) {
+                cl_report(s, "{\"ev\":\"luma_rejected\","
+                             "\"reason\":\"intra coding budget\"}");
+                return;
+            }
             is_idr = pic.type == 'D';
             fd_disp = (int64_t)pic.period * fg.nd + pic.poc;
             fd_m = fg.m;
@@ -1603,6 +2204,16 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
                                 MEMTXATTRS_UNSPECIFIED, au + nonvcl_len,
                                 vcl_len) == MEMTX_OK;
         bool au_written = (nonvcl_ok || !nonvcl_len) && (vcl_ok || !vcl_len);
+        if (luma) {
+            if (!au_written) {
+                cl_report(s, "{\"ev\":\"luma_rejected\","
+                             "\"reason\":\"elementary stream ring\"}");
+                return;
+            }
+            memcpy(s->luma_digest, digest, sizeof(digest));
+            s->luma_valid = true;
+            s->mbox_cmd_ack[core] = 0x00010000u;
+        }
         if (!nonvcl_ok) {
             nonvcl_len = 0;
         }
@@ -1648,6 +2259,22 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
              */
             pts90k = 90000ULL + (uint64_t)(fd_disp + fd_m) * 180000ULL *
                                 s->cl_nuit / s->cl_timescale;
+            if (imola_clock_4k30(s) || imola_clock_4k24(s) ||
+                (s->movie_60p_clock && s->cl_w == 1920 && s->cl_h == 1080 &&
+                 s->cl_nuit == 2002 && s->cl_timescale == 240000 &&
+                 fd_m == 3 && s->cl_n == 30 && s->cl_nd == 60)) {
+                /*
+                 * The first coded PTS can lead the I/P origin by 4504
+                 * ticks at HD60, 9009 at 4K30 or 11261 at 4K24.
+                 * Subtract the same integer offset after both conversions
+                 * to preserve every composition interval and B-picture POC.
+                 */
+                uint64_t lead = (uint64_t)fd_m * 180000 * s->cl_nuit /
+                                s->cl_timescale;
+
+                pts90k -= lead;
+                dts90k -= lead;
+            }
         }
         bool first_idr = (s->enc_frame_idx == 0u);
         uint16_t nonvcl_flags = 0x0080u |
@@ -1710,6 +2337,11 @@ static void imola_handle_doorbell(CxdImolaState *s, unsigned core, uint32_t val)
         imola_queue_res(s, core, res_slot_pa, res_bso);
 
         if (is_final && s->codec_limits) {
+            if (s->movie_restart && cl && au_written && !s->vcd_rst &&
+                (core || s->cold_channel) && cmd[0] == core && ch_id == core &&
+                ch_id == s->enc_ch_id) {
+                s->close_step = IMOLA_FINAL_PICTURE;
+            }
             cl_report_stop(s, "final_picture");
         }
         if (is_final) {
@@ -1757,7 +2389,7 @@ static uint64_t imola_host_read(void *opaque, hwaddr off, unsigned size)
     } else if (off >= 0x4030 && off < 0x4040) {
         unsigned core = (off - 0x4030) >> 2;
         v = s->mbox_vcd2host[core];
-        if (s->irq_status & (0x10u << core)) {
+        if (!s->result_batching && (s->irq_status & (0x10u << core))) {
             s->irq_status &= ~(0x10u << core);
             imola_update_irq(s);
         }
@@ -1787,18 +2419,28 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
     uint32_t v = (uint32_t)val;
 
     if (off == 0x0080) {
+        if (!v && !s->vcd_rst && (s->result_batching || s->boot_mailbox)) {
+            return; /* No release edge. Keep any published results. */
+        }
+        s->close_step = IMOLA_NO_CLOSE;
         s->vcd_rst = v;
         if (v == 0) {
             timer_mod(s->boot_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
         } else {
+            s->cold_phase = IMOLA_COLD_BOOT;
             timer_del(s->boot_timer);
             timer_del(s->res_timer);
             memset(s->mbox_doorbell, 0, sizeof(s->mbox_doorbell));
             memset(s->mbox_res_ack, 0, sizeof(s->mbox_res_ack));
             memset(s->mbox_cmd_ack, 0, sizeof(s->mbox_cmd_ack));
             memset(s->mbox_vcd2host, 0, sizeof(s->mbox_vcd2host));
+            if (s->boot_mailbox) {
+                s->reg4104 = 0;
+            }
             s->irq_status = 0;
+            memset(s->res_next_read, 0, sizeof(s->res_next_read));
+            memset(s->res_announced, 0, sizeof(s->res_announced));
             memset(s->res_write_idx, 0, sizeof(s->res_write_idx));
             memset(s->res_q_head, 0, sizeof(s->res_q_head));
             memset(s->res_q_tail, 0, sizeof(s->res_q_tail));
@@ -1812,11 +2454,39 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         s->vcd_cpu_ofs = v;
     } else if (off == 0x0090) {
         s->packet_ofs = v;
+    } else if (s->movie_restart && off == 0x1004 && size == 4) {
+        /*
+         * Model the last clock-off write as holding the drained VCD in
+         * reset. Leave every queue intact. Only the guest's subsequent
+         * reset release may start the boot timer or raise a boot IRQ.
+         */
+        if (v == 0 && s->close_step == IMOLA_END && imola_drained(s)) {
+            s->vcd_rst = 1;
+            s->cold_phase = IMOLA_COLD_BOOT;
+            /*
+             * END retires the single encoder. The rotating policy must
+             * wrap before it can ask for core 4. Cold allocation reuses
+             * group zero after INIT and never advances next_ch_id.
+             */
+            if (s->next_ch_id >= IMOLA_CORES) {
+                s->next_ch_id = 1;
+            }
+            qemu_log_mask(LOG_UNIMP, "cxd90045.imola: VCD held after END\n");
+        } else {
+            qemu_log_mask(LOG_UNIMP,
+                          "cxd90045.imola: unmodelled wr +0x1004 (4) = 0x%08x\n",
+                          v);
+        }
+        s->close_step = IMOLA_NO_CLOSE;
     } else if (off >= 0x4000 && off < 0x4010) {
         imola_handle_doorbell(s, (off - 0x4000) >> 2, v);
     } else if (off >= 0x4010 && off < 0x4020) {
         unsigned core = (off - 0x4010) >> 2;
         s->mbox_res_ack[core] = v;
+        if (s->result_batching) {
+            imola_result_ack(s, core, v);
+            return;
+        }
         s->res_inflight[core] = false;
         if (s->res_q_count[core] > 0) {
             timer_mod(s->res_timer,
@@ -1832,7 +2502,13 @@ static void imola_host_write(void *opaque, hwaddr off, uint64_t val, unsigned si
             imola_update_irq(s);
         }
     } else if (off == 0x4104) {
-        s->reg4104 = v;
+        if (!s->boot_mailbox) {
+            s->reg4104 = v;
+        } else if (!v && size == 4) {
+            s->reg4104 = 0;
+            s->irq_status &= ~IMOLA_BOOT_IRQ;
+            imola_update_irq(s);
+        }
     } else if (off == 0x4204) {
         s->irq_mask = v;
         imola_update_irq(s);
@@ -1866,6 +2542,7 @@ static void cxd90045_imola_reset(DeviceState *dev)
     timer_del(s->res_timer);
     qemu_set_irq(s->irq, 0);
     s->vcd_rst = 1;
+    s->close_step = IMOLA_NO_CLOSE;
     s->vcd_cpu_ofs = 0;
     s->vcd_cfg84 = 0;
     s->packet_ofs = 0;
@@ -1878,14 +2555,19 @@ static void cxd90045_imola_reset(DeviceState *dev)
     s->irq_status = 0;
     s->irq_mask = 0;
     s->reg4104 = 0;
-    s->next_ch_id = 1;
+    s->cold_phase = IMOLA_COLD_BOOT;
+    s->next_ch_id = s->cold_channel ? 0 : 1;
     s->cmd_count = 0;
     s->enc_es_bus_base = 0;
     s->enc_es_size = 0;
     s->enc_es_wp = 0;
     s->enc_frame_idx = 0;
+    s->luma_valid = false;
+    memset(s->luma_digest, 0, sizeof(s->luma_digest));
     s->enc_ch_id = 0;
     s->enc_seq_id = 0;
+    memset(s->res_next_read, 0, sizeof(s->res_next_read));
+    memset(s->res_announced, 0, sizeof(s->res_announced));
     memset(s->res_write_idx, 0, sizeof(s->res_write_idx));
     memset(s->res_q, 0, sizeof(s->res_q));
     memset(s->res_q_head, 0, sizeof(s->res_q_head));
@@ -1905,8 +2587,39 @@ static void cxd90045_imola_realize(DeviceState *dev, Error **errp)
 {
     CxdImolaState *s = CXD90045_IMOLA(dev);
 
+    if (s->static_luma &&
+        (!s->codec_limits || !s->gop_fidelity || s->color_bars)) {
+        error_setg(errp, "imola-static-luma needs codec-limits=on, "
+                   "gop-fidelity=on and color-bars=off");
+        return;
+    }
     if (s->gop_fidelity && !s->codec_limits) {
         error_setg(errp, "cxd90045-imola: gop-fidelity needs codec-limits=on");
+        return;
+    }
+    if (s->movie_4k30_clock && (!s->movie_60p_clock || !s->codec_limits)) {
+        error_setg(errp, "cxd90045-imola: movie-4k30-clock needs the "
+                   "ILCE-6400 movie-60p-clock and codec-limits=on");
+        return;
+    }
+    if (s->movie_4k24_clock && (!s->movie_60p_clock || !s->codec_limits)) {
+        error_setg(errp, "cxd90045-imola: movie-4k24-clock needs the "
+                   "ILCE-6400 movie-60p-clock and codec-limits=on");
+        return;
+    }
+    if ((s->boot_mailbox || s->result_batching) && !s->movie_60p_clock) {
+        error_setg(errp, "cxd90045-imola: boot-mailbox and result-batching "
+                   "need the ILCE-6400 movie-60p-clock");
+        return;
+    }
+    if (s->cold_channel && (!s->movie_restart || !s->gop_fidelity)) {
+        error_setg(errp, "cxd90045-imola: cold-channel needs "
+                   "movie-restart=on and gop-fidelity=on");
+        return;
+    }
+    if (s->movie_restart && (!s->movie_60p_clock || !s->codec_limits)) {
+        error_setg(errp, "cxd90045-imola: movie-restart needs the "
+                   "ILCE-6400 movie-60p-clock and codec-limits=on");
         return;
     }
     if (s->report_path && *s->report_path) {
@@ -1944,6 +2657,46 @@ static void cxd90045_imola_unrealize(DeviceState *dev)
     }
 }
 
+static uint8_t imola_mailbox_options(CxdImolaState *s)
+{
+    return s->boot_mailbox | (s->result_batching << 1);
+}
+
+static void imola_mailbox_post_save(void *opaque)
+{
+    CxdImolaState *s = opaque;
+
+    s->mailbox_options = 0;
+}
+
+static int imola_mailbox_pre_save(void *opaque)
+{
+    CxdImolaState *s = opaque;
+
+    s->mailbox_options = imola_mailbox_options(s);
+    return 0;
+}
+
+static bool imola_mailbox_needed(void *opaque)
+{
+    return imola_mailbox_options(opaque) != 0;
+}
+
+static const VMStateDescription vmstate_imola_mailbox = {
+    .name = "cxd90045-imola/result-mailbox",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imola_mailbox_needed,
+    .pre_save = imola_mailbox_pre_save,
+    .post_save = imola_mailbox_post_save,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(mailbox_options, CxdImolaState),
+        VMSTATE_UINT8_ARRAY(res_next_read, CxdImolaState, IMOLA_CORES),
+        VMSTATE_UINT8_ARRAY(res_announced, CxdImolaState, IMOLA_CORES),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_imola_res_item = {
     .name = "cxd90045-imola-res-item",
     .version_id = 1,
@@ -1955,17 +2708,60 @@ static const VMStateDescription vmstate_imola_res_item = {
     }
 };
 
+static int imola_pre_load(void *opaque)
+{
+    CxdImolaState *s = opaque;
+
+    s->luma_valid = false;
+    return 0;
+}
+
 static int cxd90045_imola_post_load(void *opaque, int version_id)
 {
     CxdImolaState *s = opaque;
 
+    uint8_t options = s->mailbox_options;
+
     (void)version_id;
+    /* The optional subsection supplies this byte only during migration. */
+    s->mailbox_options = 0;
+    if (options != imola_mailbox_options(s)) {
+        return -EINVAL;
+    }
+    if (s->close_step > IMOLA_END || (s->close_step && !s->movie_restart)) {
+        return -EINVAL;
+    }
+    if (s->cold_channel != (s->next_ch_id == 0) ||
+        s->cold_phase > IMOLA_COLD_REJECTED ||
+        (!s->cold_channel && s->cold_phase) ||
+        (s->cold_channel && s->close_step &&
+         s->cold_phase != IMOLA_COLD_ACTIVE)) {
+        return -EINVAL;
+    }
     for (unsigned core = 0; core < IMOLA_CORES; core++) {
         if (s->res_q_head[core] >= IMOLA_RES_QSIZE ||
             s->res_q_tail[core] >= IMOLA_RES_QSIZE ||
             s->res_q_count[core] > IMOLA_RES_QSIZE) {
             return -EINVAL;
         }
+        if (s->result_batching) {
+            uint8_t unread = s->res_write_idx[core] - s->res_next_read[core];
+            uint8_t offset = s->res_announced[core] - s->res_next_read[core];
+
+            if (s->res_write_idx[core] > 255 ||
+                s->res_inflight[core] != (unread != 0) ||
+                (unread && offset >= unread)) {
+                return -EINVAL;
+            }
+        }
+    }
+    if (options) {
+        imola_update_irq(s);
+    }
+    if ((!s->static_luma && s->luma_valid) ||
+        (s->static_luma && s->cl_valid && s->enc_frame_idx &&
+         !s->luma_valid)) {
+        return -EINVAL;
     }
     return 0;
 }
@@ -1973,7 +2769,7 @@ static int cxd90045_imola_post_load(void *opaque, int version_id)
 static bool cxd90045_imola_cl_needed(void *opaque)
 {
     CxdImolaState *s = opaque;
-    return s->codec_limits;
+    return s->codec_limits || s->movie_60p_clock;
 }
 
 static const VMStateDescription vmstate_cxd90045_imola_cl = {
@@ -2009,6 +2805,25 @@ static const VMStateDescription vmstate_cxd90045_imola_cl = {
         VMSTATE_INT64(cl_t_first, CxdImolaState),
         VMSTATE_INT64(cl_t_last, CxdImolaState),
         VMSTATE_UINT32(cl_idr_count, CxdImolaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool imola_luma_needed(void *opaque)
+{
+    CxdImolaState *s = opaque;
+
+    return s->static_luma && s->luma_valid;
+}
+
+static const VMStateDescription vmstate_imola_luma = {
+    .name = "cxd90045-imola/static-luma",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imola_luma_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(luma_valid, CxdImolaState),
+        VMSTATE_UINT8_ARRAY(luma_digest, CxdImolaState, 32),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -2058,10 +2873,45 @@ static const VMStateDescription vmstate_cxd90045_imola_fq = {
     }
 };
 
+static bool imola_cold_needed(void *opaque)
+{
+    CxdImolaState *s = opaque;
+    return s->cold_channel;
+}
+
+static const VMStateDescription vmstate_imola_cold = {
+    .name = "cxd90045-imola/cold-channel",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imola_cold_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(cold_phase, CxdImolaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool imola_restart_needed(void *opaque)
+{
+    CxdImolaState *s = opaque;
+    return s->movie_restart;
+}
+
+static const VMStateDescription vmstate_imola_restart = {
+    .name = "cxd90045-imola/movie-restart",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = imola_restart_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(close_step, CxdImolaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_cxd90045_imola = {
     .name = "cxd90045-imola",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = imola_pre_load,
     .post_load = cxd90045_imola_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(vcd_rst, CxdImolaState),
@@ -2097,18 +2947,30 @@ static const VMStateDescription vmstate_cxd90045_imola = {
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
+        &vmstate_imola_luma,
         &vmstate_cxd90045_imola_cl,
         &vmstate_cxd90045_imola_fq,
+        &vmstate_imola_restart,
+        &vmstate_imola_cold,
+        &vmstate_imola_mailbox,
         NULL
     }
 };
 
 static const Property cxd90045_imola_properties[] = {
     DEFINE_PROP_BOOL("color-bars", CxdImolaState, color_bars, false),
+    DEFINE_PROP_BOOL("movie-60p-clock", CxdImolaState, movie_60p_clock, false),
+    DEFINE_PROP_BOOL("movie-4k30-clock", CxdImolaState, movie_4k30_clock, false),
+    DEFINE_PROP_BOOL("movie-4k24-clock", CxdImolaState, movie_4k24_clock, false),
+    DEFINE_PROP_BOOL("movie-restart", CxdImolaState, movie_restart, false),
+    DEFINE_PROP_BOOL("cold-channel", CxdImolaState, cold_channel, false),
+    DEFINE_PROP_BOOL("boot-mailbox", CxdImolaState, boot_mailbox, false),
+    DEFINE_PROP_BOOL("result-batching", CxdImolaState, result_batching, false),
     DEFINE_PROP_BOOL("codec-limits", CxdImolaState, codec_limits, false),
     /* opt-in, needs codec-limits=on: I/P/B GOP, slices, PPS, VUI from ENC_START */
     DEFINE_PROP_BOOL("gop-fidelity", CxdImolaState, gop_fidelity, false),
     DEFINE_PROP_STRING("codec-report", CxdImolaState, report_path),
+    DEFINE_PROP_BOOL("static-luma", CxdImolaState, static_luma, false),
     /* class B, report only: SD UHS Speed Class 3 / V30 minimum write (SD spec) */
     DEFINE_PROP_UINT64("ref-card-write-bps", CxdImolaState, ref_card_write_bps,
                        CL_REF_CARD_BPS_DEFAULT),

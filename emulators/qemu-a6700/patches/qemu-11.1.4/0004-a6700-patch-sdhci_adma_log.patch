@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 04/19] a6700 patch sdhci_adma_log
+
+---
+ hw/sd/sdhci.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 7b0ad3b..fc1de43 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -803,7 +803,23 @@ static void sdhci_do_adma(SDHCIState *s)
+         s->admaerr &= ~SDHC_ADMAERR_LENGTH_MISMATCH;
+ 
+         get_adma_description(s, &dscr);
++        {
++            uint8_t raw[16];
++            int i;
++
++            dma_memory_read(s->dma_as, (hwaddr)s->admasysaddr, raw, sizeof(raw),
++                            MEMTXATTRS_UNSPECIFIED);
++            qemu_log_mask(LOG_UNIMP, "sdhci-adma: raw @0x%" HWADDR_PRIx " :",
++                          (hwaddr)s->admasysaddr);
++            for (i = 0; i < 16; i++) {
++                qemu_log_mask(LOG_UNIMP, " %02x", raw[i]);
++            }
++            qemu_log_mask(LOG_UNIMP, "\n");
++        }
+         trace_sdhci_adma_loop(dscr.addr, dscr.length, dscr.attr);
++        qemu_log_mask(LOG_UNIMP, "sdhci-adma: desc sys 0x%" HWADDR_PRIx
++                      " addr 0x%" HWADDR_PRIx " len %u attr 0x%02x\n",
++                      (hwaddr)s->admasysaddr, dscr.addr, dscr.length, dscr.attr);
+ 
+         if ((dscr.attr & SDHC_ADMA_ATTR_VALID) == 0) {
+             /* Indicate that error occurred in ST_FDS state */
+@@ -843,6 +859,18 @@ static void sdhci_do_adma(SDHCIState *s)
+                                            &s->fifo_buffer[begin],
+                                            s->data_count - begin,
+                                            attrs);
++                    if (dscr.addr == 0xF8000000ULL) {
++                        unsigned n = s->data_count - begin;
++                        uint32_t w0 = 0, w1 = 0;
++
++                        if (n >= 8) {
++                            memcpy(&w0, &s->fifo_buffer[begin], 4);
++                            memcpy(&w1, &s->fifo_buffer[begin + 4], 4);
++                            qemu_log_mask(LOG_UNIMP,
++                                          "sdhci-adma: window start len %u"
++                                          " w0 0x%08x w1 0x%08x\n", n, w0, w1);
++                        }
++                    }
+                     if (res != MEMTX_OK) {
+                         break;
+                     }

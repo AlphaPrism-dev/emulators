@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Thu, 17 Dec 2026 00:00:00 +0000
+Subject: [PATCH 23/24] a6700 patch sp804_timer_irq
+
+Plan AP: per-timer interrupt outputs of the sp804 dual timer. The module has one combined
+sysbus IRQ (TIMINTC, both timers merged), but the Adam app's SP804 modules (sony-a6700-cp)
+route each of the two timers to its own GIC INTID. The sp804 now also has two named GPIO
+outputs "timer-irq" (index 0 and 1): each is that timer's own interrupt (TIMINTn, its raw
+interrupt masked by its own IntEnable), driven wherever the timer's level changes
+(sp804_set_irq). The combined sysbus IRQ is unchanged, so existing users behave as before;
+an unconnected output is a no-op. No vmstate field is added.
+
+Patch 0023 is applied after 0022 and before the build integration (0024).
+---
+ hw/timer/arm_timer.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/hw/timer/arm_timer.c b/hw/timer/arm_timer.c
+index fb70333..c60045d 100644
+--- a/hw/timer/arm_timer.c
++++ b/hw/timer/arm_timer.c
+@@ -202,6 +202,7 @@ struct SP804State {
+     uint32_t freq0, freq1;
+     int level[2];
+     qemu_irq irq;
++    qemu_irq timer_irq[2];
+ };
+ 
+ static const uint8_t sp804_ids[] = {
+@@ -211,12 +212,16 @@ static const uint8_t sp804_ids[] = {
+     0xd, 0xf0, 0x05, 0xb1
+ };
+ 
+-/* Merge the IRQs from the two component devices.  */
++/*
++ * Merge the IRQs from the two component devices.  Each timer's own interrupt
++ * (TIMINTn) is also available on the named GPIO output "timer-irq".
++ */
+ static void sp804_set_irq(void *opaque, int irq, int level)
+ {
+     SP804State *s = (SP804State *)opaque;
+ 
+     s->level[irq] = level;
++    qemu_set_irq(s->timer_irq[irq], level);
+     qemu_set_irq(s->irq, s->level[0] || s->level[1]);
+ }
+ 
+@@ -294,6 +299,7 @@ static void sp804_init(Object *obj)
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+ 
+     sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_out_named(DEVICE(obj), s->timer_irq, "timer-irq", 2);
+     memory_region_init_io(&s->iomem, obj, &sp804_ops, s,
+                           "sp804", 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
